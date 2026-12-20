@@ -401,3 +401,15 @@
   - patches：CMake 目标名由占位 `ps2xRuntime` 更正为真实 `ps2_runtime`（r23 §I）。
 - 未出代码的差异遗留：backend 未实现独立 DXGI 交换链/上游 SDL-Vulkan 保留路径（本项目无 Vulkan 设备可保留，失败回退 raylib/rlgl）；compare 模式 refCpu_ 未接（A7）；CLUT 自 RT 取回退一期不做；A4/A5/A6/A7/A8/A9/A10 方向见轮次 24 台账。
 - 收尾核对：写 `02_agx_summary.md` 前已再次 Test-Path 补篇/清单并通读补篇；summary 第 7 节单列“补读同步的新结论及对代码的影响”。
+
+## v2 第二轮补读同步（轮次 27–30，代码包 code_v2）
+
+- 触发：第 1 棒 665/665 md 补读完成（20/20 extract、45/45 分片、未读 0、1782 条 FINDING），产出 `experience_digest_supplement.md`、`coverage_665.md`；上游真源码抽出至 `ref/zhz3_src/`（303 文件，含 `ps2_dx11_gs_backend.cpp` 8087 行、`ps2_dx11_present.cpp`、`gs_frontend.cpp`、`gs_cpu_backend.cpp`、`gs_backend.h`）。本棒只读 `01_experience`，未修改该目录。
+- 边界：上游 ref 的 `gs_backend.h` 含 `SubmitRun/GSRunPrim`，属另一项目，本项目 16 纯虚基类无此二者，签名不照搬；借鉴状态机/环/混合/Z 口径。
+- 轮次 27（决策表 + device.h）：requestId `r_039519957a854ba2`，responseId `rc_b5c441b1900dd82b`，模型 **4 Neon**，COMPLETED。10 条结论采纳/拒绝/实测决策；v2 `gs_dx11_device.h` 整文件（4 态状态机、重试常量、SM5/UAV 探测、IsDxReady 不读 env）。
+- 轮次 28（device.cpp 上半）：requestId `r_4f776ab275cdcc75`，responseId `rc_413583af57dbb531`，模型 **4 Neon**，片段拼接。设备构造/状态机/Initialize/TryRecoverIfNeeded；FL<11_0 PermanentFail；首轮 SSL(35)，等待 20s 重试成功。
+- 轮次 29（device.cpp 尾部 + eval 决策）：requestId `r_c5f0a34c1f2f41a6`，responseId `rc_a37b293a1fad4530`，模型 **4 Neon**，片段拼接。CheckDeviceRemoved/ProbeCaps/#endif；eval B1 深度门收窄、B2 M1 不写深度/SV_Depth 二期、B3 alphaOver128 初值、B4 保留项；eval.h 签名无改动。
+- 轮次 30（CMake/接线/缓存设计）：requestId `r_8cef23fdbaf9eee3`，responseId `rc_c3ac688870acfa43`，模型 **4 Neon**，COMPLETED。ReleaseMode.cmake `PS2X_FAST_MATH`/`PS2X_AVX2` 选项补丁；DXBC 缓存 FNV-1a 路径与二期核对项；前端接线沿用 v1 核对，无新增 VK/SDL/SwapChain。
+- 落盘：`code_v2/`（v1 基线复制后修订）；`code_v2/manifest.md`（文件→落点/完整度/A1–A10 新状态）；`02_agx_sync_v2.md`（轮次/模型回执/结论表/遗留）。
+- v2 修订摘要：device 状态机与 FL 门槛落地；eval A5 深度门/A6 写 Z 收窄/B3 初值；backend A4 读写委托 cpu_、A7 CLUT 备忘录补比、hasZ 同步；config 四个新开关；shaders SM5/UAV 兜底；CMake 老电脑选项；swizzle 表/compare 接线/A9 双路径/A10 实测项留第 3 棒。
+- 遗留详见 `02_agx_sync_v2.md` 第四节；编译/HLSL 实编验证未在本棒执行。

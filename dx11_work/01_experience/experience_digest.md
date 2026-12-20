@@ -4,6 +4,8 @@
 > 资料来源：`C:\Users\nb\Desktop\新建文件夹 (2)` 下 665 个 `.md` 与 `r15_md_extract` 子目录（20 个 `.txt/.cpp`）。只读提取，未改动任何资料。
 > 目标项目：`C:\Users\nb\Desktop\ps2recomp`（上游 PS2Recomp 干净克隆，HEAD a25c97a；Windows x64，MSVC 14.44 + clang-cl + CMake + Ninja；渲染/窗口走 raylib 5.5 FetchContent；**当前无 Vulkan、无 D3D 代码**；GS 在 `ps2xRuntime/src/lib/gs/`，抽象接口 `include/runtime/gs/gs_backend.h` 的 `GSRasterBackend` 17 个纯虚方法，当前唯一实现为 `GSCpuBackend`）。
 
+> **【终稿状态】（2026-12-20 第二轮补读收尾）** 全量覆盖已完成并经机器校验：**md 665/665、r15_md_extract 20/20、未读 0**（45/45 分片 done，见 `_work\read2\validation.json`）。覆盖清单见同目录 `coverage_665.md`（校验版 `coverage_665_verified.md`，两份一致，逐件一行含要点）；本轮新增/修订的终稿结论见 **`experience_digest_v2.md`**（A 节对初版结论的修订/确认、B 节新增可落地条目、C 节上游真源码可用说明、D 节未确认项）。本初版正文按要求保留不动；凡 v2 A 节与本纪要冲突处，**以 v2 为准**。
+
 > **【补读说明】（2026-12-20 续作）** 本轮补读产物见同目录：`experience_digest_supplement.md`（补篇：新提取的 DX11 后端/老电脑/适配结论、落点建议、agx 新提问要点、冲突修订）与 `coverage_665.md`（665 个 .md + 20 个 extract 文件全量覆盖清单，逐件标注已读/未通读）。本主纪要中标注 **【补读修订】** 的条目，以补篇第 6 章并列口径为准；未在两份纪要中带出处的结论，不得用于下游实现。
 
 ## 0. 口径与阅读约定

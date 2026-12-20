@@ -135,3 +135,21 @@ HLSL 3：common.hlsl 210 / vs.hlsl 28 / ps.hlsl 200。
 8. 设备生命周期状态机头已声明但 cpp 未同步（A8）；瞬态失败有界重试退避未落地，一期靠 deviceLost 粘性回退 CPU。
 9. 编译禁 `/fp:fast`（保 VU1 bit-exact），基线 x86-64-v2，AVX 运行时 CPUID 探测失败回退 SSE4.2；现有 ReleaseMode.cmake 的 `/arch:AVX2 + /fp:fast` 需复核。
 10. 一期 Present 不建交换链，GPU 脏页回拷 host 后交 CPU 后端出帧；上游 SDL/Vulkan 保留与回退接线在本项目无对应点，不可照搬。
+
+## 11. v2 第二轮补读同步的新结论及对代码的影响（2026-12-20）
+
+> 详见 `code_v2/manifest.md` 与 `02_agx_sync_v2.md`；本节为摘要。v2 在 v1 `code/` 基线复制后修订，落盘 `code_v2/`。
+
+**新结论落地：**
+1. **FL 硬门槛**：上游 FL 列表虽含 10_x，但 shader 硬编码 vs_5_0/ps_5_0 且 PS UAV 写 VRAM，FL10.x 能建设备建不成 shader；本项目 device 仅要求 11_1/11_0，`<11_0` PermanentFail 回退 CPU，并探测 SM5/UAV/双源/NoOverwrite/结构化动态缓冲。
+2. **设备生命周期 v2 落地（A8 已修）**：4 态状态机 `Never/Ok/TransientFail/PermanentFail`；`kMaxInitRetries=10`、退避 `kRetryBackoffCalls=120`（~2s@60Hz）；`IsDxReady()` 仅看真实设备态、不读 env；预算制设备移除检查保留。
+3. **深度门收窄（A5/A6 已修/部分落地）**：eval 仅放行 `ZMSK=1 && ZTST==1(Always)`；M1 UAV 不写深度；写 Z 收窄二期 HW_RT（PS 写 `SV_Depth=float(zv)/16777216.0`，VS bbox z 不得取 0.0）。
+4. **VRAM 读写委托（A4 部分落地）**：host 侧 Read/WriteVram 在 PullGpu 后走 `cpu_` swizzle 地址解析并标 HostNewer；vram 内线性偏移仅 UAV 占位；PS2 页/块 swizzle 表与 `GSCpuBackend` 对齐移植仍【实现待定】。
+5. **CLUT 备忘录（A7 部分落地）**：补比 tbp0/tbw/psm；compare 模式 refCpu_ 接线、全调用转发、640 宽 stride 修正留第 3 棒。
+6. **构建老电脑优化**：CMake 选项 `PS2X_FAST_MATH`（默认 OFF→`/fp:precise`，保 VU1 bit-exact）、`PS2X_AVX2`（默认 OFF→`/arch:AVX`，x86-64-v2 基线）；补丁见 `code_v2/patches/ReleaseMode.cmake.patch.md`。
+7. **DXBC 磁盘缓存（设计，默认 OFF）**：`PS2X_DX11_SHADER_CACHE`；FNV-1a 64 键；`%TEMP%\zhz3_dx11_cache\<name>_<16hex>.dxbc`；Blob 落盘/回读二期。
+8. **Present/设备丢失**：`PS2X_GS_PRESENT_FALLBACK` 默认 ON；`PS2X_DX11_SKIP_VK` 本项目无 VK 仅口径；前端不新增 VK/SDL/SwapChain，Present 仍回 raylib CPU 帧。
+9. **性能墙口径**：HD4400 UAV 软光栅 ~1fps、uber-PS ~670ms/帧；null-PS 34k draws→3.5fps；逐图元 UAV draw 10.8µs；一期 M1 基线，HW_RT/合批/双通道/D1D2 默认全 OFF。
+10. **其余约束**：HwAux cbuffer 16B 对齐 `static_assert`；16-bit 原子半字 RMW；dual-source 单 RTV；ATST 整数比较；诊断日志默认全关；RT-CLUT/LOCAL→HOST 一期不做。
+
+**遗留（交第 3 棒）**：A4 swizzle 表移植、A7 compare 接线、A9 双路径收敛、A10 待实测放开、二期 HW_RT/环复用/fence/AVX CPUID/DXBC Blob 落盘；编译与 HLSL 实编验证未在本棒执行。

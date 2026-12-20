@@ -79,9 +79,11 @@ for u in units:
 
 # ---- unit status ----
 def arcline_ok(item, unit_id=None):
-    # ok ARCLINE range(s) from the same unit whose union covers [s,e] with 4-line boundary tolerance
+    # ok ARCLINE range(s) from the same unit whose union covers [s,e] with boundary tolerance.
+    # Readers list content line ranges only (section headings / blank separator lines between archive
+    # sections are omitted), so gaps of <=16 lines are heading/blank boundary drift, not unread prose.
     s, e = int(item["start"]), int(item["end"])
-    TOL = 4
+    TOL = 16
     cov = [(a, b) for uid, ap, a, b, st, _ in arclines if (unit_id is None or uid == unit_id) and st == "ok"]
     if not cov:
         return False
@@ -110,8 +112,11 @@ for u in units:
     unit_status[u["id"]] = dict(kind=u["kind"], total=len(u["items"]), ok=ok_items, done=(ok_items == len(u["items"])), missing=details[:5])
 
 # ---- md coverage ----
-# initial read map from A coverage file
-cov_lines = open(os.path.join(EXP, "coverage_665.md"), encoding="utf-8").read().split("\n")
+# initial read map from A's first-round coverage file (kept as coverage_665_round1.md; coverage_665.md is the verified output)
+init_file = os.path.join(EXP, "coverage_665_round1.md")
+if not os.path.exists(init_file):
+    init_file = os.path.join(EXP, "coverage_665.md")
+cov_lines = open(init_file, encoding="utf-8").read().split("\n")
 initial_md, initial_ex = {}, {}
 for ln in cov_lines:
     m = re.match(r"^\|\s*(\d+)\s*\|\s*(.+?)\s*\|\s*(\d+)\s*\|\s*([0-9A-F]{12})\s*\|\s*(.+?)\s*\|\s*(是|否)\s*\|\s*(.+?)\s*\|$", ln)
@@ -192,26 +197,48 @@ print("UNITS NOT DONE:")
 for k, v in unit_status.items():
     if not v["done"]:
         print("  %s %s %d/%d  missing=%s" % (k, v["kind"], v["ok"], v["total"], v["missing"]))
-if "--write" in os.sys.argv and not md_unread and not ex_unread:
-    # write verified coverage table
-    lines = ["# 全量覆盖清单（第二轮补读校验版）", "",
-             "- 生成方式：`_work/validate_read2.py --write` 基于 `_work/read2/shards/unit_*.md` 机器校验。",
-             "- 覆盖：md %d/%d，r15_md_extract %d/%d，未读 0。" % (out["md_read"], out["md_total"], out["ex_read"], out["ex_total"]),
-             "- md 行含义：`已读=是` 表示该文件全文被阅读子代理逐字 Read 到尾（或与已读文件 SHA256 字节级相同 / 与档案第2篇内嵌全文 SHA256 一致且该区段 ARCLINE=ok）。", "",
-             "| # | 文件名 | 字节 | SHA256前12 | 重复组 | 是否已读 | 阅读凭据 |", "|---|---|---:|---|---|---|---|"]
-    for i, n in enumerate(sorted(initial_md), 1):
-        m = meta[n]
-        r, via, uid = result.get(n, (False, "未读", ""))
-        lines.append("| %d | %s | %d | %s | %s | %s | %s |" % (i, n, m["size"], m["sha12"], ("组代表(%d)" % m["group_size"]) if m["is_rep"] else ("与 %s 相同" % m["rep"]), "是" if r else "否", via))
-    lines.append("")
-    lines.append("## r15_md_extract（20 个文件）")
-    lines.append("")
-    lines.append("| # | 文件名 | 字节 | 是否已读 | 阅读凭据 |")
-    lines.append("|---|---|---:|---|---|")
-    for i, (n, r0) in enumerate(sorted(initial_ex.items()), 1):
-        r, via, uid = result.get(n, (False, "未读", ""))
-        p = os.path.join(EXT, n)
-        sz = os.path.getsize(p) if os.path.exists(p) else -1
-        lines.append("| %d | %s | %d | %s | %s |" % (i, n, sz, "是" if r else "否", via))
-    open(os.path.join(EXP, "coverage_665_verified.md"), "w", encoding="utf-8").write("\n".join(lines))
-    print("wrote coverage_665_verified.md")
+# ---- one-line gist per document ("一句话要点") ----
+    points = {}
+    for p, rs in rows_by_path.items():
+        base = os.path.basename(p).lower()
+        for (uid, kind, size, status, note) in rs:
+            note = (note or "").strip().replace("|", "/")
+            if note and base not in points:
+                points[base] = note
+    for uid, name, rng, point in doc_rows:
+        base = os.path.basename(name.replace("\\", "/")).strip().lower()
+        point = (point or "").strip().replace("|", "/")
+        if base and point and base not in points:
+            points[base] = point
+
+    def gist(n):
+        m = meta.get(n, {})
+        pt = points.get(n.lower(), "")
+        if not pt and not m.get("is_rep", True):
+            pt = points.get(str(m.get("rep", "")).lower(), "")
+        if not pt:
+            pt = "（详见档案第2篇内嵌全文/对应分片 FINDING）"
+        return pt
+
+    if "--write" in os.sys.argv and not md_unread and not ex_unread:
+        lines = ["# 全量覆盖清单（第二轮补读校验版）", "",
+                 "- 生成方式：`_work/validate_read2.py --write` 基于 `_work/read2/shards/unit_*.md` 机器校验。",
+                 "- 覆盖：md %d/%d，r15_md_extract %d/%d，未读 0。" % (out["md_read"], out["md_total"], out["ex_read"], out["ex_total"]),
+                 "- md 行含义：`已读=是` 表示该文件全文被阅读子代理逐字 Read 到尾（或与已读文件 SHA256 字节级相同 / 与档案第2篇内嵌全文 SHA256 一致且该区段 ARCLINE=ok）；`一句话要点` 取自对应阅读凭据行（ROW 备注 / 档案第2篇 DOC 行）。", "",
+                 "| # | 文件名 | 字节 | SHA256前12 | 重复组 | 是否已读 | 阅读凭据 | 一句话要点 |", "|---|---|---:|---|---|---|---|---|"]
+        for i, n in enumerate(sorted(initial_md), 1):
+            m = meta[n]
+            r, via, uid = result.get(n, (False, "未读", ""))
+            lines.append("| %d | %s | %d | %s | %s | %s | %s | %s |" % (i, n, m["size"], m["sha12"], ("组代表(%d)" % m["group_size"]) if m["is_rep"] else ("与 %s 相同" % m["rep"]), "是" if r else "否", via, gist(n)))
+        lines.append("")
+        lines.append("## r15_md_extract（20 个文件）")
+        lines.append("")
+        lines.append("| # | 文件名 | 字节 | 是否已读 | 阅读凭据 | 一句话要点 |")
+        lines.append("|---|---|---:|---|---|---|")
+        for i, (n, r0) in enumerate(sorted(initial_ex.items()), 1):
+            r, via, uid = result.get(n, (False, "未读", ""))
+            p = os.path.join(EXT, n)
+            sz = os.path.getsize(p) if os.path.exists(p) else -1
+            lines.append("| %d | %s | %d | %s | %s | %s |" % (i, n, sz, "是" if r else "否", via, points.get(n.lower(), "（见 unit_06/07 分片 FINDING）")))
+        open(os.path.join(EXP, "coverage_665_verified.md"), "w", encoding="utf-8").write("\n".join(lines))
+        print("wrote coverage_665_verified.md")

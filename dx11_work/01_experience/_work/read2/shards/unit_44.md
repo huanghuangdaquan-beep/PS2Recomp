@@ -114,3 +114,179 @@ SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/src/function_classifier.cpp	358577-
 SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/src/sce_symbol_scanner.cpp	358802-359026	符号扫描器内部：重定位类型 None/Mips26/MipsLo16/MipsHi16/Mips32/MipsGpRel16/MipsLiteral；SymbolRecord 含库/名/hashText/20 字节 hash/variantHash/size/是否函数/重定位表；staticBitCount 按重定位类型折算保留静态位数（None 32、Mips26 6、16 类 16、Mips32 0）；MatchNode 三叉树结构存符号键；解析重定位类型名、掩码、LE32 读写、禁用重定位后取值
 FINDING	可靠符号名判定：必须含字母；纯十六进制/0x 前缀名不可靠；C 库正则 ^_*(mem|str|time|f?printf|f?scanf|malloc|free|calloc|realloc|atoi|itoa|rand|srand|abort|exit|atexit|getenv|system|bsearch|qsort|abs|labs|div|ldiv|...)；匹配前先归一化去前导下划线	zhz3项目完整技术档案.md 358699-358797 function_classifier.cpp
 FINDING	重定位掩码：None 0xFFFFFFFF、Mips26 0xFC000000、16 类 0xFFFF0000、Mips32 0；Mips32 全地址重定位、不计静态位；匹配树 MatchEdge 带 value 与 child 指针	zhz3项目完整技术档案.md 358967-359018 sce_symbol_scanner.cpp
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	359027-359391	ok	sce_symbol_scanner.cpp 中段：SHA-1 实现、符号库加载、扫描候选匹配入口
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/src/sce_symbol_scanner.cpp	359027-359391	内置 SHA-1（40 字符 hex 解析、512 位分组、80 轮 f/k 常数）；库路径解析优先目录下 symbols.json+tree.json，其次 symboldb/app/src/main/resources；空路径用内嵌 kSymbolsJsonChunks/kTreeJsonChunks；loadSymbolsJson 四级嵌套 library→name→hash→variant 解析，记录 size/type(FUNCTION/FUNC)/relocations；scan 遍历代码段每 4 字节找候选符号，matchesSymbol 比对后尾部全 0 指令扩展 actualSize，按地址+符号键归并候选
+FINDING	符号键=library\nname\nhash\nvariantHash(8 位十六进制)；扫描只对 isFunction 且 size>0 的符号；候选匹配后 actualSize 向后吞连续 0 指令；候选先按地址聚合成 map，最后 resolveCandidates 去重定选	zhz3项目完整技术档案.md 359031-359042、359270-359303 sce_symbol_scanner.cpp
+FINDING	SHA-1 初始 h0..h4 标准常数；消息填充 0x80 后补 0 到 56 字节再追加 64 位位长；w[16..79] = rotl(w[i-3]^w[i-8]^w[i-14]^w[i-16],1)；iv 四个 K 常数 0x5A827999/0x6ED9EBA1/0x8F1BBCDC/0xCA62C1D6	zhz3项目完整技术档案.md 359082-359176 sce_symbol_scanner.cpp
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	359392-359818	ok	sce_symbol_scanner.cpp 收尾（三叉树匹配/SHA1 校验/候选去重）+ toml_generator.cpp 前段（配置生成）
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/src/sce_symbol_scanner.cpp	359392-359599	tree.json 解析为 MatchNode 三叉树（offset/next 边/symbols）；findCandidateSymbols 用栈遍历树，按重定位掩码比对指令值，命中边收集子节点符号；matchesSymbol 拷贝函数字节、按重定位类型把目标位清零后算 SHA-1 与库 hash 比对；resolveCandidates 只保留静态位≥256 的候选，身份(库+名)唯一才采纳，按 actualSize 与静态位择优，最后按地址排序
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/src/toml_generator.cpp	359602-359818	生成 PS2Recomp 配置 toml：[general] 输入/输出/单文件/patch 策略；stubs 与 entry_points 选择器格式 name@0xXXXXXXXX；收集器按起点排序、去重，未匹配上的名单独排序补入；[mmio] 指令地址→MMIO 地址映射；[jump_tables] 表地址与 index/target 条目；[patches] 指令地址/值/原因；[performance] 关键函数及原因
+FINDING	候选采纳门槛 staticBitCount()>=256（即函数至少保留 256 位静态指纹）；同一地址多个不同库/名的候选视为歧义直接丢弃；择优先比 actualSize 大，再比静态位多；当前集成只保留直接哈希匹配，未用上依赖与邻库上下文（注释说明）	zhz3项目完整技术档案.md 359524-359545 sce_symbol_scanner.cpp
+FINDING	配置默认 patch_syscalls=false、patch_cop0=true、patch_cache=true；skip 字段保留为空（分析器不再自动填 skip）；输出目录自动创建 output 子目录；路径反斜杠经 escapeBackslashes 转义	zhz3项目完整技术档案.md 359643-359667、359756-359757 toml_generator.cpp
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	359819-359934	ok	toml_generator.cpp 收尾 + 3.4 ps2xIOP 节起始 iop_host.h 开头（路径/日志/记忆卡枚举与 IopHost 抽象基类）
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/src/toml_generator.cpp	359819-359843	escapeBackslashes 把单个反斜杠转义为两个；生成完成打印路径并返回 true
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/include/ps2x/iop/iop_host.h	359848-359934	定义 HostPathKind（ELF 目录/CD 根/CD 镜像/宿主根/记忆卡根）、LogLevel（Debug/Info/Warning/Error）、MemoryCardOperation（Init/GetInfo/Open/Close/Seek/Read/Write/Flush/Chdir/GetDir/SetFileInfo/Delete/Format/Unformat/Mkdir）；MemoryCardRequest 带操作与 5 个参数（第 5 参走 $t0，EE n32 ABI）；IopHost 抽象基类：readGuest/writeGuest/zeroGuest/normalizeGuestAddress，另提供 IOP 独立地址空间的 read/write/zeroIopMemory 默认 false 实现
+FINDING	IOP RAM 与 EE guest 是不同地址空间（注释 TODO 待合并）；IopHost 同时负责 guest 读写与 IOP 内存读写两套接口；记忆卡请求第 5 个参数经 $t0 传递，与 EE n32 ABI 参数寄存器约定相关	zhz3项目完整技术档案.md 359901-359934 iop_host.h
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	359935-360150	ok	iop_host.h 收尾 + iop_subsystem.h + iop_types.h 前段（子系统接口与 RPC 类型）
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/include/ps2x/iop/iop_host.h	359935-359986	IopHost 剩余纯虚接口：normalizeIopAddress、allocateIopHandle(kind)、allocateGuest/freeGuest、audioCommand(sid,function,send,receive)、hostPath/translateGuestPath、openHostFile/hostFileSize/readHostFile/closeHostFile、memoryCard(request)、hasGuestFunction/invokeGuestFunction(带 callToken 与 a0-a3 及 resultAddress)、sendSifCommand(IOP→EE 包，默认 false)、log(level,message)
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/include/ps2x/iop/iop_subsystem.h	359990-360044	IopSubsystem 接口：reset、loadModule/loadModuleBuffer、stopModule、runEeCycles、selectRpcAbi/canBindRpc/handleRpc、onSifTransfer；物理 IOP RAM 分配/释放/读/写/清零/范围检查；debugSnapshot；PIMPL 私有 Impl，禁拷贝可移动
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/include/ps2x/iop/iop_types.h	360047-360150	公共类型：GuestBuffer(address,size)、GameIdentity/GameMatcher(elfName/entryPoint/crc32)、ModuleLoadResult(handled/moduleId/startResult)、RpcAbi(RuntimeDefault/Registers/Stack)、RpcCallCandidate(sendSize/receiveAddress/receiveSize/endFunction/endParameter/plausible)、RpcAbiRequest、RpcRequest(callToken/clientAddress/serverAddress/serverFunction/serverBuffer/sid/function/mode/send/receive/endFunction/endParameter)、IopHandleKind(RpcServer/RpcPacket)、CallbackPolicy/ServerDispatchPolicy、RpcResult(handled/resultAddress...)
+FINDING	RPC ABI 两种候选：寄存器传参与栈传参；RpcCallCandidate.plausible 标记是否像合法调用；endFunction/endParameter 对应 RPC 结束回调（终止函数+终止参数）；SIF 传输经 onSifTransfer 进入子系统	zhz3项目完整技术档案.md 360095-360127 iop_types.h
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	360151-360353	ok	iop_types.h 收尾（SIF/调试快照）+ ps2_path.h + iop_cpu.cpp 开头（异常/取指/分支 lambda）
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/include/ps2x/iop/iop_types.h	360151-360206	RpcResult 剩余字段：signalNowaitCompletion/signalCompletion/callbackPolicy/serverDispatchPolicy/guestFunction/guestArguments[4]/guestDefaultResultAddress；SifTransferKind(SetDma/GetOtherData)、SifTransferPhase(BeforeCopy/AfterCopy)、SifTransfer(kind,phase,sourceAddress,destinationAddress,size)；DebugMetric(name,value,hexadecimal)、DebugService(name,sids,active,metrics)、DebugSnapshot(emulatorCycles/Instructions/LoadedModules/Threads/RpcServers/services,diagnostics)
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/include/ps2x/iop/ps2_path.h	360209-360248	Ps2PathDevice(Invalid/Host/Cdrom/MemoryCard0/Rom0/NativeHost)；ParsedPs2Path(device,deviceName,path)，bool 转换判有效；parsePs2Path 解析路径；ps2PathLeafKey 取小写模块/文件叶名并去 .irx 后缀
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_cpu.cpp	360251-360353	IopCpuCore 异常处理：Cause 寄存器(13)写入异常码(<<2)、延迟槽位 0x80000000、EPC(14)存 faultPc 或 faultPc-4、BadVAddr(8)、Status(12) 异常进入时偏移 2 位；向量按 Status.EXL 位选 0xBFC00180 或 0x80000080；executeInstruction 取指、解析 opcode/rs/rt/rd/sa/funct/imm/simm，提供 branch/write/load 内联 lambda；$zero(0) 不写回，加载延迟槽暂存
+FINDING	异常向量：Status 第 22 位(EXL/BEV)为 1 走 0xBFC00180(ROM 异常)，否则 0x80000080(普通 RAM 异常)；延迟槽异常 EPC 回退到上一条(faultPc-4)；分支目标=nextPc+simm<<2；加载指令结果先 schedule 到下一周期回写，pendingLoad 标记	zhz3项目完整技术档案.md 360285-360307、360338-360353 iop_cpu.cpp
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	360354-360908	ok	iop_cpu.cpp 全文（MIPS IOP 指令模拟）+ iop_cpu.h 状态结构 + iop_kernel.cpp 开头（线程/信号量/事件表重置与线程导入分发）
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_cpu.cpp	360354-360762	完整模拟 IOP MIPS：SPECIAL 移位/JR/JALR(目标非 4 字节对齐抛 AdEL 4)/SYSCALL(8)/BREAK(9)/HI-LO/MULT/MULTU/DIV/DIVU/ADD/U/SUB/U/AND/OR/XOR/NOR/SLT/SLTU；REGIMM BLTZ/BGEZ/BLTZAL/BGEZAL；J/JAL 绝对跳转；BEQ/BNE/BLEZ/BGTZ；ADDI/U/SLTI/U/ANDI/ORI/XORI/LUI；COP0 MFC0/MTFC0/ERET；LB/LBU/LH/LHU/LWL/LW/LWR/LB 与 SB/SH/SWL/SW/SWR/SWL 未对齐合并；未实现抛 10)。加载延迟槽：pendingLoad 回写，被写同一寄存器则覆盖；延迟槽指令完成后 PC 回到 priorBranchTarget
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_cpu.h	360766-360813	IopCpuState：32 GPR、hi/lo、pc、32 COP0、pendingLoadReg/Value/pendingLoad、branchPending/branchTarget、stopped/yielded/exception；IopCpuCore 封装 executeInstruction 与 raiseException，持 IopMemory 引用
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.cpp	360815-360908	IopKernel 内核服务：alignUp 对齐；reset 清空线程/信号量/事件表、ID 计数器从 1、清当前线程；dispatchThreadImport 按序数分发：4 CreateThread(读描述符 attr/option/entry/stackSize≥0x100/优先级 1-126，栈分配 stackSize+守卫字节)、5 DeleteThread(释放栈并删除)、6/7 StartThread/StartThreadArgs
+FINDING	未对齐访问异常码：LH/LHU/LW 地址错抛 AdEL(4)，SH/SW 地址错抛 AdES(5)；JALR 先写 rd=pc+8 再校验目标对齐；除法保护：DIV 除零 lo=符号 1 或 -1、hi=被除数，INT_MIN/-1 特殊；DIVU 除零 lo=0xFFFFFFFF	zhz3项目完整技术档案.md 360403-360413、360451-360478 iop_cpu.cpp
+FINDING	IOP 线程栈最小 0x100 字节，优先级钳制 1..126；栈分配额外加 kStackGuardBytes 守卫；CreateThread 栈分配失败返回 -400；线程 ID 自 1 起	zhz3项目完整技术档案.md 360870-360883 iop_kernel.cpp
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	360909-361510	ok	iop_kernel.cpp 主体：线程生命周期/信号量/事件标志/就绪调度
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.cpp	360909-361510	线程服务：StartThread 初始化 CPU(pc=entry、a0 传参、gp 继承、sp=栈顶对齐、ra=返回哨兵)、Exit/ExitDelete 置 Dead/Dormant 并停止、TerminateThread 置 Dormant、优先级修改钳 1-126、WakeupThread 从 Sleep/Delay/Semaphore/EventFlag 唤醒、Suspend/Resume 置 Suspended/Ready、DelayThread 按微秒折算周期挂起、GetSystemTime/USec2SysClock/SysClock2USec 周期换算；线程状态码 0x01 Running/0x02 Ready/0x04 阻塞/0x08 Suspended/0x10 其他；referThreadStatus 写 12 个字段；信号量 Create/Delete/P(往上加)/V(往下减，无资源阻塞或返回 -419)、Refer 统计等待者；事件标志 Create/Delete/Set/Clear(按掩码)/Wait/Poll(不满足返回 -418)/Refer；唤醒按优先级挑最低者；beginNextReady 先把到期 Delay 转 Ready，再选优先级最高(同优先级 ID 小)的线程
+FINDING	信号量 P 操作：current<maximum 时加；V 操作 current>0 减，否则阻塞等待；wakeOneSemaphore 按优先级挑等待线程并消耗一个资源；事件条件 mode&1=1 为 OR(任一位置位)，否则为 AND(全部置位)；mode&0x10 满足后清零事件位；WaitEventFlag 记录 waitBits/waitMode/waitResultAddress	zhz3项目完整技术档案.md 361207-361237、361293-361321、361429-361436 iop_kernel.cpp
+FINDING	DelayThread 周期 = (usec*kIopClockHz+999999)/1000000，至少 1 周期；系统时间以 64 位周期存双字；线程被挂起时 cpu.yielded=true 交出执行；DeleteThread 同时唤醒挂在其上的等待线程并回 -1	zhz3项目完整技术档案.md 361076-361112、361371-361379 iop_kernel.cpp
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	361511-361776	ok	iop_kernel.cpp 收尾（调度/回收/范围终止）+ iop_kernel.h 状态与结构 + iop_memory.cpp 开头（RAM/Scratch/硬件映射）
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.cpp	361511-361563	endTimeslice：pc 回到返回哨兵或已停止则置 Dormant，Running 回 Ready；cleanupDeadThreads 回收 Dead 线程栈；terminateThreadsInRange 把 PC 落在指定地址区间内的线程置 Dead；nextWakeCycle 取所有 Delay 线程最早唤醒周期；beginNextReady 选最高优先级线程置 Running 并清 stopped/yielded
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.h	361566-361679	IopThreadState 枚举 Dormant/Ready/Running/Sleep/Delay/Semaphore/EventFlag/Suspended/Dead；IopThread 含 id/state/cpu/entry/stackBase/stackSize/priority(默认 0x40)/initialPriority/option/attr/wakeCycle/waitId/waitBits/waitMode/waitResultAddress/wakeupCount；内部 Semaphore(id,attr,option,current,maximum)、EventFlag(id,bits,attr,option)；线程/信号量/事件用 std::map 按 ID 存；forEachThreadDiag 回调遍历诊断（PROBE-AU3C 标记）
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_memory.cpp	361682-361776	IopMemory：RAM(m_ram)/m_owned/Scratch(m_scratch) 三块存储；reset 清零并清硬件/分配表、堆游标回 HeapBase、中断状态/掩码/控制、DMA 起始；physicalAddress 掩码 0x1FFFFFFF；read8 先查 RAM 再查 Scratch 再查硬件寄存器(按字节拼 32 位)；R16 探针记录 SPU0/1 DMA 触发/字数/最近状态掩码，由 PS2X_R16_PROBE 环境开关控制
+FINDING	DMA 寄存器 SPU0 CHCR=0x1F8010C8、SPU1 CHCR=0x1F801508；kDmaStart=1<<24；SPU0 IRQ=0x24、SPU1 IRQ=0x28（探针仅取证，不在此重映射真实中断）；线程默认优先级 0x40；中断控制默认 1	zhz3项目完整技术档案.md 361699-361703、361604、361753 iop_memory.cpp / iop_kernel.h
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	361777-362131	ok	iop_memory.cpp 主体：读写、归属标记、中断寄存器、SPU DMA 触发与堆分配
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_memory.cpp	361777-362131	read16/32 对齐走 memcpy，未对齐按字节拼；write8/16/32 写 RAM 后 markOwned，Scratch 不标记；readRam/writeRam/zeroRam/ownsRamRange 整段 memcpy/memset 与归属校验；isHardwareAddress 覆盖 HardwareBase/HardwareEnd、Spu2Base/Spu2End、SifBase/SifEnd；中断 0x1F801070 I_STAT(写零清)/0x1F801074 I_MASK/0x1F801078 I_CTRL(仅低 1 位)；未建模 DMAC 通道 CHCR 启动位仅去重限流告警不搬运；SPU0/1 CHCR 触发后清启动位、置状态位、按块控制字算传输字数、OR 锁存 INTC_STAT(IRQ 0x24/0x28≥32 守卫跳过并告警)；R16 探针记录触发/字数/状态掩码；allocate 支持 fixed 地址或堆游标顺序分配，重叠后跳到块尾对齐，区间 HeapBase..HeapLimit
+FINDING	SPU DMA 块控制字：低 16 位 wordsPerBlock、高 16 位 blockCount；传输字数=wordsPerBlock*blockCount；调度预算 transferWords*2 字，下限 64 字；I_STAT 为写零清零寄存器，武装必须 OR 不能覆盖；未建模通道含 MDECin/out、SIF2、CDVD、PIO、OTC、DEV9、SIF0/1、SIO2in/out	zhz3项目完整技术档案.md 361970-361982、362014-362027 iop_memory.cpp
+FINDING	IRQ 0x24(36)/0x28(40) 超 32 位 INTC_STAT，锁存被守卫跳过；真实中断映射待运行期 intrman 注册表为准，本轮不猜位；takeDmaStart 取出并复位 DMA 启动记录；ps2x_r16_probe_iop_dump 导出探针数据	zhz3项目完整技术档案.md 362029-362073 iop_memory.cpp
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	362132-362333	ok	iop_memory.cpp 收尾（释放/空闲/字符串）+ iop_memory.h 常量与结构 + iop_cdvd.cpp 开头（CDVD 常量）
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_memory.cpp	362132-362179	freeAllocation 按地址找块、清归属位并移除；maxFreeMemory 堆游标到 HeapLimit 剩余；allocationContaining 查包含地址的块；readString 按限长读至 NUL
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_memory.h	362182-362282	地址常量：RamSize 2MB、ScratchBase 0x1F800000/Size 0x400、HardwareBase 0x1F801000/End 0x1F900000、Spu2Base 0x1F900000/End 0x1FA00000、SifBase 0x1D000000/End 0x1D001000、HeapBase 0x120000/HeapLimit 0x1F0000；Allocation(address,size)、DmaStart(irq,delayCycles)；私有 m_ram/m_owned/m_scratch/m_hardware/m_allocations/堆游标/中断状态掩码控制；外部 C 函数 ps2x_r16_probe_iop_dump
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_cdvd.cpp	362284-362333	CDVD 常量：扇区 2048 字节、主卷描述符 LSN 16、卷描述符终止符 17、首目录 LSN 20；错误码 None 0/Read 0x30；盘型 PS2 DVD 0x14；就绪完成 2、暂停 0x0A、初始化退出 5；回调 Read 1/Seek 4；中断就绪位 0x29；事件标志 Multi 2；流超时 5000、同步超时 15000；cdvdman 版本 0x0226；alignSectors 按扇区向上取整
+FINDING	IOP 堆区间 0x120000..0x1F0000；Scratchpad 0x1F800000 起 1KB；SIF 寄存器区 0x1D000000..0x1D001000；中断状态/掩码/控制可经 getter/setter 外部访问，I_CTRL 仅保留低 1 位	zhz3项目完整技术档案.md 362202-362212、362249-362254 iop_memory.h
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	362334-362754	ok	iop_cdvd.cpp 主体：ISO 目录记录构造、CDVD 导入命令分发、虚拟 ISO 建树
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_cdvd.cpp	362334-362754	LE/BE 16/32 写入与双端序同写；isoName 大写、非 ASCII 转 _、超 200 截断、非目录补 ;1；目录记录大小 33+标识符长度(奇则补 1)；directoryBytesFor 按扇区边界累计；writeDirectoryRecord 写记录长/双端 LSN/大小/标志(目录 2)/数据标志 1/标识符长度/名。Impl 状态：callback(address,gp)、IsoNode(hostPath,identifier,parent,directory,lsn,size,sectors,handle,children)；dispatchImport 序数：4 Init、5 Standby、6 Read(读扇区→信号完成→挂读回调)、7 Seek、8 GetError、10 SearchFile、11 Sync、12 GetDiskType(0x14)、13 DiskReady(2)、28 Status(0x0A)、37 Callback(登记并回旧地址)、50 SC(子命令 -23 双层 LSN 翻译/-18 读超时/-17 流超时/-15 同步超时/-11 事件标志/-9 版本/-2 错误/-1..2 流标志)、75 Mmode；ensureInterruptEventFlag 建 Multi 事件标志(就绪位 0x29)；signalCommandComplete 置位；addDirectory 递归遍历、跳过符号链接、按 ISO 名排序；buildVirtualIso 取 CdRoot 根目录建树
+FINDING	SC 子命令 -23 双层盘 LSN 翻译在宿主镜像上是连续 LSN 空间、无需层偏移；-18 存 lastReadTimeout；-17/-15 返回固定流/同步超时；-9 返回 cdvdman 版本 0x0226；-1/-1/-2 读写错误码；未支持 SC 控制按空操作返回 0	zhz3项目完整技术档案.md 362585-362625 iop_cdvd.cpp
+FINDING	目录记录标志位：目录=2、文件=0；双端序 LSN/大小在记录偏移 2/10；目录记录按 2048 扇区边界换段；IsoNode 记录宿主路径与虚拟 LSN/扇区数/句柄/子节点索引	zhz3项目完整技术档案.md 362424-362440、362453-362464 iop_cdvd.cpp
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	362755-363067	ok	iop_cdvd.cpp 收尾（虚拟 ISO 布局/卷描述符/目录记录/扇区读取/搜索文件）+ iop_cdvd.h 开头
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_cdvd.cpp	362755-363039	布局：目录先排（首目录 LSN 20 起），文件后排，volumeSectors≥32；主卷描述符扇区类型 1、CD001 标识、系统/卷标识 PS2XRECOMP/PS2X VIRTUAL DISC、双端序卷扇区数/根目录记录；终止符类型 255；每目录段写自记录/父记录/子记录；findVirtualIsoNode 按路径分量匹配（. 跳过、.. 拒绝）；searchFile 写 sceCdlFILE(lsn,size,name[16],dir 标志)；fileForSector 按 LSN 区间找文件；readVirtualSector 先查元数据扇区，未命中按宿主文件偏移读 2048 字节；readSectors 先尝试 CD 镜像句柄，失败退虚拟 ISO，目标 RAM 必须 owned 且不超 2MB，错误置 Read；IopCdvd 薄封装 Impl，reset/dispatchImport/takeCompletionCallback
+FINDING	虚拟 ISO 目录记录：标识符 0=自、1=父；目录段内未用字节填 0；文件扇区数按 size 向上对齐扇区；镜像读取偏移=(lsn-节点lsn)*2048；readSectors 校验 ownsRamRange 防写到未授权 RAM；找不到文件的扇区清零，只要 LSN<volumeSectors 仍返回成功	zhz3项目完整技术档案.md 362767-362783、362905-362929、362949-362953 iop_cdvd.cpp
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	363068-363202	ok	iop_cdvd.h 收尾 + iop_heaplib.cpp/.h（堆导入）+ iop_imports.cpp 开头（导入导出魔数/比较）
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_cdvd.h	363068-363089	CompletionCallback(address,gp,reason)；IopCdvd 禁拷贝，PIMPL 封装 reset/dispatchImport/takeCompletionCallback
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_heaplib.cpp	363092-363151	堆库序数：4 CreateHeap(分配 16 字节对齐 16)、5 DeleteHeap(释放 a0)、6 malloc(a1,16)、7 free(a1，失败回 0xFFFFFFFF)、8 maxFreeMemory、11 空操作、15 查含 a0 的块大小(未找到回 0xFFFFFFFF)；结果经 v0(gpr2) 返回
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_heaplib.h	363153-363178	IopHeaplib 持 IopMemory 引用，仅 dispatchImport
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_imports.cpp	363180-363202	导入魔数 0x41E00000、导出魔数 0x41C00000；equalsIgnoreCase 大小写不敏感比较
+FINDING	堆分配对齐统一 16；free/allocation 失败用 0xFFFFFFFF(-1) 表示；CreateHeap 只占 16 字节表头；Heaplib 直接复用 IopMemory 的分配器，不另建堆	zhz3项目完整技术档案.md 363120-363145 iop_heaplib.cpp
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	363203-363440	ok	iop_imports.cpp 全文（导入调用解码/导出表注册/版本匹配/重启库模式）+ iop_imports.h
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_imports.cpp	363203-363379	trimLibraryName 截断到 8 字符；decode(pc) 校验首指令 JR $ra(0x03E00008)、延迟槽 LUI(0x24000000 高 16 位)，向前最多 0x10000 字节找导入表魔数 0x41E00000，表内偏移 12 读 8 字符库名、偏移 8 读版本、stubs 从表+20 起每 8 字节一项，当前 PC 须落在 stub 槽位；registerExportTable 校验导出魔数 0x41C00000，解析库名/版本/函数表(遇 0 结束，上限 1024)；findLibrary 大小写不敏感、主版本(>>8)匹配，同库取版本号大者；resolve 按序数取函数地址；setRebootTimeLibraryHandlingMode 校验表址与魔数，按 6 位掩码写模式；eraseRange 清区间内导出表
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_imports.h	363382-363437	IopImportCall(library,ordinal,version)；ExportLibrary(tableAddress,version,name,functions)；IopImportRegistry 接口 decode/registerExportTable/releaseExportTable/findTable/resolve/setRebootTimeLibraryHandlingMode/eraseRange，map 按物理地址存库
+FINDING	LOADCORE 按主版本链接，次版本更新者覆盖旧导出；导入 stub 槽位 8 字节一项；函数表遇 0 终止；重启库模式掩码为 bit1-2(6)；错误码 库未找到 -213、非法库 -214	zhz3项目完整技术档案.md 363325-363331、363351-363365 iop_imports.cpp
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	363441-363739	ok	iop_intrman.cpp/.h（中断处理器注册/使能/派发）+ iop_ioman.cpp 开头（设备表）
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_intrman.cpp	363441-363653	序数：3 空操作；4 RegisterIntrHandler 存 Handler(function=a2,argument=a3,gp=gp)；5 ReleaseIntrHandler 移除；6 EnableIntr 置使能并 OR I_MASK(a0<32)；7 DisableIntr(把 a0 写入 a1 指向、清 I_MASK、置未使能)；8 CpuDisableIntr 清 I_CTRL；9 CpuEnableIntr 置 I_CTRL；14 经 executor 带 100000 预算执行 guest 函数；15/16/23/24/25/28/30 空操作；17 存旧 I_CTRL 后清；18 按 a0 置 I_CTRL；dispatchInterrupt 校验使能且 handler 有效后用预算执行处理器；R16 探针记录 function/argument/gp/dispatchPc/callerRa/regCount/registered/enabled 与注册/释放计数，dump 导出
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_intrman.h	363656-363698	Handler(function,argument,gp)；m_handlers/m_enabled 按 irq(int) map 存；外部 C 函数 ps2x_r16_probe_intrman_dump
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_ioman.cpp	363700-363739	IopIoman 设备表 m_devices，上限 16；AddDrv(序数 20) 校验空指针与设备数上限
+FINDING	中断派发只在 m_enabled 中且为 true、handler.function 非 0 时执行；I_MASK 位操作按 irq<32 守卫；CpuDisable/EnableIntr 直接改 I_CTRL(仅低 1 位)；R16 探针仅取证不推断 INTC 位映射；处理器执行预算固定 100000	zhz3项目完整技术档案.md 363519-363631、363458-363460 iop_intrman.cpp
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	363740-363986	ok	iop_ioman.cpp/.h 全文（设备注册/卸载）+ iop_libsd.cpp 开头（音频诊断快照/序数映射/按键统计）
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_ioman.cpp	363740-363795	AddDrv(20)：设备描述符 a0，名址读 a0、操作表读 a0+16，名校验非空；设备存 Device(address,gp,name)；操作表首项 init 非 0 则经 executor 调 init(传设备址)，失败回滚并回 -1；DelDrv(21) 按名查找，调操作表+4 的 deinit，移除；失败/未找到回 0xFFFFFFFF
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_ioman.h	363798-363835	Device(address,gp,name)；m_devices vector 上限 16；reset 清设备表
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_libsd.cpp	363837-363986	LibsdDiagSnapshot(totalCalls/keyOns/transferBytes/28 项序数计数/naxCalls/naxChanged/envxCalls/envxChanged)；诊断互斥锁与首批日志(上限 50 条)；Nax/Envx 前后值双核心 24 通道缓存；konsum 按键汇总(计数/静音/未写/扫掠音量/零音量/零音高)每 5 秒 flush；libsdOrdinalName 映射序数 4-26 到 sceSd* 函数名；popcount24 统计 24 通道位掩码；recordLibsdCall 累计调用、按键、传输字节并落逐字日志
+FINDING	设备操作表布局：偏移 0=init、偏移 4=deinit；设备表上限 16；init 返回负值视为注册失败；DelDrv 只按名字匹配	zhz3项目完整技术档案.md 363744-363787 iop_ioman.cpp
+FINDING	libsd 序数名覆盖 Init/SetParam/GetParam/SetSwitch/GetSwitch/SetAddr/GetAddr/SetCoreAttr/GetCoreAttr/VoiceTrans/BlockTrans/VoiceTransStatus/BlockTransStatus/SetTransCallback/SetEffectAttr/GetEffectAttr/ClearEffectWorkArea/SetTransIntrHandler；诊断区分 Nax(声相)与 Envx(包络)前后变化计数	zhz3项目完整技术档案.md 363936-363953 iop_libsd.cpp
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	345389-347996	ok	[对齐条目1] elf_parser.cpp ELF/符号/重定位/DWARF/启发式函数起点解析
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/lib/elf_parser.cpp	345389-347996	解析 EE MIPS ELF 段/符号/重定位，libdwarf 提函数，无 DWARF 时多启发式补函数起点，可加载 Ghidra map
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	347997-348151	ok	[对齐条目2] fpu_translator.cpp COP1 浮点指令翻译
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/lib/fpu_translator.cpp	347997-348151	按 COP1 格式翻译 EE 浮点指令到 FPU_* 帮助函数操作 ctx->f 与 fcr31
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	348152-348543	ok	[对齐条目3] function_emitter.cpp 函数体 C 代码发射主循环
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/lib/function_emitter.cpp	348152-348543	发射 void func(rdram,ctx,runtime)，处理延迟槽/分支标签/MMIO 提示与 PC 写回延迟优化
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	348544-348726	ok	[对齐条目4] function_table_emitter.cpp 函数地址到指针注册表发射
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/lib/function_table_emitter.cpp	348544-348726	四类函数按地址排序生成 g_ps2RecompiledFunctionTable 指针表与 base/end/slotCount 常量
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	348727-349107	ok	[对齐条目5] gif_dma_kick_analyzer.cpp GIF DMA kick 链识别
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/lib/gif_dma_kick_analyzer.cpp	348727-349107	常量寄存器跟踪，识别写 D_PCR/D_STAT/GIF TADR/GIF CHCR 的 SW 链并调 kickGifDmaChainFromMMIO
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	349108-349473	ok	[对齐条目6] instruction_translator.cpp 普通 EE 指令翻译
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/lib/instruction_translator.cpp	349108-349473	翻译 ALU/访存/未对齐合并/LL-SC/立即移位，MMIO 与普通内存分档访问
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	349474-349526	ok	[对齐条目7] jump_table_switch_emitter.cpp 跳转表 switch 发射
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/lib/jump_table_switch_emitter.cpp	349474-349526	按表项生成 switch(索引) 各 case 调目标 func(rdram,ctx,runtime) 后 return
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	349527-350141	ok	[对齐条目8] mmi_translation_helpers.cpp MMI SIMD 帮助函数
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/lib/mmi_translation_helpers.cpp	349527-350141	MMI0-3 并行整数指令翻 SSE2 内联，乘加/乘减累加 HI-LO，PEXT/PPAC5/除法语义等
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	350142-350287	ok	[对齐条目9] mmi_translator.cpp MMI 主分发
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/lib/mmi_translator.cpp	350142-350287	分发 HI/LO1 乘除乘加、PLZCW 位计数、向量立即移位，其余转交帮助函数
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	350288-352760	ok	[对齐条目10] ps2_recompiler.cpp 重编译器主控
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/lib/ps2_recompiler.cpp	350288-352760	配置/ELF 加载、函数分类、解码、入口发现、并行输出、桩与头文件生成
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	352761-353833	ok	[对齐条目11] r5900_decoder.cpp R5900 指令解码分类
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/lib/r5900_decoder.cpp	352761-353833	rabbitizer 解码，标注分支/调用/返回/延迟槽/读写寄存器与 VU 向量字段，算分支/JAL 目标
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	353834-354083	ok	[对齐条目12] recompiler_reporter.cpp 线程安全报告器
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/lib/recompiler_reporter.cpp	353834-354083	互斥锁保护事件与计数器，汇总函数/桩/跳过/解码失败/回退/未处理指令并分级输出
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	354084-354147	ok	[对齐条目13] regimm_translator.cpp REGIMM 分支/陷阱/MTSAB-MTSAH
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/lib/regimm_translator.cpp	354084-354147	分发 REGIMM 分支、陷阱比较与 MTSAB/MTSAH 写 sa，未识别走 emitUnhandledInstruction
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	354148-354342	ok	[对齐条目14] special_translator.cpp SPECIAL 子功能翻译
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/lib/special_translator.cpp	354148-354342	翻译移位/JR/JALR/SYSCALL/BREAK/HI-LO/乘除/加减/逻辑/比较/移动/64 位/陷阱
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	354343-355245	ok	[对齐条目15] vu_translation_helpers.cpp VU 向量帮助函数
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/lib/vu_translation_helpers.cpp	354343-355245	VU0 浮点/整数/向量负载存储/累加器变体/转换/Q-I-R 寄存器帮助函数
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	355246-355652	ok	[对齐条目16] vu_translator.cpp VU macro 分发
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/lib/vu_translator.cpp	355246-355652	COP2 寄存器/控制寄存器传输，special1/special2 表分发到 VU 帮助函数
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	355653-355714	ok	[对齐条目17] runner/main.cpp 重编译命令行入口
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRecomp/src/runner/main.cpp	355653-355714	接 config.toml 路径，依次 initialize/recompile/generateOutput，失败返回 1
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	355715-355754	ok	[对齐条目18] analysis_passes.h 静态分析接口声明
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/include/ps2recomp/analysis_passes.h	355715-355754	声明硬件 IO/MMI/自修改信号、跳转表检测、递归函数发现等静态分析函数
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	355755-355794	ok	[对齐条目19] elf_analysis_context.h 分析上下文声明
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/include/ps2recomp/elf_analysis_context.h	355755-355794	函数/符号/段/重定位列表、指令缓存与 findFunction/findFunctionContaining 查找接口
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	355795-355955	ok	[对齐条目20] elf_analyzer.h 分析器类声明
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/include/ps2recomp/elf_analyzer.h	355795-355955	ElfAnalyzer 类：ELF 加载/分析/toml 导出/Ghidra map 导入，含库/桩/CFG/跳转表/调用图/补丁/MMIO 成员与分析阶段私有方法
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	355956-355993	ok	[对齐条目21] function_classifier.h 函数分类器声明
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/include/ps2recomp/function_classifier.h	355956-355993	声明已知库函数名集合、SCE SDK 名指针与库/运行时处理器/可靠名/PS2 API 前缀判定
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	355994-356039	ok	[对齐条目22] sce_symbol_scanner.h SCE 符号扫描声明
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/include/ps2recomp/sce_symbol_scanner.h	355994-356039	声明加载 SCE 符号库、扫描段得到 SceSymbolMatch 的 PIMPL 接口
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	356040-356085	ok	[对齐条目23] toml_generator.h 配置生成器声明
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/include/ps2recomp/toml_generator.h	356040-356085	声明输入 ELF/上下文/库/桩/MMIO/跳转表/补丁/性能原因并生成 toml 配置
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	356086-356538	ok	[对齐条目24] analysis_passes.cpp 静态分析实现
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/src/analysis_passes.cpp	356086-356538	硬件 IO/MMI/自修改信号判定、跳转表模式与基址解析、Tarjan SCC 递归函数发现
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	356539-356618	ok	[对齐条目25] analyzer_main.cpp 分析器命令行入口
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/src/analyzer_main.cpp	356539-356618	参数 input_elf/output_toml [sce_db_dir]，构造 ElfAnalyzer 分析并导出 toml
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	356619-356708	ok	[对齐条目26] elf_analysis_context.cpp 上下文实现
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/src/elf_analysis_context.cpp	356619-356708	清空集合、建起点索引、清指令缓存与 find/findContaining 查找实现
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	356709-358577	ok	[对齐条目27] elf_analyzer.cpp 分析器主控实现
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/src/elf_analyzer.cpp	356709-358577	ELF 加载、入口/库函数分类、解码、数据用途/补丁/CFG/跳转表/性能/递归/寄存器/签名分析、Ghidra map 导入
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	358578-358802	ok	[对齐条目28] function_classifier.cpp 分类规则实现
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/src/function_classifier.cpp	358578-358802	内置 C 标准库名集合、运行时处理器/SCE SDK/内核正则/API 前缀/可靠符号名综合判定库函数
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	358803-359602	ok	[对齐条目29] sce_symbol_scanner.cpp SCE 符号指纹匹配
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/src/sce_symbol_scanner.cpp	358803-359602	重定位类型/静态位/SHA-1 指纹、三叉树匹配、候选去重定选
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	359603-359848	ok	[对齐条目30] toml_generator.cpp 配置生成实现
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/src/toml_generator.cpp	359603-359848	生成 general/stubs/entry_points/mmio/jump_tables/patches/performance 各段 toml
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	359849-359990	ok	[对齐条目31] iop_host.h IOP 宿主抽象接口
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/include/ps2x/iop/iop_host.h	359849-359990	路径/日志/记忆卡操作枚举与 IopHost 抽象基类：guest 读写/句柄/音频/路径翻译/宿主文件/记忆卡/guest 调用/日志
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	359991-360047	ok	[对齐条目32] iop_subsystem.h IOP 子系统接口
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/include/ps2x/iop/iop_subsystem.h	359991-360047	reset/模块加载/周期运行/RPC/SIF 传输/物理 RAM 管理/调试快照的 PIMPL 接口
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	360048-360209	ok	[对齐条目33] iop_types.h IOP 公共类型
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/include/ps2x/iop/iop_types.h	360048-360209	GuestBuffer/GameIdentity/ModuleLoadResult/RpcAbi/RpcRequest/RpcResult/SifTransfer/DebugSnapshot 等类型定义
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	360210-360251	ok	[对齐条目34] ps2_path.h 路径解析
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/include/ps2x/iop/ps2_path.h	360210-360251	Ps2PathDevice/ParsedPs2Path 定义与 parsePs2Path、ps2PathLeafKey 解析归一化
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	360252-360766	ok	[对齐条目35] iop_cpu.cpp IOP MIPS 指令模拟
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_cpu.cpp	360252-360766	异常向量、取指解码、SPECIAL/REGIMM/分支跳转/ALU/访存/未对齐合并/LL-SC 与加载延迟槽模拟
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	360767-360815	ok	[对齐条目36] iop_cpu.h CPU 状态结构
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_cpu.h	360767-360815	IopCpuState(32 GPR/hi-lo/pc/COP0/加载延迟/挂起标志) 与 IopCpuCore 封装
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	360816-361566	ok	[对齐条目37] iop_kernel.cpp IOP 内核线程/信号量/事件
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.cpp	360816-361566	线程生命周期/优先级/延迟唤醒/信号量 P/V/事件标志 OR-AND/就绪调度
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	361567-361682	ok	[对齐条目38] iop_kernel.h 内核状态与结构
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.h	361567-361682	线程状态枚举、IopThread/Semaphore/EventFlag 结构与 map 存储、诊断遍历回调
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	361683-362182	ok	[对齐条目39] iop_memory.cpp IOP 内存/硬件/中断/SPU DMA
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_memory.cpp	361683-362182	RAM/Scratch/硬件寄存器读写归属、中断状态掩码控制、SPU0/1 DMA 触发、堆分配释放
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	362183-362284	ok	[对齐条目40] iop_memory.h 内存常量与结构
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_memory.h	362183-362284	RAM/Scratch/硬件/SPU2/SIF/堆地址常量、Allocation/DmaStart 与私有成员、探针导出
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	362285-363042	ok	[对齐条目41] iop_cdvd.cpp CDVD 导入与虚拟 ISO
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_cdvd.cpp	362285-363042	CDVD 命令分发、虚拟 ISO 建树/目录记录/卷描述符/扇区读取与文件搜索
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	363043-363092	ok	[对齐条目42] iop_cdvd.h CDVD 接口声明
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_cdvd.h	363043-363092	CompletionCallback 与 IopCdvd PIMPL 接口 reset/dispatchImport/takeCompletionCallback
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	363093-363153	ok	[对齐条目43] iop_heaplib.cpp IOP 堆库导入
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_heaplib.cpp	363093-363153	CreateHeap/DeleteHeap/malloc/free/最大空闲/块大小查询，复用 IopMemory 分配器
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	363154-363180	ok	[对齐条目44] iop_heaplib.h 堆库接口声明
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_heaplib.h	363154-363180	IopHeaplib 持 IopMemory 引用，仅 dispatchImport
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	363181-363382	ok	[对齐条目45] iop_imports.cpp 导入导出表注册解析
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_imports.cpp	363181-363382	JR ra+LUI stub 解码、导出表注册、主版本匹配/序数解析、重启库模式、区间擦除
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	363383-363439	ok	[对齐条目46] iop_imports.h 导入注册表声明
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_imports.h	363383-363439	IopImportCall/ExportLibrary 结构与 IopImportRegistry 接口 map 存储
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	363440-363656	ok	[对齐条目47] iop_intrman.cpp 中断处理器注册派发
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_intrman.cpp	363440-363656	注册/释放/使能/禁用中断、I_MASK/I_CTRL 操作、按预算执行处理器与 R16 探针快照
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	363657-363700	ok	[对齐条目48] iop_intrman.h 中断接口声明
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_intrman.h	363657-363700	Handler 结构、m_handlers/m_enabled map 与探针导出函数声明
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	363701-363798	ok	[对齐条目49] iop_ioman.cpp IOP 设备注册卸载
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_ioman.cpp	363701-363798	AddDrv 读设备描述符/调 init、DelDrv 按名查找调 deinit，设备表上限 16
+ARCLINE	C:\Users\nb\Desktop\新建文件夹 (2)\zhz3项目完整技术档案.md	363799-363837	ok	[对齐条目50] iop_ioman.h 设备接口声明
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/imports/iop_ioman.h	363799-363837	Device(address,gp,name) 结构与 m_devices vector、reset/dispatchImport 接口
+SUMMARY	unit_44	693778/693778	50
