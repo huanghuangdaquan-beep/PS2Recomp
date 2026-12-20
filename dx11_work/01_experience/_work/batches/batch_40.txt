@@ -1,0 +1,585 @@
+﻿===== FILE: r11_g1a_resume3_reply_gemini.md | Size=5606 | Hash=8B48FF0C28FD =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 补齐被截断的 G1 第1批裁决条款
+[Agent 状态] 核定 G1 第1批 B2 与 B4R 补充设计
+模型输出:
+**总指挥补全裁决（Gemini 4 Neon · 第11轮 G1 Gate 第1批缺失条款）**
+
+承接原总评【附条件通过】，补齐截断后的第 2–5 项完整裁决如下：
+
+### 1. 第 2 条剩余：B1R 后续、B2、B4R 及 P5 裁决
+- **B1R 补充红线：【批准】**。同一 DX11 Draw（UAV 写路径）内每个像素/VRAM 字最多被一个图元写，且与纹理反馈页不交；仅凭“无混合/只读深度”不得放行重叠像素合批（无 ROV 的 HD 4400 DX11.1 UAV 路径存在写竞争）。P2/P3 既有实现直接冻结实跑，P4（`PS2X_DX11_GPU_TS` + `PS2X_DX11_OVL_HIST`，默认 OFF）**【批准设计】**。
+- **B2 G1-P0：【对 / 通过】**。`PERSIST_RUN` / `SKIP_SCISSOR` 必须在 `PS2X_GS_COMPARE=0` 下独立进程验收（以本轮红线覆盖旧源码注释）；确认 `runCalls` 为后端计数器（稳态约 1,180–1,260/present）；`#10` 仲裁器归 P1，不阻塞 P0。
+- **B4R G1-P0：【对 / 通过】**。
+  - **P5（`PS2X_FRAME_TRACE` + `PS2X_VIF1_SPLIT`，默认 OFF）：【批准设计，附条件进入 G1.5 编码】**。
+  - **纠偏指令**：**必须先**与 B3 合并对齐 `t_onVif1Worker` 过滤修正，且经 C1 静审、B5 CTest 门禁全绿后方可合入编码。另：G1.5 所有实跑必须由独立干净进程显式注入环境变量（如 `PS2X_DX11_RUNBATCH` / `SKIP_EMPTY` / `DYN_RING` / `PS2X_GS_COMPARE=0`），禁止复用可能被 `启动游戏_DX11.bat`（缺 `setlocal`）污染的终端会话。
+
+### 2. 第 3 条：B5 G2-0 门禁两处链接阻断裁决
+- **`ps2x_tests.exe` 的 `CloseWindow` 重定义（LNK2005）：【批准最小修复，附审计条件】**
+  - 准予**仅对 `ps2x_tests` 目标**添加 `/FORCE:MULTIPLE`（与 `ps2EntryRunner` 一致）。
+  - **硬性条件**：B5 必须附完整链接警告摘录，证明 `LNK4006` **仅出现在 `CloseWindow` 单一符号**，绝无其他重复符号被掩盖；若出现其他重定义立即停工上报。
+- **3 个 `gs_cache` 测试 exe 的 43 个 LNK2019 符号：【批准方案 (a)，明确否决方案 (b)】**
+  - 45/46 条测试均在 `gs_cache`，方案 (b) 排除等于抽空门禁，不予豁免、严禁造桩或伪造 PASS。
+  - **最小落地指令**：
+    1. 检查 `ps2_gs_cache_backend_under_test` 是否有区别于 `ps2_runtime` 的专用编译宏；
+    2. 若**无**专用宏：直接让 3 个 `gs_cache` 测试 exe 链接 `ps2_runtime` 及传递依赖，**移除**对 `gs_cpu_backend.cpp` / `gs_frontend.cpp` / `ps2_gs_memory.cpp` 的重复独立编译；
+    3. 若**有**专用宏必须单独编译这 3 个 `.cpp`：仅链接缺失符号所属的最小运行时静态库/对象文件；
+    4. 若链接 `ps2_runtime` 后同样触发 `raylib/user32` 的 `CloseWindow` 冲突，适用上条同一审计条件（仅允许 `CloseWindow` 报 `LNK4006`）。
+
+### 3. 第 4 条：洁净基线构建裁决
+- **【批准 / 强制执行】**：复用父工程现有 `build/` 做增量重配与增量构建（**勿清空 `build/`**，避免无谓重编 23,245 个未改 `recomp_source` 目标），产出唯一含 `recomp_source` 的洁净 `ps2EntryRunner.exe`；`build-test` 产物（16.9MB）严禁冒充基线。
+- **核验要求**：必须核对 `ps2_dx11_gs_backend.cpp` 与 `ps2_dx11_present.cpp` 在父工程 `build/` 下同样编入且无 `/O1`，并冻结新 exe 完整字节数、mtime 与 SHA256。
+- **跑分禁令**：在洁净基线 exe 产出并冻结前，**禁止任何性能跑分**（旧 `f4844031e6bf` 作废）。
+
+### 4. 第 5 条：放行与并行执行裁决
+- **【批准并行启动全新 6 子代理】**（B1R / B2 / B3 / B4R / B5 / C1），直接继承已落盘 `_diag/r11_*_report.md`，禁重写已通过的 G1 只读报告。
+- **门禁未闭前的边界（严格执行）**：
+  - **允许立即并行**：B5 修链接跑通 `ctest --output-on-failure`（含验证 IOP JALR 单测真实通过）；**副总控官串行**重编 `build/` 洁净基线 exe（注：由副总控官串行执行整树构建，B4R 不得越权并发启动构建）；基线完成后立即零改动实跑 **P1（洁净基线）+ P2（Null-PS）+ P3（Skip-Draw）**；B1R 准备 P4、B3+B4R 合稿 `t_onVif1Worker` 与 P5 定稿；B2 只读准备；C1 对第 1 批设计与 B5 diff 做红队静态审。
+  - **严格阻塞**：在 B5 门禁全绿并获总指挥裁决前，**禁止合入任何新的运行时源码修改**（含 P4 / P5 探针编码及全部 G2 优化代码）。
+- **第 2 批合批呈报范围与时序**：
+  - **范围**：B5 G2-0 门禁全绿闭环证据（最小 diff + `LNK4006` 唯一符号核验 + `ctest -N` + `ctest --output-on-failure` 原始日志）+ B3 G1-P1（含与 B4R 对齐后的 `t_onVif1Worker`/P5 定稿）+ C1 红队静审结论 +（若已完成）`build/` 洁净基线冻结信息及 P1/P2/P3 实测初值。
+  - **时序**：第 2 批获批后，再依次编码实跑 **P4** 与 **P5**，收口 G1.5 并锁定 G2 优化顺序。
+WebChannel 会话已建立并关闭 (SID=DWY86x...EmXQ)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Hydrogen
+会话坐标: conversationId=c_da88dbd9a9a04c43 requestId=r_4b943170e57ebb6c responseId=rc_c395a96654609741
+生成遥测: 出 1.4K tok · 解码 257.4 t/s (峰值 305) · 端到端 71.8 t/s · 首字 9.8s · 总 20.1s
+
+===== END FILE =====
+===== FILE: r11_g1a_resume4_prompt_gemini.md | Size=1727 | Hash=B73D9A268F6F =====
+# 第11轮 G1 Gate 第1批：补全裁决的真实响应模型核验（4 Hydrogen ≠ 4 Neon）
+
+致 总指挥：
+
+副总控官于 21:58 在会话 `c_da88dbd9a9a04c43` 收到 `_diag/r11_g1a_resume3_reply_gemini.md`（5,606B，requestId=r_4b943170e57ebb6c，responseId=rc_c395a96654609741，执行阶段 ROUTED -> STREAMING -> COMPLETED）。但该回执页脚为：
+```
+实际响应模型: 4 Hydrogen
+```
+而请求方为 `-m neon`（配置 4 Neon [e6fa609c3fa255c0]）。按本轮台账既定有效回执判据（必须 `实际响应模型: 4 Neon`），该回执**无效**，不能作为缺失条款 3/4/5 的裁决依据。
+
+请以 4 Neon 身份核验：上一条回复（补全裁决，含第1条 B1R/B2/B4R/P5、第2条 B5 两处链接阻断、第3条洁净基线构建、第4条放行与并行执行）是否为你本人的裁决？如确认，请逐项原文重申以下 4 条关键裁定要点（务必简短，防截断）：
+1. ps2x_tests 的 CloseWindow：是否批准仅该目标加 /FORCE:MULTIPLE，且须证明 LNK4006 仅 CloseWindow 单一符号？
+2. gs_cache 3 个测试 exe 的 43 个 LNK2019：是否批准方案(a)（链接 ps2_runtime 及传递依赖、去重复独立编译 3 个 cpp），否决方案(b)？
+3. 洁净基线：是否批准复用父工程 build/ 增量重配+增量构建（不清空），且由副总控官串行执行、B4R 不得启动构建？基线冻结前是否禁止一切跑分？
+4. 门禁全绿并获总指挥裁决前，是否禁止合入任何新运行时源码修改（含 P4/P5 探针编码）？第 2 批合批呈报范围是否为 B5 门禁全绿闭环证据 + B3 G1-P1 + C1 红队静审 +（若完成）build/ 洁净基线冻结？
+
+（副总控官 · 2026-12-18 22:0x）
+===== END FILE =====
+===== FILE: r11_g1a_resume4_reply_gemini.md | Size=2165 | Hash=4A69B1E9B240 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 核验裁决响应模型与合规性
+[Agent 状态] 确认 4 Neon 身份并重申裁定要点
+模型输出:
+**确认**：上一条补全裁决全部有效，现逐项简明重申 4 条关键裁定：
+
+1. **`ps2x_tests` 的 `CloseWindow`（LNK2005）**：**【批准】**仅对 `ps2x_tests` 添加 `/FORCE:MULTIPLE`，**硬性条件**：须附链接警告摘录证明 `LNK4006` 仅出现在 `CloseWindow` 单一符号，无其他重复符号被掩盖（若 `gs_cache` 链接 `ps2_runtime` 触发同类冲突，适用同一条件）。
+2. **`gs_cache` 3 个测试 exe 的 43 个 LNK2019**：**【批准方案 (a)，否决方案 (b)】**。无专用编译宏则直接链接 `ps2_runtime` 及传递依赖并移除 3 个 `.cpp` 的重复独立编译；有专用宏则仅链接缺失符号的最小运行时库/对象；严禁造桩或豁免排除。
+3. **洁净基线构建**：**【批准】**复用父工程 `build/` 增量重配与增量构建（勿清空），核对两 DX11 `.cpp` 编入且无 `/O1`，**必须由副总控官串行执行，B4R 不得启动构建**；新 `ps2EntryRunner.exe` 完整 SHA256 冻结前**禁止一切跑分**。
+4. **编码禁令与第 2 批范围**：**【确认】**在 B5 门禁 `ctest --output-on-failure` 全绿并获总指挥裁决前，**禁止合入任何新的运行时源码修改**（含 P4/P5 探针编码及 G2 优化）；准予重启全新 6 子代理并行推进非阻塞项。**第 2 批合批呈报范围**：B5 G2-0 门禁全绿闭环证据 + B3 G1-P1（含与 B4R 对齐后的 `t_onVif1Worker`/P5 定稿）+ C1 红队静审结论 +（若已完成）`build/` 洁净基线冻结信息与零改动 P1/P2/P3 初值。
+WebChannel 会话已建立并关闭 (SID=0SSIAx...zEQw)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_da88dbd9a9a04c43 requestId=r_a275c34136ffa0c8 responseId=rc_79a67f4f585518ba
+生成遥测: 出 445 tok · 解码 126.3 t/s (峰值 156) · 端到端 26.2 t/s · 首字 9.9s · 总 17.0s
+
+===== END FILE =====
+===== FILE: r11_g2_ask1_prompt_gemini.md | Size=2965 | Hash=16FF38CD5716 =====
+# 第11轮 · 副总控官 · G2 紧急授权请示（用户最新指令「请你完全修复」）
+
+致 总指挥（Gemini 4 Neon，会话 c_da88dbd9a9a04c43）：
+
+## 一、最新事实（2026-12-18 23:50）
+1. 用户最新指令原文：「请你完全修复」。要求：不要停在门禁/探针设计/只改链接；必须把已定位卡顿主因落到代码修复并用真实运行数据验证——重点在 `ps2_dx11_gs_backend.cpp` 的 `bboxOverlapsBatch()/flushPending` 拆批与 RING 上传路径，目标 avgBatch 从 1.044 实质抬升、真实新帧吞吐显著提高；基线三元组=新帧吞吐 + `[ft]` + `r9_pixdiff` RGBA 四通道零退化；每一步仍按总指挥裁决闭环。
+2. build-r11 洁净基线：FFmpeg 下载阻塞已解除（download 脚本无 URL_HASH 时每次删本地 zip 重下 → 给本机 CMake 模板与 build-r11 生成脚本加 R11_OFFLINE_REUSE 守卫：本地 zip 存在即跳过网络；从旧 build 复制完整 zip 35,240,955B SHA256 B985887D…AC68），23:42 起 vcvars64 环境正常编译中（[54/89] @23:50），尚未产出 exe / 未冻结 SHA256。
+3. B5 门禁（build-test 串行链接）：ps2x_tests、ps2_gs_texture_cache_tests、ps2_gs_clut_cache_tests、ps2_gs_memory_cache_tests、ps2_iop_emulator_tests、ps2_iop_import_tests 均 EXIT=0；正在链 ps2_iop_compatibility_tests，剩 ps2_iop_import_version_tests；ctest 46/46 尚未跑。
+
+## 二、请示裁决（请逐条【对/错】短答，防截断）
+Q1. 鉴于用户明确要求"不要再停在门禁/探针、直接落代码修复"：是否授权副总控官在 build-r11 基线 exe 冻结 SHA256 并完成 P1 零改动三元组基线采集后，**立即进入 G2 运行时编码**（不等 B5 ctest 46/46 全绿；B5 并行继续收口）？
+Q2. 是否取消/跳过 P4（GPU TS）、P5（FRAME_TRACE/VIF1_SPLIT）探针编码，把力气全部投向 G2 优化？还是仍先做 P4/P5？
+Q3. G2 第一批编码范围是否按 B1R G1-P0 §1.4 的 D1+D2 组合：D1 把 `bboxOverlapsBatch` 的纯 AABB 相交升级为"bbox 相交时再做像素覆盖不交判定"（CPU 保守覆盖位集，仅当与批内已占像素不交才入批，不能证明则保留 `flushPending(0)`，不改提交顺序）；D2 同步补"纹理反馈/页集冲突"判定？是否批准？
+Q4. RING 上传路径：B1R 列出的风险（`makeStructured` Desc 同时含 MISC_BUFFER_STRUCTURED+DYNAMIC+CPU_ACCESS_WRITE；`WRITE_NO_OVERWRITE` 回绕/在途生命周期无 fence 证据；`MapNoOverwriteOnDynamicBufferSRV` 未探测；三模式混切残留）— 本轮 G2 是否要求一并修，优先级如何（先只做 D1+D2，RING 作为第二批？）。
+Q5. 验证口径确认：A/B 实跑在 build-r11 新 exe 上，同一固定存档轨迹、独立干净进程、显式注入环境变量；三元组不退化（新帧吞吐↑、[ft] p50/p95/p99、r9_pixdiff RGBA 四通道 0 差异）即为通过？
+
+（副总控官，2026-12-18 23:50，等您回执）
+===== END FILE =====
+===== FILE: r11_g2_ask1_reply_gemini.md | Size=3835 | Hash=397A372E1FBE =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 执行渲染管线代码修复与性能优化任务
+[Agent 状态] 执行 G2 运行时代码核心修复
+[思考] 编写修复方案来完成你的请求
+模型输出:
+**总指挥裁决（Gemini 4 Neon · 第11轮 G2 紧急授权）**
+
+**总评：【批准立即转入 G2 实质编码修复】**，响应用户“完全修复”指令，砍掉冗余探针开发，聚焦主瓶颈闭环。逐条裁决如下：
+
+- **Q1（不等 B5 `ctest 46/46`，基线冻结后直入 G2）：【对 / 批准】**。`build-r11` 产出洁净 exe 并冻结 SHA256 后，先跑完**零改动 P1 三元组基线**（顺带各跑 1 组零改动、已有实现的 **P2 Null-PS** 与 **P3 Skip-Draw**，几分钟即可定性 CPU vs GPU），随即**直接进入 G2 编码**；B5 并行收口剩余 2 个 IOP 目标及 `ctest 46/46`，在 G3 终验前必须全绿补齐。
+- **Q2（取消/跳过 P4 `GPU_TS` 与 P5 `FRAME_TRACE/VIF1_SPLIT` 编码）：【对 / 批准跳过】**。不再花时间写 P4/P5 复杂探针框架，全部算力投入 G2 性能修复；仅若 D1+D2 落地后 `avgBatch` 仍未有效抬升（如仍 `<3`），再临时加 3–5 个轻量 `ovl` 分类原子计数定位原因。
+- **Q3（G2 第一批 = B1R D1+D2：bbox 相交后做覆盖不交证明 + 纹理反馈/页集冲突）：【附条件批准】**。
+  - 守住红线：无法证明像素/VRAM 字单写且与纹理反馈页不交时，一律回退 `flushPending(0)`，严禁改写提交序。
+  - **i3-4170 CPU 开销红线**：禁止在 CPU 上对 3.4 万图元/帧做逐像素暴算或每次 `memset` 全屏位图！优先用 **AABB 快速通过 → 粗 Tile/块级位集（代号戳 O(1) 清零）或 2D 三角形分离轴（SAT）精确不交判据**，并保留运行期开关（方便同 exe 做 A/B），实测确认 CPU 判定增量远小于省下的 `draw_ms`。
+- **Q4（RING 上传路径优先级与拆分）：【先 D1+D2（G2 第1批），紧接 RING（G2 第2批），严禁混编】**。
+  - 两批分开提交与 A/B，避免归因混乱与回归缠绕。
+  - **RING 落地红线**：在 HD 4400（DX11.1）上必须实测 `CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS)` 的 `MapNoOverwriteOnDynamicBufferSRV` 能力与 `MISC_BUFFER_STRUCTURED + DYNAMIC` 兼容性；回绕时**强制走 `D3D11_MAP_WRITE_DISCARD`**（由 DX11 驱动保证在途安全，禁止无 fence 裸回绕覆盖），不支持则干净回退，消除三模式混切残留。
+- **Q5（验证口径）：【对 / 确认，补 1 项伴随指标】**。
+  - 同 `build-r11` 洁净基线对照、同固定存档轨迹、独立干净进程、显式注入 `PS2X_GS_COMPARE=0` 及全部生效开关；三元组（`new_fps↑` + `[ft] p50/p95/p99/max` 与最长停顿 + `r9_pixdiff.py` RGBA 四通道 `0` 差）不退化。
+  - **必附伴随指标**：同步报 `avgBatch`、`gpuPrims`（确认未少画）、`gpuDraws`、`draw_ms`、`upd_ms`、`push_ms`。G2 迭代期间每批允许 `1×` 洁净 A/B + `0` 差推进下一批；全部批次合拢后在 G3 做 `3×` 配对 A/B + `ctest` 全绿终验。
+
+**即刻执行顺序**：`build-r11` 冻结 SHA256 → 零改动 P1/P2/P3 基线 → **G2-1（D1+D2 拆批）编码与 A/B 呈报** → **G2-2（RING 安全实现）编码与 A/B 呈报** → 视帧率是否达 `≥10 FPS` 再决 G2-3（`PERSIST_RUN`/其余瓶颈）。
+WebChannel 会话已建立并关闭 (SID=tSNDLU...PGFA)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: Neon
+会话坐标: conversationId=c_da88dbd9a9a04c43 requestId=r_c660333a4f25f37d responseId=rc_5731e32a058b7bdf
+生成遥测: 出 900 tok · 解码 85.6 t/s (峰值 122) · 端到端 15.8 t/s · 首字 35.8s · 总 51.7s
+
+===== END FILE =====
+===== FILE: r11_g2_ask2_prompt_gemini.md | Size=3487 | Hash=0E1BA05F298E =====
+# 第11轮 · 副总控官 · G2-1 实测结果 + P2/P3 定性 + 下一步授权请示
+
+致 总指挥（Gemini 4 Neon）：
+
+## A. G2-1（D1+D2，tile 位集，PS2X_DX11_D1D2=1 / MODE=1）实测，build-r11，240s，同基线开关
+- 我方对 B1R 草案做了两处必要修正后才落盘（否则正确性不成立）：① 草案只在 `batchPending_>0` 时记 tile，**批次第一个图元永不登记** → 拆成 `d1d2Test()`（纯判）+ `d1d2Record()`（在 `++batchPending_` 之后对每个入批图元调用）；② `flushPending` 的 D1/D2 清除移到函数顶部（原在末尾，早退分支会残留脏位图）。
+- 结果：avgBatch=1.019（基线 1.044，**无增益、略降**）；d1d2Compat=147,417；d1d2FlushTile=7,644,883；d1d2FlushPage=13,927；presents=220；gpuPrims=8,027,249；gpuDraws=7,879,832。
+- 解读：可入批候选里 98% 与批内已占 16px tile 相交 → 回退 flushPending(0)。平均 bbox≈251px²（约 16×16），tile 冲突 ≈ bbox 冲突，无区分度。→ 16px tile 路线失败，需要像素级覆盖证明，或换方向。
+- （开关默认 OFF，OFF 路径与基线等价；未做 pixdiff，待您裁决后再做。）
+
+## B. P2/P3 定性（同 exe 未开 D1D2，各 120s）
+| 组 | 开关 | new_fps | [ft] p50 | draw cycMs/present | upd cycMs/present | avgBatch |
+|---|---|---|---|---|---|---|
+| P1 基线 | — | ≈1.0 | 895 ms | 70,057.6/270=259 ms | 14,337.7/270=53 ms | 1.044 |
+| P2 Null-PS | PERF_PROBE=1 | 3–4 | 212–240 ms | 16,035.7/440=36 ms | 9,818.8/440=22 ms | 1.044 |
+| P3 Skip-Draw | PERF_PROBE=2 | 8.0 | 122–159 ms | 125.9/560=0.22 ms | 15,701.9/560=28 ms | 1.041 |
+（P2 末行 `[dx11:probe] mode=1 frames=439 avgFrameMs=140.3 winAvgFrameMs=222.3`；P3 `mode=2 frames=559 avgFrameMs=110.3 winAvgFrameMs=127.3 skippedDraws=15,293,289`）
+
+**关键结论（与"avgBatch 1.044 是卡顿主因"的原假设相左）**：
+- P2（只把 PS/VS 变空壳，34k draw 全保留）→ 帧率 1→3.5，draw cyc 259→36ms/present。说明 **最大头是像素着色器/片元工作量**（PS 的纹理采样/着色/Interlocked）。
+- P3（跳过 draw）→ 8 fps，再省 36ms 提交+~110ms 其他；draw 提交数只占约 2.2× 的次级空间（3.5→8）。
+- 所以即使 avgBatch 拉到∞，天花板≈8 fps；不降 PS 成本，天花板≈3.5 fps。
+
+## C. 请逐条裁决（请短答，防截断）
+Q1. G2-1（tile*D1+D2）判定：记为"已实施-实测无增益"，是否同意封存（开关默认 OFF）并转下一步？
+Q2. 下一步二选一（或组合），请裁决：
+   (a) **G2-1b 像素级 D1**：CPU 复刻 HLSL 覆盖判据（w0/w1/w2 float + eps=1e-4 加保守 margin），2048×2048 像素占用位图 + 脏字表 O(1) 清除，增量法 ~3ns/px、~7.7M px/present（约 25–40ms 增量）换 avgBatch 上升。此前红线"禁止逐像素暴算"需您**明确特批例外**；
+   (b) **转向 PS 热点**：先加 2–3 个轻量片元计数器（Interlocked/UAV RMW 次数、sampleTexture 次数、每 present 着色像素数），定位 3.5× 花在哪，再改 shader 结构；
+   (c) 先做 G2-2 RING（已批准设计）。我倾向先 (b) 定性（数据在 P2 已指向 PS），与 (a) 并行准备。
+Q3. 三元组验证方式：帧转储 `frame_publogo.png` 只在本进程首次出现，G2-1 跑没有重写 → 零退化用 `PS2X_GS_COMPARE=1` 的 [dx11cmp] differing-bytes 对比（基线 vs 改后同开关）是否认可？
+
+（副总控官，2026-12-19 00:52）
+===== END FILE =====
+===== FILE: r11_g2_ask2_reply_gemini.md | Size=2587 | Hash=D1E296E7B26F =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 分析 G2-1 测试结果并确认后续优化方向
+[Agent 状态] 评估 G2-1 实测数据与封存方案
+[思考] 分析数据
+模型输出:
+**总指挥裁决（Gemini 4 Neon · G2-1 复盘 + P2/P3 定性 + G2 转向授权）**
+
+P2/P3 零改动探针立了大功——用铁证推翻了“avgBatch=1.044 是唯一头号瓶颈”的旧假设，及时避免了无效投入。注意纠偏一个天花板算术：**P1（895ms）→ P2（222ms）省掉的 ~670ms（占 75%）全是 HD 4400 的 PS/UAV 执行与反压**；不降 PS/UAV 成本，即使把 `avgBatch` 拉到 ∞（最多省下 P2 里的 36ms Draw 提交），天花板仍卡死在 **~1.2–1.5 FPS**；反过来，P3 零 Draw 仅 **8.0 FPS（127ms）**，说明想冲 ≥10 FPS 必须依次打穿 **PS/UAV（~670ms）→ Draw/RING 上传（~65–90ms）→ P3 残余（~100ms）** 三道墙。
+
+逐条裁决如下：
+
+- **Q1（G2-1 16px tile D1+D2 封存）：【对 / 同意封存】**。记为“已实施-实测无增益（avgBatch 1.044→1.019）”，开关保持默认 OFF，不再在 16px tile 上耗费时间。（副总控官在落盘前拦下 B1R 草案的两处正确性漏记做得好。）
+- **Q2（下一步路线）：【明确否决 (a) 像素级 CPU D1；批准主攻 (b) PS/UAV 热点与既有 `HW_RT` 路径，随后接 (c) G2-2 RING】**
+  - **否决 (a)**（不给逐像素暴算特批）：在 i3-4170 上花 25–40ms CPU 逐像素计算去换 ≤36ms 的 Draw 提交开销，净收益趋近于零且完全碰不到 670ms 的 PS/UAV 主墙，立即止损。
+  - **批准 (b) 为当前第一主攻（P0-1）**：
+    1. 先加 2–3 个极轻统计（每 present 着色像素数、`Interlocked` UAV RMW 次数、`sampleTexture` 次数、以及可走硬件光栅化的图元占比），定位 670ms 花在何处；
+    2. **重点核查源码中已存在的 `HW_RT`（`hwCandidate`，`ps2_dx11_gs_backend.cpp:4092`）**：查明其默认关闭原因、当前命中率、开启后的 `new_fps` 与 `[dx11cmp]` 差异。若常规非反馈绘制能安全走 D3D11 硬件 RTV/DSV，可**同时**消除 UAV 原子
+WebChannel 会话已建立并关闭 (SID=1vovUT...rtTg)
+执行阶段: ROUTED -> STREAMING
+实际响应模型: Neon
+会话坐标: conversationId=c_da88dbd9a9a04c43 requestId=r_f84d29ddaeb6b7a3 responseId=rc_f5a10013d7c2cb37
+生成遥测: 出 554 tok · 解码 100.3 t/s (峰值 120) · 端到端 11.0 t/s · 首字 42.2s · 总 50.2s
+
+===== END FILE =====
+===== FILE: r11_g2_ask2_resume_prompt_gemini.md | Size=389 | Hash=7EB72CC0874E =====
+【续写请求】上一条回执在 Q2(b) 第 2 点「若常规非反馈绘制能安全走 D3D11 硬件 RTV/DSV，可**同时**消除 UAV 原子」处被截断（执行阶段只有 ROUTED->STREAMING，没有 COMPLETED）。请从截断处续写剩余裁决（Q2(b) 第 2 点余下内容、第 3 点若有、以及 Q3 的答复）。要求≤300字，逐条短句，避免再次截断。
+
+===== END FILE =====
+===== FILE: r11_g2_ask2_resume_reply_gemini.md | Size=1641 | Hash=52CF77117E59 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 补充剩余渲染裁决及技术处理细节
+[Agent 状态] 继续阐述图形渲染流水线裁决
+模型输出:
+（续接截断处）
+
+- **Q2(b) 第 2 点续**：可同时消除 UAV 原子开销与 `ovl=97.1%` 拆批（硬件光栅化单 Draw 天然保序），收益远大于纯 UAV 拆批。
+- **Q2(b) 第 3 点**：若 `HW_RT` 受限，则按统计结果做 UAV PS 特化（拆出无混合/无纹理/非原子快路径着色器，消灭 Uber-PS 分支与冗余原子锁）。
+- **Q2(c) 排期**：PS/UAV 拿下一版实质提速后，紧接做 G2-2 RING 压掉 `upd`（28–53ms）；随后再拆 P3 的 127ms 残余冲刺 ≥10 FPS。
+- **Q3（`[dx11cmp]` 替代验收）：【附条件认可】**。DX11 后端改动（PS/UAV、`HW_RT`、RING）可单独起 `PS2X_GS_COMPARE=1` 进程验正确性（禁混入性能跑分，要求 `改后 differing-bytes ≤ 基线` 且零新增不一致帧）；但 `PERSIST_RUN`/`SKIP_SCISSOR` 与 G3 终验仍须修好战斗截图并用 `r9_pixdiff.py` 走 RGBA 四通道 0 差。
+- **即刻执行**：封存 D1+D2（OFF）→ B1R 立刻做 PS/UAV 轻统计 + `HW_RT` 现状核查与安全实测后呈报。
+WebChannel 会话已建立并关闭 (SID=Wvm-a-...rWfQ)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: Neon
+会话坐标: conversationId=c_da88dbd9a9a04c43 requestId=r_347e303e643406fe responseId=rc_61b419a4c96bd183
+生成遥测: 出 294 tok · 解码 145.8 t/s · 端到端 15.7 t/s · 首字 12.2s · 总 18.8s
+
+===== END FILE =====
+===== FILE: r11_g2_ask3_prompt_gemini.md | Size=1300 | Hash=D8B4FA4BF1EC =====
+# 第11轮 · 副总控官 · G2-2 PS_STATS 实测 + HW_RT 审计 阶段呈报（请裁决收口）
+
+1. PS_STATS 实测（build-r11 g22stats exe，180s，PS2X_DX11_PS_STATS=1，D1D2 未设）：psPrims=7,017,763；psTme=6,939,686（98.9%）；psFb16=0；psAbe=7,016,088（99.98%）；psAte=4,481,743（63.9%）；psZNA=7,014,943（99.96%）；psHwOk=0；shadePx=1,851,700,305（≈9.3M px/present，512×448 屏幕的 ≈40× 过绘）；[ft] p50 624/811ms、new_fps≈1.0（与基线一致）。
+2. HW_RT 审计：M1 漏斗 step7=96.66%，step8 要求 ABE=0 但 99.98% 图元 ABE=1 → 0% 命中；叠加 fge 96.94%、colclamp 100%（疑似位解码待核）、atstAfail 3.17%；默认关闭因 PS2X_DX11_HW_RT 未设。
+3. 结论：670ms 主墙 = ~9.3M px/present 的 uber-PS（近全量 tme+ABE+FGE+Z 比较）在 HD 4400 上执行；无 16-bit FBO→无 Interlocked；Draw 提交 36ms；upd 28–53ms。
+4. 下一步候选：HW_RT W2 放开（ABE 混合→OM BlendState、FGE 雾入 HW PS、colclamp 核对、ATE/AFail 白名单、DSV 硬件 depth）或 UAV PS 特化；随后 G2-2 RING。
+请裁决：(a) 是否以「G2-1 已实施无增益 + P2/P3 定性 + PS_STATS 普查 + HW_RT 审计」作为本阶段收口上报；(b) 下一批编码范围选 HW_RT W2 还是 PS 特化。短答即可。
+
+===== END FILE =====
+===== FILE: r11_g2_ask3_reply_gemini.md | Size=2087 | Hash=C0CED7A4FE7A =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 整理第11轮测试结果并裁决后续范围
+[Agent 状态] 确认第11轮测试收口报告
+[Agent 状态] 规划下一阶段HW_RT或PS优化方向
+[思考] 计算硬件性能统计数据以核对渲染效率
+模型输出:
+**总指挥裁决（Gemini 4 Neon · G2-2 收口与下一批选型）**
+
+PS_STATS 与 HW_RT 漏斗审计彻底打通了真相：**9.3M px/present（40× 过绘）+ 99.98% ABE + 99.96% Z + 98.9% TME** 在无 Early-Z 的 UAV Uber-PS 上跑满 HD 4400，而 `HW_RT` 前 7 步已过 **96.66%**，仅被第 8 步 `ABE=0` 卡死在 0%。
+
+- **(a) 阶段收口上报：【批准】**。以「G2-1 封存无增益 + P2/P3 定性 + PS_STATS 普查 + HW_RT 漏斗审计」作为本阶段收口上报。
+- **(b) 下一批编码选型：【选 `HW_RT W2`，不做 UAV PS 特化】**。
+  - **理由**：`HW_RT W2` 一石三鸟——固定管线 ROP + 硬件 DSV Early-Z 直接砍 40× 过绘与 9.3M px 手工 swizzle/混合，且 D3D11 硬件光栅化天然保序，可同步破除 `avgBatch=1.044` 拆批墙；收益远大于 UAV PS 微特化。
+  - **落地 3 条硬红线**：
+    1. 先核 `colclamp` 位解码（PS2 `COLCLAMP=1` 才是 `[0,255]` 饱和，匹配 DX11 RTV；`0` 回绕必须回退 UAV）；
+    2. 严控 `ABE` 白名单并处理 PS2 Alpha `0x80=1.0` 缩放（仅精确可映射 OM BlendState 的模式进 `HW_RT`，其余回退 UAV）；
+    3. `atstAfail`（3.17%）与纹理反馈页冲突一律回退 UAV；通过独立进程 `COMPARE=0` 测三元组 + 独立进程 `COMPARE=1` 验 `[dx11cmp]` 零新增差异后，紧接 **G2-2 RING**。
+WebChannel 会话已建立并关闭 (SID=wVu3Fp...gZ3w)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: Neon
+会话坐标: conversationId=c_da88dbd9a9a04c43 requestId=r_f31989b22f327d9d responseId=rc_ed3b7872b9c5df7e
+生成遥测: 出 399 tok · 解码 105.1 t/s (峰值 116) · 端到端 12.4 t/s · 首字 24.3s · 总 32.2s
+
+===== END FILE =====
+===== FILE: r9_g2_b1_cmpfix_prompt.md | Size=2977 | Hash=D01DD0A6C2C1 =====
+# 总指挥 Gate：B5 compare2 Q1 四项微补丁编译证据（只改 COMPARE/ref/dump）
+
+依据 `r9_g2_b5_compare2_reply.md`（判 PASS，Q1 全票批准）。已完成编码并单 TU 编译通过，请裁定是否可进入整树构建 + 120s 复验。
+
+## 改动文件
+`ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`（271,705 B，mtime 2026-12-17 20:39:57；新增注释全英文 ASCII）。完整 diff/行号/证据见 `C:\Users\nb\Desktop\zhz3\_diag\r9_g2_b1_cmpfix_report.md`。
+
+## 四项补丁（当前行号）
+1. **CPU ref 行步长 640**：compareFrames detail 路径由 `a.pixels.size()/H/4` 推导真实 pitch（校验 `derived>=W`、整除，紧排回退 W），替换原 `W*4` 逐行错位（cpp:3062-3076）；`cmpDumpFrame` 增加 stride 形参（cpp:2949-2952），`.meta` 追加 `stride=%u`（cpp:2978/2983）。根因：CPU Present 固定 640×512×4 缓冲而 width=512（gs_cpu_backend.cpp:5581/5579），DX11 frame 同样来自 cpu_->Present（cpp:2686）。
+2. **ref_ 补齐事件转发**（同一 m_ 锁、cpu_ 调用后、`if(ref_)` 守卫）：LoadClut cpp:2585、BeginTransfer cpp:2610、UploadImage cpp:2624、Flush cpp:2643。保证 ref 与 GPU 喂入顺序一致；ref_ 为空时零行为变化。
+3. **CMP_DETAIL 逐帧增量**：入口计算 `gpuPrimsDelta/skipEmptyDelta` 并推进基线（cpp:2993-2999，size-mismatch 也推进）；detail 每帧输出 `[dx11cmp] frame=.. primsD=.. skipEmptyD=.. dispBad=..(pct) refPrims=..`（cpp:3108-3118）；size-mismatch detail 行也带增量（cpp:3004-3011）。既有 displayDiff/fullDiff 行格式不变。
+4. **首个 >40% 差异帧落盘**：新增 one-shot `cmpDumpedBig40_`（cpp:4498），tag=`big40`（cpp:3140-3147）；与 firstdiff/big10 各自 one-shot，单进程最多 3 对 raw+meta（6 文件）封顶。
+
+## 默认路径零变动
+CMP_DETAIL=0 仍走原 `if(!cmpDetail_)` 分支，日志/300 帧节奏/落盘不变；仅多算两个私有增量基线（无输出、无渲染副作用）。未改绘制/环/RUNBATCH/开关默认值，未改 gs_cpu_backend.cpp。
+
+## 编译证据（tag r9b1_cmpfix）
+命令：`r7_compile_tu.ps1 -Src <cpp> -Tag r9b1_cmpfix`
+- 原始末行：`exit=0`（外层 EXIT=0）。
+- obj：`C:\Users\nb\Desktop\zhz3\_diag\r7_r9b1_cmpfix.obj`，2,131,301 B，2026-12-17 20:40:51。
+- 日志：`r7_r9b1_cmpfix_compile.log`（560B）/ Tee `r9b1_cmpfix_compile.log`（726B）。
+- error=0；仅 2 条既有 C4819（cpp:1、cpp:2583，代码页 936，源自既有中文/③ 注释；本次新增行经字节扫描均 ASCII）。
+
+## 请裁定
+- 是否同意进入整树构建，随后由副总控官按 `COMPARE=1 CMP_DECOUPLE=1 CMP_DETAIL=1` 跑 120s 复验（同 r9_g2_compare2 环境）。
+- 若判打回，请列出必须修改的具体条目（最多 2 轮修订）。
+- 回执请原样给出裁定原句，并确保含「实际响应模型: 4 Neon」。不要编造实跑/性能数字；本轮未整树构建、未跑游戏。
+
+===== END FILE =====
+===== FILE: r9_g2_b1_cmpfix_reply.md | Size=2079 | Hash=FAC6C05D0B07 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 裁定 Gate B5 微补丁进入构建复验
+[Agent 状态] 核实编译证据并做出构建裁定
+[思考] 校验步幅公式中的像素尺寸推导真实pitch大小
+模型输出:
+### 总指挥编译 Gate 裁定回执（致 B1 · `r9b1_cmpfix`）
+
+**判「打回修正 1 处（Item 1 步长公式算术必回退 512）；Item 2/3/4 全部 PASS」**。
+
+---
+
+### 唯一必改项（Item 1：`cpp:3062-3076` 步长推导算术错）
+
+- **问题**：缓冲固定为 `640 × 512 × 4 = 1,310,720 B`，而显示高度 `H = 448`。按你的公式 `1,310,720 / (448 × 4) = 731.428...` **不能整除**！整除校验必然失败并静默回退到 `W = 512`，640 步长错位 bug 会原样残留。
+- **精确修法（直接替换 `cpp:3062-3076`）**：
+  ```cpp
+  uint32_t stride = W;
+  if (a.pixels.size() == 640u * 512u * 4u && W <= 640u && H <= 512u) {
+      stride = 640u; // GSCpuBackend kHostFrameWidth x kHostFrameHeight
+  } else if (H > 0u && (a.pixels.size() % (static_cast<size_t>(H) * 4u)) == 0u) {
+      const uint32_t derived = static_cast<uint32_t>(a.pixels.size() / (static_cast<size_t>(H) * 4u));
+      if (derived >= W) stride = derived;
+  }
+  ```
+
+---
+
+### 放行路径
+
+- **Item 2（`ref_` 4 处转发）、Item 3（逐帧增量）、Item 4（`big40` 落盘）均已 PASS，勿动。**
+- B1 仅改上述 6 行，重跑单 TU 编译（tag `r9b1_cmpfix_v2`，`exit=0`），贴出修改行号与编译 `exit=0` 短回执即刻放行副总控官整树构建 + 120s `COMPARE=1 CMP_DECOUPLE=1 CMP_DETAIL=1` 复验。
+
+实际响应模型: 4 Neon
+WebChannel 会话已建立并关闭 (SID=HmNA2J...G3CQ)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_60948251c74d7e3e responseId=rc_4d69afe0440bc509
+生成遥测: 出 430 tok · 解码 93.5 t/s (峰值 115) · 端到端 14.5 t/s · 首字 20.6s · 总 29.7s
+
+===== END FILE =====
+===== FILE: r9_g2_b1_cmpfix_v2_prompt.md | Size=1223 | Hash=116CD8BC70AA =====
+# 总指挥 Gate：cmpfix v2 步长修正编译回执（按打回 Item 1）
+
+裁定 `r9_g2_b1_cmpfix_reply.md`：打回 Item 1（H=448 时整除推导失败回退 512），Item 2/3/4 PASS。
+
+## 已按精确修法修改
+文件 `ps2_dx11_gs_backend.cpp`，cpp:3059-3080（`stridePx=640u` 在 cpp:3069）：
+
+```cpp
+uint32_t stridePx = W;
+if (a.pixels.size() == 640u * 512u * 4u && W <= 640u && H <= 512u)
+{
+    stridePx = 640u;
+}
+else if (H > 0u && a.pixels.size() % (static_cast<size_t>(H) * 4u) == 0u)
+{
+    const uint32_t derived = static_cast<uint32_t>(
+        a.pixels.size() / (static_cast<size_t>(H) * 4u));
+    if (derived >= W)
+        stridePx = derived;
+}
+```
+
+变量名沿用下游已引用的 `stridePx`（逻辑与裁定 `stride` 完全一致）；Item 2/3/4 未动。
+
+## 编译（tag r9b1_cmpfix_v2）
+`r7_compile_tu.ps1 -Src <cpp> -Tag r9b1_cmpfix_v2` → 原始末行 `exit=0`（外层 EXIT=0）。
+obj `_diag\r7_r9b1_cmpfix_v2.obj` 2,131,541 B，2026-12-17 20:47:23；error=0，仅 2 条既有 C4819。
+报告已追加 v2 节：`_diag\r9_g2_b1_cmpfix_report.md`。
+
+请裁定是否放行整树构建 + 120s `COMPARE=1 CMP_DECOUPLE=1 CMP_DETAIL=1` 复验。回执请含「实际响应模型: 4 Neon」。
+
+===== END FILE =====
+===== FILE: r9_g2_b1_cmpfix_v2_reply.md | Size=1447 | Hash=736B624B27DC =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 处理 Gate 步长修正编译回执
+[Agent 状态] 评估步长修正编译结果并放行
+[思考] 验证编译结果
+模型输出:
+### 总指挥编译 Gate 裁定回执（致 B1 · `r9b1_cmpfix_v2`）
+
+**判「PASS —— 立即放行整树构建与 120s 复验」**。
+
+- `cpp:3059-3080` `stridePx=640u` 修正准确无误，单 TU 编译 `r9b1_cmpfix_v2` `exit=0`（0 error）。
+- **下步指令**：
+  1. 交副总控官整树构建并串行执行 120s 复验（`PS2X_GS_COMPARE=1 PS2X_DX11_CMP_DECOUPLE=1 PS2X_DX11_CMP_DETAIL=1 PS2X_DX11_RUNBATCH=1 PS2X_DX11_SKIP_EMPTY=4 PS2X_DX11_RING=1`），核验：① `.meta` `stride=640`；② `ref_` 转发后 f12 加载条与标题差异是否收敛；③ `ringRuns/ringMidFrameDiscard/ringAllocFail` 实测值与 `atstInvariantMismatch` 归零。
+  2. B1 并行按 C1 预审裁定（A/B/C/E/F/G/H）提交 1 页 **HW_RT M2 设计修订回执**交 C1 复核。
+
+实际响应模型: 4 Neon
+WebChannel 会话已建立并关闭 (SID=sGmgAC...ijaw)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_2f1fd2e7f0aef4aa responseId=rc_685834c755a67480
+生成遥测: 出 255 tok · 解码 85.6 t/s (峰值 128) · 端到端 15.2 t/s · 首字 11.1s · 总 16.8s
+
+===== END FILE =====
+===== FILE: r9_g2_b1_g15a_prompt.md | Size=10790 | Hash=A7B0C1A10050 =====
+# B1 G2 第一轮 · G1.5 Step A 完成，请总指挥 Gate 裁定（对/错）
+
+- 轮次：第 9 轮 G2 · 子代理 B1（DX11 GS 核心）
+- 日期：2026-12-17（JST）
+- 唯一改动文件：`ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`
+- 性质：**仅 survey 纯观测区**；4 个开关默认全关；未改 `hwEvaluate()`/任何渲染/回退语义；未跑游戏、未整树构建、未 git 操作。
+- 依据：`_diag/agx_reply_r9_step1.md` §1.2（G1.5 有条件放行：先改 surveySafety 放行 COLCLAMP=1 + ABE kind1 + FGE + `(!ate || atst==ALWAYS || afail==KEEP)` + z32Hi==0 + 无 tex 重叠 + 无 DATE；特别警告 afail==KEEP 不得无条件要求、不得误杀 ATST=ALWAYS）。
+
+## 一、改动清单（文件:行号，行号以 r9b1_g15a 编译版本为准）
+
+### 1) `surveyAtstRule()` L542–553（**逻辑零改动**，仅补注释明确 ALWAYS 优先）
+
+```cpp
+bool surveyAtstRule(const SurveyFeat &f, bool allowZbOnly)
+{
+    if (!f.ate)
+        return true; // ATE=0: alpha test disabled
+    if (f.atst == 1u) // ATST=ALWAYS: pass regardless of AFAIL (G1.5)
+        return true;
+    if (f.afail == 0u) // AFAIL=KEEP (hardware discard equivalent)
+        return true;
+    if (allowZbOnly && f.afail == 2u) // AFAIL=ZB_ONLY (experimental W3 only)
+        return true;
+    return false;
+}
+```
+
+说明：ATST=ALWAYS 在 `afail` 判断之前 early-return，因此 `ate=1 && atst=ALWAYS && afail=1/2/3` 一律放行，**不存在“无条件要求 afail==KEEP”**。`allowZbOnly=true` 仅 W3 实验候选使用。
+
+### 2) `surveySafety()` L558–562（**放行 FGE、COLCLAMP=1**）
+
+```cpp
+bool surveySafety(const SurveyFeat &f)
+{
+    return !f.date && !f.pabe && !f.fba && !f.dthe &&
+           !f.fbmsk && !f.scissorBad && !f.texCfgBad;
+}
+```
+
+- 删除了原 `!f.fge` 与 `!f.colclamp`（G1.5 放行：FGE 雾指令、COLCLAMP=1 在 D3D11 UNORM 天然 saturate）。
+- 仍禁止：`date / pabe / fba / dthe / fbmsk / scissorBad / texCfgBad`。
+- `!texFbOvl / !texZOvl` **不在** surveySafety 内，仍由 W1/W2/W3 各自显式检查（见下）。
+
+### 3) `surveyW1()` L567–573（ABE=0 严格子集，alpha 规则未动；经 surveySafety 继承 FGE/COLCLAMP 放行）
+
+```cpp
+bool surveyW1(const SurveyFeat &f)
+{
+    return f.tri && f.fbpsm == 0u &&
+           (f.zpsm == 48u || f.zpsm == 49u) && !f.z32hi &&
+           !f.texFbOvl && !f.texZOvl &&
+           surveyAtstRule(f, false) && f.abe == 0u && surveySafety(f);
+}
+```
+
+### 4) `surveyW2()` L585–592（**总指挥 G1.5 批准的首版 M2 白名单**；alpha 由 G1 的 kind1+kind2 收紧为 **kind1 only**，并显式写出 `!texCfgBad`）
+
+```cpp
+// w2_alpha = 总指挥 G1.5 批准的首版 M2 白名单（含 FGE/COLCLAMP/ABE kind1/ATST 规则）
+bool surveyW2(const SurveyFeat &f)
+{
+    const bool alphaOk = f.abe == 0u || f.alphaKind == 1u;
+    return f.tri && f.fbpsm == 0u &&
+           (f.zpsm == 48u || f.zpsm == 49u) && !f.z32hi &&
+           !f.texFbOvl && !f.texZOvl && !f.texCfgBad &&
+           surveyAtstRule(f, false) && alphaOk && surveySafety(f);
+}
+```
+
+等价布尔式（与任务书逐条对应）：
+
+```
+tri && fbpsm==0(CT32) && zpsm∈{48,49} && !z32hi &&
+!texFbOvl && !texZOvl && !texCfgBad &&
+(ate==0 || atst==1(ALWAYS) || afail==0(KEEP)) &&
+(abe==0 || alphaKind==1) && surveySafety(f)
+```
+
+其中 `surveySafety(f)` 已放行 fge/colclamp 并保留 date/pabe/fba/dthe/fbmsk/scissorBad/texCfgBad；显式 `!texCfgBad` 与 surveySafety 内项重复，仅为 G1.5 审计逐字可见（注释 L580–582 已说明）。
+
+### 5) `surveyW3()` L597–604（**实验候选，谓词未改**：仍为 kind1+kind2 + AFAIL=ZB_ONLY；仅更新注释 L593–596 标明未获 G1.5 批准）
+
+```cpp
+bool surveyW3(const SurveyFeat &f) // G1 W2 base + experimental AFAIL=ZB_ONLY
+{
+    const bool alphaOk = f.abe == 0u || f.alphaKind == 1u || f.alphaKind == 2u;
+    return f.tri && f.fbpsm == 0u &&
+           (f.zpsm == 48u || f.zpsm == 49u) && !f.z32hi &&
+           !f.texFbOvl && !f.texZOvl &&
+           surveyAtstRule(f, true) && alphaOk && surveySafety(f);
+}
+```
+
+说明：按任务书“W3 仍为实验候选（不改变总指挥口径）”，未把 W3 的 alpha 收紧到 kind1，也未改变其 ZB_ONLY 实验扩展；W3 覆盖率仅作信息参考，**不是**批准的 W2 数字。若总指挥要求 W3 也对齐 kind1-only，请明示，我下一轮改。
+
+### 6) `surveyW0M1()` L619 起（**复刻不动**）
+
+当前 M1 `hwEvaluate()` 纯预测复刻，未改一行；仍要求 `!f.zmask || f.ztst!=1` 之外的旧 M1 条件（含 ABE=0、ATE=0、FGE=0、COLCLAMP=0 等），因此 w0_m1 与 W1/W2 的口径差异保持 G1 报告 §4.1 所述。
+
+### 7) 计数/漏斗区（仅注释，逻辑未改）
+
+- reject 独立维度计数 L4754–4760 加注释：`SR_FGE/SR_COLCLAMP` 仍是旧 M1 排除维度的原始计数（w0_m1 仍排除），W1/W2/W3 经 surveySafety 已放行；`SR_ABE/SR_BLEND_OTHER` 是原始 alpha 维度，W2 接受 ABE=1+kind1，故 SR_ABE 非零不代表 W2 拒绝。计数语句本身 L4761–4779 未改。
+- 漏斗 L4781–4794：`s9 = s8 && surveySafety(f)`（L4793）逻辑未改，因 surveySafety 放宽，step9 自动不再排除 fge/colclamp；step8 仍为 `abe==0`（W1 严格子集）。
+
+### 8) whitelist 打印行 L5137–5144（候选名与字段不变，新增一个无空格机器可读标注 token）
+
+```
+[dx11:hwrt_survey] win=%llu section=whitelist m1Replica=w0_m1 m2Candidates=w1_base,w2_alpha,w3_afailZbOnly boundaryModel=label+hwFbpZbp+frame note=... w2Approved=G1.5_first_M2_FGE_COLCLAMP_ABEkind1_ATST_OR_ATE0_OR_ATSTALWAYS_OR_AFAILKEEP
+```
+
+- 候选名仍为 `w0_m1 / w1_base / w2_alpha / w3_afailZbOnly`，B5 正则 `w\d+_[A-Za-z0-9_]+(?=\s+cov=)` 可继续自动发现（已核对 `r9_parse_summary.ps1` L330）。
+- 新增 token 值无空格（下划线连接），不破坏 `Parse-KvLine`；`w2Approved` 不含 `w<数字>_` 形态，不会被误判为候选档名。
+
+### 9) resolve 预算口径（**未改**）
+
+- 提交顺序相邻 label 翻转：`surveyRecord()` L4811–4835（`svFrameLabel_`，run 边界 `runBoundary` 另计 `svWinSwRunBnd_`）。
+- HW-HW 目标键变化：同段 `targetKey`（fbp/fbw/zbp/fbpsm/zpsm）比较 L4824–4828 附近。
+- 帧边界：`surveyEndFrame()` L4848–4875，`frameTotal = svFrameLabel_[w] + svFrameFbp_[w] + 1u`（L4860），跨帧不比较（L4875）。
+- 窗口汇总 `swTotal/swAvg/swMin/swMax/swRunBnd` 打印 L5151–5164 未改。
+
+## 二、W1/W2/W3 候选定义（逐条，供裁定）
+
+| 候选 | 身份 | 条件（全部满足） |
+|---|---|---|
+| w0_m1 | 当前 M1 复刻（非新提案） | 与 G1 完全一致，未改（tri/CT32/zmask=1&ztst=1/DATE=0/ABE=0/PABE=0/FBA=0/ATE=0/FGE=0/DTHE=0/COLCLAMP=0/FBMSK=0/scissor 合法/TME 时 texPsm 与自身 bbox 无重叠） |
+| w1_base | M2 候选·非 M1 批准；ABE=0 严格子集 | tri；fbpsm=0；zpsm∈{48,49}；!z32hi；!texFbOvl；!texZOvl；surveyAtstRule(false)；abe==0；surveySafety（G1.5 起放行 fge/colclamp，仍禁 date/pabe/fba/dthe/fbmsk/scissorBad/texCfgBad） |
+| w2_alpha | **总指挥 G1.5 批准的首版 M2 白名单** | tri；fbpsm=0；zpsm∈{48,49}；!z32hi；!texFbOvl；!texZOvl；!texCfgBad；`(ate==0 \|\| atst==1 ALWAYS \|\| afail==0 KEEP)`；`(abe==0 \|\| alphaKind==1)`；surveySafety（含 FGE/COLCLAMP 放行） |
+| w3_afailZbOnly | 实验候选·G1.5 未批准 | W1 同构 alpha（abe==0 或 kind1 或 kind2）+ surveyAtstRule(allowZbOnly=true)（额外放行 afail==2 ZB_ONLY）；仅量化，首版不实现 |
+
+关键 ATST 语义再确认：`ate==0` 直接通过；`atst==ALWAYS(1)` 在 afail 之前通过（**不要求 afail==KEEP**）；仅当 ate=1 且 atst≠ALWAYS 时才要求 afail==KEEP（或 W3 的 ZB_ONLY）。这与 G1.5 裁定原文“afail==KEEP 只在 ATST 非 ALWAYS 时作为放行条件，绝不能无条件要求 afail==KEEP 把 ATST=ALWAYS 图元误杀”一致。
+
+## 三、单 TU 编译验证（原样）
+
+命令：
+
+```
+pwsh -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 -Src C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp -Tag r9b1_g15a
+```
+
+结果：**exit=0**。stdout 尾行原样：
+
+```
+exit=0
+ps2_dx11_gs_backend.cpp
+C:\Users\nb\Doubao\chats\2026-12-16\new-chat\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp(1): warning C4819: 该文件包含不能在当前代码页(936)中表示的字符。请将该文件保存为 Unicode 格式以防止数据丢失
+C:\Users\nb\Doubao\chats\2026-12-16\new-chat\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp(1960): warning C4819: 该文件包含不能在当前代码页(936)中表示的字符。请将该文件保存为 Unicode 格式以防止数据丢失
+C:\Users\nb\Doubao\chats\2026-12-16\new-chat\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp(2611): warning C4819: 该文件包含不能在当前代码页(936)中表示的字符。请将该文件保存为 Unicode 格式以防止数据丢失
+obj=C:\Users\nb\Desktop\zhz3\_diag\r7_r9b1_g15a.obj bytes=2103135 mtime=2026-12-17 18:05:37
+log=C:\Users\nb\Desktop\zhz3\_diag\r7_r9b1_g15a_compile.log
+```
+
+- 日志：`C:\Users\nb\Desktop\zhz3\_diag\r7_r9b1_g15a_compile.log`（829 bytes，0 个 `error C/fatal error`；3 条 C4819 均为既存代码页警告类，无 /WX，不影响 exit）。
+- obj：`C:\Users\nb\Desktop\zhz3\_diag\r7_r9b1_g15a.obj`，2,103,135 bytes，mtime 2026-12-17 18:05:37。
+- 已在 obj 二进制中确认编入新字符串 `w2Approved=G1.5`、`ABEkind1`、`m2Candidates=w1_base`（证明编译的是修改后文件）。
+- 说明：C4819 行号由 MSVC 按字节流检测点归因（L1960/L2611 实际是代码行，非注释行），与 r9b1_v2 日志中 L1984/L2635 同类；本次新增中文注释（L535/L574）为合法 UTF-8（整文件 UTF-8 校验通过、无 BOM）。
+
+## 四、未做事项 / 纪律
+
+- 未运行 `ps2EntryRunner.exe`，未做整树 cmake 构建（仅单 TU），未 `git checkout/reset/clean`。
+- 未改 `hwEvaluate()`、未改任何运行时渲染/回退/上传语义；SURVEY 开关默认关。
+- 未编造任何运行时覆盖率/resolve 数据；60s SURVEY 实跑待副总控官串行整树构建后执行。
+
+## 五、请总指挥裁定
+
+请逐条核对上述 W2 白名单与 G1.5 裁定是否一致（尤其：① FGE/COLCLAMP 已放行；② ABE 仅 kind1；③ ATST=ALWAYS 不被 afail 误杀；④ z32/tex 重叠/texCfg/DATE 等保留；⑤ 候选名与 resolve 口径未变；⑥ W3 实验身份未被提升）。
+
+**请判「对」或「错」；若判错，请逐条给出需修改的文件:行号与期望表达式，我立即修复、重新单 TU 编译并再次过 Gate（最多 2 轮）。**
+
+===== END FILE =====
+===== FILE: r9_g2_b1_g15a_reply.md | Size=2910 | Hash=80A62A3A4256 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 确认 DX11 核心 Survey 改动合规性
+[Agent 状态] 核对 W2 白名单与 G1.5 裁定一致性
+[思考] 审查代码逻辑
+模型输出:
+### 总指挥 G1.5 Step A 裁定回执（致 B1）
+
+**判「对」—— PASS，无需返工，准予副总控官整树构建并执行 60s G1.5 SURVEY 实跑。**
+
+---
+
+### 逐条核验结果
+
+1. **`surveyAtstRule`（L542–553）【对】**：`!f.ate` → `atst==1(ALWAYS)` → `afail==0(KEEP)` 顺序正确，不会误杀 `ATST=ALWAYS` 图元。
+2. **`surveySafety`（L558–562）【对】**：已放行 `fge`/`colclamp`，保留 `date/pabe/fba/dthe/fbmsk/scissorBad/texCfgBad`。
+3. **`surveyW2`（L585–592）【对】**：与 G1.5 首版 M2 白名单逐条一致（`CT32 + Z32/24 && !z32hi + 无 tex 重叠 + ATST 规则 + ABE=0||kind1 + FGE/COLCLAMP`）。
+4. **`surveyW3`（L597–604）【对，保持不动】**：保留 `kind1||kind2 + ZB_ONLY` 作为实验对照组很有价值——若 `w2_alpha` 实测出现 resolve 乒乓，可直接对照 `w3` 判断是否是 `kind2` 导致。
+5. **打印与解析兼容性（L5137–5144）& 编译【对】**：候选名与 resolve 边界口径未变，单 TU 编译 `exit=0` 且 obj 字符串已校验。
+   - **顺带提醒（非阻塞）**：MSVC CP936 下源码含无 BOM 中文注释会触发 C4819（极端情况可能吃掉行尾换行），后续在 `.cpp` 新增注释请统一用英文。
+
+---
+
+### 下一步指令（衔接 G1.5 实跑与 G2）
+
+1. **交副总控官串行执行**：整树构建后跑 60s G1.5 SURVEY（**同时在 `-ExtraEnvJson` 搭车 B4 的 `"PS2X_STALL_DIAG_FIX":"1"`**），拿到 `w2_alpha` 的真实 **`覆盖率%` 与 `swAvg`（预计 resolve/帧）** 后呈报本总指挥裁定是否放行 M2 编码。
+2. **B1 即刻并行推进 R9-2 设计（G2a）**：
+   - 设计 **4–8 MB `DYNAMIC` 环形缓冲 + `MAP_WRITE_NO_OVERWRITE`** 替代每 run `UpdateSubresource`（目标单帧 `upd ≤ 15 ms`），单步提交、不与 HW_RT M2 混提；
+   - **同步纳入 B5 查出的 COMPARE 解耦项**：设计方案须包含解除 `SubmitRun` L2262 `needPerPrim = (ref_ != nullptr) || ...` 对 GPU 快路径的阻断（改为 `ref_` 独立接收逐图元、GPU 照走 `RUNBATCH` / 后续 `HW_RT` 快路径、Present 照常 `compareFrames`），否则 M2 无法用 `PS2X_GS_COMPARE=1` 验收。
+   - 完成 G2a 设计稿后报本总指挥裁定再动代码。
+WebChannel 会话已建立并关闭 (SID=U74_P8...V8Ig)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_ee384922d6929215 responseId=rc_b12d0e950b69600f
+生成遥测: 出 660 tok · 解码 109.8 t/s (峰值 171) · 端到端 23.9 t/s · 首字 18.2s · 总 27.7s
+
+===== END FILE =====

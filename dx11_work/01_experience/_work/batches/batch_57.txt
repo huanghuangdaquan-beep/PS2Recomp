@@ -1,0 +1,375 @@
+﻿===== FILE: 新版参考MD(v2)审查报告.md | Size=28515 | Hash=9612E9D03D6D =====
+# 新版参考 MD（v2）审查报告
+
+- **审查对象**：`C:\Users\nb\Downloads\ps2_dx11_gs_hw_rt_w2_ringbuffer (1).md`（35,800B，标题《PS2 DX11 GS 后端完整优化实现（HW_RT W2 修正版 + 16MB RingBuffer + 批处理）》，下文行号均指 v2 行号）
+- **对照基线**：`C:\Users\nb\Downloads\ps2_dx11_gs_hw_rt_w2_ringbuffer.md`（v1）；上轮修复版 `参考修复\ps2_dx11_gs_hw_rt_w2_ringbuffer_修复版.md` 与《修复说明.md》（FIX-1..20）
+- **只读项目**：`ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp`（mtime 2026-12-19 00:57:20，288,286B，与上轮相同，未改动）、`gs_frontend.cpp`、`gs_cpu_backend.cpp`、`include\runtime\gs\gs_types.h`
+- **约束遵守**：未改项目源码、未 git 改状态、未构建、未启动游戏；本报告为唯一交付物。
+- **标注约定**：可证实问题给出项目行号依据；静态不能闭环的标 **[待实测确认]**。
+
+---
+
+## 0. 摘要 / 结论
+
+**总体判断：v2 相对 v1 是明显进步，但尚未达到可直接落地的程度。**
+
+进步面：
+- 吸收了上轮 FIX-1（头文件）、FIX-3（2 的幂对齐）、FIX-7（UAV 路径回写执行路径）、FIX-9（CLUT 版本入 Key）、FIX-15（TEX1 整寄存器入 Key）、FIX-16（整数域 HIGHLIGHT 加 `c.a`）、FIX-17（Alpha 通道写回假设）、FIX-18（输入快照字段补齐）、FIX-20（EarlyZ 归一 atst/aref）。
+- 用 **Dual-Source Blending**（SV_Target0 保留原始 As、SV_Target1.a 专供混合因子）换解法消除了 v1「翻倍 alpha 同时喂给 INV_SRC_ALPHA」的口径偏差（FIX-12 换解法，残留 As>0x80 截断问题）。
+- 着色器从浮点近似改为 `uint` 移位（`>>7`/`>>8`），ATST 改为整数精确比较，去掉了 v1 的浮点 eps 口径问题。
+- Key 改为整寄存器快照（frame/zbuf/scissor/tex0/tex1/clamp/texa/clutCacheGen），脏状态漏判面显著缩小。
+
+阻塞面（按严重级别，详见第 4 节）：
+- **编译/链接闭环仍缺**：5 个对接钩子只声明未定义（V2-I1）；两处状态对象创建仍忽略 HRESULT（V2-I2）。
+- **状态机切换未修好**：HW_RT→UAV 仍在 pending 为空时漏调 `TransitionHwRtToUav`（V2-I3，即上轮 FIX-6 未吸收）。
+- **漏斗仍有放行缺口**：frame PSM / Z PSM / TEX-FB·TEX-Z 重叠 / texCfgBad / scissor 合法性 / DTHE 未拒绝（V2-I4）；PABE 检查位置错误，`ABE=0 && PABE=1` 漏过（V2-I5）；DTHE 既不拒绝也不实现（V2-I6）。
+- **两处语义口径与项目不一致**：雾效分项移位被改成合并移位且雾后缺 8-bit 截断（V2-I7）；FBA 无条件置 `0x80`（V2-I11）。
+- **残留 v1 旧问题未吸收**：VS 丢弃 invW（V2-I9/FIX-14）、深度比较方向未反深度（V2-I10/FIX-13）。
+- **RingBuffer 仍无 fence**：16MB 只稀释回绕频率，未消除无 fence 覆盖风险（V2-I12）。
+
+---
+
+## 1. v1 → v2 变更清单（逐条对照）
+
+### 1.1 新增结构 / 枚举 / 字段
+
+| 项 | v2 位置 | 说明 |
+| :--- | :--- | :--- |
+| `RenderPath::Discard_Cpu = 3` | L87-92 | 新增路径：`ATST==NEVER && AFAIL==KEEP` CPU 侧直接丢弃 |
+| `HwRtAuditStats` | L94-109 | 漏斗审计统计（totalPrims/hitEarlyZ/hitAlphaTest/culledCpu/各 reject 计数/ringDiscardCount） |
+| `BlendFactorSource` 枚举 | L115-119 | `None / SrcAlphaDoubled / FixFactor`，取代 v1 的 `useFixFactor/srcAlphaDoubled` 双 bool |
+| `HwRtPipelineKey` 整寄存器 Key | L157-188 | 含 frameReg/zbufReg/scissorReg/fge/fba/dthe/fogColor/atst/aref/useTexture/tex0Reg/tex1Reg/clampReg/texaReg/clutCacheGen；`operator==` 改 `std::memcmp` |
+| `GsHwVertex.fog` + `pad[3]` | L194-200 | 顶点新增雾系数；stride 由 v1 的 40B 变为 64B（对齐后） |
+| `GsHwDrawCB` 重排 | L202-217 | 新增 atst 整数、fgeEnable/fbaEnable/factorSource/fogColorRGB/fixFactorNorm；移除 v1 的 alphaRef 浮点、tfx/tcc 之外的 doubleSrcAlpha、invTexSize |
+| `BindScissorAndTexture` 钩子 | L753 | 新增对接钩子（仅声明） |
+| `GetStats/ResetStats` | L653-654 | 审计统计访问器 |
+
+### 1.2 改写 / 替换
+
+| 项 | v1 位置 → v2 位置 | 变化 |
+| :--- | :--- | :--- |
+| 环形缓冲类 | v1 `Dx11RingBuffer`（L177-231）→ v2 `Dx11SafeRingBuffer`（L224-277） | 容量 4MB→**16MB**；`AllocateAndCopy` 增加 `outDidDiscard` 出参；删除 `ResetFrame()`；回绕仍走 `MAP_WRITE_DISCARD` |
+| 顶点/CB 环 | v1 `m_vbRing + m_cbRing`（L680-681）→ v2 仅 `m_vbRing`（L763） | CB 环被删除，`UpdateDrawConstantBuffer` 改为未定义钩子 |
+| 混合 Key | v1 `srcBlend/destBlend/blendOp/writeMask/blendEnable/useFixFactor/fixValue/srcAlphaDoubled` → v2 同前缀 + `factorSource/fixValue`（L121-139） | `srcAlphaDoubled/useFixFactor` 合并为 `factorSource` |
+| 混合映射函数 | v1 `TryMapGsAlphaToDx11Blend` → v2 `TryMapGsAlphaToDualSourceBlend`（L332-490） | 因子改用 `SRC1_ALPHA/INV_SRC1_ALPHA`；新增 PABE/FBMSK 亚字节/Ad/FIX>0x80 拒绝计数；入参加 `pabe`、`stats` |
+| 漏斗函数 | v1 `EvaluateHwRtPath`（L442-492）→ v2 L496-561 | 新增 ATST=ALWAYS / GEQUAL&&AREF=0 直通 EarlyZ、NEVER&&KEEP 丢弃分支；入参加 `stats` |
+| 着色器 | v1 浮点 PS（L709-812）→ v2 整数 PS（L785-923） | 双输出 `PSOutput{SV_TARGET0, SV_TARGET1}`；`ComputeGsColorUint` 整数移位；新增 FGE 雾；ATST 整数比较；移除 `doubleSrcAlpha/invTexSize` |
+| 提交器 | v1 `m_activeTfx/m_activeTcc` 成员 → v2 删除（L674-675 直接从 `tex0Reg` 现取 tfx/tcc） | — |
+
+### 1.3 删除
+
+- v1 `m_cbRing` 成员与初始化（v1 L507/L681）。
+- v1 `HwRtPipelineKey` 中的 `fbAddress/zbAddress/texCacheKey/linearFilter` 字段（被整寄存器 frame/zbuf/tex1 取代）。
+- v1 HLSL `g_doubleSrcAlpha`、`g_invTexSize`、浮点 `g_alphaRef` 与 eps。
+
+### 1.4 相对上轮修复版的去向
+
+| 上轮 FIX | v2 去向 | 证据 |
+| :--- | :--- | :--- |
+| FIX-1 头文件 | **已吸收** | v2 L24 `#include <cstring>`；L322 `<algorithm>` |
+| FIX-2 CB 闭环 | **未吸收** | `UpdateDrawConstantBuffer` 仍仅声明（L752），无定义；CB 环被删 |
+| FIX-3 对齐 2 的幂 | **已吸收** | `sizeof(GsHwVertex)=64`（2⁶），对齐掩码合法（L664/L705） |
+| FIX-4 HRESULT 检查 | **未吸收** | L731/L746 仍未检查 `CreateBlendState/CreateDepthStencilState` 返回值 |
+| FIX-5 invTexSize 初始化 | **换解法/不再适用** | CB 与着色器已移除 invTexSize，采样用归一化坐标 |
+| FIX-6 HW→UAV 切换 | **未吸收** | L592 条件仍为 `!m_pendingVerts.empty()` |
+| FIX-7 UAV 回写路径 | **已吸收** | L598 `m_lastExecutedPath = RenderPath::Uav_Software` |
+| FIX-8 漏斗拒绝项 | **部分吸收** | PABE/FBA/FBMSK/Ad/FIX 入漏斗；PSM/重叠/texCfg/scissor/DTHE 仍缺（见 V2-I4/I6） |
+| FIX-9 CLUT 版本入 Key | **已吸收** | L183/L307/L628 `clutCacheGen` |
+| FIX-10 fence 生命周期 | **部分吸收/未闭环** | 回绕 DISCARD 重命名；无 fence、无 ResetFrame、跨帧偏移不清零（V2-I12） |
+| FIX-11 FIX 归一化 | **已吸收** | L683 `fixValue/128.0f`；L389 `FIX>0x80` 回退 |
+| FIX-12 INV_SRC_ALPHA 偏差 | **换解法（Dual-Source）** | 因子走 SV_Target1.a，RT0.a 保留原值；残留 As>0x80 saturate 截断（V2-I8） |
+| FIX-13 深度方向 | **未吸收** | L539-545 映射与 v1 相同，反深度前提未注明 |
+| FIX-14 VS invW | **未吸收** | L831 仍 `float4(input.pos.xyz, 1.0f)` |
+| FIX-15 TEX1 mmin 遗漏 | **已吸收** | 整 `tex1Reg` 入 Key（L180/L625）；过滤状态由 `BindScissorAndTexture` 钩子按 Key 配置 |
+| FIX-16 HIGHLIGHT 归一化口径 | **已吸收** | L855/L858 整数域 `((c.rgb*t.rgb)>>7)+c.a`，与项目 L1091-1097 一致 |
+| FIX-17 Alpha 通道假设 | **已吸收** | L725-727 ONE/ZERO + 注释说明 |
+| FIX-18 输入字段补齐 | **已吸收** | L283-311 全量快照字段 |
+| FIX-19 位域核对 | **保持无误** | 位域解码与项目一致（见 3.5） |
+| FIX-20 EarlyZ 归一 atst/aref | **已吸收** | L620-621 EarlyZ 置 `atst=1/aref=0` |
+
+---
+
+## 2. FIX-1..20 吸收矩阵
+
+| FIX | 级别 | 结论 | v2 证据 / 说明 |
+| :--- | :--- | :--- | :--- |
+| FIX-1 | 编译错误 | 已吸收 | L24 `<cstring>`、L322 `<algorithm>`；`std::memcmp`/`std::memcpy` 可用 |
+| FIX-2 | 编译错误/闭环 | **未吸收** | L752 `UpdateDrawConstantBuffer` 仅声明；CB 环已删但上传路径无实现，链接仍缺符号 |
+| FIX-3 | 逻辑错误 | 已吸收 | 顶点 stride 64B（2 的幂），L248 掩码合法 |
+| FIX-4 | 正确性风险 | **未吸收** | L731/L746 `HRESULT` 丢弃，失败时 `state.Get()` 为空指针继续绑定 |
+| FIX-5 | 正确性风险 | 换解法 | invTexSize 已从 CB/PS 移除，原问题不存在 |
+| FIX-6 | 逻辑错误 | **未吸收** | L591-595：pending 为空但 `m_lastExecutedPath` 仍是 HW_RT 时，不调 `TransitionHwRtToUav`（详见 V2-I3） |
+| FIX-7 | 逻辑错误 | 已吸收 | L598 UAV 后回写 `m_lastExecutedPath=Uav_Software` |
+| FIX-8 | 正确性风险 | 部分吸收 | 已加 PABE（L367）、FBMSK 亚字节（L346）、Ad（L385）、FIX>0x80（L390）；仍缺 frame/Z PSM、TEX 重叠、texCfg、scissor、DTHE（V2-I4/I6） |
+| FIX-9 | 正确性风险 | 已吸收 | `clutCacheGen` 入 Key 与输入快照（L183/L307/L628） |
+| FIX-10 | 正确性/性能 | 部分吸收 | DISCARD 重命名语义正确；无 fence、跨帧不清零（V2-I12） |
+| FIX-11 | 文档表述 | 已吸收 | /128 口径与 `>>7` 一致，边界正确 |
+| FIX-12 | 正确性风险 | 换解法 | Dual-Source 分离因子与 RT alpha；残留 As>0x80 截断（V2-I8） |
+| FIX-13 | 正确性风险 | **未吸收** | 深度比较方向仍依赖未声明的反深度前提（V2-I10） |
+| FIX-14 | 正确性风险 | **未吸收** | VS 齐次除法未处理（V2-I9） |
+| FIX-15 | 正确性风险 | 已吸收 | 整 tex1Reg 入 Key |
+| FIX-16 | 正确性风险 | 已吸收 | 整数域加法口径与项目对齐 |
+| FIX-17 | 文档表述 | 已吸收 | L724-727 注释 + ONE/ZERO |
+| FIX-18 | 文档表述 | 已吸收 | 快照字段齐全 |
+| FIX-19 | 文档表述 | 已吸收 | 位域方向核对无误（见 3.5） |
+| FIX-20 | 文档表述 | 已吸收 | L620-621 条件归一 |
+
+---
+
+## 3. 逐项技术审查
+
+### 3.1 Dual-Source Blending（v2 L329/L378-400/L719-728/L824-890）
+
+**结论：方案方向正确，主体合法；存在 3 个残留点。**
+
+依据与核对：
+- D3D11 Dual-Source 约束：使用 `SRC1_ALPHA/INV_SRC1_ALPHA` 时仅允许绑定 RT0，第二输出走 `SV_Target1`；v2 `PSOutput{rtColor:SV_TARGET0, blendFactor:SV_TARGET1}`（L824-827）双输出齐全，`blendFactor.rgb=0`（L888），符合约束。
+- 因子分离：RT0.a 写回原始未缩放 As（L887 `float(outA)/255`），混合因子由 Target1.a 提供，消除了 v1「翻倍 alpha 同时参与 INV 求逆」的问题（FIX-12 换解法成立）。
+- 白名单 1–7 的 `SrcBlend/DestBlend/BlendOp` 映射逐项复核与 v1 相同且正确（标准 src-over、反向、加法、REV_SUBTRACT 减法、SUBTRACT 源减目标、纯源缩放、A==B 退化），依据 PS2 公式 `Cout=((A-B)*C)>>7+D`；项目分类见 `ps2_dx11_gs_backend.cpp` L394-397。
+
+残留点：
+1. **As>0x80 截断（V2-I8）**：L879 `saturate(float(c.a)/128.0f)`，As∈0..255，As>128 时因子被截到 1.0；PS2 内部 9-bit 通路允许 C>1（项目 `gs_cpu_backend.cpp` 整数域不截断）。半透明叠加偏亮/偏暗 **[待实测确认]**。
+2. **FIX 因子的 INV 分支**：L395 FIX 同样映射 `INV_SRC1_ALPHA`，Target1.a=`FIX/128`（L881），自洽；但 `g_fixFactorNorm` 在 `factorSource==None` 时未使用，无问题。
+3. **BlendEnable=false 仍输出 SV_Target1**：合法（禁用混合时因子被忽略，多余输出不报错）；但需保证运行期 **RT1 未绑定**，文档未写明该部署约束。
+4. **Alpha 通道写回**：L725-727 `SrcBlendAlpha=ONE/DestBlendAlpha=ZERO/ADD`，与 PS2 混合仅作用 RGB、Alpha 按 FBMSK/TEXA/FBA 写入的口径一致（FIX-17 成立）。
+
+### 3.2 FGE 雾效（v2 L168/L209/L617/L677/L863-868/L877-885）
+
+**结论：方向正确，但移位口径与项目不一致，且雾后缺 8-bit 截断；「96.94%」数字无台账佐证。**
+
+项目依据（两处实现一致）：
+- CPU 后端 `gs_cpu_backend.cpp` L1986-1997：
+  ```cpp
+  const uint32_t inverseFog = 255u - fog;
+  // 分项 >>8 后相加，再 uint8_t 截断
+  ((fog * input) >> 8) + ((inverseFog * fogColor) >> 8)
+  ```
+- DX11 UAV HLSL `ps2_dx11_gs_backend.cpp` L1327-1335：同样分项 `>>8` 后相加。
+
+v2 实现 L867：
+```hlsl
+c.rgb = (f * c.rgb + (255u - f) * fogCol) >> 8u;
+```
+差异：
+1. **合并移位 vs 分项移位**：项目两个乘积各自 `>>8` 再相加；v2 先相加再 `>>8`。中间项 `fog*input` 与 `(255-fog)*fogCol` 量级不同，合并移位的舍入结果与分项移位存在逐位偏差 **[待实测确认]**。
+2. **雾后无 8-bit 截断**：分项相加最大约 `255+255=510`，项目靠 `uint8_t` 截断；v2 `c.rgb` 为 `uint`，雾后未 `min(...,255)`，后续 L887 `float3(c.rgb)/255` 会把 >255 的值送到 RT（UNORM 写入再饱和），与项目截断口径不同。
+3. **雾方向**：f=0 → fogCol（全雾），f=255 → c（无雾），与项目 L1989-1991 及 ps2tek 公式一致，方向正确。
+4. **「96.94%」命中率**：在项目 docs 与代码台账中未检索到该数字；相近记录为 `HYPOTHESES.md` L658 / `EFFECTS_PLAN.md` L19：约 95% FGE 批次 F=1（无雾）、约 1% 变化、约 4% 全零。**96.94% 无台账依据，需探针复核 [待实测确认]**。
+
+### 3.3 整数精确着色 `ComputeGsColorUint`（v2 L841-871）
+
+**结论：与项目 `combineTexture` 基本逐分支对齐；两处需注意。**
+
+项目依据：`ps2_dx11_gs_backend.cpp` L1078-1104。
+
+| TFX | 项目（L1084-1099） | v2（L848-860） | 核对 |
+| :--- | :--- | :--- | :--- |
+| 0 MODULATE | `(tex*vtx)>>7`；alpha `hasA?(tex.a*vtx.a)>>7:vtx.a` | L849-850 同式 | ✅ 一致；`255*255=65025` 不溢出 uint32 |
+| 1 DECAL | rgb=tex；alpha `hasA?tex.a:vtx.a` | L852-853 同式 | ✅ 一致（DECAL+TCC=1 取 `t.a`，与任务关注点一致） |
+| 2 HIGHLIGHT | `((tex*vtx)>>7)+vtx.a`；alpha `hasA?tex.a+vtx.a:vtx.a` | L855-856 同式，`min(...,255)` | ✅ 整数域加法口径一致（FIX-16 成立） |
+| 3 HIGHLIGHT2 | rgb 同 HIGHLIGHT；alpha `hasA?tex.a:vtx.a` | L858-859 同式 | ✅ 一致 |
+
+注意：
+1. v2 纹理采样 `tf*255` 后 `round/clamp`（L846），依赖 RT 上纹理已上传为 8-bit；项目 UAV 走 CLUT/定点查表，口径差异 **[待实测确认]**。
+2. HIGHLIGHT alpha `c.a+t.a` 项目未显式饱和（靠 uint8_t 截断），v2 用 `min(...,255)` 饱和，截断/饱和口径略有差异 **[待实测确认]**。
+
+### 3.4 ATST / AFAIL 分流（v2 L516-533/L555-560/L907-920）
+
+**结论：分流逻辑数学上成立；NEVER&&KEEP 丢弃成立；两处边界已正确归一。**
+
+- `ATST==1 ALWAYS`：恒真，直通 EarlyZ ✅（L520）。
+- `ATST==5 GEQUAL && AREF==0`：uint 域 `c.a >= 0` 恒真 ✅（L520）；uint 无负值，结论成立。
+- `ATST==0 NEVER && AFAIL==0 KEEP`：AFAIL=KEEP 表示测试失败时颜色与 Z 均不写（项目 `gs_frontend.cpp` L1165-1172 注释：NEVER+KEEP 不写任何东西），CPU 侧整图元丢弃 ✅（L522-525）。
+- 其余 `AFAIL==0 KEEP` → AlphaTest；非 KEEP（FB_ONLY/ZB_ONLY/RGB_ONLY）→ UAV ✅（L526-531）。
+- EarlyZ 路径 `key.atst=1/aref=0` 归一（L620-621），不会让两个不同 ATST 的 EarlyZ 图元错误合批 ✅（FIX-20 成立）。
+- 整数比较 `c.a == g_alphaRef / >= / <=`（L911-916）取代 v1 浮点 eps，与 PS2 整数比较一致 ✅。
+
+残留：`Discard_Cpu` 提前返回（L587-589）不触碰 pending 批次，正确；但未更新 `m_lastExecutedPath`，语义上无害（丢弃不改变绑定状态）。
+
+### 3.5 寄存器位域与极性（v2 L36-81/L536/L549-550/L613-619）
+
+**结论：与项目及 GS Manual 核对一致。**
+
+- ALPHA：A 0-1 / B 2-3 / C 4-5 / D 6-7 / FIX 32-39 —— 与 `ps2_dx11_gs_backend.cpp` L387-390 一致 ✅。
+- TEST：ATE 0 / ATST 1-3 / AREF 4-11 / AFAIL 12-13 / DATE 14 / DATM 15 / ZTE 16 / ZTST 17-18 —— 与 `gs_frontend.cpp` L166-168、dx11 L356-362/L375 一致 ✅。
+- TEX0：TCC bit34、TFX bits35-36 —— 与 `gs_frontend.cpp` L7048-7049 一致 ✅。
+- COLCLAMP：bit0，1=CLAMP（饱和）/0=MASK（mod 256）—— 与 ps2tek 及项目 L546 注释一致 ✅。项目 `st.colclamp` 存整寄存器、判定 `!=0`（L3639），因该寄存器仅 bit0 有定义，与 v2 取 bit0 等价，无极性反转。
+- FBMSK：bits32-63，位=1 屏蔽、位=0 允许写；v2 L351-354 `mR==0x00 → 写使能` 方向正确，与 `gs_cpu_backend.cpp` L2126 一致 ✅。
+- ZMSK：ZBUF bit32，1=不更新 Z ✅（L536）。
+- FBP/ZBP：bits0-8（0x1FF 口径）—— v2 改为整寄存器入 Key，不再单独掩码，无方向问题。
+
+### 3.6 16MB RingBuffer（v2 L224-277/L569-580/L660-668）
+
+**结论：有条件安全；DISCARD 语义本身正确，但无 fence 覆盖风险未消除，16MB 仅稀释频率。**
+
+逐项核对：
+- **回绕 DISCARD**：L252-256 剩余不足时 `MAP_WRITE_DISCARD` 触发驱动资源重命名；D3D11 语义下旧资源由驱动保活直至 GPU 用完，已提交 Draw 读旧分配是安全的 ✅。
+- **NO_OVERWRITE 追加区间**：L249 假设追加区间不被 GPU 占用；v2 无 fence/Query 跟踪，跨帧仍可能覆盖上一帧排队 Draw 在读的区间。**结论：不安全 → 有条件安全**（容量 16MB、单批上限 16384 顶点 ×64B=1MB，回绕频率低，但风险结构性存在）。
+- **跨帧 `m_offset` 不清零**：v2 删除了 `ResetFrame`，`m_offset` 跨帧连续增长；配合无 fence，跨帧复用旧区间风险同上。
+- **alignment**：`sizeof(GsHwVertex)=64` 为 2 的幂，L248 掩码合法 ✅（FIX-3 成立）。
+- **byteSize>capacity**：L246 边界拦截 ✅。
+- **容量配合**：16MB 环 / 单批 1MB，单帧若干批次不会溢出；`kMaxBatchVertices=16384`（L569）与环容量匹配 ✅。
+- **结论分级**：**有条件安全**。落地前二选一：(a) 每帧 `ResetFrame` + 帧首 DISCARD；(b) 实现 fence/Query 按 GPU 完成点回收区间。
+
+### 3.7 完整 Key 与合批（v2 L157-188/L607-643/L632）
+
+**结论：覆盖面显著改善；memcmp padding 为低危可移植性问题；Key 仍缺个别状态。**
+
+- **memcmp padding**：`HwRtPipelineKey` 含多组 `bool/uint8_t` 间隔，存在填充字节。两侧均 `{}` 零初始化（L609/L773），填充字节为 0，实践中 memcmp 结果稳定；但标准意义上结构体填充内容未由语言保证，`memcmp` 比较含填充结构属可移植性/UB 边缘风险（V2-I13，低危）。稳妥做法：`operator==` 逐字段比较，或显式 `memset` 后再填字段。
+- **EarlyZ atst/aref 归一**：L620-621 已处理 ✅。
+- **纹理状态**：tex0/tex1/clamp/texa/clutCacheGen 入 Key ✅；`useTexture=false` 时纹理寄存器保持零值 ✅。
+- **Key 缺口**：未含 PRIM 图元类型/IIP（着色方式）/FST；当前统一展开 TriangleList 前提下可接受，若后续接入线段/点精灵需补入。
+- **未并入项**：fog 顶点系数 F 逐顶点插值，不入 Key 正确；但 FBA 条件位已入 Key（L617）。
+
+### 3.8 编译 / 链接 / 新增问题扫描
+
+| 编号 | 问题 | v2 位置 | 依据 |
+| :--- | :--- | :--- | :--- |
+| V2-I1 | 对接钩子仅声明未定义：`UpdateDrawConstantBuffer`、`BindScissorAndTexture`、`TransitionHwRtToUav`、`TransitionUavToHwRt`、`SubmitToUavFallback`、`FlushUavFallback` | L752-757 | 链接期符号缺失；与上轮 FIX-2 同类 |
+| V2-I2 | `CreateBlendState`/`CreateDepthStencilState` 忽略 HRESULT，失败返回空指针 | L731/L746 | D3D11 规范要求检查；FIX-4 未吸收 |
+| V2-I3 | HW_RT→UAV 切换漏 Transition（pending 为空但上次为 HW_RT） | L591-595 | 见 4.1 |
+| V2-I4 | 漏斗缺 frame PSM / Z PSM / TEX-FB·TEX-Z 重叠 / texCfgBad / scissor 合法性拒绝 | 漏斗 L496-561 | 项目 `surveySafety` L568-572、`surveyW2` L595-602、M1 L633-657 |
+| V2-I5 | PABE 检查在 `!abe` 早返之后，`ABE=0 && PABE=1` 漏过 | L357-370 | 项目 `surveySafety` 无条件拒绝 `pabe`（L570） |
+| V2-I6 | DTHE 入 Key 但漏斗不拒绝、着色器不实现抖动 | L618/L677 未拒 | 项目 `surveySafety` L570 拒绝 `dthe`；M1 L649 |
+| V2-I7 | 雾效合并 `>>8` 且雾后缺 8-bit 截断 | L867 | 项目分项移位 L1991/L1332-1334 |
+| V2-I8 | As>0x80 被 `saturate` 截断，PS2 允许因子 >1 | L879 | 项目整数域不截 9-bit 通路 |
+| V2-I9 | VS 丢弃 invW(Q)，无齐次除法/透视校正 | L831 | FIX-14 未吸收 |
+| V2-I10 | 深度比较方向依赖未声明的反深度前提 | L539-545 | FIX-13 未吸收 |
+| V2-I11 | FBA 无条件置 `0x80`，未按 `writeAlpha && PSM!=CT24` 条件 | L885/L617 | 项目 `gs_cpu_backend.cpp` L2117 条件判定 |
+| V2-I12 | RingBuffer 无 fence，跨帧 `m_offset` 不清零 | L224-277 | 见 3.6 |
+| V2-I13 | memcmp 比较含填充结构体（低危可移植性） | L186 | 见 3.7 |
+| V2-I14 | 「96.94%」FGE 命中率无台账佐证 | L8/L863 | 项目 docs 仅见 ~95% F=1 记录 |
+| V2-I15 | 顶点 `fog` 使用非标准语义 `FOG`（建议 `TEXCOORD2`） | L814/L821 | HLSL 语义惯例 |
+| V2-I16 | `pad[3]` 浪费 12B/顶点，stride 64B 偏大 | L199 | 纯性能小项，可把 fog 并入 color 第四通道或压缩 padding |
+
+其他扫描结论：
+- `stats.totalPrims` 在漏斗入口计数（L500），UAV 图元同样计入，口径自洽 ✅。
+- 无未用 include 报错项；`<cstring>` 已覆盖 `memcmp/memcpy` ✅。
+- C++ CB 与 HLSL cbuffer 字段顺序/尺寸核对：12 字段 ×4B = 48B，为 16B 倍数 ✅；顺序一致（L202-217 ↔ L790-805）✅。
+- 变量遮蔽、`in.tex0Reg` 未使用分支：未发现问题；`!tme` 时纹理寄存器不入 Key ✅。
+- `m_activeKey.path` 与 `m_lastExecutedPath` 初始值：L773-774 初始 `{}`/`HwRt_EarlyZ`，与 v1 相同，首帧 UAV 切换受 V2-I3 影响。
+
+---
+
+## 4. 新引入问题与残留问题（按严重级别排序）
+
+### 4.1 逻辑错误（阻塞落地）
+
+**V2-I3　HW_RT→UAV 切换漏 Transition（未吸收 FIX-6）**
+- 位置：v2 L591-595。
+- 问题：条件 `if (!m_pendingVerts.empty())` 仅在有待提交顶点时 flush 并切换；当上一批刚 flush 完（pending 空）、`m_lastExecutedPath` 仍是 HW_RT 时，下一图元进 UAV 直接 `SubmitToUavFallback`，RTV/DSV/HW 混合状态未解绑，UAV 绑定冲突。
+- 依据：状态机应以「上次实际执行路径」为准；对照上轮修复版 FIX-6 改法。
+- 修正片段：
+  ```cpp
+  if (path == RenderPath::Uav_Software) {
+      if (m_lastExecutedPath != RenderPath::Uav_Software) {
+          if (!m_pendingVerts.empty()) {
+              FlushHwRtBatch();
+          }
+          TransitionHwRtToUav();
+      }
+      SubmitToUavFallback(in);
+      m_lastExecutedPath = RenderPath::Uav_Software;
+      return;
+  }
+  ```
+
+**V2-I5　PABE 检查位置错误**
+- 位置：v2 L357-370。
+- 问题：`if (!abe) return true` 在 PABE 检查之前；`ABE=0 && PABE=1` 直接放行，未拒绝。项目 `surveySafety` 对 `pabe` 无条件拒绝（`ps2_dx11_gs_backend.cpp` L570）。
+- 修正片段：把 PABE 判定提到 `!abe` 早返之前，或在早返分支内补判：
+  ```cpp
+  if (pabe) { stats.rejectPabe++; return false; }
+  if (!abe) { /* blendEnable=false 直通 */ }
+  ```
+
+### 4.2 正确性风险（阻塞或需探针闭环）
+
+**V2-I4　漏斗拒绝项不完整**
+- 位置：v2 L496-561。
+- 缺口：未检查 frame PSM（项目基准 `fbpsm==0`/CT32）、Z PSM（`zpsm∈{48,49}`）、TEX-FB/TEX-Z 页重叠、texCfgBad（索引 PSM/CLUT 配置）、scissor 越界/倒置。
+- 依据：`ps2_dx11_gs_backend.cpp` L577-602（surveyW1/W2）、L633-657（M1 拒绝清单）。
+- 修正片段（漏斗内补）：
+  ```cpp
+  if (in.framePsm != 0u) return RenderPath::Uav_Software;
+  if (in.zbufPsm != 48u && in.zbufPsm != 49u) return RenderPath::Uav_Software;
+  if (in.texFbOverlap || in.texZOverlap || in.texCfgBad || in.scissorBad)
+      return RenderPath::Uav_Software;
+  ```
+  （对应 `GsPrimSubmitInput` 需补 `framePsm/zbufPsm/texFbOverlap/texZOverlap/texCfgBad/scissorBad` 字段。）
+
+**V2-I6　DTHE 既不拒绝也不实现**
+- 位置：L618 入 Key，漏斗无拒绝分支，PS 无 dither。
+- 依据：项目 `surveySafety` L570 拒绝 `dthe`；M1 L649。
+- 建议：漏斗补 `if (in.dtheReg & 1) return Uav_Software;`（与项目一致先拒绝），待硬件抖动方案就绪再放开。
+
+**V2-I7　雾效移位口径与截断**
+- 位置：L867。
+- 修正片段（对齐项目分项 `>>8` + 8-bit 截断）：
+  ```hlsl
+  uint3 fogCol = uint3(g_fogColorR, g_fogColorG, g_fogColorB);
+  uint  inv = 255u - f;
+  c.r = min(((f * c.r) >> 8u) + ((inv * fogCol.r) >> 8u), 255u);
+  c.g = min(((f * c.g) >> 8u) + ((inv * fogCol.g) >> 8u), 255u);
+  c.b = min(((f * c.b) >> 8u) + ((inv * fogCol.b) >> 8u), 255u);
+  ```
+
+**V2-I8　As>0x80 因子截断**
+- 位置：L879 `saturate(c.a/128)`。
+- 说明：PS2 内部允许因子 >1；硬件 BlendFactor 上限 1.0，属硬件表达限制。当前保守截断可接受，但需在探针中核对高 alpha 半透明画面；若偏差明显，As>128 的组合应回退 UAV（与 Ad/FIX>0x80 同策略）。
+
+**V2-I11　FBA 无条件置位**
+- 位置：L885。
+- 依据：项目 `gs_cpu_backend.cpp` L2117：仅 `writeMask.writeAlpha && fba && psm!=CT24` 才 `a|=0x80`。
+- 修正：补 PSM 与 writeAlpha 条件；CT24 目标无 Alpha 通道时不应置位。
+
+**V2-I10　深度比较方向 [待实测确认]**
+- 位置：L539-545。
+- 说明：ZTST 2→`GREATER_EQUAL`、3→`GREATER` 依赖 PS2 Z 已反深度；若后端未反深度，应反转为 `LESS/LEQUAL`。项目 M1 仅放行 ALWAYS，无既有映射可对照，需按实际深度约定核对。
+
+**V2-I9　VS 齐次除法 [待实测确认]**
+- 位置：L831。
+- 说明：`pos[3]=invW(Q)` 被丢弃；若上游已是 NDC（w=1）则无问题，否则需 `o.pos = float4(input.pos.xyz / input.pos.w, 1.0)` 并由光栅化做透视校正插值。
+
+**V2-I12　RingBuffer 无 fence**
+- 位置：L224-277。
+- 结论：有条件安全。修正建议：未实现 fence 前，`ResetFrame` 每帧清零并帧首 DISCARD；或引入 `ID3D11Query`/fence 按 GPU 完成点回收旧区间。
+
+### 4.3 编译 / 链接错误
+
+**V2-I1　钩子未定义**：L752-757 六个对接函数只有声明；落地时必须给出实现（或在接入类中补齐对应方法），否则链接失败。
+**V2-I2　HRESULT 丢弃**：L731/L746 补 `if (FAILED(hr)) return nullptr;` 并由调用方回退默认状态。
+
+### 4.4 文档表述 / 低危
+
+- **V2-I13** memcmp padding：建议改逐字段 `operator==`（低危）。
+- **V2-I14** 96.94% 数字需探针台账复核。
+- **V2-I15** `fog` 语义改 `TEXCOORD2`。
+- **V2-I16** `pad[3]` 压缩 stride（性能小项）。
+- 部署约束补注：Dual-Source 生效期间 **RT1 不得绑定**。
+
+---
+
+## 5. 待实测确认清单
+
+1. **V2-I7 雾效分项/合并移位偏差**：近距离雾效图元与 UAV 路径逐像素比对。
+2. **V2-I8 As>0x80 截断**：高 alpha 叠加画面亮度/透明度核对。
+3. **V2-I10 深度方向**：开启 ZTE 的场景深度排序是否正确（远近遮挡）。
+4. **V2-I9 透视校正**：带 Q 的透视纹理场景 UV 是否拉伸/错切。
+5. **V2-I14 96.94% 命中率**：以本轮探针 `[census]/[foglog]` 台账复核 FGE 占比。
+6. **V2-I12 环复用**：跨帧高频回绕场景有无撕裂/旧数据残留（无 fence 前提下）。
+7. **3.3 纹理采样 8-bit 化**：浮点采样 `tf*255` 与项目 CLUT/定点查表的颜色一致性。
+
+---
+
+## 6. 最小修正建议（按落地优先级）
+
+1. **先闭环链接**：补齐 V2-I1 六个钩子实现；V2-I2 两处 HRESULT 检查。
+2. **修状态机**：按 4.1 片段修正 V2-I3 切换条件；确认 UAV 回写（已吸收 FIX-7）生效。
+3. **补漏斗拒绝**：V2-I4 PSM/重叠/texCfg/scissor、V2-I5 PABE 位置、V2-I6 DTHE。
+4. **对齐整数口径**：V2-I7 雾分项移位+截断、V2-I11 FBA 条件、V2-I8 高 alpha 策略。
+5. **RingBuffer 保守化**：fence 落地前每帧 ResetFrame + 帧首 DISCARD（V2-I12）。
+6. **探针闭环**：第 5 节七项待实测确认逐项过 `pixdiff` 与 census 台账。
+7. **低危清理**：memcmp 改逐字段比较、fog 语义改 TEXCOORD2、压缩顶点 padding。
+
+===== END FILE =====

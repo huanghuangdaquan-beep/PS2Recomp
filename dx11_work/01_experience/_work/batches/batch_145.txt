@@ -1,0 +1,594 @@
+﻿===== FILE: r9_b1_report.md | Size=48715 | Hash=A0E9A5F93616 =====
+# R9 蜂群 G1 / B1 报告：DX11 GS 纯观测开关 + HW_RT M2 / R9-2 设计稿
+
+- 轮次：第 9 轮 G1（纯观测/纯计数，默认关；不实现 R9-1/R9-2 主代码语义变更）
+- 执行人：B1（DX11 GS 核心）
+- 日期：2026-12-17（JST）
+- 唯一改动文件：`ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`
+- 报告文件：`_diag/r9_b1_report.md`（本文件）
+- 编译：
+  - r9b1_v1（首版）：`pwsh -ExecutionPolicy Bypass -File _diag/r7_compile_tu.ps1 -Src <backend.cpp> -Tag r9b1_v1` → **exit=0**，obj `_diag/r7_r9b1_v1.obj`（2,097,124 bytes）。
+  - **r9b1_v2（C1 P1/P2 修复版，当前）**：同命令 `-Tag r9b1_v2` → **exit=0**，obj `_diag/r7_r9b1_v2.obj`（2,103,110 bytes），log `_diag/r7_r9b1_v2_compile.log`；仅两条既存 C4819（L1984/L2635，代码页 936 注释字符），与本次改动无关。
+
+> **v2 修订（2026-12-17，按 C1 红队 §8.1）**：① resolve 预测器改为"已建模触发源的保守上界"，新增 `swLabel/swFbp/swFrame` 分量与 `w0_m1`（复刻当前 M1 `hwEvaluate`）；W1/W2/W3 全部明确标注为 **M2 候选·非 M1 可批**。② `dynMapFails/slotFails` 改为窗口增量。③ meta 新增 `fillFailAttempts` 并写明分母口径（含 fill 失败/replay 尝试）。④ Z32 顶点采样局限保留。旧版"实际 resolve ≤ 预测值"的笼统断言已删除：host/TRX 等未建模触发可能额外产生 resolve，`swTotal` 不是全系统严格全局上界（详见 §3.14/§10）。
+
+> 纪律声明：未运行 `ps2EntryRunner.exe`；未做整树 cmake 构建；未 `git checkout/reset/clean`；未修改 `gs_frontend.cpp`（只读）及其它任何文件。所有运行时数值均标注“待总控串行采集”，本报告不编造任何实测覆盖率/耗时。
+
+---
+
+## 1. 改动摘要（文件:行号，行号以 r9b1_v2 编译版本为准；符号名优先于行号）
+
+全部新增代码都在 `ps2_dx11_gs_backend.cpp` 内，且默认关闭；关闭时热路径只有 `if (hwSurvey_)` / `if (updDiag_)` 两个可预测分支，**不调用 QPC、不分配内存、不改变任何渲染/回退决策**。
+
+| 位置 | 内容 |
+|---|---|
+| L87–101 | 文件头 R9-1/R9-2 开关说明注释 |
+| L300–620（约） | 匿名命名空间：`SurveyFeat`（含 `fbp/fbw/zbp/targetKey`）、`surveyComputeFeat()`、`surveyAtstRule/surveySafety/surveyW1/W2/W3`（**M2 候选**）、`surveyW0M1()`（**复刻当前 M1 `hwEvaluate`**）、`surveyAppendFmt()` |
+| L2056–2071 | 构造函数首次读取 4 个环境变量（getenv 一次缓存）；UPD 开启时初始化 QPC 频率 |
+| L2089（约） | 启动行 `[dx11] init` 追加 `hwSurvey/surveyEvery/updDiag/updEvery`（仅开关开启时；默认启动行逐字不变） |
+| L2107 | 析构函数 `diagExitFlush()`（best-effort 输出未满窗口） |
+| L2182 | `Submit()` 入口：`surveyAddSubmit(1)`（`surveyRecord` 在其后由 submitOneLocked 路径调用，见下） |
+| L2238–2257 | `SubmitRun()` 快路径入口（runBatch 开启且未被转发时）：`surveyAddSubmit(count)` + `surveyNoteRun(state, prims, count)`，逐 prim 按提交顺序统计；`runBoundary=true` 仅给每个 run 的第一个 prim |
+| L2592 | `Present()` 在 `finalizeFrame()` 之后调用 `diagPresentTick(callNo)`（独立于 frameTiming/primDiag 的 early-return） |
+| L3139–3187（约） | `updateSlotBase()`：缓存命中计数 `updWinSlotHits_`；实际 Map/Unmap 区间 QPC |
+| L3216–3323 | **当前 M1 `hwEvaluate()` 原文**（w0_m1 的复刻来源；本函数未被修改） |
+| L3327 | `noteHwEligibility()`（M1 batch 首因计数，未改） |
+| L3395 / L3427 / L3464 | `activateHwTarget()` / `initHwPagesForBatch()` / `resolveHwRt()`（未改） |
+| L3600–3700（约） | `flushPending()`：整段 QPC、legacy 上传子段 QPC+字节+次数、slotCb 调用（run 模式 L3641、legacy L3661） |
+| L3881–3893 | `noteFillFail()`：新增 `if(hwSurvey_) ++svWinFillFail_`（纯观测，不改控制流） |
+| L3902–3945（约） | `uploadRunSlots()`：run 级整包上传 QPC + 字节数 |
+| L4195–4240（约） | SURVEY 窗口/帧/直方图/漏斗/白名单成员（含 `SurveyRej` 19 项、`svWinFillFail_`、4 候选 label/target 状态）；UPD 成员（含 `updLastDynMapFail_/updLastSlotFail_` 窗口差分快照） |
+| L4647–4796 | `surveyAddSubmit / surveyRecord`（含 4 候选 label、`svFrameLabel_/svFrameFbp_` 相邻比较、targetKey 变化检测） |
+| L4798–4805 | `surveyNoteRun()` |
+| L4807–4838 | `surveyEndFrame()`（帧边界 +1、label/fbp/total 的 min/max、跨帧不比较） |
+| L4854–5170（约） | `surveyWindowPrint()`：14 行 `[dx11:hwrt_survey]`（meta 增 `fillFailAttempts`；whitelist 行增 `w0_m1/swLabel/swFbp/swFrame`）+ 窗口清零 |
+| L5173–5181 | `updQpcUs()`（QPC→µs） |
+| L5183–5234 | `updWindowPrint()`：1 行 `[dx11:upd_diag]`；`dynMapFails/slotFails` 改为窗口增量（prev 差分） |
+| L5236–5260 | `diagPresentTick()` / `diagExitFlush()` |
+
+**计数口径（重要）**
+
+- 分母 = 进入后端的真实 prim 数：legacy 路径在 `Submit()` 计 1；runBatch 快路径在 `SubmitRun()` 入口按 `count` 整 run 计。`runBatch_=0`、`slotCbBroken_`、`count>kRunMaxPrims` 等被转发到基类 `SubmitRun`→逐 prim `Submit()`，不会漏计。
+- run 内 abort/replay 走 `submitOneLocked()` 直接重放，**不经过** `Submit()`/快路径入口，因此**入口分母不重复计**；但 `noteFillFail()` 是 fill 尝试级计数，replay 可能对同一 prim 重复累加（`fillFailAttempts` 不可与 `prims` 直接相减，见 §3.1）。
+- `submitPrims` 字段是同一入口的独立累加，可与 `prims` 互相校验；正常应相等。
+- **分母与 `gpuPrims_`/`[gs:audit] appended` 不同**：本分母在 fill 成功判定之前，包含后续 fill 失败（fb9 各类）、RD takeover、被跳过/重放的提交；`gpuPrims_` 只在 fill 成功后累加。B5 不得用 `ΔhwPrims/ΔgpuPrims` 与本覆盖率直接相除（见 §3.1、§10）。
+
+---
+
+## 2. 开关名称、默认值与缓存
+
+| 环境变量 | 默认 | 取值 | 作用 |
+|---|---|---|---|
+| `PS2X_DX11_HW_RT_SURVEY` | **关（0/未设）** | `1` 开 | 纯计数：每窗口输出 `[dx11:hwrt_survey]`；不拒绝任何 prim、不改渲染、不改 HW_RT 行为 |
+| `PS2X_DX11_SURVEY_EVERY` | `60` | 1–100000（钳制） | SURVEY 窗口长度，单位=Present（帧） |
+| `PS2X_DX11_UPD_DIAG` | **关（0/未设）** | `1` 开 | QPC 分解 uploadRunSlots/slotCb/legacy/other；关时无 QPC 调用 |
+| `PS2X_DX11_UPD_EVERY` | `60` | 1–100000（钳制） | UPD 窗口长度，单位=Present |
+
+- 四个变量均在构造函数 `getenv` 一次（“首次使用缓存”），运行中改环境变量不生效，与既有 `PS2X_DX11_*` 开关一致。
+- 开启任一开关时，`[dx11] init` 启动行追加 `hwSurvey=%d surveyEvery=%u updDiag=%d updEvery=%u`；全部关闭时启动行逐字不变。
+- 输出走既有 `ps2xSafeLog`（stderr 重定向后可被总控采集）。
+
+---
+
+## 3. SURVEY 输出格式规范（供 B5 解析器对齐）
+
+每个窗口（默认 60 Present）输出 **14 行**，全部以 `[dx11:hwrt_survey]` 开头，公共前缀：
+
+```
+win=<窗口序号,从0递增> present=<本窗口最后一个Present的callNo> frames=<窗口内Present数>
+```
+
+所有计数单位均为 **prim 个数（整数）**；`pct` 为占本窗口 `prims` 的百分比（两位小数）；`sw*` 为路径切换次数（次），`swAvg` 为次/帧（两位小数）。
+
+### 3.1 行1 meta
+
+```
+[dx11:hwrt_survey] win=%llu present=%u frames=%llu prims=%llu submitPrims=%llu fillFailAttempts=%llu
+```
+
+| 字段 | 含义 |
+|---|---|
+| `prims` | 本窗口在 Submit/SubmitRun **入口**统计的真实提交 prim 总数（覆盖率/漏斗/切换预测的统一分母） |
+| `submitPrims` | 同一入口的提交计数（应与 `prims` 相等，用于发现漏计/双计） |
+| `fillFailAttempts` | 本窗口 `noteFillFail()` 被调用次数（fill 尝试级，含 fb9 各类几何失败；**replay 可能对同一 prim 重复累加**，故不可用 `prims-fillFailAttempts` 当作"成功 fill 数"） |
+
+**分母口径（C1 P2-B1-2，务必随数据阅读）**：`prims` 在 fill 成功判定之前累加，包含：① 后续 fill 失败（sprite 出界/空、tri 退化/bbox 空）；② RD takeover 等未走正常光栅化的提交；③ 被 replay 的 prim（入口不重复计，但 fill 尝试可能重复）。因此它与前端 `[gs:audit] appended`、后端 `gpuPrims_`（fill 成功后累加）**不是同一分母**，B5 不得直接用 `ΔhwPrims/ΔgpuPrims` 与本窗口 `pct` 相除；需要"成功 fill 分母"时应另采 `gpuPrims_` 窗口增量并在报告中并列。`fillFailAttempts` 仅作差异规模的旁证（尝试次数，非去重 prim 数）。
+
+### 3.2 行2 type（prim 类型分布）
+
+```
+... section=type t0=%llu t1=%llu t2=%llu t3=%llu t4=%llu t5=%llu t6=%llu
+```
+
+`t0..t6` 对应 `GSPrimType`：0=POINT、1=LINE、2=LINESTRIP、3=TRIANGLE、4=TRISTRIP、5=TRIFAN、6=SPRITE（以 `gs_types.h` 枚举为准；tri 族=3/4/5）。
+
+### 3.3 行3 z（深度测试/写掩码）
+
+```
+... section=z zte0=%llu zte1=%llu ztst0=%llu ztst1=%llu ztst2=%llu ztst3=%llu zmask0=%llu zmask1=%llu
+```
+
+- `zte`：TEST.ZTE（bit16）；`ztst`：TEST.ZTST（bit17-18，2bit 原始值：0 NEVER/1 ALWAYS/2 LESS/3 LEQUAL，**注意本工程 HLSL 的比较方向以 L1034 为准**）。
+- `zmask`：ZBUF.ZMASK；`zmask=0`=深度写使能（与 r8 报告一致），`1`=禁止写深度。
+
+### 3.4 行4 fb（帧缓冲 PSM + FBMSK）
+
+```
+... section=fb fbpsm=<v>:<n>,... fbmsk=%llu
+```
+
+- `fbpsm`：稀疏直方图，`v`=PSM 原始值（0=CT32,1=CT24,2=CT16,10=CT16S），`n`=prim 数；无样本时输出 `fbpsm=none`。
+- `fbmsk`：FBMSK 非 0 的 prim 数。
+
+### 3.5 行5 zpsm（Z PSM 分布）
+
+```
+... section=zpsm zpsm=<v>:<n>,...
+```
+
+`v`：48=Z32(0x30)、49=Z24(0x31)、50=Z16(0x32)、58=Z16S(0x3A)。
+
+### 3.6 行6 z32（**Z32 高 8 位实际采样**）
+
+```
+... section=z32 z32prims=%llu hiNz=%llu hiMax=%llu hiHist=<b>:<n>,...
+```
+
+| 字段 | 含义 |
+|---|---|
+| `z32prims` | `zpsm==48` 的 prim 数 |
+| `hiNz` | 其中任一顶点 Z 的高 8 位（`(uint32)z >> 24`）非 0 的 prim 数 |
+| `hiMax` | 采样到的最大高字节值（0–255） |
+| `hiHist` | 高字节值稀疏直方图（仅列非 0 桶，按值升序，最多 255 项）；无则 `none` |
+
+采样口径与局限（务必随数据一起读）：
+
+- 采样点是 **顶点级** `GSVertex.z`（double，`gs_types.h` L107）。前端解码有两条路径：`gs_frontend.cpp` L6479 取 24bit（`&0xFFFFFF`）、L6522 取完整 32bit；随后 `static_cast<float>(z)` 再存入 double。对 ≥2^24 的值 float 舍入只影响低 8 位，**高 8 位是否非 0 的判定可靠**；但逐像素插值后的 Z 未采样。
+- Z24（49）的高字节理论上恒 0；若 `hiNz` 在非 48 路径出现，说明前端解码/PSM 判定有偏差，需 B5 交叉核对。
+
+### 3.7 行7 tex（TEX0 开关/PSM/配置合法性）
+
+```
+... section=tex tme0=%llu tme1=%llu texpsm=<v>:<n>,... texCfgBad=%llu
+```
+
+- `tme0/tme1`：PRIM.TME 关/开。
+- `texpsm`：仅在 TME=1 时统计 TEX0.PSM 稀疏直方图（含 0/1/2/10/19/20/27/36/44 及 Z 类 PSM）。
+- `texCfgBad`：TME=1 且（TEX PSM 不被 `isTexPsm` 支持，或索引色 CLUT CPSM 非法，或 `textureWidth/Height==0`）的 prim 数；与 `runBegin` 拒绝条件对齐（L2660 附近）。
+
+### 3.8 行8 alpha（ABE / ALPHA 寄存器 / 定点 alpha / 顶点 alpha）
+
+```
+... section=alpha abe0=%llu abe1=%llu csel0=%llu csel1=%llu csel2=%llu csel3=%llu
+fixNz=%llu srcAgt128=%llu kind0=%llu kind1=%llu kind2=%llu kind3=%llu
+comboTop=<a,b,c,d>:<n>;...
+```
+
+- `abe0/abe1`：PRIM.ABE 关/开。
+- `csel0..3`：ALPHA.C 字段（bit4-5）分布：0=As、1=Ad、2=FIX、3=（本工程按 FIX 之外处理，见下）。
+- `fixNz`：ALPHAFIX（`ctx.alpha>>32 & 0xFF`）非 0 的 prim 数。
+- `srcAgt128`：任一顶点原始 alpha（`GSVertex.a`，0–255）>128 的 prim 数（PS2 混合用 0–128 区间；>128 多为 FBA/0x80 语义，供 B5 判断）。
+- `kind0..3`：按**本工程实际混合公式**分类（见下）。
+- `comboTop`：ALPHA 低 8 位 `(A,B,C,D)` 四元组出现次数 Top12，格式 `a,b,c,d:n`，分号分隔；无则 `none`。
+
+分类依据（`surveyComputeFeat` 内注释 L300-335）：DX HLSL `rmw()` L1044-1071 与 CPU 参考 `gs_cpu_backend.cpp` L2087-2107 均实现
+
+\[
+out=\operatorname{clampU8}\big((A-B)\cdot C/128+D\big)
+\]
+
+其中 A/B/D 选择器 0=Cs、1=Cd、其它（2/3）在本工程按常量 0 处理；C：0=源 alpha、1=目标 alpha、2=FIX。由此：
+
+- `kind0`：ABE=0（不透明）。
+- `kind1`：标准 src-over，`(A,B,C,D)=(0,1,0,1)`，即 ALPHA=**0x44**（CPU 端 L3240-3243 有 “blend 0x44” 注释佐证：`((Cs-Cd)*0x80>>7)+Cd == Cs`）。
+- `kind2`：加法 `Cs*As+Cd`，`(0,2,0,1)`。
+- `kind3`：其它一切（FIX/目标 alpha、反相、减法、D=0 常量等）。
+
+> 注意：PS2 手册中选择器 3 可能表示常量 1，而本工程 `pickRGB` 把 2/3 都当 0（DX L1060-1062、CPU L2093-2099）。SURVEY 保留原始四元组直方图，B5 可据此评估“选择器 3 被当作 0”这一既有语义缺口的实际占比；G1 不修改该语义。
+
+### 3.9 行9 atest（ATST/AFAIL/ATE）
+
+```
+... section=atest ate0=%llu ate1=%llu atst0=%llu ... atst7=%llu afail0=%llu afail1=%llu afail2=%llu afail3=%llu
+```
+
+- `ate`：TEST.ATE（bit0）。
+- `atst0..7`：TEST.ATST（bit1-3）原始 3bit：0 NEVER/1 ALWAYS/2 LESS/3 LEQUAL/4 EQUAL/5 GEQUAL/6 GREATER/7 NOTEQUAL（比较实现见 HLSL L1232-1245）。
+- `afail0..3`：TEST.AFAIL（bit12-13）：0 KEEP、1 FB_ONLY、2 ZB_ONLY、3 RGB_ONLY（写掩码语义见 HLSL L1248-1257 与 CPU `classifyAlphaTest` L499-522）。
+
+### 3.10 行10 overlap（FB/Z/TEX 页重叠）
+
+```
+... section=overlap texFb=%llu texZ=%llu fbzPage=%llu fbzSameBase=%llu
+```
+
+- `texFb`：纹理页集合与该 prim bbox 的 FB 页集合相交的 prim 数。
+- `texZ`：纹理页与 Z 页相交（仅 `zmask=0` 即深度可写时计算 Z 页，与 `gpuDraw`/`accumulateRunSlot` 一致）。
+- `fbzPage`：FB 页与 Z 页相交（同样仅深度可写时）。
+- `fbzSameBase`：`frame.fbp == zbuf.zbp`（原始块号相等，整目标同址）。
+
+页集合用既有 `pagesForRect()`（256B 块→64×32 页），bbox 数学与 `fillPrimFields()` 完全一致（ofx/ofy、scissor 钳制、sprite span、tri 退化阈值 0.001）。
+
+**模型局限**：M1 真实回退判定用的是“本 batch 累积 bbox 页并集 + `hwOwned_` 历史页”（动态），SURVEY 这里是**单 prim bbox 级**静态重叠，可能低估跨 prim 的 batch 级重叠；B5 解读时应把它当作“该 prim 自身采样到 FB/Z 页”的下界信号。
+
+### 3.11 行11 other（其它固定功能/几何失败）
+
+```
+... section=other date=%llu pabe=%llu fba=%llu fge=%llu dthe=%llu colclamp=%llu
+scissorBad=%llu geomFail0=%llu geomFail1=%llu geomFail2=%llu geomFail3=%llu geomFail4=%llu
+```
+
+- `date`：TEST.DATE（bit14）；`pabe`：PRIM.PABE；`fba`：FBA 寄存器 bit0；`fge`：PRIM.FGE；`dthe`：PRIM.DTHE；`colclamp`：PRIM.COLCLAMP。
+- `scissorBad`：scissor 越界/倒置（与 `runBegin` L2660 附近判定一致）。
+- `geomFail0..4`：0=正常；1=sprite 完全在 scissor 外；2=sprite 钳制后空；3=tri 退化（denom<0.001）；4=tri bbox 钳制后空。
+
+### 3.12 行12 reject（独立拒绝原因计数，非互斥）
+
+```
+... section=reject
+r0_notTri=%llu r1_fbpsm=%llu r2_zpsm=%llu r3_z32hi=%llu
+r4_texFbOvl=%llu r5_texZOvl=%llu r6_texCfg=%llu r7_atstAfail=%llu
+r8_abe=%llu r9_date=%llu r10_pabe=%llu r11_fba=%llu r12_fge=%llu
+r13_dthe=%llu r14_colclamp=%llu r15_fbmsk=%llu r16_scissor=%llu
+r17_geom=%llu r18_blendOther=%llu
+```
+
+每个 prim 可同时累加多个 `r*`（独立维度，不互斥），与候选白名单条件一一对应：
+
+| 计数 | 触发条件（该 prim 不满足） |
+|---|---|
+| r0_notTri | 非 tri 族（3/4/5） |
+| r1_fbpsm | `fbpsm != 0`（首版只支持 CT32） |
+| r2_zpsm | `zpsm` 不是 48/49 |
+| r3_z32hi | Z32 且顶点 Z 高 8 位非 0（D32F 截断风险） |
+| r4_texFbOvl | 纹理页与 FB bbox 页重叠 |
+| r5_texZOvl | 纹理页与 Z bbox 页重叠 |
+| r6_texCfg | TEX PSM/CLUT/尺寸非法 |
+| r7_atstAfail | ATE=1 且 `ATST!=ALWAYS(1)` 且 `AFAIL!=KEEP(0)` |
+| r8_abe | ABE=1（W1 不透明基线） |
+| r9_date / r10_pabe / r11_fba / r12_fge / r13_dthe / r14_colclamp / r15_fbmsk / r16_scissor | 对应 M1 既有安全排除项 |
+| r17_geom | 几何失败（geomFail1..4） |
+| r18_blendOther | ABE=1 但不属于 W2 放行的两种标准混合（kind3） |
+
+### 3.13 行13 funnel（累积覆盖率漏斗）
+
+```
+... section=funnel
+step0_all=%llu(%.2f%%) step1_tri=%llu(%.2f%%) step2_fbpsmCT32=%llu(%.2f%%)
+step3_zpsmZ24Z32=%llu(%.2f%%) step4_z32clean=%llu(%.2f%%)
+step5_noTexOverlap=%llu(%.2f%%) step6_texCfg=%llu(%.2f%%)
+step7_atstAfail=%llu(%.2f%%) step8_abe0=%llu(%.2f%%) step9_safety=%llu(%.2f%%)
+```
+
+- 分母统一为 `prims`（真实 prim 数，**不是 bbox 面积**）。
+- 每一步 = 同时通过本步及之前所有条件的 prim 数；`pct` 为占总 prim 的百分比。
+- 固定顺序（B5 可结合行12 的独立计数重排顺序做敏感性分析）：
+  1. tri 族；2. CT32；3. Z24/Z32；4. Z32 高字节干净；5. 无 TEX-FB/Z 重叠；6. TEX 配置合法；7. ATST/AFAIL 规则；8. ABE=0；9. 其它安全项（date/pabe/fba/fge/dthe/colclamp/fbmsk/scissor）。
+- “阻挡覆盖率最大的单一状态”由 B5 比较相邻 step 的增量损失（或直接比较行12 各 `r*`）得出；G1 不预设结论（无运行数据）。
+
+### 3.14 行14 whitelist（4 个候选：覆盖率 + 提交顺序 resolve 切换预测）
+
+行头固定带三个自描述字段，便于 B5 区分"当前 M1 复刻"与"M2 拟议"：
+
+```
+[dx11:hwrt_survey] win=%llu section=whitelist \
+m1Replica=w0_m1 \
+m2Candidates=w1_base,w2_alpha,w3_afailZbOnly \
+boundaryModel=label+hwFbpZbp+frame \
+note=w0_m1_is_current_M1_replica_W1_W3_are_M2_proposals_not_M1_approved
+```
+
+随后每个候选一个块（同一行内，空格分隔）：
+
+```
+<name> cov=%llu pct=%.2f swLabel=%llu swFbp=%llu swFrame=%llu swTotal=%llu \
+swAvg=%.2f swMin=%llu swMax=%llu swRunBnd=%llu
+```
+
+| 字段 | 含义 |
+|---|---|
+| `cov` / `pct` | 该候选 label=1 的 prim 数 / 占 `prims` 百分比 |
+| `swLabel` | 窗口内按真实提交顺序（Submit/SubmitRun 入口逐 prim，run 内 i=0..count-1）相邻 prim 的 **HW↔UAV 资格标签翻转**次数；每次翻转按 1 次整页 resolve 计 |
+| `swFbp` | 相邻两个 prim **都为 HW 标签**时，目标键 `fbp/fbw/zbp/fbpsm/zpsm` 任一变化的次数（HW 内部目标切换；HW↔UAV 边界已计入 `swLabel`，不重复计） |
+| `swFrame` | 窗口帧边界项，恒等于 `frames`（每 Present 计 1 次保守边界，即使该帧没有 HW prim 也计，属有意过估） |
+| `swTotal` | `swLabel + swFbp + swFrame`（窗口累计的**已建模触发源**事件数） |
+| `swAvg` | `swTotal / frames`（次/帧，两位小数） |
+| `swMin` / `swMax` | 每帧 `label+fbp+1` 事件数的最小/最大值（窗口内；首帧前无跨帧比较，帧边界项仍计入） |
+| `swRunBnd` | `swLabel` 中发生在 SubmitRun 边界（每个 run 第一个 prim 与上一 run 最后一个 prim 之间）的翻转次数；legacy `Submit()` 路径不计 run 边界 |
+
+**候选身份（C1 P1-B1-2，必须严格区分）**
+
+- `w0_m1`：**当前 M1 `hwEvaluate()`（L3216–3323）的纯预测复刻**，条件见 §4.1。它不是新白名单，也不代表 M1 已在运行时接受这些 prim；M1 的实测事实以 `[dx11:hwrt]` 的 `batches/prims/reject{...}` 窗口增量为准。
+- `w1_base` / `w2_alpha` / `w3_afailZbOnly`：**HW_RT M2 拟议候选**（放开 zmask/ztst、ATE/ABE/AFAIL 等），**不是当前 M1 可批准集**；在 M2 实现并 COMPARE 验证前，不得把它们的 `cov/pct` 当作现网 HW_RT 覆盖率。
+
+**切换模型口径（C1 P1-B1-1，务必随数据阅读；旧版"实际≤预测"断言已删除）**
+
+1. `swTotal` 是**已建模触发源的保守计数**：每个标签翻转、每次 HW-HW 目标键变化、每个帧边界都按 1 次 resolve 计，不做同页合并。真实 resolve 中，同一目标内若相关页不脏、或同 batch 相邻同标签 prim 被合并，次数只会更少——**脏页合并/批合并只降不升**。
+2. 跨帧不做 prim 间标签比较（每帧首 prim 不与上一帧末 prim 比较），帧末屏障由 `swFrame` 的每帧 +1 保守覆盖。
+3. **未建模触发源（因此 `swTotal` 不是全系统 resolve 次数的严格全局上界）**：
+   - host 上传/`pushGpu()` 前的 resolve、host 读回/TRX/显式 flush（`resolveHwRt` 的其它调用点）未在 per-prim 层模拟；这些可能在 `swTotal` 之外额外产生 resolve。
+   - M1 真实 TEX 重叠是 batch 累积页并集 + `hwOwned_` 历史页（动态），w0 的重叠项只用当前 prim 自身 bbox 页集近似，可能少计跨 prim 碰撞导致的回退/resolve。
+   - 运行时 HW 激活失败/Map 失败/设备移除等回退未建模（由既有 `[dx11]`/`[dx11:hwrt]` 计数）。
+4. 因此 G3 裁决以实测 `[dx11:hwrt] resolve=` 窗口增量与 resolve 耗时为准；`swAvg` 仅用于 G1 阶段比较候选间的相对乒乓倾向，**不得单独作为"≤10 次/帧已达标"的证据**。若总控要求严格全局上界，需在 G2 增加 host/TRX/flush 触发点的窗口计数（本 G1 未加，避免触碰更多热路径）。
+5. W3 的 `AFAIL=ZB_ONLY` 仅为覆盖率预测，**首版不实现**（见 §6 坑3）。
+
+---
+
+## 4. 首版白名单方案（量化表，待总控采集回填）
+
+> **身份隔离（C1 P1-B1-2）**：`w0_m1` 是对**当前线上 M1** `hwEvaluate()`（L3216–3323）的纯预测复刻，用于把 SURVEY 预测与 G3 实测 `[dx11:hwrt] batches/prims/reject` 交叉校验；`w1_base/w2_alpha/w3_afailZbOnly` 是 **HW_RT M2 拟议候选**（放开 zmask/ztst、ATE/ABE/AFAIL 等），**不是当前 M1 可批集**。M1 实测覆盖率以 `[dx11:hwrt]` 窗口增量为准，禁止与 W 系列预测混为同一覆盖率。
+
+### 4.1 候选定义（代码已实现，纯预测）
+
+| 候选 | 身份 | 条件（全部满足才 label=HW） |
+|---|---|---|
+| **w0_m1** | **当前 M1 复刻（非新提案）** | tri 族；`fbpsm=0`(CT32)；`zmask=1 且 ztst=1`（不写 Z 且 ALWAYS）；`DATE=0`；`ABE=0`；`PABE=0`；`FBA=0`；`ATE=0`；`FGE=0`；`DTHE=0`；`COLCLAMP=0`；`FBMSK=0`；scissor 合法；TME=1 时 TEX PSM 受支持且无自身 bbox TEX-FB/Z 页重叠（近似，见下注）。**不检查 zpsm、不检查 TEX CLUT/尺寸**（那是 run 级拒绝） |
+| **W1 baseline** | **M2 候选·非 M1 可批** | tri 族；`fbpsm=0`(CT32)；`zpsm∈{48,49}`；Z32 高 8 位全 0；无 TEX-FB/Z 页重叠；TEX 配置合法；`ATE=0 或 ATST=ALWAYS 或 AFAIL=KEEP`；`ABE=0`；无 date/pabe/fba/fge/dthe/colclamp/fbmsk/scissor |
+| **W2 alpha** | **M2 候选·非 M1 可批** | W1 全部，但 ABE 放宽为：`ABE=0` 或 `kind1`(src-over 0x44) 或 `kind2`(加法)；PABE 仍排除 |
+| **W3 atst-afail（实验）** | **M2 候选·非 M1 可批** | W2 全部，但 ATST/AFAIL 规则额外放行 `AFAIL=ZB_ONLY(2)`；**仅用于量化“若以后支持深度写-only”的收益，不在首版实现** |
+
+w0_m1 与真实 M1 的已知差异（代码注释 `surveyW0M1` 同步写明）：
+
+1. `hwEvaluate()` 只在 **fill 成功**的 prim 上调用（gpuDraw/accumulateRunSlot）；w0 在 Submit 入口对全部提交 prim 预测（分母含 fill 失败/replay，见 §3.1）。
+2. M1 的 TEX 重叠检查针对动态 `hwOwned_ ∪ batchColor_ ∪ batchZ_` 页并集；w0 只有当前 prim 自身 bbox 页集（`texFb/texZ`），可能少计跨 prim 碰撞。
+3. M1 的 run 级拒绝（TEX CLUT/尺寸、slotCb 失败、run 超长/转发等）不在 per-prim 预测内；这些在 `[dx11:hwrt]` 的 batch 首因计数与 `[dx11:upd_diag]` 中体现。
+4. w0 不含 HW 设备未就绪/激活失败等运行时状态。
+
+> 首版安全判据（任务书）：**覆盖 ≥80% prim 且预计 resolve ≤10 次/帧**。注意 `swAvg` 只是"已建模触发源"的相对上界（§3.14），host/TRX 未建模，最终阈值裁决需 G3 实测 resolve 次数/耗时；W1/W2/W3 中任一满足即可作为 M2 候选，最终选择由总控用真实窗口数据决定，G1 不替总指挥拍板。
+
+### 4.2 量化结果表（模板；运行时数值待采集）
+
+`swTotal/swAvg` 口径 = label 翻转 + HW-HW 目标键切换 + 帧边界（见 §3.14）。
+
+| 候选 | 身份 | 覆盖 prim | 覆盖率 | swLabel | swFbp | swFrame | swTotal | swAvg(次/帧) | swMin | swMax | swRunBnd | 是否满足 ≥80% 且 ≤10（仅预测，待实测裁决） |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| w0_m1 | M1 复刻 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
+| W1 baseline | M2 候选 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
+| W2 alpha | M2 候选 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
+| W3 afailZbOnly | M2 候选 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 | 待回填 |
+
+回填来源：`[dx11:hwrt_survey] ... section=whitelist` 行；分母用 meta 行 `prims`。`swFrame` 对所有候选相同（=窗口 frames）。
+
+### 4.3 累积漏斗（模板，每窗口一行）
+
+| step | 条件 | 累计 prim | 占总 prim | 较上一步增量损失 |
+|---|---|---:|---:|---:|
+| 0 | all | 待回填 | 100% | — |
+| 1 | tri | 待回填 | 待回填 | 待回填 |
+| 2 | CT32 | 待回填 | 待回填 | 待回填 |
+| 3 | Z24/Z32 | 待回填 | 待回填 | 待回填 |
+| 4 | Z32 高字节干净 | 待回填 | 待回填 | 待回填 |
+| 5 | 无 TEX 页重叠 | 待回填 | 待回填 | 待回填 |
+| 6 | TEX 配置合法 | 待回填 | 待回填 | 待回填 |
+| 7 | ATST/AFAIL | 待回填 | 待回填 | 待回填 |
+| 8 | ABE=0 | 待回填 | 待回填 | 待回填 |
+| 9 | 其它安全项 | 待回填 | 待回填 | 待回填 |
+
+最大单一阻挡状态：**待回填**（B5 取增量损失最大的 step，或行12 中计数最大的 `r*`）。
+
+### 4.4 采集建议（给总控/B5）
+
+- 启动：`PS2X_DX11_HW_RT_SURVEY=1`（可同时 `PS2X_DX11_SURVEY_EVERY=60`），跑固定场景（如标题→关卡→战斗），采集 ≥300 帧后退出（析构会补打未满窗口）。
+- 若要同时看上传分解：再加 `PS2X_DX11_UPD_DIAG=1`。
+- SURVEY 与 `PS2X_DX11_HW_RT` 互不依赖：SURVEY 只统计，即使 HW_RT 关闭也能产出全部覆盖率/切换预测。
+
+---
+
+## 5. UPD_DIAG 输出规范与静态分析
+
+### 5.1 输出行（每 `PS2X_DX11_UPD_EVERY` 帧，默认 60）
+
+```
+[dx11:upd_diag] present=%u frames=%llu runs=%llu runPrims=%llu bytes=%llu bytesPerFrame=%.1f \
+runSlotsMsPerFrame=%.3f slotCbMsPerFrame=%.3f legacyMsPerFrame=%.3f otherMsPerFrame=%.3f \
+runSlotsUsPerRun=%.1f slotCbUsPerRun=%.1f legacyUsPerUpload=%.1f \
+slotCbMaps=%llu slotCbHits=%llu legacyUploads=%llu dynMapFails=%llu slotFails=%llu
+```
+
+| 字段 | 单位/含义 |
+|---|---|
+| `frames` | 窗口内 Present 数 |
+| `runs` | 窗口内 runBatch 快路径 `SubmitRun` 调用数（`dRunCalls_` 增量；runBatch 关时为 0） |
+| `runPrims` | 窗口内 run 路径 prim 数（`dRunPrims_` 增量） |
+| `bytes` | 窗口内上传字节总数（run 整包 + legacy 每批；每 prim 80B = `kPrimStride*4`） |
+| `bytesPerFrame` | 字节/帧（窗口平均） |
+| `runSlotsMsPerFrame` | `uploadRunSlots` QPC 耗时 / frames（ms/帧） |
+| `slotCbMsPerFrame` | `updateSlotBase` 实际 Map/Unmap 耗时 / frames（缓存命中不计 QPC，只计 `slotCbHits`） |
+| `legacyMsPerFrame` | legacy 批 prim 上传（Map/UpdateSubresource+memcpy）/ frames |
+| `otherMsPerFrame` | flush 上传段总 QPC 减去 slotCb、legacy 后的残差（分支/循环/参数开销；理论上很小，负值钳 0） |
+| `runSlotsUsPerRun` | runSlots 总 µs / runs |
+| `slotCbUsPerRun` | slotCb 总 µs / runs（runs=0 时输出 0）。**分母局限（C1 P2-B1-1）**：`updateSlotBase()` 被 run 路径（L3641）与 legacy 路径（L3661）共用，legacy flush 中的 slotCb Map 耗时也计入分子；因此该值是"每 run 摊薄的 slotCb µs"，不是纯 run 路径均值；runs=0 但 legacy 有上传时分子非零、比值被置 0，需结合 `legacyUploads`/`slotCbMaps` 解读 |
+| `legacyUsPerUpload` | legacy 总 µs / `legacyUploads`（每次 flush 上传） |
+| `slotCbMaps/slotCbHits` | slotCb 实际 Map 次数 / 缓存命中次数（窗口增量） |
+| `legacyUploads` | legacy 上传次数（flush 中走 else 分支的次数，窗口增量） |
+| `dynMapFails` | primsBuf Map 失败的**窗口增量**（成员 `dDynMapFail_` 为进程累计，打印时用 prev 快照差分；首个窗口为进程启动以来累计） |
+| `slotFails` | slotCb Map 失败的**窗口增量**（成员 `slotFail_` 同为累计，prev 差分；首窗为启动以来累计） |
+
+关闭 `PS2X_DX11_UPD_DIAG` 时：`updQpcUs()` 不被调用（三元短路），无 QPC、无额外内存；既有 TSC 统计（`dCycUpd_` 等）保持原样。
+
+### 5.2 静态代码路径分析（文件:行号，r9b1_v2；符号名优先）
+
+**A. runBatch 快路径（`PS2X_DX11_RUNBATCH=1`，默认开）**
+
+1. `SubmitRun()` L2238：转发判定（runBatch 关/空/超长/slotCb 坏 → 基类逐 prim Submit）；SURVEY 入口 L2256-2257（`surveyAddSubmit(count)` + `surveyNoteRun`）。
+2. phase1 逐 prim `fillPrimFields()`（定义约 L2880；状态模板 `fillStateTemplate()` L2826），写入 `runSlots_`；`dRunCalls_/dRunPrims_` 在提交计数处累加。
+3. 整包上传：`uploadRunSlots(uploadBytes)` 调用点 L2345；函数 L3902：
+   - DYNAMIC ring：`Map(WRITE_DISCARD)`、`memcpy(runSlots_, bytes)`、`Unmap`；
+   - 否则 `UpdateSubresource`；
+   - QPC 区间在函数内（run 整包）。
+4. phase2 逐 batch `flushPending()`（L3600）：
+   - `pushGpu()` L2686（主机页→VRAM UAV，属 `dCycPush_`，**不在** upd 桶内）；
+   - run 模式 slotCb：`updateSlotBase(batchFirst_)` L3641；函数 L3139（缓存命中不计 QPC，仅 `slotCbHits`；实际 Map 计 QPC）；INST_SLOT 模式下不 Map（`startInstanceLocation` 分支）；
+   - run 模式不再上传 prim（整包已在 SubmitRun 完成）。
+
+**B. legacy 路径（runBatch=0 或 run 失败回退）**
+
+1. `Submit()` L2173 → `submitOneLocked()` → `gpuDraw()`；满批或重叠时 `flushPending()`。
+2. `flushPending()` L3600：
+   - `pushGpu()` L2686；
+   - `updateSlotBase(0)` L3661（legacy 复位 g_slotBase；INST_SLOT 时跳过）；
+   - prim 上传子段：DYNAMIC 走 `Map(WRITE_DISCARD)+memcpy+Unmap`，否则 `UpdateSubresource`；字节数 `count*kPrimStride*4`（`kPrimStride=20`，即 80B/prim）；
+   - QPC：flush 整段与 legacy 子段分别计时。
+
+**C. 静态分解估算（无运行数据，仅结构推断，待 UPD_DIAG 实测修正）**
+
+- 字节量：r8 实测约 44.8k prim/帧 × 80B ≈ **3.58 MB/帧**（r8_b1_report.md）。run 路径把它合并为每 run 一次大 Map+memcpy；legacy 路径按 flush 批次（maxBatch）多次小 Map/UpdateSubresource，调用次数更多但总字节相同。
+- 结构上预期：
+  1. **runSlots（Map+memcpy）占上传时间主体**（大块顺序拷贝，HD4400/i3-4170 上 Map 同步与 memcpy 均不便宜）；
+  2. **slotCb 极小**（16B），且 INST_SLOT 模式下零 Map、普通模式也大多缓存命中（`slotCbHits` 应远大于 `slotCbMaps`）；
+  3. **legacy 上传**在 runBatch 开启时只出现在失败回退/转发场景，正常帧占比低；
+  4. `other` 应接近 0（仅分支与循环）；若 `otherMsPerFrame` 显著，说明 flush 段内还有未拆分的固定开销（如 `pushGpu` 之外的状态绑定），需要 B1 下一轮再细分。
+- 以上比例**不得当作实测结论**；总控串行跑游戏后用 `[dx11:upd_diag]` 的 ms/帧与 µs/run 回填。
+
+---
+
+## 6. HW_RT M2 最小正确设计（逐条对应 6 坑 + 屏障/估算）
+
+> 现状基线：M1（`PS2X_DX11_HW_RT=1`，默认关）只做不透明、CT32、无重叠等白名单，D32F 深度资源已创建但深度测试/写未进入 HW 主路径；`hwEvaluate()` L3216、`noteHwEligibility()` L3327、`activateHwTarget()` L3395、`initHwPagesForBatch()` L3427、`resolveHwRt()` L3464。M2 目标是在 M1 骨架上把“深度 + alpha 混合 + 像素一致性 + 页 resolve 粒度”补到可正确渲染。**以下仅设计，G1 不实现。**
+
+### 坑1：Z24→D32F 归一化与 Z32 高字节
+
+- PS2 Z24 是 24bit 整数，D32F 深度缓冲存 [0,1] 浮点：
+
+\[
+zNorm=\frac{\operatorname{float}(z24)}{16777216.0}\quad(=2^{24})
+\]
+
+- Z32（PSM=48）：若 SURVEY 显示高 8 位全 0（`z32hiNz=0`），可按同一公式（低 24 位）处理；若存在非 0 高字节（`hiNz>0`），首版**继续回退 UAV**（r3 条件），因为直接 `/2^24` 会把 >2^24 的值压到 >1，D32F 比较语义与 PS2 不一致；后续若确认高 8 位是垃圾/未用，再按 `/2^32` 或掩码策略放宽。
+- ZTST 全部 4 个函数（NEVER/ALWAYS/LESS/LEQUAL）与 zmask 写使能由 DSV 原生支持：`DepthFunc` 映射、`DepthWriteMask` 由 zmask 决定；M1 的“zmask=1 排除”在 M2 取消（SURVEY 仍统计分布）。
+- 注意现有 UAV 路径的 Z 比较是 `zv>=storedZ`（L1034，zmethod=2）与 `zv>storedZ`（zmethod>=3），M2 必须用 SURVEY 数据核对 PS2 实际 ZTST 编码与该比较方向是否一致（疑似 LESS/LEQUAL 方向反了，属于既有语义问题，需单独验证，不在 G1 改）。
+
+### 坑2：顶点位置 w=1 与 noperspective
+
+- HW VS 输出必须是：
+
+```hlsl
+float4 pos = float4(ndcX, ndcY, zNorm, 1.0); // w 强制 1，禁止透视除法
+```
+
+- PS2 顶点坐标已是屏幕空间 12.4 定点（`x/16`，见前端 `gs_frontend.cpp` L6031 等），NDC 换算与现有 UAV 路径的 `x,y` 像素坐标口径一致；w=1 保证插值不被透视修正。
+- 颜色/纹理/UV 等 varying 使用 `noperspective` 插值（与现有软件 `shade()` 的屏幕空间插值口径对齐）；但需注意 PS2 纹理映射本身含 Q 透视修正——**这是必须用参考帧比对确认的点**：若游戏依赖透视正确纹理，`noperspective` 会在大倾角三角形上出错；M2 先按 r8 设计稿的 noperspective 做 A/B 帧对比，失败则改回带 Q 的透视插值（`q` 已在顶点流中，`GSVertex.q`）。
+- 顶点 Z 来自 double（前端 float 舍入），VS 中按坑1归一化；不要复用 UAV 路径的 `dsFromDoubleBits` 双精度重建（那是为逐像素 UAV 准备的）。
+
+### 坑3：ATST/AFAIL 白名单（硬件 discard 等价 KEEP）
+
+- 首版只放行：`ATE=0`，或 `ATST=ALWAYS(1)`，或 `AFAIL=KEEP(0)`。
+- 原因：D3D 像素着色器 `discard` 同时不写颜色/深度/alpha，等价于 PS2 `AFAIL=KEEP`（HLSL L1256 default 分支：rgb/alpha/depth 全不写）。
+- `AFAIL=FB_ONLY(1)`（写色不写深）、`ZB_ONLY(2)`（写深不写色）、`RGB_ONLY(3)`（CT32 写 RGB 不写 alpha）首版不支持；SURVEY 的 W3 仅量化 ZB_ONLY 潜在覆盖，不代表已实现。
+- ATST 比较值 AREF 与源 alpha 的取值域（0–128 vs 0–255、纹理混合后 alpha）必须与 HLSL L1232-1245 完全一致；SURVEY 的 `srcAgt128` 用于判断是否存在 >128 的顶点 alpha。
+- 实现方式：HW PS 内按 ATST 做 `if (!pass) discard;`（KEEP 语义）；AFAIL 非 KEEP 的 prim 在 `hwEvaluate` 阶段回退 UAV。
+
+### 坑4：ABE alpha 混合（0–128 → D3D 因子）
+
+- PS2 源 alpha 混合区间为 0–128（0x80=1.0）。D3D 混合因子用归一化浮点：
+
+```hlsl
+float aNorm = saturate(float(As) / 128.0);   // 等价 8bit: saturate(As*255/128)
+```
+
+- 标准 src-over（ALPHA=0x44，`(A,B,C,D)=(0,1,0,1)`，公式 `(Cs-Cd)*As/128+Cd`）映射到 D3D：
+  - `SrcBlend=SRC_ALPHA`、`DestBlend=INV_SRC_ALPHA`、`BlendOp=ADD`（RGB）；
+  - alpha 通道按 PS2 语义单独处理（FBA/目标 alpha 保留，见坑5）。
+- 加法（`(0,2,0,1)`，`Cs*As+Cd`）：`SRC_ALPHA/ONE`、`ADD`。
+- 其余 ALPHA 组合（FIX、Ad、反相、减法、D=0/1 常量等）首版回退 UAV；PABE（`pabe`）仍排除（SURVEY r10）。
+- 注意 `csel=2` FIX 时 `As` 应替换为 ALPHAFIX（0–255？需按 PS2 手册确认 FIX 范围；现有 HLSL L1051-1052 直接用 `fix` 与 `a` 同尺度参与 `>>7`），M2 必须沿用同一尺度，不能想当然除以 128。
+
+### 坑5：像素中心与 12.4 定点一致性
+
+- D3D 光栅化像素中心在 `(x+0.5,y+0.5)`，而 PS2/现有 `shade()` 直接以 SV_Position 的整数/定点坐标索引帧缓冲（HLSL L1268 `pin.x=x`，x 来自 `pos.xy`）。M2 必须：
+  1. 明确 `shade()` 内 `x,y` 是 floor 还是 round（读 `shade()` 开头坐标换算确认），并在 HW VS/viewport 上做对应半像素偏移（或调整 viewport/顶点 NDC），使 HW 写入的像素集合与 UAV 路径逐像素一致；
+  2. 顶点坐标 12.4 定点（`/16`）与 bbox/scissor 钳制（`fillPrimFields` L2814 起）保持同一取整规则；
+  3. 上线前用 `PS2X_DX11_REF_COMPARE`（既有参考帧对比）对同一帧做 HW/UAV 逐像素 diff，先在单 prim/单 batch 验证，再放宽白名单。
+- alpha 通道：CT32 下 `writeAlpha=false`（RGB_ONLY/保留目标 alpha）时 D3D 必须用独立 alpha blend/写掩码或在 PS 中输出目标 alpha，不能让 RTV 的 alpha 被覆盖；现有 `preserveDestAlpha` 逻辑（HLSL L1079-1080）是参考。
+
+### 坑6：整页 64×32 resolve + dirty 页惰性
+
+- GS 页大小：CT32 为 64×32 像素（8KB/页）；resolve 粒度必须是**整页**（D3D 无部分 resolve，可用 staging 纹理按页 CopySubresourceRegion 或自定义 resolve PS），不能按 prim 矩形逐像素回读。
+- 惰性 dirty：仅 resolve 本 batch/帧被 HW 写过的页（复用 `batchColor_`/`batchZ_` 页集与 `hostNewer_`/`hwOwned_` 标记，见 `initHwPagesForBatch` L3427、`resolveHwRt` L3464、`pushGpu` L2686）；未脏页不拷贝。
+- 页重叠（TEX-FB/Z）在 `hwEvaluate` 阶段按 SURVEY 同口径回退；M1 已有的 batch 并集/历史页检查保留。
+
+### 坑7：与 UAV 回退的屏障/切换策略
+
+- HW→UAV（HW batch 后出现 UAV batch）：先 `resolveHwRt()`（L3464，把 RTV/DSV 脏页写回 VRAM/staging），再 `pushGpu()`（L2686，主机页上传 UAV），然后 UAV draw（现有 flushPending L3600 起的顺序）；保证 UAV 读到 HW 结果。
+- UAV→HW：`initHwPagesForBatch()`（L3427）把主机侧最新页 de-swizzle/拷贝进 RTV/DSV，再 `activateHwTarget()`（L3395）；避免 RTV 残留旧数据。**C1 §1.7 指出的反向缺口仍在**：UAV 写后 `host_` 不自动更新，若 UAV→HW 前未 `pullGpu()`，`initHwPagesForBatch` 可能用陈旧 host 初始化；G2 必须先补 UAV→HW 的 `pullGpu()`/页级合并（本 G1 未改）。
+- 同一 FBP/ZBP 的连续 HW batch 不 resolve；只有标签翻转、目标切换、Present 或显式 flush 时 resolve。SURVEY 的 `swTotal/swAvg` 只覆盖"标签翻转 + HW-HW 目标键变化 + 帧边界"三类已建模触发，且按不合并的保守计数；host/TRX/显式 flush 未建模，**不是全系统 resolve 的严格全局上界**（见 §3.14），G3 以实测 resolve 次数/耗时裁决。
+- DSV 与 RTV 必须同时绑定/解绑；depth 写使能（zmask）、depth func、stencil（若后续支持）状态切换要与 UAV 路径的 `bindGpuState()` 互斥，避免状态泄漏。
+- Present 前强制 resolve 全部脏页到主机可显示格式（沿用现有 Present 读回路径）。
+
+### gpuDraws/帧估算（待实测）
+
+- 每帧 resolve 次数的 G1 预测 = SURVEY `swAvg`（w0_m1/W1/W2/W3 分别给出；口径为已建模触发源的保守计数，非全局上界）；每次 resolve 涉及的脏页数 = 该 batch `batchColor_/batchZ_` 页数（可在 `resolveHwRt` 内加计数，G1 未加）。
+- 带宽估算：CT32 每页 8KB；若 swAvg=10 且每次平均 N 页，则每帧额外回读/写 ≈ 10×N×8KB。r8 实测约 44.8k prim/帧、draw 数与 batch 合并率见 `[dx11]` 行 `draws=`；M2 收益需用 `PS2X_DX11_HW_RT=1` 串行实测帧时间与 resolve 耗时，G1 不跑游戏。
+
+---
+
+## 7. R9-2 环形上传设计（4–8MB DYNAMIC ring）+ 与 B2 split-run 的接口约定
+
+> 仅设计。当前 `PS2X_DX11_DYNAMIC_RING=1`（L1937-1938）仍是“每批 DISCARD 重命名”的单缓冲模型，不是顺序追加环。
+
+### 7.1 环形缓冲设计
+
+- 容量：4–8MB（建议默认 8MB；可由 `PS2X_DX11_RING_BYTES` 覆盖，仅在 R9-2 实现时加入，G1 不加开关）。`D3D11_USAGE_DYNAMIC` + `CPU_ACCESS_WRITE`，`Map(WRITE_NO_OVERWRITE)` 顺序追加。
+- 分配：每个 run/批按 `bytes = count*80` 对齐到 16B（或 256B，按 GPU 要求）；维护 `writeOffset`。
+  - 剩余空间足够：`Map(WRITE_NO_OVERWRITE)` 写入 `writeOffset`，返回字节偏移 `baseOffset`；`writeOffset += alignedBytes`。
+  - 剩余不足：本帧内最多一次 `Map(WRITE_DISCARD)` 回到环首（**每帧至多 1 次 DISCARD**），随后顺序追加；若单个 run 超过环容量（理论上 44.8k prim×80B≈3.58MB < 8MB，但极端帧可能超），走“split-run 分片”或 legacy 回退，不得越界写。
+- 越界保护：`alignedBytes > capacity` 或 `writeOffset+alignedBytes > capacity` 且 DISCARD 后仍放不下时，返回失败并计入 `ringAllocFail`，调用方回退 legacy 整批上传（与现有 `uploadRunSlots` 失败语义一致：`runSlotFail_`/`runFailFirst_` 重放）。
+- 失败计数：`dynMapFail`（Map 失败，已有 `dDynMapFail_`）、`ringAllocFail`（空间不足/超大 run）、`ringDiscardCount`（每帧 DISCARD 次数，断言 ≤1）、`ringWrapCount`（回绕次数）。
+- 同步：`WRITE_NO_OVERWRITE` 允许 GPU 仍在读旧区域；环容量必须大于“GPU 在途未完成的上传字节”，否则回绕覆盖会撕裂。i3-4170/HD4400 无硬件 fence 精细同步，保守策略是**每帧 DISCARD 一次**（帧边界保证 GPU 完成），帧内只追加；若帧内回绕，退化为 DISCARD 并让后续 run 重传（或直接 legacy）。
+- slot 基址：现有 `g_slotBase`/`StartInstanceLocation` 以 **prim 槽位**为单位（每槽 80B）。环偏移换算：`slotBase = baseOffset / 80`（必须整除，对齐保证）；VS 的 `SLOTID`/`SV_InstanceID` 加该基址的逻辑不变（`slotCb` b0 或 `StartInstanceLocation`）。
+
+### 7.2 与 B2 前端 split-run 合并的接口约定（提案）
+
+B2 负责把前端超长/状态切换的 run 切成可合并片段；后端 ring 负责把同帧多个片段顺序放进同一环。约定（供 B2 对齐，最终以总控裁定为准）：
+
+1. **提交顺序不变**：B2 分片必须保持 prim 全局顺序；后端按 `SubmitRun` 调用顺序追加 ring，不做重排。
+2. **片段描述**：每个 split fragment 携带 `{state, prims, count, firstSlot, byteOffset}`；`firstSlot` 由后端 ring 分配后回填（B2 不自行计算偏移）。
+3. **合并条件**：相邻 fragment 仅在以下全部满足时可由后端合并为一次 draw/一次 flush：
+   - 同一 HW/UAV 路径（W1/W2/W3 标签一致）；
+   - 无 FB/Z 页重叠触发的强制 flush（沿用 `bboxOverlapsBatch`）；
+   - 同一 slotCb 基址模式（INST_SLOT 下用 `StartInstanceLocation`，否则更新 b0）；
+   - 不跨越 ring DISCARD/回绕点（回绕即强制 flush + 新基址）。
+4. **状态切换边界**：B2 在 ATST/AFAIL/ABE/ZTST/zmask/TEX/FB/Z 等状态变化处切分；后端在 fragment 边界做 `flushPending`/resolve（HW↔UAV 切换时），与现有 run 失败重放路径兼容。
+5. **失败回退**：ring 分配失败或 Map 失败时，后端返回 `false` 并置 `runFailFirst_`，B2/前端按既有机制从首个失败 prim 起以 legacy 逐 prim 重放；B2 不得假设 run 一定整包成功。
+6. **统计对齐**：B2 输出“原始 run 数 / split 后 fragment 数 / 合并后 draw 数”，后端 `[dx11:upd_diag]` 的 `runs/runPrims/bytes` 按实际 `SubmitRun` 调用统计；两边字段名与单位在联调前由总控统一（建议 B2 用 `fragments`、后端用 `runs`，并在报告中注明映射）。
+7. **零默认行为变更**：R9-2 实现仍由新开关（如 `PS2X_DX11_RING=1`，默认关）控制；关闭时维持当前 `DYNAMIC_RING` 每批 DISCARD 行为。
+
+---
+
+## 8. 编译验证
+
+- 命令（当前版本 r9b1_v2）：
+  ```powershell
+  pwsh -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 `
+    -Src C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp `
+    -Tag r9b1_v2
+  ```
+- 最终结果：**exit=0**（stdout 回显 `exit=0`）。
+- 日志：`C:\Users\nb\Desktop\zhz3\_diag\r7_r9b1_v2_compile.log`
+- 产物：`C:\Users\nb\Desktop\zhz3\_diag\r7_r9b1_v2.obj`（2,103,110 bytes，mtime 2026-12-17 16:47）、`r7_r9b1_v2.pdb`、`r7_r9b1_v2_compile.bat`。
+- 警告：仅 C4819 两条（L1984/L2635，注释含非 GBK 字符），r8 既有，不影响编译。
+- 历史：r9b1_v1 首版曾因 `LARGE_INTEGER` 赋值类型与两个计数器名写错 exit=2，修复后 exit=0（obj 2,097,124B）；C1 修复后以 r9b1_v2 重编通过。
+
+## 9. git 核对
+
+- `git diff --name-only`（在 `PS2Recomp` 仓）列出的 20 个文件（`gs_frontend.cpp`、`gs_cpu_backend.cpp`、`ps2_runtime.cpp` 等）均为**历史轮次遗留的已修改/未跟踪状态**；本次 G1 **未编辑其中任何文件**（`gs_frontend.cpp` 仅 Read/Grep）。
+- 本任务唯一写入的源码文件 `ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp` 在 git 中为未跟踪状态（`??`，r8 起即如此），因此不出现在 `git diff --name-only` 中；`git status --short` 对应行：
+  ```
+  ?? ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp
+  ```
+- `_diag/r9_b1_report.md` 为本报告（`_diag` 目录未纳入该仓 diff 核对范围；编译脚本产物 `r7_r9b1_v2.*` 由脚本生成于 `_diag`）。
+- 未执行 `git checkout/reset/clean`，未做整树构建。本轮（C1 修复）相对 r9b1_v1 仅编辑了上述唯一源码文件与本报告，未触碰 `gs_frontend.cpp` 等其它文件。
+
+## 10. 未验证项 / 风险（明确标注）
+
+1. **所有运行时数据待总控串行采集**：覆盖率、漏斗、Z32 高字节占比、resolve 切换预测、UPD 各桶 ms/µs、bytes/帧均未实测；本报告不提供虚构数值。
+2. **resolve 预测不是全系统严格上界（C1 P1-B1-1 修复后口径）**：`swTotal=swLabel+swFbp+swFrame` 只覆盖标签翻转、HW-HW 目标键（fbp/fbw/zbp/fbpsm/zpsm）变化、帧边界三类已建模触发；脏页合并/同批合并只降不升，但 host 上传/读回/TRX/显式 flush 等触发未在 per-prim 层建模，可能额外产生 resolve。G3 以实测 `[dx11:hwrt] resolve=` 窗口增量与耗时裁决；`swAvg` 仅作候选间相对比较。
+3. **分母差异（C1 P2-B1-2）**：`prims` 是 Submit 入口提交数，含 fill 失败/RD takeover/replay 尝试，与 `gpuPrims_`（fill 成功）、`[gs:audit] appended` 不同；`fillFailAttempts` 是 fill 尝试次数（replay 可重复），不能与 `prims` 相减得成功数。w0_m1 与真实 M1 还有 TEX 重叠动态页集、run 级拒绝、运行时激活失败等差异（§4.1）。
+4. Z 高字节为顶点级采样（float 舍入保留高 8 位），未采样逐像素插值 Z；Z32 高字节非 0 时的正确处理（/2^32 还是掩码）需数据+PS2 手册确认。
+5. ALPHA 选择器 2/3 在本工程被当作常量 0（与 PS2 手册可能的“3=1”不一致）；SURVEY 保留原始四元组，是否为既有 bug 由后续轮次裁定，G1 不改。
+6. M2 的像素中心/半像素偏移、noperspective 与 Q 透视修正的取舍、FIX alpha 尺度、AREF 取值域、ZTST 比较方向，均需参考帧逐像素对比验证；本报告仅给设计。UAV→HW 页交接缺 `pullGpu()` 是 C1 标出的 P0 级 G2 项（§6 坑7），G1 未改。
+7. R9-2 ring 与 B2 split-run 接口为提案，未实现、未与 B2 联调；`PS2X_DX11_RING` 等新开关尚未加入。
+8. 编译仅验证单 TU（r7 脚本复用 build/compile_commands.json 的编译参数），未做链接/整树构建；链接期问题（若有）需 MainAgent 串行整树构建暴露。
+9. 未运行游戏、未采集性能；未修改任何默认行为语义，四个开关默认全关。
+
+===== END FILE =====

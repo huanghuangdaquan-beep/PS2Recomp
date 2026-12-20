@@ -1,0 +1,384 @@
+﻿===== FILE: r8_b4_dma_report.md | Size=36022 | Hash=DAF0178CC778 =====
+# R8-B4 阶段1 审计报告：EE/DMA/Stall + 4 个原生命中计数
+
+- 轮次：第 8 轮蜂群 · B4（DMA/Stall/原生入口证据）
+- 日期：2026-12-17
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`
+- 基线日志：`C:\Users\nb\Desktop\zhz3\_diag\run_r7b_run_err.log`（下称 r7b 日志）
+- 约束遵守：仅改 3 个授权文件 + 本报告 + `_diag` 下 `r8b4_*` 编译产物；未执行全量 cmake build、未启动游戏、未 git checkout/reset/clean；未改任何已有开关默认值。
+
+---
+
+## 0. 结论速览（给总控）
+
+1. **4 个隐藏入口命中计数已加并单 TU 编译通过**（exit 0）。首次命中各打一行 `[r8] native-hit 0x4971xx`，之后任一地址每跨 4096 次桶或距上次 summary ≥10s 打一行 `[r8] native-hit-summary`（含四地址计数）。多线程安全（relaxed atomic + 打印互斥锁）。
+2. **VIF1 DMA 不存在同一 packet 二次入队/重复执行的静态路径**：每次 CHCR 启动只做一次 tag 链遍历 + 一次 PendingTransfer 入队（或 worker 源链路径一次 prescan[仅扫描] + 一次 source-chain job，随后 `return` 互斥）；`processPendingTransfers` 遍历一次后 `clear()`；worker 出队一次、处理一次、回收一次。新增**默认关** `PS2X_VIF1_AUDIT=1` 可在 `[wait]` 窗口输出 bytes/tags/CALL/RET/REF/NEXT/END/chains 与 CALL-RET 配平。
+3. **`0x004e6e2c` 不是 DMA/GS 同步轮询**：它是 `jal 0x2569D8` 之后的 `bnel $v0,$zero` 普通分支；整个 `sub_004E6E10` 与被调函数 `sub_002569D8` 均无 D1_CHCR/VIF1_STAT/GS_CSR 等 MMIO 访问。阻塞发生在宿主侧 fence（`[wait] vif1_fence=3095/3265ms`），`eePc` 只是 10s 采样时刻保存的客户机 PC，不是自旋 PC。
+4. **`0x003b2c00` 不是浮点比较/裁剪跳转**：它是 16 字节粒度的向量清零（`sq $zero` 循环 + 尾部处理），全函数无 COP1 指令。
+5. **无静默 COP1/UNIMPLEMENTED 回退**：r7b 日志中 `[guest-fallback-interp]` 行数为 **0**（rg 无匹配）；唯一 `UNIMPLEMENTED` 是 IOP 侧 `[cid1]`（r7b:542），与 EE COP1 无关。代码侧未处理的 COP1 格式/funct 会走 `reportUnimplementedInterp`（非静默，限流打印）。注意：任务书提到的字面量 `guest-fallback-interp=0` **在代码与全部现有日志中均不存在**；等价的“0 次回退”证据是“无 entry/summary 行”+ `[vfunc] fallback=0`（VU1 函数回退，另一子系统）。
+6. **`[stall:diag] cur=0` 误报根因已定位并提供默认关修复**：`cur/vtable` 来自 AE3 SceneManager 钩子 `0x15A488`（动态读 `[a0]`/`[[a0]]`），不是硬编码场景地址；AE3 硬编码的是 vtable `0x006adfa8` 与偏移 `0xF4/0x118`。r7b 全程无 `[scene]` 迁移行，`g_lastSceneTransitionTime` 停在进程启动时刻，导致 `timeInScene` 无限增长、误报 “Same scene for 37~160s”。新增 **默认关** `PS2X_STALL_DIAG_FIX=1`：当 `cur==0 && vtable==0`（探针未武装）时，每个“未武装片段”只打一次纠正行，不再输出误导性 “Same scene”；`[stall:lib/timer/gs/intc]` 原始转储保持不变。**默认行为与基线完全一致**；回退方法：不设置该环境变量（或设为 0）。
+7. 三个 TU 单文件编译均 **exit 0**，日志 `_diag\r8b4_{mem,rt,rc}_compile.log`。
+8. 未发现需要总控批准的“疑似重编译 bug”；仅有 1 个统计口径备注（见 §5.3），未改语义。
+
+---
+
+## 1. 原生入口命中证据（R8-2 / §1 硬指标第 1 条第三项）
+
+### 1.1 四个入口的实际组织形式
+
+`recomp_source\sub_00497100_0x497100.cpp` 是一个“多入口合并函数”：函数体从 `0x497100` 顺序执行，内部 `switch(ctx->pc)` 把 4 个隐藏 PC 分发到 4 个 label；每个 label 首条指令都是 `jr $ra`（带 delay slot），正常顺序流不可达，只能由 switch 的 `goto` 进入。
+
+- switch 分发（当前行号）：
+  - `sub_00497100_0x497100.cpp:119` `case 0x497138u: goto label_497138;`
+  - `:120` `case 0x49712cu: goto label_49712c;`
+  - `:121` `case 0x497124u: goto label_497124;`
+  - `:122` `case 0x49711cu: goto label_49711c;`
+- 四个 label 与计数点（计数调用位于 label 行之后、首条客户机指令注释之前，即“分支首行”）：
+  - `:153` `label_49711c:` → `:154` `r8NativeHit(0x49711cu, 0);`
+  - `:175` `label_497124:` → `:176` `r8NativeHit(0x497124u, 1);`
+  - `:197` `label_49712c:` → `:198` `r8NativeHit(0x49712cu, 2);`
+  - `:222` `label_497138:` → `:223` `r8NativeHit(0x497138u, 3);`
+- 第 7 轮重编译进函数表的索引（只读核对，未改）：`recomp_source\register_functions.cpp:425153-425156`
+  - `[941127] = sub_00497100_0x497100; // 0x49711c`
+  - `[941129] = ...; // 0x497124`
+  - `[941131] = ...; // 0x49712c`
+  - `[941134] = ...; // 0x497138`
+
+> 说明：任务书引用的索引行号在本轮工作区为 `register_functions.cpp:425153-425156`（早期 Grep 快照曾显示 102511，以当前磁盘 `rg` 实测为准）。
+
+### 1.2 计数实现
+
+- 头文件：`sub_00497100_0x497100.cpp:14-17` 新增 `<atomic>/<chrono>/<cstdio>/<mutex>`。
+- 匿名命名空间辅助：`:24-108`
+  - `R8NativeHitState`：4 个 `std::atomic<uint32_t> count[4]`、`firstLogged[4]`、`lastBucket[4]`、`lastSummaryMs`、`std::mutex printMutex`（`:25-33`）。
+  - `r8NativeHitState()` 函数内 static 单例（`:35-39`）。
+  - `r8NativeHit(addr, idx)`（`:41-107`）：
+    1. `fetch_add(relaxed)` 取新值；
+    2. 首次命中用 `compare_exchange_strong` 保证只打一次 `[r8] native-hit 0x%08x`（`:47-53`），`fprintf(stderr)+fflush`，与同仓其它诊断一致（如 `ps2_memory.cpp:965-966` 的 `fprintf(stderr); fflush(stderr)` 模式；本文件原本无活动日志，故采用任务允许的 stderr 模式）；
+    3. 每地址每 4096 次跨桶（CAS 推进 `lastBucket`）或距上次 summary ≥10s（CAS 推进 `lastSummaryMs`）进入打印；
+    4. 打印在 `printMutex` 内二次复核桶/时间，避免多线程重复 summary；输出固定前缀：
+       `[r8] native-hit-summary 0x49711c=%u 0x497124=%u 0x49712c=%u 0x497138=%u`（`:99-104`）。
+- 热路径开销：每次入口仅一次 relaxed RMW + 首次/跨桶时的时钟读取；summary 打印被节流。计数不改变任何客户机语义。
+- 线程安全：计数/首打/桶/时间全部 atomic；多行 summary 由 mutex 串行化。EE 主线程单线程执行，但按任务要求按多线程安全实现。
+
+### 1.3 实跑后预期
+
+```
+[r8] native-hit 0x49711c
+[r8] native-hit 0x497124
+[r8] native-hit 0x49712c
+[r8] native-hit 0x497138
+[r8] native-hit-summary 0x49711c=... 0x497124=... 0x49712c=... 0x497138=...
+```
+若某地址从未被命中，则不会出现其首行，summary 中对应计数为 0（这本身就是“该隐藏入口未被调用”的证据）。
+
+---
+
+## 2. `0x004e6e2c` / `0x003b2c00` 上下文只读审计
+
+### 2.1 `0x004e6e2c`（`recomp_source\sub_004E6E10_0x4e6e10.cpp`）——普通分支，非 DMA/GS 等待
+
+- 该 PC 位于 `sub_004E6E10`（0x4e6e10–0x4e6ff4）内，紧邻一次子调用返回：
+  - `:68` `jal func_2569D8`（延迟槽 `:69`）；
+  - `:70` `ctx->pc = 0x4e6e24`（返回点）；
+  - `:71-80` 为 `0x4e6e2c: bnel $v0,$zero, ...`（`bnel` 为“相等则不跳转”的 likely 分支），目标 `label_4e6fbc`（`:672`）。
+- 通读全函数（`:1-741`）：**没有任何** `0x10009000`(D1_CHCR)、`0x10003c00`(VIF1_STAT)、`0x12001000`(GS_CSR) 等 MMIO 轮询，也没有 `sceGsSyncPath` 之类系统调用；访问的是静态数据表 `0x697340/0x697320/...`、计数器 `0x639A5C` 与若干对象字段（`+0x18/+0x24C` 等），并调用 `func_353CF0/2330CC/203AE0/233D14/1596E0/...`，属于场景/对象初始化或更新逻辑。
+- 被调函数 `sub_002569D8_0x2569d8.cpp:44-80` 同样只是对象链表/字段遍历（`lw $t7,0x8($a0)`、`lw $t6,0x4($t7)`、`lw $t7,0xC($t7)`、`sw ...,0x234($a0)`），无 MMIO/同步调用。
+- 基线日志中该 PC 出现在 `[stall:gs]` 采样行（r7b:627、:826；另见 `r7_long240_err.log:671` 等多处），形如：
+  `[stall:gs] ... eePc=004e6e2c eeRa=004e6e2c eeSp=01fffe10`
+  这是 10s stall 报告时刻由 `m_debugPc/m_debugRa` 保存的**单次采样**（`ps2_runtime.cpp:10972-10974`），不是“卡在该分支自旋”的证据。
+- 真正的等待在宿主侧：r7b 末尾窗口 `[wait] window_ms=3265 ... vif1_fence=3095 (n=11) ... gs_backpressure=3039 | vif1_worker_busy=3153 vif1_worker_idle=106`（r7b:2296）。即 EE 线程在 `ps2_vif1_fence`（`ps2_memory.cpp:1469` 起，条件变量等待 worker 排空）中被阻塞，客户机 PC 停在最后一条指令 `0x4e6e2c`。
+
+**判定**：`0x4e6e2c` 是正常游戏逻辑分支返回点，不是 DMA/GS 同步等待循环；“95% 时间在 vif1_fence”是宿主 VIF1 异步流水线背压，不是该 PC 的客户机自旋。若总控需要“热点 PC 随时间分布”的硬证据，建议后续用采样器（PS2X_PROF_SAMPLE）统计，而非仅凭 10s 单次 `eePc`。
+
+### 2.2 `0x003b2c00`（`recomp_source\sub_003B2C00_0x3b2c00.cpp`）——向量清零，非浮点比较/裁剪
+
+- 函数体（`:29-73`）：
+  - `:29` `addiu $t7,$zero,-4`；`:30` `and $t7,$a1,$t7`（`a1 & ~3`）；`:31` `sll $t7,$t7,4`（字节数 ×16）；`:32` `addu $t7,$a0,$t7`（计算结束指针）。
+  - 主循环 `:34-53`：`sq $zero,0x0/0x10/0x20/0x30($a0)` 四条 128 位零存储，`addiu $a0,$a0,0x40`，直到 `a0==t7`。
+  - 尾部 `:55-72`：按 16 字节块 `sq $zero` 处理剩余，直到 `a0==a1`。
+- 全函数**无任何 COP1/FPU 指令**（无 `c.*.s`/`add.s`/`mul.s` 等），也没有裁剪跳转；它是一个按 16/64 字节粒度的内存清零（memset/clear）例程。`:78` 的 `eeCheckpointDue()` 是协作式调度检查点，正常。
+- 它在 r7b 中作为 “Last 5 distinct fns” 出现（r7b:2066、:2207：`0x003b2c00 0x003b2ef8 0x003b2ce8 0x003ac9d8 0x003b14f0`），说明清零类函数被频繁调用（可能是顶点/几何缓冲或对象池清理），但不是浮点比较热点。
+
+---
+
+## 3. VIF1 DMA tag 链：无重复消费证明 + 默认关审计开关
+
+### 3.1 静态链路（每次 kick 恰好一次遍历/入队/执行）
+
+DMA 通道写 `D1_CHCR` 启动后（`ps2_memory.cpp` 中 VIF1 通道 `0x10009000`）：
+
+1. **源链异步 worker 路径**（`ps2_memory.cpp:3899-3905`）：
+   - 先 `processPendingTransfers()` 冲刷上一批（`:3901`）；
+   - `vif1EnqueueSourceChainJob(...)` 入队**一个**源链 job（`:3903`）；
+   - 立即 `return true`（`:3904`）——**不会**再走下面的 EE 侧遍历/入队。
+   - 该路径之前的 `s_vif1WalkChain(..., scanDummy)`（`:3875`）是 `scanOnly=true` 的预扫描：`walkOld`/`walkNew` 在 scanOnly 分支只做 SPR 命中判断并 `continue`，不 append 任何 payload（`ps2_memory.cpp:3236-3243`、`:3595-3602`），结果丢弃，不计入字节/标签审计。
+2. **普通 EE 路径**（`ps2_memory.cpp:3908-3935`）：
+   - 取一个缓冲并 `s_vif1WalkChain(...)` **遍历一次**（`:3909`）；
+   - 回写 TADR/ASR0/ASR1/CHCR（`:3910-3913`）；
+   - 非空时构造**一个** `PendingTransfer`，VIF1 推入 `m_pendingVif1Transfers`（`:3917-3929`，`pt.chainData = std::move(chainBuf)` 在 `:3921`）。
+3. **pending 消费**：`processPendingTransfers()`（定义 `:4167`）：
+   - 单次 `for (auto &p : m_pendingVif1Transfers)`（`:4312`）；
+   - 异步时 `vif1EnqueueJob(std::move(p.chainData))`（`:4323`），同步时直接内联处理；
+   - 循环结束 `m_pendingVif1Transfers.clear()`（`:4409`）。向量清空后再次调用为空操作，不存在重复处理。
+4. **worker 执行**（`vif1Worker`，`:954` 起）：
+   - 加锁 `st.q.pop_front()` 取出**一个** job（`:1032`）；
+   - 源链 job 在 worker 上再做一次非 scan 遍历（`isSourceChain` 分支 `:1042`，遍历 `:1045`），普通 job 直接 `std::move(job.data)`（`:1068` 附近）；
+   - `s_vif1Process(workBuf.data(), size)` 执行一次（`:1075`）；
+   - `recycleVifBuf(std::move(workBuf))` 回收（`:1103`），`++st.doneJobs` 一次（`:1107`）。
+5. **CALL/RET 标签栈**：`walkOld` 的 opcode switch（`:3205` REFE/id0、`:3215` CNT/id1、`:3219-3220` REF/REFS/id3/4、`:3224` CALL/id5、`:3241` RET/id6、`:3259` END/id7；`walkNew` 对应 `:3568` 起）。CALL 把返回地址压入两级 ASR 栈（`asr0/asr1` + `asp` 状态机），RET 弹出；空栈 RET 作为链结束处理。ASR0/ASR1 在 kick 时从寄存器读入（`:3859-3860`），遍历后写回（`:3911-3912`），因此跨 DMA 链的 CALL/RET 嵌套由硬件寄存器保持，不会因重新 kick 而丢栈或重复执行。
+
+**结论**：同一 packet 不存在“二次入队/重复执行”的静态路径；唯一的“两次遍历”是异步源链模式下的 scan-only 预扫描（不复制 payload、不执行），与真正的 payload 遍历互斥。
+
+### 3.2 新增默认关审计开关 `PS2X_VIF1_AUDIT`
+
+- 开关：`ps2_memory.cpp:644-652` `vif1AuditEnabled()`，读环境变量 `PS2X_VIF1_AUDIT=1`，**默认关**；关时每个标签只多一个可预测的 false 分支，不做 atomic RMW。
+- 计数器（`:636-643`）：`bytes/tags/call/ret/ref/next/end/chains`，全部 relaxed atomic。
+- 标签记账函数 `vif1AuditTag()`（`:654-673`）：仅统计 VIF1 通道（`channelBase==0x10009000`）、非 scan-only 的标签；
+  - `tags++`；payload 字节按 `qwc*16`（`hasPayload` 时），CHCR.TTE 置位时另加 8 字节标签高位字（与 `appendVifTagData`/`emitSpan(tp+8,8)` 一致）；
+  - opcode 分类：CALL=5、RET=6、NEXT=2、REF/REFE/REFS=0/3/4、END=7。
+- 埋点位置：
+  - `walkOld`：标签处理后 `:3282`；链正常结束 `:3431`（chains++，scan-only 提前 return 不计）。
+  - `walkNew`：`:3645`；`:3823`。
+- 单窗口输出：复用第 7 轮 B4 的 `[wait]` 窗口基线 `B4WaitBaseline`（`:1506` 起），新增 `auditPrev[8]` 快照（字段 `:1509`，构造函数 `:1516-1523`），在 `[wait]` 行之后输出（`:1557-1585`，格式串在 `:1574`）：
+  ```
+  [vif1audit] window_ms=... chains=... bytes=... tags=... call=... ret=... callRetBal=... ref=... next=... end=... | cum_call=... cum_ret=... cum_open=...
+  ```
+  - `callRetBal` 为本窗口 `call-ret` 增量；`cum_open = cum_call - cum_ret` 为累计未闭合 CALL 深度（合法范围 0/1/2，跨链嵌套时可在窗口边界短暂非 0；若长期单调增长且不回落，则提示 RET 缺失/栈异常，需总控批准后再深入）。
+- 口径说明：`bytes` 是实际拷入 chainBuf 的 payload+TTE 字节，不含 16 字节 DMA 标签头本身（标签头由遍历器消费、不进 chainBuf）。
+
+### 3.3 `[wait]` 统计口径复核（第 7 轮 B4 首窗口累计值修复）
+
+- 首窗口基线：`B4WaitBaseline` 为函数内 static（`:1537`），在首次 EE fence 时构造，快照 `g_waitTicks[0..6]`（`:1512-1515`）与本次新增 audit 计数（`:1516-1523`）；每窗口做差值（`:1551-1552`）。因此首窗口是“首次 fence 到首个 4096 次检查点”的真实增量，不再是进程启动以来的累计值。
+- `window_ms` 用 `steady_clock`（`:1542`），EE ms 用 TSC 差值除以 `tpm`（`:1546-1551`），依赖不变 TSC（与 r7 报告一致，Haswell+ 成立）。
+- 残留口径备注（**未改**，避免动既有语义）：
+  1. `g_waitTicks[5]`（日志 `n=`）在两个阻塞入口各 +1：`ps2_vif1_sync_lag` 真正等待时（`:1375`）与 `ps2_vif1_fence` 真正等待时（`:1482`）；`g_waitTicks[0]`（vif1_fence ms）同样在两处累加（`:1374`、`:1481`）。因此 `n`/`vif1_fence` 实际是“fence + lag 等待”的合并口径，单次帧内两个 API 都阻塞时会各计一次（对应两次真实等待，不是同一等待重复计数）。日志标签未区分 lag，属命名精度问题。
+  2. `gs_backpressure`（[3]）嵌套在 `vif1_worker_busy`（[4]）的 TSC 区间内，二者不可相加（r7 报告已说明，当前代码保持）。
+  3. `[wait]` 与 `[vif1audit]` 仅在 `PS2X_VIF1_ASYNC=1`（默认开，见 `:705`）且 EE 线程 fence 路径打印；若关闭异步，审计计数仍累加但没有周期打印点（需要时可再在链结束处加打印，本轮不扩大改动）。
+
+---
+
+## 4. COP1 / UNIMPLEMENTED 回退核查
+
+### 4.1 运行日志证据（r7b）
+
+- `rg -c "guest-fallback-interp" run_r7b_run_err.log` → 无匹配（exit 1），即整个 r7b 运行**没有进入** `executeUnrecompiledCode`，自然没有 COP1/其它指令的解释器回退。
+- 全文件唯一 `UNIMPLEMENTED`：r7b:542 `[cid1] UNIMPLEMENTED cmd=0x00 flags=0x0`，属于 IOP 命令通道（`cid1`），与 EE COP1 无关。
+- VU1 函数回退（不同子系统）：r7b:2247 `[vfunc] taken=1527360 fallback=0 ...`、r7b:2325 `[vfunc] taken=1603648 fallback=0 ...`。
+- 任务书所述字面量 `guest-fallback-interp=0`：在 `PS2Recomp` 全仓与 `_diag` 全部日志中均**不存在**（已用 `rg "guest-fallback-interp=0"` 核实）。代码里的回退计数是 `executeUnrecompiledCode` 内的 static 变量，仅在每 1000 次调用的 summary 行输出（`:5234-5237`）；0 次调用时不会打印任何 summary 行。因此“=0”的等价证据是“无 entry/summary/UNIMPLEMENTED 行”，而非某行字面 `=0`。
+
+### 4.2 代码打点（非静默）
+
+- 回退入口/限流/汇总：`ps2_runtime.cpp:5227`（entry，前 20 次）、`:5234-5237`（每 1000 次 summary：`calls/cop1/fpuLdSt`）、`:5307`（PC 越界）。
+- 未实现指令统一走 `reportUnimplementedInterp`：`:5196` 打印 `[guest-fallback-interp] UNIMPLEMENTED pc=... inst=... op=... funct=...`（按 PC 限流，前 200 个不同 PC）。
+- COP1（op=0x11）：`:5388` 起；仅 fmt=S(16) 实现，其它 fmt 在 `:5393-5399` 调 `reportUnimplementedInterp`；已实现 add/sub/mul/div/sqrt/abs/mov/neg 与 adda/suba/mula/madd/msub（`:5403-5418`），未知 funct 在 `:5419-5422` 上报；成功处理 `++s_cop1Handled`（`:5426`）。
+- LWC1/SWC1（op=0x31/0x39）：`:5430-5446`，原始 32 位位拷贝，`++s_fpuLoadStore`。
+- 主 switch default：`:5459` `reportUnimplementedInterp`。
+
+**判定**：不存在“静默 COP1 回退”；任何未实现路径都有带 PC/指令字的限流日志。r7b 实测回退次数为 0（无任何 `[guest-fallback-interp]` 行）。
+
+---
+
+## 5. `[stall:diag] cur=0` 误报修正
+
+### 5.1 `cur` 来源（是否硬编码场景地址）
+
+- `g_trackedCurScene` / `g_trackedCurVtable` 定义于 `ps2_runtime.cpp:1195-1196`（atomic）。
+- 唯一写入点是 AE3 SceneManager 钩子 `0x15A488`（`ps2_runtime.cpp:4074-4092`）：
+  - `:4075-4076` 从 `a0` 读 `curScene=[a0]`、`curVtable=[curScene]`（**动态对象指针，不是硬编码场景地址**）；
+  - `:4082-4091` 仅在 `curScene/nextScene` 变化时打印 `[scene] SceneManager transition`、更新 `g_lastSceneTransitionTime` 与两个 atomic。
+- AE3 专属硬编码的是 **vtable 常量 `0x006adfa8`**（`:4093` 钩子内判定；另见 `:3859`、`:9762`、`:10857`）以及场景状态偏移 `+0xF4`/`+0x118`（`:10869-10870`）。`0x15A488` 在函数表中已注册（`register_functions.cpp:15657`，索引 92450，映射到 `sub_0015A3D0_0x15a3d0` 的隐藏入口）。
+- `g_lastSceneTransitionTime` 初值为进程启动时刻（`ps2_runtime.cpp:1241`）。
+
+### 5.2 误报机理与基线证据
+
+- r7b 全程**没有** `[scene] SceneManager transition` 行（rg 无匹配），即该钩子要么未被调用、要么 `cur/next` 始终为 0（`:4082` 的变化条件不满足，不更新时间戳）。
+- 于是 `timeInScene = now - g_lastSceneTransitionTime` 随进程时间无限增长，`ps2_runtime.cpp:10914` 的 `timeInScene>=10` 每 10s 触发一次 “Same scene”，但 `cur/vtable` 始终为 0：
+  - r7b:106 `Same scene for 37s: cur=0x00000000 (vtable=0x00000000) FPS=3 ...`
+  - r7b:256 `... 40s ...`
+  - r7b:2066 `Same scene for 150s: cur=0x00000000 ... FPS=5 ...`
+  - r7b:2207 `... 160s ... FPS=4 ...`
+- 日志开头确认运行的是 AE3 亚洲版：r7b:8 `[AE3-ASIA] Asia build detected (elf=SCAJ_201.44 ...)`。任务书所述“《奥特曼格斗进化3》战斗”与本基线 ELF 不一致；但本修复是**数据驱动**（`cur==0 && vtable==0` 即探针未武装），不依赖游戏 ID/序列号，对任何标题都成立，故未额外加入序列号判断（也避免在无法核实其它标题 serial 时误判）。
+
+### 5.3 修复方案（默认关，行为与基线一致）
+
+- 新增环境开关 `PS2X_STALL_DIAG_FIX`（`ps2_runtime.cpp:10927-10930`，static 只读一次）：
+  - **默认未设置/`0`：完全走原逻辑**，`[stall:diag] Same scene ...` 与 `probe_ae::onBlStallDiag(...)` 调用不变（`:10943-10950` 的 else 分支）。
+  - 设为 `1` 且 `cur==0 && vtable==0`（`:10931`）：不打印误导性 “Same scene for Ns”，改为每个“未武装片段”（上升沿）打印一次：
+    `[stall:diag] suppressed false same-scene report: scene probe inactive cur=0x00000000 vtable=0x00000000 (AE3 SceneManager 0x15A488 never armed; PS2X_STALL_DIAG_FIX=1). FPS=... Last 5 distinct fns: ...`（`:10938-10940`）。
+  - 一旦探针武装（cur/vtable 非 0），`s_stallInactiveNoted` 复位（`:10945`），下次再失活会重新提示一次。
+- `[stall:lib]/[stall:timer]/[stall:gs]/[stall:intc]` 原始寄存器转储块（`:10951-10977`）在两种模式下都照常输出，不丢排障信息。
+- `probe_ae::onBlStallDiag` 当前在 `probe_ae.cpp:4007-4010` 即提前 return（`return; // Task BM`），实际为空操作；修复在未武装分支跳过它不产生行为差异。
+- **回退方法**：不设置 `PS2X_STALL_DIAG_FIX`（或设为 `0`）即恢复基线逐 10s “Same scene” 行。
+- 备注（未改）：`[wait] n=` 合并了 fence 与 sync_lag 两类阻塞计数，见 §3.3。
+
+---
+
+## 6. 编译验证（单 TU，全部 exit 0）
+
+使用 `C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1`（参数 `-Tag r8b4_mem` / `r8b4_rt`）：
+
+| TU | exit | 日志 | 目标文件 |
+|---|---|---|---|
+| `PS2Recomp\ps2xRuntime\src\lib\ps2_memory.cpp` | 0 | `_diag\r8b4_mem_compile.log`（另存 `r7_r8b4_mem_compile.log`） | `r8b4_mem.obj` 5,214,170 B |
+| `PS2Recomp\ps2xRuntime\src\lib\ps2_runtime.cpp` | 0 | `_diag\r8b4_rt_compile.log`（另存 `r7_r8b4_rt_compile.log`） | `r8b4_rt.obj` 18,300,332 B |
+
+recomp TU 特殊说明：主构建通过 `RECOMP_CLANG_LIB` 导入预编译 `build_clang\recomp_source_clang.lib`（`CMakeLists.txt:38-45`），`compile_commands.json` 中**没有** `recomp_source\*.cpp` 条目（unity 构建且为 IMPORTED 库），`r7_compile_tu.ps1` 对该文件报 “No compile_commands.json entry matches”。为此新增 `_diag\r8b4_compile_recomp.ps1`（仅 `_diag` 下的辅助脚本）：复用已验证可编译的 `ps2_memory.cpp` 命令（相同 defines/include），把源替换为目标、显式追加 `-I...\recomp_source`（`ps2_recompiled_functions.h` 所在目录）、`/Y-` 关闭 PCH、重定向 `/Fo//Fd`。
+
+| TU | exit | 日志 | 目标文件 |
+|---|---|---|---|
+| `recomp_source\sub_00497100_0x497100.cpp` | 0 | `_diag\r8b4_rc_compile.log` | `r8b4_rc.obj` 3,779,309 B |
+
+三个日志均无 `error C` / `fatal error`。未做链接（单 TU 语法/代码生成检查）；改动均为自包含的 static 辅助函数与调用点，无跨 TU 新符号。
+
+---
+
+## 7. 给总控的实跑建议
+
+1. **原生入口命中**：跑 r8 基线后
+   `rg -n "\[r8\] native-hit" <run_log>`
+   预期先出现 4 行首命中，随后周期性 `[r8] native-hit-summary`；若某地址无首行，说明该隐藏入口在本次运行未被调用（可结合 `register_functions.cpp:425153-425156` 的索引与 `[vfunc]` 数据交叉验证）。
+2. **VIF1 DMA 审计**：以 `PS2X_VIF1_AUDIT=1` 启动（默认关，不影响基线），
+   `rg -n "\[vif1audit\]" <run_log>`
+   观察窗口 `callRetBal`（增量应在 0 附近）与 `cum_open`（稳态应回落至 0/1/2；若持续单调增长，再提任务给 B4 深入）。`bytes/tags/chains` 可与 `[wait] window_ms` 对齐看吞吐。
+3. **stall 误报**：以 `PS2X_STALL_DIAG_FIX=1` 启动，
+   `rg -n "stall:diag" <run_log>`
+   未武装时只应出现一次 `suppressed false same-scene report`；`[stall:lib/timer/gs/intc]` 仍每 10s 输出。对比关闭开关的基线即可确认误报消除且无信息丢失。
+4. 三个开关相互独立、默认全关（`PS2X_VIF1_AUDIT`、`PS2X_STALL_DIAG_FIX`；`PS2X_VIF1_ASYNC` 为既有默认开，未改动）。
+5. B1–B5 正在并行改 `ps2_dx11_gs_backend.cpp`/`gs_frontend.cpp`/`vu1_func.inc` 等文件；本报告的 `ps2_memory.cpp`/`ps2_runtime.cpp` diff 中**只认 R8-B4 注释标记的 hunk**，其余为并行代理改动。建议总控在全部子代理合入后统一跑一次完整构建与实跑。
+
+---
+
+## 8. 未验证项 / 限制
+
+- 未启动游戏（按约束由总控串行实跑）：四个入口的实际命中数、`[vif1audit]` 配平数值、`PS2X_STALL_DIAG_FIX` 的运行时效果均**未实测**，仅完成静态审计与编译。
+- `cum_open` 的跨链 CALL 嵌套语义需真实运行确认；静态上 ASR0/ASR1 跨链保持，合法嵌套可使窗口边界非 0。
+- `0x4e6e2c` 的“非自旋”结论基于全函数静态无 MMIO + 宿主 fence 等待证据；若要证明它在长时卡顿中从不被反复执行，需要 PC 采样时间序列（建议后续用 PS2X_PROF_SAMPLE）。
+- recomp TU 用 cl 单文件编译验证（非 clang-cl、非完整链接）；与正式 clang 预编译库的 ABI/代码生成差异未覆盖，但本次改动不涉及 ABI。
+- `recomp_source/` 在超仓 `.gitignore:9` 被忽略，`git diff` 不显示该文件；其改动以本报告 §1 行号与 `r8b4_rc.obj` 编译产物为准。
+- 未发现需要总控批准的疑似重编译 bug；§3.3 的 `n`/`vif1_fence` 口径混合（fence+lag）仅为命名精度问题，未改既有语义。
+
+---
+
+## 9. 末尾：`git diff --name-only` 原始输出
+
+> 仓库结构：`ApeEscape3_Recomp` 为超仓；`PS2Recomp` 是嵌套 git 仓库（超仓中显示为 submodule 型 ` m PS2Recomp`）。`recomp_source/` 被超仓 `.gitignore:9` 忽略。以下为 2026-12-17 编译完成后实测输出。
+
+超仓 `git -C C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp diff --name-only`：
+
+```
+CMakeLists.txt
+PS2Recomp
+config.toml
+tools/clang_recomp/CMakeLists.txt
+tools/fix_hidden_entries.py
+tools/split_returns.txt
+```
+
+嵌套仓 `git -C C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp diff --name-only`（含 B1/B2/B3/B5 等并行代理改动；**B4 仅 `ps2xRuntime/src/lib/ps2_memory.cpp` 与 `ps2xRuntime/src/lib/ps2_runtime.cpp` 中带 `R8-B4` 注释的 hunk**）：
+
+```
+ps2xIOP/src/spu2/spu2_mixer.cpp
+ps2xIOP/src/spu2/spu2_state.cpp
+ps2xRecomp/include/ps2recomp/code_generator.h
+ps2xRecomp/src/lib/code_generator.cpp
+ps2xRecomp/src/lib/function_emitter.cpp
+ps2xRecomp/src/lib/ps2_recompiler.cpp
+ps2xRuntime/CMakeLists.txt
+ps2xRuntime/include/ps2_runtime.h
+ps2xRuntime/include/runtime/ee_scheduler.h
+ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+ps2xRuntime/src/lib/gs/gs_frontend.cpp
+ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp
+ps2xRuntime/src/lib/probe_ae.cpp
+ps2xRuntime/src/lib/ps2_memory.cpp
+ps2xRuntime/src/lib/ps2_runtime.cpp
+ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+ps2xRuntime/src/lib/vu/vu1_func.inc
+ps2xRuntime/src/main.cpp
+```
+
+B4 两文件 diff 规模（含并行代理未提交改动，非 B4 单独行数）：
+
+```
+ ps2xRuntime/src/lib/ps2_memory.cpp  | 268 ++++++++++++++++++-
+ ps2xRuntime/src/lib/ps2_runtime.cpp | 495 ++++++++++++++++++++++++++++++------
+ 2 files changed, 675 insertions(+), 88 deletions(-)
+```
+
+`recomp_source/sub_00497100_0x497100.cpp` 因 gitignore 不出现在 diff；其 B4 改动见 §1.1/§1.2（计数调用 :154/:176/:198/:223，辅助命名空间 :24-108）。
+
+---
+
+## 10. 阶段 1 实测回填（总控 r8 串行实跑反馈，2026-12-17）
+
+> 总控重建 `build_clang\recomp_source_clang.lib`（r8_build_clang_2/3.log，exit 0）并重链 `ps2EntryRunner.exe`（r8_build_2.log，exit 0），串行实跑 r8_base 120s、r8_nullps 120s、r8_probe2 120s、r8_obs 150s、r8_cpuraster 30s。以下结论均有日志/二进制证据。
+
+### 10.1 `[r8] native-hit*` 全零：代码已在运行二进制中，是“未被调用”而非“没编进去”
+
+**(1) 编译/链接链核对（排除构建未更新）**
+
+- 源文件 mtime `2026-12-17 10:58:33`（10003 B）；clang unity `build_clang\CMakeFiles\recomp_source_clang.dir\Unity\unity_105_cxx.cxx` 经 junction `C:\Users\nb\Doubao\chats\2026-12-16\new-chat → C:\Users\nb\Desktop\zhz3` 以绝对路径 `#include` 本文件；`unity_105_cxx.cxx.obj` 在 11:00 后重编；`recomp_source_clang.lib` mtime `11:29:19`（221,304,638 B）；`ps2EntryRunner.exe` mtime `11:39:35`（173,145,088 B）。
+- 对运行 exe 做 ASCII 字节搜索，B4 字符串均在：`native-hit-summary`@155338489、`native-hit 0x`@155338465、`49711c=`@155338510、`suppressed false same-scene`@156656269、`PS2X_VIF1_AUDIT`@156777920、`vif1audit`@156778817。
+- 同一 exe 的 stall 修复在 r8_obs 实际生效（见 §10.3），证明运行的就是本次重链产物；native-hit 计数代码随同一 recomp 库链入。
+- 五个 r8 日志（err/out）`rg "native-hit"` 均 0 匹配；stderr 通道正常（`[stall:diag]` 等 ps2xSafeLog 行就在 `*_err.log`），不存在“打印到别的流”的问题。
+
+**(2) 调用方分析：只能经函数表间接进入，r8 测试窗口未到达调用路径**
+
+- 全 `recomp_source` 搜索：除本文件与 `register_functions.cpp` 外，**没有任何**对 `0x49711c/24/2c/38` 的直接地址引用，也没有对表索引 `941127/941129/941131/941134` 的引用；函数名 `sub_00497100_0x497100` 仅出现在头文件声明（`ps2_recompiled_functions.h:13539`）、注册表（基址 `register_functions.cpp:262665` 索引 941120；四隐藏入口 `:425153-425156`）与自身定义。即这些入口只能由客户机间接调用（`jalr`/跳转表）经函数表分发，或由本函数 switch 进入。
+- 四个入口的真实语义（`sub_00497100_0x497100.cpp:153-240`）是 FPU 微桩：
+  - `0x49711c`：延迟槽 `mov.s $f0,$f12`（`:162-163`）后 `jr $ra`；
+  - `0x497124`：延迟槽 `mul.s $f0,$f12,$f12`（`:184-185`）后返回；
+  - `0x49712c`：`adda.s $f12,$f12`（`:199-201`）+ 延迟槽 `msub.s $f0,$f12,$f12`（`:209-210`）；
+  - `0x497138`：`mul.s $f1,$f12,$f12`、`sub.s $f0,$f12,$f1`、`lwc1 $f1,0x67db58` 后返回（`:224-238`）。
+- **历史日志证明它们是真实运行时目标，而非死代码**：r6/r7 早期运行中它们由 IndirectCall 进入并落入 guest 解释器，例如 `run_opt_after_err.log:569-587`：
+  - `[guest-fallback-interp] entry #0 targetPc=0x0049711c from sourcePc=0x00496168 kind=IndirectCall ra=0x00496170`
+  - 同文件 `:576` `targetPc=0x00497138 from sourcePc=0x0016bed0`、`:581` `0x49712c from 0x00166618`、`:585` `0x497124 from 0x00165f20`；
+  - 对应未实现 COP1 指令 `0x497120/28/2c/34/38/44/48/50`（`r7_b2_elf_check.out.txt:5-15`）。r7 B2 随后把 4 个隐藏入口注册进函数表（`r7_b2_apply.txt:2-5,10-12`，“registrations: 4”）。
+- **r8 窗口未到达这些调用方**：历史调用源 PC `0x496168/0x16d8c4/0x16bed0/0x166618/0x166404/0x165f20` 在五个 r8 日志中均无出现；r8 的 stall “Last 5 distinct fns” 集中在 `0x1dbdcc/0x42e780/0x42e300/0x3c3470/0x3c5f78`（如 `r8_base_err.log:74/514`），没有 `0x4971xx`。这些短窗口（120–150s，FPS 3–5）停留在菜单/卡顿场景，未进入触发这些 FPU 桩的玩法/动画数学路径。
+
+**(3) 结论（如实表述）**
+
+- 在本次 5 个 r8 短运行中，四个隐藏入口**确实一次都没有被执行**，计数器为 0 与“未调用”一致；这不是编译/链接/日志问题。
+- 但**不能据此断言这些入口是死代码、或 B2 隐藏入口修复“全局收益为零”**：r6/r7 历史日志已证明它们在特定场景由间接调用触发，且 r7b/r8 既无 fallback 也无命中，只能说明“被测场景未覆盖”。B2 注册 + COP1 原生实现的价值要在能到达 `0x16xxxx/0x496168` 调用链的场景（如 r6/r7 的 opt 长跑）才能被计数器/无 fallback 双重验证。
+- **最小验证办法**：跑到历史上触发这些桩的场景后执行
+  `rg -n "\[r8\] native-hit" r8_<run>_err.log`
+  预期先出现 4 行首命中、随后 summary；若跑到对应玩法场景仍为 0，再排查间接调用分发表（`g_ps2RecompiledFunctionTable` 对 `0x4971xx` 的索引映射）是否被其它注册覆盖。当前静态证据（注册表 `:425153-425156`、exe 字符串、历史 IndirectCall 记录）不支持“分发被绕过”的判断。
+
+### 10.2 `[vif1audit]` 实测：CALL/RET 全窗口配平、open=0，支持无重复消费
+
+r8_obs（`PS2X_VIF1_AUDIT=1`）共 12 个窗口，全部 `call==ret`、`callRetBal=0`、`cum_open=0`、`chains==end`。稳态窗口（`r8_obs_err.log:1583`，即总控引用行）：
+
+```
+[vif1audit] window_ms=5169 chains=12 bytes=29536880 tags=204354 call=19800 ret=19800 callRetBal=0 ref=119690 next=8171 end=12 | cum_call=230576 cum_ret=230576 cum_open=0
+```
+
+- 吞吐：29,536,880 B / 5.169 s ≈ **5.71 MB/s**；标签速率 ≈ 39,535 tags/s；平均 ≈ 144.5 B/tag（payload+TTE 口径，不含 16B 标签头）。
+- 其它窗口同构：首窗加载 `:711` `window_ms=20328 chains=249 ... call=15623 ret=15623 ... cum_open=0`；稳态 `:801/:906/:997/:1067/:1135/:1214/:1285/:1360/:1442/:1508` 均为 11–12 chains、call/ret 相等、open=0。
+- 解读：每个 DMA 链的 CALL/RET 两级栈在窗口内与累计层面都完全闭合，END 数与 chains 数一致（12/12），没有标签泄漏或栈失衡；结合 §3.1 的单次遍历/单次入队/单次出队/单次执行代码路径，**支持“同一 packet 无二次入队/重复执行”**。
+- 边界说明：CALL/RET 配平本身不能单独排除“同一 packet 被复制执行两次但两次都配平”；无重复消费的最终依据是静态单消费链路（`ps2_memory.cpp:3909/3928/4312/4409/1032/1075`），audit 提供的是标签级一致性与吞吐合理性佐证。另：仅 r8_obs 设置了 `PS2X_VIF1_AUDIT=1`，其余 4 个 run 无 `[vif1audit]` 行（符合默认关设计）。
+
+### 10.3 `[stall:diag]` 修复实测：开关生效，误报被抑制
+
+- r8_obs（`PS2X_STALL_DIAG_FIX=1`，150s）：`rg -c "stall:diag"` = **1**，且为纠正行（`r8_obs_err.log:84`）：
+  ```
+  [stall:diag] suppressed false same-scene report: scene probe inactive cur=0x00000000 vtable=0x00000000 (AE3 SceneManager 0x15A488 never armed; PS2X_STALL_DIAG_FIX=1). FPS=4. Last 5 distinct fns: 0x0042e780 0x001dbdcc 0x0042e780 0x001dbdcc 0x0042e780.
+  ```
+  全程无 `Same scene for Ns` 行（探针未武装，按“每个未武装片段一次”设计只打一行）。
+- 对照 r8_base（开关默认关，120s）：共 **7** 行 `[stall:diag]`，仍为误报，例如 `r8_base_err.log:74`：
+  ```
+  [stall:diag] Same scene for 56s: cur=0x00000000 (vtable=0x00000000) FPS=3. Last 5 distinct fns: 0x001dbdcc 0x0042e780 0x001dbdcc 0x0042e780 0x001dbdcc.
+  ```
+  `:238`（60s）、`:514`（70s，FPS=21、fns 已变化但 cur 仍为 0）同样如此。
+- 结论：默认行为与基线一致（仍每 10s 报 cur=0）；显式开启后误报消除且不丢 `[stall:lib/timer/gs/intc]` 原始转储。
+
+### 10.4 阶段 1 遗留
+
+- native-hit 的非零实测仍待覆盖 `0x16xxxx/0x496168` 调用链的场景；计数器与二进制均已就绪，无需再改代码。
+- `[vif1audit]` 仅 obs 单配置采样；若总控需要多配置对比，可在 base/nullps/probe2 也加 `PS2X_VIF1_AUDIT=1` 复跑。
+- 本节所有行号基于 2026-12-17 11:51–12:02 生成的 r8 日志；若后续并行代理再改 `ps2_memory.cpp/ps2_runtime.cpp`，行号可能漂移，以 `rg` 字符串为准。
+
+===== END FILE =====

@@ -1,0 +1,444 @@
+﻿===== FILE: r15_builder_a_batch2_audit.md | Size=8403 | Hash=D8FD80E11E93 =====
+# R15 Builder-A · 第二批残余 Bug 审计（仅定位核验，未改产品文件）
+
+- 审计时间：2026-12-19
+- 审计人：Builder-A（DX11 核心）
+- 边界：**本轮未修改任何产品文件**；以下为符号定位、调用链与行为核验结论。待 Critic 独立复核属实、总控放行后再修。
+- 依据：`C:\Users\nb\Downloads\zhz3_dx11.md`；本批名下两项：
+  1. `ps2_dx11_present.cpp`：`PS2X_DX11_PRESENT_INTERVAL` 的 `strtoul` 无上限，DXGI Present 仅接受 0..4，需钳制 [0,4]。
+  2. 自查 `ps2_dx11_gs_backend.cpp`：`activePages` 是否可能超过 `g_pages[128]` 容量。
+
+---
+
+## 一、present interval 解析与 Present 调用链核验
+
+### 1.1 定位结果（真实源码行号）
+| 项 | 位置 | 说明 |
+| :--- | :--- | :--- |
+| 环境变量解析 | `ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp:271`，函数 `initDx11Present()`（定义于 `:243`） | `g_p.interval = iv ? static_cast<uint32_t>(std::strtoul(iv, nullptr, 10)) : 1u;` |
+| 字段类型/默认 | 同文件 `:84`，结构体 `Dx11Present` | `uint32_t interval = 1;` |
+| Present 调用 | 同文件 `:734`，函数 `ps2x_dx11_present_rgba`（`extern "C"`，`:583`） | `HRESULT presentHr = g_p.swap->Present(g_p.interval, 0);` |
+| 失败分流 | 同文件 `:735–750` | `FAILED(presentHr)` → `isDeviceRemovedHr()` 判定；非设备丢失则按 1/300 节流日志，`return 0` 交调用方回落 Vulkan。 |
+
+### 1.2 调用链（自外而内）
+1. 外部调用 `ps2x_dx11_present_rgba(rgba, w, h, strideBytes, validW, validH)`（`:583`）。
+2. `++g_p.presentCalls;`（`:587`）→ `initDx11Present()`（`:588`）。
+3. `initDx11Present()` 在设备/交换链创建阶段解析 `PS2X_DX11_PRESENT_INTERVAL`（`:271`），结果存入 `g_p.interval`；该值在本进程后续所有 Present 复用（init 失败重试时会重新解析）。
+4. 渲染/上屏后 `g_p.swap->Present(g_p.interval, 0)`（`:734`）。
+5. 失败处理：设备丢失走 `markDeviceLost("Present", ...)`（`:741`）重建；其余错误节流记录后 `return 0`（`:743–750`）。
+
+### 1.3 当前解析行为（`std::strtoul(iv, nullptr, 10)`，Windows LLP64：`unsigned long` 32 位）
+| 输入示例 | strtoul 结果 | 转 uint32_t 后 `interval` | 是否落在 DXGI 合法域 [0,4] |
+| :--- | :--- | :--- | :--- |
+| 未设 / 空串 / 纯空白 | 走默认分支 → `1u` | 1 | 是 |
+| `"0"` / `"1"` / `"2"` / `"3"` / `"4"` | 0 / 1 / 2 / 3 / 4 | 同左 | 是 |
+| `"5"`、`"100"`、`"4294967295"`（可解析但越界） | 原样返回（不截断） | 5 / 100 / 4294967295 | **否** |
+| 非数字开头（`"abc"`、`"12x"` 前缀 `12`） | 0（或前缀数值） | 0（或 12） | 视前缀而定 |
+| 负数 `"-1"`、`"-5"` | strtoul 按取负回绕，接近 ULONG_MAX | 很大的 uint32 值 | **否** |
+| 数值上溢（> 4294967295） | 返回 ULONG_MAX，`errno=ERANGE` | 4294967295 | **否** |
+
+- 现状：解析后**没有任何上界/下界钳制**，也未检查 `errno` 或非法字符串；`interval` 直接进入 `Present`。
+- DXGI 契约：`IDXGISwapChain::Present(uSyncInterval, uFlags)` 的 `uSyncInterval` 合法域为 **0..4**（0 = 立即，1..4 = 等待 N 个垂直周期）。超出范围属非法 API 调用，通常返回 `E_INVALIDARG`（或 `D3D11_ERROR_INVALID_CALL`）。
+
+### 1.4 风险评估
+- **崩溃性**：低。非法 interval 不会解引用空指针；当前代码在 `FAILED(presentHr)` 后会回落 Vulkan 路径（`return 0`）。
+- **功能性**：中。若环境变量被设为 >4、负数或上溢值，**每一帧** Present 都以非法同步间隔调用，命中失败分支；设备丢失判定不匹配时仅节流记录（1/300），表面表现为 DX11 路径不可用、持续回落 Vulkan。
+- **一致性**：`interval` 解析只在 `initDx11Present()` 内做一次；除 `:734` Present 与日志（`:329`、`:769`）外，未发现其他使用点。
+
+### 1.5 建议修复（**待放行，暂不改**）
+- 在 `:271` 解析后钳制到 DXGI 合法域：
+  - 解析得到 `uint32_t v`；`interval = (v > 4u) ? 4u : v;`（等价于 `std::min(v, 4u)`，下界天然 ≥0）。
+  - 可选：对负数/上溢/非数字回退默认 `1u` 或 `0u`，并在节流日志中体现；最小改动仅做上界 `min(v,4)`。
+- 观察项（不在本批改动范围）：该文件直接调用 `std::strtoul` 但未 `#include <cstdlib>`（头文件清单 `:28–33` 为 algorithm/cstdint/cstdio/cstring/mutex/string），当前依赖 MSVC 头文件传递包含；若后续编译环境收紧，需补 `<cstdlib>`。
+
+---
+
+## 二、backend `activePages` 容量自查（`ps2_dx11_gs_backend.cpp`）
+
+### 2.1 定位结果
+| 项 | 位置 | 内容 |
+| :--- | :--- | :--- |
+| 紧凑页打包函数 | `ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp:4992–5030`，`uint32_t uploadHwAux(const PageSet&, const PageSet&) const` | 本地 `uint32_t activePages[512];`（`:4996`）；扫描 `pg = 0..511`，命中即 `activePages[pageCount++] = pg;`（`:5000–5007`）；`std::memcpy(d + 36, activePages, pageCount * sizeof(uint32_t));`（`:5026`）。 |
+| 常量缓冲大小 | `:2869` | `cbd.ByteWidth = (36u + 512u) * 4u;` = 548 个 uint32 = **2192 B = 137×16B**。 |
+| HLSL `g_pages` 声明 | `kHwInitVsSrc :1030`、`kHwInitPsSrc :1071`、`kHwResolveCsSrc :1117` | `uint4 g_pages[128];`（另含 `uint4 g_mask[4] / g_zmask[4] / uint g_fbp / g_fbw / g_zbp / g_pageCount`）。 |
+| 派发使用 | 页初始化 `:5069` `DrawInstanced(4, activePages, 0, 0)`；计算回写 `:5113` `Dispatch(activePages, 1, 1)`；`activePages == 0` 不派发（`:5009`、`:5104`）。 |
+| Shader 侧早退 | VS `:1039`、CS `:1143`：`if (iid/gid.x >= g_pageCount) return/clipped;` |
+
+### 2.2 容量对齐核算
+| 区域 | HLSL 容量 | C++ 写入 | 对齐结论 |
+| :--- | :--- | :--- | :--- |
+| `g_mask[4]` uint4 | 4×4 = 16 uint32 = 64 B | `d[0..15]` | 对齐 |
+| `g_zmask[4]` uint4 | 16 uint32 = 64 B | `d[16..31]` | 对齐 |
+| 头 `g_fbp/g_fbw/g_zbp/g_pageCount` | 4 uint32 = 16 B | `d[32..35]` | 对齐 |
+| `g_pages[128]` uint4 | 128×4 = **512 uint32 = 2048 B** | `d[36 .. 36+pageCount-1]` | 见下 |
+
+- C++ 本地数组 `activePages[512]`：循环上界 512、每 pg 至多入队一次 ⇒ `pageCount ≤ 512`，**本地栈数组不会溢出**。
+- 常量缓冲 `d+36` 之后剩余 `548 − 36 = 512` 个 uint32；`pageCount ≤ 512` 时 `memcpy` 写满 `d[36..547]`，**恰好不越界**。
+- HLSL 读取：`g_pages[iid>>2][iid&3]`，线性下标等价于 `iid`；`iid < pageCount ≤ 512`，落在 512 个 uint32 容量内，**当前无 HLSL 越界**。
+
+### 2.3 结论与残余风险
+- **结论**：在现有循环上界（512）与缓冲/数组容量（512 uint32）一致的前提下，`activePages` **今天不会超过** `g_pages[128]` 容量；不存在已确认的越界写。
+- 残余风险（均为“隐式不变量未强制”，非现行缺陷）：
+  1. `pageCount` 未与 HLSL `g_pages` 容量做显式对齐校验；一旦循环范围、cb 大小或 HLSL 数组被改动，`memcpy` 与 shader 索引缺少保护，可能静默写穿常量缓冲或越界读。
+  2. 命名 `g_pages[128]` 易被误读为“128 个 uint32”；实际是 **128 个 uint4 = 512 个 uint32**。后续维护若按 128 uint32 理解并据此截断，会引入错位。
+  3. 若未来出现 `pageCount > 512` 的来源（当前代码路径不可能），`:5026` 的 `memcpy` 会写穿 2192 B 常量缓冲。
+- Shader 侧已有 `g_pageCount` 早退（`iid >= g_pageCount`），越界实例/线程不会执行页映射。
+
+### 2.4 最小防护建议（**待放行，暂不改**）
+- 在 `:5026` `memcpy` 前显式钳制容量，与 HLSL `g_pages[128] uint4` 的 512 uint32 容量对齐，例如：
+  - `const uint32_t kHwMaxPages = 512u; if (pageCount > kHwMaxPages) pageCount = kHwMaxPages;`
+  - 再以钳制后的 `pageCount` 写 `d[35]` 与 `memcpy` 长度。
+- 配套：在 `g_pages` 声明处注释写明“128 × uint4 = 512 uint32”，避免容量误读；可加编译期断言或 `static_assert` 核对 cb 元素数。
+
+---
+
+## 三、本轮未做事项（边界声明）
+- 未修改 `ps2_dx11_present.cpp`、`ps2_dx11_gs_backend.cpp` 或任何头文件；未执行 cmake/ninja/cl/msbuild/ctest/实机。
+- 未改动备份目录、MD 文件；未新增/删除其他产品文件。
+- 上述两项均为审计定位与建议，**待 Critic 复核 + 总控放行后**再进入修复。
+
+===== END FILE =====
+===== FILE: r15_builder_a_batch2_report.md | Size=7505 | Hash=9BEAE9D06F4C =====
+# R15 Builder-A · 第二批修复报告（Critic 已放行）
+
+- 修复时间：2026-12-19
+- 裁决依据：`_diag/r15_critic_report.md` §14 裁决总表（5.3 A·present interval `ALLOW_FIX`；A·backend activePages 防御性钳制 `ALLOW_FIX`）、§9.7 REJECT-1、§5.3/§572。
+- 边界：本轮只改名下两个产品文件；未改头文件、备份、MD；**未执行** cmake/ninja/cl/msbuild/ctest/实机/GUI。
+
+## 1. 修改文件与行号
+
+| 文件 | 改动位置 |
+| :--- | :--- |
+| `ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp` | 直接包含 `:29/:32/:34`；interval 解析块 `:273–295`；生效值日志 `:352–353`；Present 调用 `:758` |
+| `ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp` | HwAux 常量 + `static_assert` `:2052–2061`；`ByteWidth` 绑定 `:2887`；`uploadHwAux` 数组与钳制 `:5014`、`:5032–5033`；`memcpy` `:5049` |
+
+## 2. present.cpp：interval 严格 clamp [0,4]（Critic 5.3 / §9.7）
+
+### 2.1 代码改动
+- 直接补包含（原先依赖传递包含）：
+  - `:29` `#include <cctype>`（`std::isspace`）
+  - `:32` `#include <cstdlib>`（`std::strtoul`/`std::getenv`）
+  - `:34` `#include <cerrno>`（`errno`/`ERANGE`）
+- 解析块（`:277–295`）：
+  ```cpp
+  uint32_t parsedInterval = 1u;
+  if (const char *iv = std::getenv("PS2X_DX11_PRESENT_INTERVAL"); iv && *iv != '\0')
+  {
+      const char *s = iv;
+      while (std::isspace(static_cast<unsigned char>(*s)))
+          ++s;
+      const bool leadingMinus = (*s == '-');
+      errno = 0;
+      char *end = nullptr;
+      const unsigned long v = std::strtoul(iv, &end, 10);
+      const bool noDigits = (end == iv);
+      const char *t = end;
+      while (std::isspace(static_cast<unsigned char>(*t)))
+          ++t;
+      const bool trailingOk = (*t == '\0');
+      if (errno != ERANGE && !noDigits && trailingOk && !leadingMinus && v <= 4u)
+          parsedInterval = static_cast<uint32_t>(v);
+  }
+  g_p.interval = std::min<uint32_t>(std::max<uint32_t>(parsedInterval, 0u), 4u);
+  ```
+
+### 2.2 非法输入判定表（静态推演）
+| 输入 | 判定 | 最终 `g_p.interval` |
+| :--- | :--- | :--- |
+| 未设 / 空串 / 纯空白 | 走默认分支 | 1 |
+| `"0"` / `"1"` / `"2"` / `"3"` / `"4"` | 数字完整、无负号、≤4 | 0..4 原值 |
+| `"5"` / `"100"` | `v <= 4u` 失败 → 回退 | 1 |
+| `"-1"` / `"-5"` | `leadingMinus` 为真 → 回退（**不**走 strtoul 无符号回绕成巨大值） | 1 |
+| `"abc"` | `noDigits`（`end == iv`）→ 回退 | 1 |
+| `"12x"` | 尾部非空白（`trailingOk=false`）→ 回退 | 1 |
+| 上溢 `>4294967295` | `errno == ERANGE` → 回退 | 1 |
+| `" 3 "` | 前后导空白跳过，尾部干净 | 3 |
+
+### 2.3 调用链与“确实使用钳制值”证据
+- 入口 `extern "C" ps2x_dx11_present_rgba(...)` → `initDx11Present()`（解析 interval，`:273–295`）→ 渲染/上屏 → `:758` `HRESULT presentHr = g_p.swap->Present(g_p.interval, 0);`
+- `g_p.interval` 是唯一成员；解析后即被 `min/max` 钳到 [0,4]，Present 直接传该成员，**不存在**绕过钳制的第二路径。
+- 生效值日志：`:352–353` ready 日志 `interval %u` 打印 `g_p.interval`；`:791–793` 失败诊断日志同样打印 `g_p.interval`。两处均为钳制后值。
+- 现状未新增异常/静默降级；非法值回退默认 1，与 Critic 要求一致。
+
+## 3. backend.cpp：activePages 容量加固（Critic §572 / §14）
+
+### 3.1 常量与静态断言（`:2052–2061`，匿名命名空间内文件级）
+```cpp
+static constexpr uint32_t kHwAuxMaskWords   = 16u;
+static constexpr uint32_t kHwAuxZmaskWords  = 16u;
+static constexpr uint32_t kHwAuxHeaderWords = 4u;
+static constexpr uint32_t kHwAuxPageWords = 512u; // g_pages[128] uint4 capacity
+static constexpr uint32_t kHwAuxWords =
+    kHwAuxMaskWords + kHwAuxZmaskWords + kHwAuxHeaderWords + kHwAuxPageWords;
+static constexpr uint32_t kHwAuxBytes = kHwAuxWords * 4u;
+static_assert(kHwAuxWords == 548u, "HwAux cbuffer must hold 548 uint32");
+static_assert(kHwAuxBytes == 2192u, "HwAux cbuffer must be 2192 bytes (137 x 16)");
+static_assert(kHwAuxBytes % 16u == 0u, "HwAux ByteWidth must be a multiple of 16");
+```
+- 断言核对：548 uint32 × 4 = 2192 B；2192 / 16 = 137 寄存器；2192 为 16 字节倍数。
+- 容量注释（`:2051`、`:5008`）明确：`g_pages[128]` 是 **uint4[128] = 128×4 = 512 个 uint32**，不是 128 个 uint32。
+
+### 3.2 缓冲绑定与上传钳制
+- `:2887` `cbd.ByteWidth = kHwAuxBytes;`（原硬编码 `(36u + 512u) * 4u` 改为同一常量，避免两处脱节）。
+- `uploadHwAux()`：
+  - `:5014` `uint32_t activePages[kHwAuxPageWords];`（数组容量随常量）。
+  - `:5032–5033` 防御性钳制：
+    ```cpp
+    if (pageCount > kHwAuxPageWords)
+        pageCount = kHwAuxPageWords;
+    ```
+  - `:5048` `d[35] = pageCount;`（钳制后计数）；`:5049` `std::memcpy(d + 36, activePages, pageCount * sizeof(uint32_t));`。
+- 正常路径语义与性能不变：循环仍扫 `pg 0..511`，命中即入队；钳制仅在未来布局越界时兜底，当前不可达。`g_pageCount` 传给 shader 后，VS/CS 仍以 `iid >= g_pageCount` 早退。
+
+## 4. 静态检查证据（实际输出）
+
+### 4.1 相对只读备份的 numstat（加行 / 删行，累计两轮）
+```
+backend  : 385  180  ps2_dx11_gs_backend.cpp
+present  :  45    4  ps2_dx11_present.cpp
+```
+
+### 4.2 括号平衡（正则计数，含 HLSL 字符串字面量噪声）
+| 文件 | 花括号 `{}` | 圆括号 `()` |
+| :--- | :--- | :--- |
+| `ps2_dx11_gs_backend.cpp` | 849 / 849 | 4412 / 4418 |
+| `ps2_dx11_present.cpp` | 93 / 93 | 447 / 447 |
+- present 括号完全平衡；backend 花括号平衡，圆括号 6 个差额来自 HLSL 着色器字符串内的调用写法（基线/MD 目标同构噪声），本轮新增代码自身括号成对（+9 / +9）。
+
+### 4.3 clamp / static_assert / 包含定位（grep 实测）
+- present：`:32` `<cstdlib>`、`:34` `<cerrno>`、`:29` `<cctype>`；`:283` `leadingMinus`、`:291` `trailingOk`、`:292` `errno != ERANGE && !noDigits && trailingOk && !leadingMinus && v <= 4u`；`:295` `std::min<uint32_t>(std::max<uint32_t>(parsedInterval, 0u), 4u)`；`:758` `Present(g_p.interval, 0)`。
+- backend：`:2052–2055` 四个 `kHwAux*Words`；`:2059–2061` 三条 `static_assert`；`:2887` `ByteWidth = kHwAuxBytes`；`:5014` `activePages[kHwAuxPageWords]`；`:5032–5033` `pageCount > kHwAuxPageWords → pageCount = kHwAuxPageWords`。
+
+### 4.4 未触碰核查
+- 未改任何 `include/**` 头文件；未动 `_diag/r15_backup/` 与 MD；未执行构建/测试命令。
+- 第一轮已落地的七项修复（HwAux 布局、vramSrv、清槽、HwBoundCache、紧凑派发、DXBC 缓存、默认开关）保持不变；本轮为增量加固。
+
+## 5. 遗留风险与假设
+
+1. **未编译验证**：本轮仅做符号/常量/括号/文本静态核查；首次串行编译结果由总控采集。
+2. **interval 回退口径**：非法/越界/负数/上溢统一回退默认 `1`（不区分 0 与 4）；如需“越界截断到 4、负数回退 1”的更细口径，需总控/Critic 再裁。
+3. **activePages 钳制为不可达兜底**：当前循环上界 512 与容量 512 对齐，正常路径不会触发 `:5032`；该防护面向后续布局改动。若将来把扫页范围调大，需同步复核 `g_pages[128] uint4` 容量与 cb 大小。
+4. **`<cstdlib>`/`<cerrno>` 为显式直接包含**：即便 MSVC 头文件传递可用，也已按要求显式加入，避免编译器收紧后声明缺失。
+
+===== END FILE =====
+===== FILE: r15_builder_a_report.md | Size=19757 | Hash=DFEF5600528F =====
+# R15 Builder-A 交付报告（DX11 核心：backend + present）
+
+- 任务编号：Builder-A（DX11 核心）
+- 交付时间：2026-12-19
+- 依据 MD：`C:\Users\nb\Downloads\zhz3_dx11.md` §4.1、§4.2（提取段 `_diag/r15_md_extract/sec_4.1.txt`、`sec_4.2.txt`）
+- 构建纪律：本轮只做静态检查与源码修改，**未执行** cmake/ninja/cl/msbuild/ctest/ps2EntryRunner/GUI；串行编译、实机采集由总控统一执行。
+
+## 1. 修改文件清单（仅这两个产品文件 + 本报告）
+
+| 绝对路径 | 角色 |
+| :--- | :--- |
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp` | §4.1 DX11 GS 后端 |
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\platform\ps2_dx11_present.cpp` | §4.2 交换链 present |
+| `C:\Users\nb\Desktop\zhz3\_diag\r15_builder_a_report.md` | 本报告 |
+
+**边界遵守**：未改动任何头文件（`include/**` 全部保持原状）；未改动其他 Builder 产品文件；未执行 git commit/reset；备份只读未动。
+
+## 2. 逐项缺陷 → 修复点 → 真实符号 / 函数 / 行号
+
+### 硬伤 1（致命数据损坏）：HwAux 常量缓冲对齐错误
+- 位置（修复后）：
+  - HLSL `kHwInitVsSrc`：`ps2_dx11_gs_backend.cpp:1021–1045`
+  - HLSL `kHwInitPsSrc`：`ps2_dx11_gs_backend.cpp:1062–1071`
+  - HLSL `kHwResolveCsSrc`：`ps2_dx11_gs_backend.cpp:1108–1117`
+  - C++ 缓冲创建：`ps2_dx11_gs_backend.cpp:2869`（`cbd.ByteWidth`）
+  - C++ 上传：`uploadHwAux()` `ps2_dx11_gs_backend.cpp:4992–5030`
+- 修复：三处 HLSL `cbuffer HwAux` 统一改为
+  `uint4 g_mask[4]; uint4 g_zmask[4]; uint g_fbp; uint g_fbw; uint g_zbp; uint g_pageCount; uint4 g_pages[128];`
+  C++ 侧 `d[0..15]` 写 mask、`d[16..31]` 写 zmask、`d[32]=fbp`、`d[33]=fbw`、`d[34]=zbp`、`d[35]=pageCount`、`d[36..]` 紧凑页表，与 HLSL 字节偏移 1:1。
+
+#### 常量缓冲布局核对（2192 B = 137 × 16 B）
+| HLSL 字段 | 元素 | 字节范围 | C++ 写入位 |
+| :--- | :--- | :--- | :--- |
+| `g_mask[4]` | 4 × uint4 | 0 – 63 | `d[0..15]` |
+| `g_zmask[4]` | 4 × uint4 | 64 – 127 | `d[16..31]` |
+| `g_fbp / g_fbw / g_zbp / g_pageCount` | 4 × uint | 128 – 143 | `d[32..35]` |
+| `g_pages[128]` | 128 × uint4 | 144 – 2191 | `d[36..]`（memcpy `activePages`） |
+- 字段数：16 + 16 + 4 + 512 = **548 个 uint32 = 2192 B**；`2192 / 16 = 137`，为 16 字节倍数，满足 D3D11 常量缓冲约束。
+- 代码表达式：`cbd.ByteWidth = (36u + 512u) * 4u;`（36 = mask16 + zmask16 + header4；512 = pages128×4）。
+
+### 硬伤 2（Haswell 慢路径）：vram 只读 SRV 替代 UAV，HW 路径 0 UAV
+- 位置：
+  - SRV 成员：`Dx11Ctx::vramSrv` `:1921`；释放 `rel(g_dx.vramSrv)` `:2020`
+  - SRV 创建：`makeStructured(..., &g_dx.vramSrv)` `:2612`
+  - `kHwInitPsSrc` vram：`StructuredBuffer<uint> vram : register(t1);` `:1069`
+  - `hwPsSrc`（hwPs / hwPsDiscard）vram：`StructuredBuffer<uint> vram : register(t3);` `:2457`
+  - HW 主渲染 `bindHwState()` `:5136–5272`：非探针模式走标准 `OMSetRenderTargets(1, rtvs, hwDsv)`，**0 UAV**；探针模式才绑定 `probePixUav`（u2）。
+  - 页初始化 `initHwPagesForBatch()` `:5035–5076`：SRV `t1` + `OMSetRenderTargets`。
+- 修复要点：vramBuf 同时持有只读 SRV（HW 纹理/CLUT 采样）与可写 UAV（legacy UAV PS、`hwResolveCs`）；HW 路径不再把 vram 作为 UAV 下发。
+
+### 硬伤 3（资源冒险）：unbind / resolve 清全 t0..t3、u0..u3，复位 hwBound_.valid
+- 位置：
+  - `bindGpuState()` 入口 `:4376–4379`：`if (hwBound_.valid) unbindGpuState();`
+  - `unbindGpuState()` `:4486–4505`：先置 `hwBound_.valid = false;`，再清 PS `t0..t3`（4 槽 SRV）与 `u0..u3`（4 槽 UAV），最后 `gpuStateBound_ = false;`
+  - `resolveHwRt()` `:5088–5124`：清 OM UAV `u0..u3`、PS SRV `t0..t3`；结束置 `hwBound_.valid = false;`
+- 修复：消除 `u3/probePixUav` 与 `t3/vramSrv` 残留导致的 D3D11 读写冒险；HW→legacy 切换前先解绑 HW 状态。
+
+### 硬伤 4（CPU 驱动调用墙）：HwBoundCache 差量绑定
+- 位置：`struct HwBoundCache` `:6161–6170`；`mutable HwBoundCache hwBound_{};` `:6172`；差量逻辑在 `bindHwState()` `:5170–5267`。
+- 缓存字段：`valid / ps / bs / ds / blendFixKey / scissor[4] / instSlot / probePixOn`。
+- 差量策略：
+  - 全量绑定条件：`!valid || instSlot 变了 || probePixOn 变了`；全量下发 VS/PS/SRV/RTV/DSV/IA/RS/Blend/DS。
+  - 连续 HW 批次仅对变化项做差量：PS 变体、Scissor 矩形、Blend 状态/固定因子（`bs != bs || blendFixKey != blendFixKey`）、DepthStencil 状态。
+
+### 硬伤 5（GPU 空转）：activePages 紧凑派发
+- 位置：
+  - `uploadHwAux()` 返回精确活跃页数 `uint32_t` `:4992`；紧凑打包进 `g_pages[]`。
+  - 页初始化：`c->DrawInstanced(4, activePages, 0, 0);` `:5069`
+  - 计算回写：`c->Dispatch(activePages, 1, 1);` `:5113`；`activePages == 0` 时不派发。
+- 修复：由无条件 512 实例 / 512 线程组改为仅发射实际脏页。
+
+### 硬伤 6（启动卡死）：FNV-1a 64-bit DXBC 磁盘缓存 + 开关
+- 位置（均在 `initDx11Ctx` 之前的文件级静态函数）：
+  - `dx11ShaderCacheEnabled()` `:2048–2055`
+  - `fnv1a64Update()` `:2057–2066`
+  - `dx11ShaderCachePath()` `:2068–2083`
+  - `compileHlslCached()` `:2085–2135`
+- 哈希：FNV-1a 64-bit（offset 14695981039346656037，prime 1099511628211），输入为 `profile + flags + source`。
+- 落盘：`%TEMP%\zhz3_dx11_cache\<name>_<hash>.dxbc`；先写 `.tmp` 再 `MoveFileExA(...MOVEFILE_REPLACE_EXISTING)` 原子替换；读取时校验大小区间（>32 B 且 <32 MiB）。
+- 开关：`PS2X_DX11_SHADER_CACHE=0` 关闭缓存（默认开启）；其余非 0/未设均走缓存。
+- 调用点替换为 `compileHlslCached(...)`：VS `:2307`、主 PS `:2324`、`compileAndLog` lambda `:2392`、HW PS 线程 `:2565`。
+
+### 硬伤 7（默认关闭 + 交换链旧模型）：HW_RT / HW_RT_W2 默认 1；present FLIP_DISCARD 优先回退
+- 后端开关解析：`:3045–3050`
+  - `hwRtWanted_ = true;` 仅当 `PS2X_DX11_HW_RT=0` 才关闭；`hwW2_ = hwRtWanted_;` 仅当 `PS2X_DX11_HW_RT_W2=0` 才关闭。
+  - 成员默认值：`hwRtWanted_ = true` `:6173`、`hwW2_ = true` `:6174`。
+- present 交换链：`ps2_dx11_present.cpp:289–318`
+  - 优先 `DXGI_SWAP_EFFECT_FLIP_DISCARD`；创建失败（仍为 FLIP_DISCARD 时）释放部分对象后以 `DXGI_SWAP_EFFECT_DISCARD` 显式重试一次（保留原有 E_INVALIDARG 特性级回退）。
+- 设备丢失错误码：`isDeviceRemovedHr()` `ps2_dx11_present.cpp:101–112`，补入 `DXGI_ERROR_DEVICE_HUNG`、`DXGI_ERROR_DRIVER_INTERNAL_ERROR`（与 `DEVICE_REMOVED / DEVICE_RESET` 并列判定）。
+
+## 3. Diff 统计（相对只读备份 `r15_backup/`）
+
+`git diff --no-index --numstat` 结果（加行 / 删行）：
+
+| 文件 | 加行 | 删行 |
+| :--- | ---: | ---: |
+| `ps2_dx11_gs_backend.cpp` | 362 | 180 |
+| `ps2_dx11_present.cpp` | 19 | 2 |
+
+- 后端最终 7972 行，与 MD 提取段 `sec_4.1.txt`（7972 行）逐行 diff 为 **0 差异**（`git diff --no-index` 无输出）。
+- present 最终 786 行；与 `sec_4.2.txt` 的唯一差异为本轮按任务要求补充的显式 DISCARD 回退块（见 §2 硬伤 7）与配套注释。
+
+## 4. 静态验证证据（实际输出）
+
+### 4.1 括号平衡（正则计数，含 HLSL 字符串字面量噪声）
+| 文件 | 花括号 `{}` | 圆括号 `()` |
+| :--- | :--- | :--- |
+| `ps2_dx11_gs_backend.cpp` | 849 / 849 | 4403 / 4409 |
+| `ps2_dx11_present.cpp` | 92 / 92 | 432 / 432 |
+- 对照：备份后端 821/821、4300/4301；MD 提取段 sec_4.1 849/849、4403/4409。后端括号计数与 MD 目标完全一致；6 个圆括号差额来自 HLSL 着色器字符串内的函数调用写法，属既有噪声，非代码失衡。present 圆括号 432/432 平衡。
+
+### 4.2 残留旧模式扫描（应基本为空）
+扫描 `g_mask[16] / g_zmask[16] / register(u1) / register(u2) / DrawInstanced(4, 512 / Dispatch(512 / ByteWidth = 36u / g_pad / hwRtWanted_ = false / hwW2_ = false`：
+- 命中项均为**合法保留**：`probePix : register(u2)`（legacy/HW 探针 UAV 槽，未改）；`hwRtWanted_ = false`、`hwW2_ = false`（位于 `=0` 环境变量回退分支内，非默认值）。
+- 未发现旧 `uint g_mask[16]`、旧 `u1` vram、512 固定派发、144 B 缓冲、`g_pad` 残留。
+
+### 4.3 关键符号定位（已在真实源码核对存在）
+- 结构/成员：`PageSet`（`uint64_t w[8]`，`any()/orWith()/clear()`）、`hwFbp_/hwFbw_/hwZbp_`、`instSlotActive_`、`hwScissor_[4]`、`hwBatchBlend_`（`factorKind/fix/enable`）、`probePixOn`、`makeStructured(...)` 已带 `srv` 出参。
+- 新增：`vramSrv`、`HwBoundCache`、`hwBound_`、`compileHlslCached`、`fnv1a64Update`、`dx11ShaderCachePath`、`dx11ShaderCacheEnabled`、`activePages`、`g_pageCount`、`g_pages[128]`。
+- 依赖头文件均已存在：`<cstdlib>`(getenv)、`<cstdio>`(fopen/fread/snprintf)、`<cstring>`(memcpy/strlen)、`<string>`、`<cstdint>`、`<windows.h>`(GetTempPathA/CreateDirectoryA/MoveFileExA/DeleteFileA/MAX_PATH)、`<d3dcompiler.h>`(D3DCompile/D3DCreateBlob)。
+
+### 4.4 未触碰项
+- 未修改 `include/**` 任何头文件；未改动探针（`probePixUav`/`PS_STATS`/`PERF_PROBE`）与既有兼容回退语义；未执行任何构建/测试命令。
+
+## 5. 遗留风险与假设
+
+1. **未编译验证**：本轮受纪律约束未跑 cl/ninja。以上为符号、布局、括号、diff 一致性层面的静态核查；首次串行编译结果需由总控采集。
+2. **HW PS 复用软件 PS 源码**：`hwPsSrc` 由主 PS 源码派生，vram 声明由 `RWStructuredBuffer u0` 改为只读 `StructuredBuffer t3`。若软件 PS 着色器主体内仍存在对 vram 的直接写/原子写，在 SRV 声明下需实机复核；MD 设计假设 HW 路径颜色/深度完全走 RTV/DSV。此项已按 MD §4.1 目标逐字落地，未自行增删着色器主体。
+3. **activePages 容量**：C++ `activePages[512]`，HLSL `g_pages[128]`（=512 个 uint32 容量，2048 B）。`pageCount` 理论上界为脏页数；若单批脏页超过 128，`g_pages[]` 索引按 `[iid>>2][iid&3]` 仍落在 128 uint4 数组内，需实机观察极端大批次是否越界。
+4. **FLIP_DISCARD 回退为本轮补充**：MD 提取段仅设置 FLIP_DISCARD 并注释“fallback handled on retry”；任务要求“优先失败回退 DISCARD”，故在 `initDx11Present` 内补了一次显式 DISCARD 重试（释放部分 dev/ctx/swap 后重建）。若总控认为应完全等同 MD 提取段，可移除该回退块（`present.cpp:305–318`）。
+5. **注释残留**：`Dx11Ctx::hwAuxCb` 成员注释（`:1945`）仍保留旧的 `mask[16], zmask[16]` 描述文字，属注释陈旧，不影响编译与行为；MD 目标未改该处，故保持一致。
+6. **缓存目录一致性**：DXBC 缓存键不含设备/驱动/着色器模型之外的硬件指纹；在不同 GPU/驱动间复用同一 `%TEMP%\zhz3_dx11_cache` 时，若驱动升级建议清空。`PS2X_DX11_SHADER_CACHE=0` 可强制绕过。
+
+## 6. 结论
+
+- §4.1 backend 七项缺陷全部落地，代码与 MD 目标逐行一致（0 diff）。
+- §4.2 present 两项修复落地，并按任务要求提供 FLIP_DISCARD→DISCARD 显式回退。
+- 边界：仅两个产品文件 + 本报告；头文件、其他 Builder 文件、备份、MD 均未改动；未执行构建/实机。
+
+---
+
+## 7. R15-REJECT-A2 返工记录（HW_RT 两个 PS 编译失败，全程未启用）
+
+### 7.1 实机证据与根因（Critic §23–26 已独立复核）
+- 日志：`_diag/r15_default_hwrt_out.log:5–6`
+  - `[dx11] HW_RT PS(early) compile failed`
+  - `[dx11] HW_RT PS(discard) compile failed`
+- 该次运行（HW_RT=1 / HW_RT_W2=1 / SHADER_CACHE=1，90s）HW_RT batch 数为 0，实际退回软件 UAV 路径；init PS/VS、resolve CS、base PS 均编译成功，仅 early/discard 两变体失败。
+- 根因：`hwPsSrc` 由主 PS 源码派生，把 `RWStructuredBuffer<uint> vram : register(u0);` 换成只读 `StructuredBuffer<uint> vram : register(t3);`，但仅供软件 UAV main 使用的 `writePsm`（kPsSrcA）与 `rmw`（kPsSrcB）仍留在 HW PS 副本里，函数体内 `vram[...] = ...` 赋值与 `InterlockedAnd/Or(vram...)` 对只读 SRV 是 HLSL 语义错误；fxc 对翻译单元内全部函数做语义检查，未被调用的写函数不豁免。
+- 附带缺陷（REJECT-A2-1）：`hwCompileThread` 原先把 `outErr` 传 `nullptr`，丢弃 D3DCompile 错误详情，失败日志只剩泛化的 `compile failed`。
+
+### 7.2 本轮改动清单（仅 `ps2_dx11_gs_backend.cpp`；present.cpp 本轮未触碰）
+
+| # | 位置（当前行号） | 改动 |
+| :-- | :-- | :-- |
+| A2-1 | `stripHwWriteFunction()` `:2110–2127` | 新增文件级辅助：按起始签名 / 结束保留标记在 HW PS 副本内 `src.erase(start, end-start)`；任一标记 `find` 不到即 `ps2xSafeLog` 明确原因并返回 `false`，由调用方禁用 HW_RT，不静默保留坏源。 |
+| A2-2 | `hwPsHasVramWrite()` `:2132–2151` | 新增复扫：检测直接 `vram[expr] =` 赋值（跳过空白后判 `=`）与 `InterlockedAnd/Or/Add(vram`；`InterlockedAdd(probePix[...])` 属 u2 探针 UAV，不计为 vram 写，不误判。 |
+| A2-3 | hwPsSrc 构建闸门 `:2533–2544` | vram 换 SRV 后，依次剥离 `writePsm`（起点签名 `:2535`，终点 `rgba5551To8888` `:2536`）与 `rmw`（起点签名 `:2538`，终点 `struct PixelIn` `:2539`）；剥离后复扫，残留 vram 写则 `hwPsStripOk=false`，跳过 HW PS 构建。 |
+| A2-4 | `struct HwPsJob` `:2642–2651` | 新增 `ID3DBlob *err;` 字段（`:2649`）；构造初始化为 `nullptr`（`:2663–2664`）。 |
+| A2-5 | `hwCompileThread` `:2652–2662` | 改为 `compileHlslCached(..., &j->blob, &j->err)`；线程内不 `printf`，避免并发 stderr 竞争；错误 blob 留在 job 内，join 后由主线程处理。 |
+| A2-6 | early 失败分支 `:2681–2693` | join 后先打 `hr=0x%08lX`，再用 `%.*s`（`GetBufferSize()` 宽度）打印完整 D3DCompile 错误文本；随后 `err->Release(); err=nullptr;`，`blob` 成对释放置空。 |
+| A2-7 | discard 失败分支 `:2701–2712` | 同 A2-6：打印 `hr` + 完整错误文本，`err/blob` 成对 Release 并置 null。 |
+
+### 7.3 静态验证证据（实际输出，未编译 / 未实机）
+
+#### 7.3.1 剥离标记存在性（`Select-String` 逐字匹配）
+四个起止标记均在源码命中，与 Critic §24.1 记录一致：
+
+| 标记 | 命中行 | 角色 |
+| :-- | :-- | :-- |
+| `void writePsm(uint psm, uint base, uint bw, uint x, uint y, uint value)` | `:1340` | writePsm 起点 |
+| `uint rgba5551To8888(uint c)` | `:1381` | writePsm 终点（保留，未误删） |
+| `void rmw(uint b, int x, int y, int r, int g, int bch, int a, uint zv, uint flags, uint test, uint fpsm, uint fbp, uint fbw, uint zbp, uint zpsm,` | `:1557` | rmw 起点（跨两行签名，首行子串定位） |
+| `struct PixelIn` | `:1653` | rmw 终点（kPsSrcC 首项，保留未误删） |
+
+- 拼接事实：`psSrc = kPsSrcA + kPsSrcB + kPsSrcC`（`:2383`）；rmw 是 kPsSrcB 末项，PixelIn 是 kPsSrcC 首项，跨拼接边界定位正确。
+- 保留面核对：`readPsm`（`:1290–1335`，10 处读取全部保留）、`pixelAddr`、`rgba5551To8888`/`rgba8888To5551`、`applyTexa`、`clutRead`/`lookupClut`、`samplePoint`/`sampleTexture`、`combineTexture`、`shade`、`PixelIn`、P/PF/PI、`ds` 双单精度运算均未被剥离。
+- 调用链核对：`writePsm` 仅被 rmw 调用（`:1643`/`:1647`）；`rmw` 仅被旧软件 main 调用（`:1850`，该 main 已在 `:2557` 随 mainMarker 擦除）；`shade` 只读 `readPsm`，不回写 vram。剥离后 HW 副本内无对已删函数的引用。
+- 未把 vram 改回 UAV：HW PS vram 仍为 `StructuredBuffer<uint> vram : register(t3);`（`:2524`），0 个额外 RW 资源；`probePix : register(u2)` 仅探针模式绑定。
+
+#### 7.3.2 括号平衡（正则计数，含 HLSL 字符串字面量噪声）
+| 文件 | 花括号 `{}` | 圆括号 `()` |
+| :-- | :--- | :--- |
+| `ps2_dx11_gs_backend.cpp`（当前 8087 行） | 859 / 859 | 4470 / 4472 |
+| 备份 `r15_backup` | 821 / 821 | 4300 / 4301 |
+
+- 花括号完全平衡；圆括号差额 2 来自 HLSL / 日志字符串字面量内的不成对写法（如 `"InterlockedAnd(vram"` 串内的 `(`），非代码失衡。
+- 新增 C++ 区段复核：worker + job + 两个失败分支（`:2642–2713`）圆括号 64 / 64 平衡；两个辅助函数（`:2110–2151`）逐行核对，签名跨 2110/2111 闭合，其余 `if/while/find/erase` 括号成对。
+
+#### 7.3.3 err blob 生命周期成对性
+- `compileHlslCached` 契约（`:2156–2160`、`:2188`）：入口 `*outErr = nullptr`；缓存命中成功返回时 `err` 保持 null；`D3DCompile` 失败时 `outErr` 持有归调用方所有的错误 blob。
+- 成功路径：`err` 为 null，不释放；`blob` 在 `:2678/:2698` 释放置空。
+- 失败路径：`err` 先打印再 `Release` 并置 null（early `:2689–2690`，discard `:2709–2710`），`blob` 同样释放置空（`:2692`/`:2712`）。无泄漏、无二次 Release。
+- 线程：`CreateThread` 失败时同步回退 `hwCompileThread(&jobE/&jobD)`（`:2667–2668`）；`WaitForSingleObject` + `CloseHandle` 后无 detached 线程。
+
+#### 7.3.4 常量缓冲加固（第二批，本轮复核仍在）
+- 布局常量（匿名 namespace）：`kHwAuxMaskWords=16`、`kHwAuxZmaskWords=16`、`kHwAuxHeaderWords=4`、`kHwAuxPageWords=512`、`kHwAuxWords=548`、`kHwAuxBytes=2192`（`:2050–2058`）。
+- static_assert 原文（`:2059–2061`）：
+  - `static_assert(kHwAuxWords == 548u, "HwAux cbuffer must hold 548 uint32");`
+  - `static_assert(kHwAuxBytes == 2192u, "HwAux cbuffer must be 2192 bytes (137 x 16)");`
+  - `static_assert(kHwAuxBytes % 16u == 0u, "HwAux ByteWidth must be a multiple of 16");`
+- `uploadHwAux()` 紧凑打包：`activePages[kHwAuxPageWords]`（`:5106`），循环上界 `pg < 512`，`pageCount` 上限 512；`memcpy` 前钳制 `if (pageCount > kHwAuxPageWords) pageCount = kHwAuxPageWords;`（`:5124–5125`），`std::memcpy(d + 36, activePages, pageCount * sizeof(uint32_t));`（`:5141`）。注释标明 HLSL `g_pages[128]` 是 `uint4`，即 512 个 uint32（不是 128 个 uint32）。
+
+### 7.4 Diff 统计（相对只读备份 `r15_backup/`，累计全部轮次）
+`git diff --no-index --numstat`：
+
+| 文件 | 加行 | 删行 |
+| :-- | ---: | ---: |
+| `ps2_dx11_gs_backend.cpp` | 482 | 185 |
+| `ps2_dx11_present.cpp` | 45 | 4 |
+
+- present.cpp 第二批修复保持闭环：`PS2X_DX11_PRESENT_INTERVAL` 解析后严格 clamp `[0,4]`（`:295`），空串 / 无数字 / `ERANGE` / 尾随非空白 / 前导 `-` / 越界均回退默认 1（`:277–293`）；显式包含 `<cctype>` `<cstdlib>` `<cerrno>`（`:29`/`:32`/`:34`）；`Present()` 实际消费 `g_p.interval`（`:758`），日志打印最终生效值（`:352–353`）。
+
+### 7.5 遗留风险与未触碰项
+1. **未编译验证**：本轮受纪律约束未跑 cl/ninja/msbuild/ctest/实机；HLSL 是否通过 fxc 编译以总控串行编译日志为准。
+2. **未使用 HLSL 辅助函数**：rmw 剥离后 `rgba8888To5551` 在 HW PS 副本内不再被调用，按 Critic §24.2 保留未删；HLSL 对未使用函数不报编译错误，仅冗余。
+3. **旧主 PS 路径不变**：遗留 `psSrc`（`gs_draw_ps.hlsl`）vram 声明仍为 `u0` RW，`writePsm`/`rmw` 对该软件 UAV 路径合法，未被误改。
+4. **未触碰**：`include/**` 头文件、其他 Builder 产品文件、备份、MD 提取段；探针（`probePixUav`/`PS_STATS`/`PERF_PROBE`）与兼容回退语义未改；未执行 git commit/reset。
+
+===== END FILE =====

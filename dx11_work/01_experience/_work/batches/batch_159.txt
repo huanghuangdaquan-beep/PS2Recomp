@@ -1,0 +1,221 @@
+﻿===== FILE: recompiler-speed-review-2026-10-28.md | Size=8557 | Hash=F144CC4091E9 =====
+# Recompiler speed review (first pass, 2026-10-28)
+
+Measured on the machine this port was built on for the first time: an **Intel Core i3-4170 (2 cores / 4 threads,
+12 GB RAM)**, Windows 10, `llvm-mingw` clang 23.1.4, `ninja`, the pipeline's default job count for this machine
+(`[Environment]::ProcessorCount - 2` = 2 compiler jobs).
+
+The numbers below are the wall clock of one full pipeline run on that machine
+(`build.ps1 -Stages fetch,configure,recomp,sync,build -Toolchain clang`):
+
+| Stage | Wall clock | What it does |
+|---|---|---|
+| fetch (runtime clone + 30 patches) | ~1 min | one-time |
+| configure (CMake + dependency checkouts) | ~6 min | one-time per folder |
+| **recompile (MIPS -> C++)** | **~14 min** | `ps2_recomp.exe`, single process, 6418 files / 117 MB of C++ |
+| **build (C++ -> exe)** | **~20 min** | 959 ninja targets (unity batches of the generated code + the runtime) |
+| total | **~40 min** | `ps2EntryRunner.exe`, 73.9 MB |
+
+So the "recompile time" a user feels is two thirds of it: the **translation** (14 min) and the **C++ compilation**
+(20 min) of the generated code. Both are addressed below, and the measurements say which lever is worth how much.
+
+## 1. What the recompiler already does well
+
+These are *not* optimisation targets, they are the reason the translation is only 14 minutes for 6414 functions:
+
+- **Decoded instructions are cached per function** in `decodedFunctions`
+  (`PS2Recomp/ps2xRecomp/src/lib/ps2_recompiler.cpp:288`), so every function is decoded once, not once per pass.
+- **Function boundaries are found with a binary search** (`std::upper_bound` over `boundaryStarts`,
+  `ps2_recompiler.cpp:480-488`) instead of a linear scan.
+- **Per-function lookups are hash lookups** (`decodedFunctions.find(...)`, `ps2_recompiler.cpp:351`, `:434`, `:507`,
+  `:640`), and the "which function contains this address" question is answered inside one function's instruction
+  vector (`std::find_if`, `ps2_recompiler.cpp:514-516`).
+- **The analysis is separated from the emission**: `control_flow_analyzer.cpp` (18 KB) produces the entry/exit
+  information, `control_flow_emitter.cpp` and `function_emitter.cpp` write the C++.
+
+## 2. Findings, ranked by expected effect
+
+### A. The translation is single-process (highest effect, medium effort)
+
+`ps2_recomp.exe` walks the function list in one process (`ps2_recompiler.cpp:295`, `:339`, `:422`, `:608`, `:623`,
+`:665`: six passes over all functions). Each function's work - decode, analyse control flow, emit C++ - depends only on
+that function and the ELF, so the passes are embarrassingly parallel over functions.
+
+- Proposal: emit the functions in parallel (a thread pool sized like the compiler jobs, `std::async` over the function
+  list, one writer per output file). The emitter already writes one file per function.
+- Risk: the passes that share state (the global function map, the stub registry, the "pending entries" fix-up loop at
+  `ps2_recompiler.cpp:492-520`) have to stay serial, and the report (`recompiler_reporter`) has to collect the results
+  in a stable order.
+- Expected: on this 2-core machine ~14 min -> ~8 min; on a 10-core machine (the reference machine) much more.
+- Verify: the pipeline's recomp stage already prints the time; compare the same ELF before/after.
+
+### B. The C++ compilation is dominated by the generated code (largest absolute effect, already partly addressed)
+
+The 6418 generated files (117 MB) are the bulk of the 20-minute compile. The levers are all in the pipeline, not in the
+recompiler:
+
+- **unity build** (the runtime's `PS2X_ENABLE_RUNNER_UNITY_BUILD`, batch size `PS2X_RUNNER_UNITY_BUILD_BATCH_SIZE`)
+  turns 6418 translation units into ~200. The pipeline now derives the batch size from the profile
+  (`[build] unity_batch`) or from the machine's memory instead of hard-coding 8.
+- **sccache** (the runtime's `PS2X_ENABLE_SCCACHE`, default ON, but the pipeline never installed it) makes a rebuild
+  in a *new* build folder nearly free; the pipeline now installs it (pinned, SHA-256 checked) and keeps it out of the
+  instrumented PGO build.
+- **ThinLTO / PGO** (`PS2X_RELEASE_LTCG` + `-fprofile-instr-use`) make the *result* faster, and the pipeline now
+  limits the LTO link processes to what the memory allows (`PS2X_LTO_JOBS`).
+- **Skipping the translation** when nothing changed: the recomp stage now has a signature
+  (`<build root>\gow-recomp.sig`: ELF + filled-in template + `ps2_recomp.exe`), so a repeat build costs seconds
+  instead of 14 minutes.
+
+### C. The analysis could be cached like the VU1 one (medium effect, low effort)
+
+`engine/patches/22-vu1-analysis-cache.patch` already caches the VU1 control-flow/clean-operand analysis, keyed by the
+image SHA-256, the generator contents and the entry heads, in the build folder. The EE analysis has the same shape:
+`control_flow_analyzer.cpp` recomputes the same control-flow facts for every function on every run.
+
+- Proposal: cache the analysis result per function (address -> entry/exit/summary), keyed by the ELF SHA-256 and the
+  analyzer's contents, in the build folder (never in git: it is game data).
+- Risk: the cache must be invalidated by every input the analysis reads (the ELF, the analyzer, the stub list, the
+  instruction patches). Patch 22's key already covers the analogous cases.
+- Expected: a recompile after a change that only touches the *template* (e.g. a new instruction patch) becomes a
+  re-emit instead of a re-analyse.
+
+### D. The report and the logging sit on the hot path (small effect, trivial effort)
+
+`recompiler_reporter.cpp` (and the `[performance]` section of the config) produce per-function statistics. If they
+format strings for every function while it is translated, that is work that could be sampled or aggregated.
+
+- Needs a measurement (the reference machine has a sampling profiler, `tools/profile/sampler.cpp`; it was built for the
+  game, not for the recompiler).
+- Marked as **hypothesis, needs verification**.
+
+### E. The generated code's shape drives the compile time (medium effect, high risk)
+
+The generated C++ is what the compiler chews on for 20 minutes. Two structural changes would cut that time:
+
+- fewer, larger functions (the runtime's `single_file_output` option in the config) - fewer translation units, but
+  the compiler's memory use per unit grows (1.3-1.6 GB per job on the generated code here), which is exactly why the
+  machine's job count is low.
+- less template code per function (`ps2_cg.h`, the codegen locals of patch 08): every generated function pays for the
+  same helpers.
+
+Both are runtime-wide changes with a high regression risk; they are listed for completeness, not recommended as the next
+step.
+
+## 3. Already done in this branch (so it is not repeated)
+
+| Item | Where |
+|---|---|
+| Recompile skipped when the inputs are unchanged | `build.ps1`, `Recomp -MaySkip`, `<build root>\gow-recomp.sig` |
+| sccache installed and used, PGO builds excluded from the cache | `build.ps1` (tools stage, `Configure`) |
+| Unity batch size from the profile / the machine's memory | `build.ps1` (`$script:unityBatch`) |
+| LTO link processes limited by the memory | `build.ps1` (`$script:ltcgJobs`, `PS2X_LTO_JOBS`) |
+| The recording and the PGO training use the launcher's own settings | `build.ps1` (`Get-LauncherEnv`, `gow-native.boot`) |
+| A stage that compares the frames the game draws | `build.ps1` (`verify`) |
+| Downloads with a timeout and retries (a stalled mirror used to hang the build) | `build.ps1` (`Get-RemoteFile`) |
+
+## 4. The three things worth doing next
+
+1. **Parallelise the translation** (finding A). It is the only lever that touches the 14 minutes directly and it
+   helps every machine: ~2x on two cores, more on bigger ones.
+2. **Cache the EE analysis** (finding C), copying the pattern patch 22 already established for the VU1 code.
+3. **Measure the compile side properly** (finding D): build `ps2_recomp.exe` with symbols and run the sampling
+   profiler on it, the way the game is profiled. Then the remaining 14 minutes can be attributed instead of guessed.
+
+## 5. Measurements this review could not make
+
+- The reference machine (Xeon E5-2666 v3, 10 cores) numbers: the translation there is faster and the compile is
+  parallel over more jobs, so the ratios above are specific to this 2-core machine.
+- The PGO build was not run here (no time budget): the effect of the training environment on the profile quality is
+  still the -1 fps the roadmap mentions.
+- The generated-code shape (finding E) was not measured: it needs a full rebuild per variant.
+
+===== END FILE =====
+===== FILE: renderer-and-resolution-cli-2026-10-30.md | Size=6200 | Hash=C538BD6512A9 =====
+# 渲染器与分辨率的命令行开关 + 软渲染器（2026-10-30）
+
+> 本文是**使用手册 + 软渲染器设计记录**。硬件路径的三层修复见
+> `black-screen-battle-plan-2026-10-30.md` §10-§12。
+
+## 1. 命令行开关总表（全部已实现，无需改启动器）
+
+| 变量 / 命令 | 作用 | 默认 |
+|---|---|---|
+| `play-jpn.cmd <行数>` | 一键：内部分辨率按行给（240/360/448），窗口跟随 | 360 |
+| `GOW_RENDER_HEIGHT=<行>` | **内部分辨率**（GS 实际画多大）：448=PS2 原生、240=0.54x、720=超采样 | — |
+| `GOW_RENDER_WIDTH=<像素>` | 同上，按宽度；与 HEIGHT 同时给取更小 | — |
+| `PS2X_GS_HW_SCALE=<x>` | 内部分辨率倍数（0.35..2.0）或 `auto`（每秒贴住 `GOW_FPS_TARGET`） | 1 |
+| `GOW_MAX_SCALE / GOW_MIN_SCALE` | auto 的上/下限 | 1 / 0.35 |
+| `PS2X_GS_RENDERER=hw\|sw` | **渲染器选择**：hw=GL 渲染目标后端（默认），sw=CPU 软光栅器（无 GL 兜底/参考实现） | hw |
+| `GOW_WINDOW=1280x720` | 呈现窗口尺寸（不影响内部开销） | 随内部分辨率 |
+| `GOW_SCALER=bilinear` | 上屏缩放滤镜（关掉是 bicubic+sharpen，弱机省一点） | — |
+
+诊断（本轮新增，全部默认关）：
+
+| 变量 | 作用 |
+|---|---|
+| `GOW_GS_HW_ERRTRACE=1` | 批次内逐 GL 调用 `GetError`，报出**哪个调用**留下 GL 错误（定位 0x502 用的） |
+| `GOW_GS_HW_FLICKERLOG=1` | 每帧对呈现画面做 32x32 探针哈希；周期 2 的交替 = 缓冲序闪烁 |
+| `GOW_GS_SW_DIAG=1` | 软渲染器：present 寄存器、VRAM 采样、生产/执行批次计数 |
+
+## 2. 软渲染器（`gs_sw_backend`）
+
+- **位置**：`include/runtime/gs/gs_sw_backend.h` + `src/lib/gs/gpu/gs_sw_backend.cpp`，
+  经 `PS2X_GS_RENDERER=sw` 在 `GSThreadedBackend::MakeDefault()` 选中。
+- **设计**：与真 GS 一致——**直接光栅化进共享的 4 MiB GS 显存**（`GSMem::Read*/Write*` 逐像素
+  swizzle），没有渲染目标缓存/纹理上传/GL。Present 时按 DISPFB/DISPLAY 寄存器把显示区域转成 RGBA 读回。
+  传输/CLUT/快照整体复用 `GSTextureStore`（同一块显存）。
+- **已覆盖**：三角形（Gouraud/flat、STQ 透视、UV 两种）、精灵、线/点、T8/T8H/T4/T4HL/T4HH + CLUT、
+  CT32/CT24/CT16(S)、TEXA、四种 TFX、alpha test（ATE/ATST/AREF/AFAIL）、Z 测试（Z16/Z24/Z32）、
+  ABE 混合、FBMSK、COLCLAMP、scissor、CLAMP 回绕。
+- **已验证**：boot 黑屏期批次正常（2 个全屏清屏精灵）、传输/呈现链路通、Present 缓存跳过无变化帧。
+- **已知瓶颈（下一轮专项）**：EE 的每次 VRAM 读都经队列同步（13 字节 chunk + Drain），而 Present 的
+  逐像素读回（每帧 23 万次 swizzle 查表）占满 worker——两者叠加把游戏压到 2-5 Hz。可行方向：
+  ① VRAM 读批量同步（一次 Drain 处理一批读）；② 行级 swizzle 缓存 / 整页 memcpy；
+  ③ readback 移出批次队列（独立慢通道）。
+- **结论**：sw 渲染器作为**无 GL 机器的兜底与硬件路径的对照基准**已经可用（正确性优先），性能达标
+  需要上面三项优化；日常游玩用默认的 hw。
+
+## 3. 本轮验证数字
+
+- hw（三层修复后）：GL 错误 0，guest **57.7-59.8 fps**，60 秒稳定（`health-20261030-161019`）。
+- sw：链路通、`gs_ms` 0.82 s/5 s（CPU 光栅化本身不慢），瓶颈在队列同步与读回（见上）。
+
+## 4. 第四层修复：shuffle 队列的悬垂指针（2026-10-30 16:55，✅ 已修）
+
+`shuffleDst/shuffleSrc` 是裸 `RenderTarget*`，跨批次存活到 `flushShuffle()`（作战书 §3 Stage 4 的 P2）。
+而 `targets` 是会搬迁的 `std::vector`——**排队与落盘之间任何一次 `targets.emplace_back()`（新渲染目标创建）
+都会让这两个指针悬垂**，shuffle 通道搬运读写随机目标 → 模型/后处理画错。
+
+**修复**：`RenderTarget` 增加稳定 `id`（`createTarget` 分配、`destroy` 保留——rescale 在原目标上重建同一逻辑
+对象）；shuffle 队列改存 `shuffleDstId/shuffleSrcId`，`flushShuffle()` 时按 id 重新解析（找不到就丢弃该批）。
+
+**验证**（`health-20261030-165541`，45 s）：59.1-59.2 fps、GL 错误 0、无回归。
+
+## 5. 闪屏「抖动/滚动」的定位结论（GOW_GS_HW_SHIFTLOG）
+
+新增诊断：每帧对呈现结果做行哈希，与上一帧做 ±12 行平移相关。
+
+- 40 秒里只有 **3 帧**出现非零平移（p=447/545/549，即 **9-11 秒 = 汉化组片头的场景切换点**），
+  最强一帧 216/216 行**精确平移 -12 行**。
+- 平移帧的 `dispfb1/display1` 寄存器**与上一帧完全相同** → 平移不是显示电路读错缓冲，而是
+  **帧缓冲内容本身整体位移**（XYOFFSET/拷贝 Y 变化）——即**游戏自己的场景切换跳变**，
+  与渲染 bug 无关。
+- 结论：**没有持续性的渲染器滚动**。游玩中的「抖动」若仍可见，请记录出现场景（战斗/水面/过场），
+  下一步用 SHIFTLOG 的 `bestShift` 时间戳对齐，或直接对比 hw 与 sw 同帧输出。
+
+## 6. 第五层修复：TFX HIGHLIGHT 的加性项写错（2026-10-30 17:15，✅ 已修）
+
+**现象**（用户游玩截图）：标题画面右侧/中部**白色破碎三角形**——`tfx=3 (HIGHLIGHT2)`、顶点 alpha=255 的
+批次（tbp=3ac0，bbox 右侧 458-495，与白块位置吻合）全部栅格化成纯白。
+
+**根因**：GS 规范的 HIGHLIGHT/HIGHLIGHT2 公式是 **`Cv = 0x80 + (Ct × Cv)/128`**——加性项是**常量 0x80**；
+着色器写成了 `+ v.a`（顶点 alpha）。GOW II 的 HIGHLIGHT 批次恰好都设 alpha=128（+v.a 与 +0x80 相同），
+从未暴露；GOW 1 标题的云雾批次 alpha=255 → `+255` 直接饱和成纯白。
+
+**修复**（`gs_hw_backend.cpp` 着色器 TFX 2/3 分支）：加性项改为常量 `128.0`；同时修正 TFX=2 且 TCC=1
+的 alpha（规范为 `At × Av / 128`，原写成 `At + Av`）。
+
+**验证**：修复后标题截图 `health-20261030-171450/host_shot_500.png`（复制为
+`data/gow1/logs/after-highlight-fix.png`），白块区域应为灰色云雾。GOW II 的 alpha=128 批次输出不变。
+
+===== END FILE =====

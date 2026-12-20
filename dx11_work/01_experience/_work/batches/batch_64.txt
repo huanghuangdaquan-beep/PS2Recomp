@@ -1,0 +1,860 @@
+﻿===== FILE: black-screen-battle-plan-2026-10-30.md | Size=54024 | Hash=C20D40C06CE9 =====
+# 作战书：「一开始好，后面黑屏玩不了」（2026-10-30）
+
+现象：日版/汉化版（`SCAJ_973.99`）启动后，汉化组片头画面正常；再往下（按 start 离开片头 / 或自动进入演示）画面变全黑，
+游戏逻辑仍在跑（guest 仍在出帧），但完全没法玩。
+
+本文是**修复方案**。所有结论都标了文件行号与可复现的日志/截图。
+
+> **✅ 已修复（14:45 / 15:15 / 16:10，见 §10-§12）**：黑屏与崩坏共 **三层**，全部修完——
+> ① 根因：**通道搬运（shuffle）路径切换 GL program 却不更新状态去重缓存 `boundProgram`**（14:45，一行修复）；
+> ② **顶点环回绕无栅栏**（15:15，环 4→16 MB + 4 块栅栏）；
+> ③ **present 路径同样泄漏 program**（16:10，一行修复——它还把 guest 帧率从 10 fps 拉回 60 fps）。
+> §9 指向的「调色板没生效」「采样坐标为 0」两条均已证伪；§9 的 S1/S2/S3 三个嫌疑**全部排除**。
+> 最终实测：GL 错误 0、guest 57.7–59.8 fps、60 秒稳定运行。
+
+> **⚠ 更新（14:00，见 §9）**：本文最初的 P0「持久映射环无栅栏导致回绕覆盖」已被实测**证伪**
+> （实测每帧只有约 162 个批次，远小于 2048 槽）。§8 又修掉了 SIF RPC 的完成信号量（开机画面不再需要
+> `GOW_POKE_SEMA` 骗过去）。**§9 是 14:00 的结论，§10 是 14:45 的最终结论。**
+
+---
+
+## 0. 一句话结论（2026-10-30 14:45 更新）
+
+不是一个 bug，是**四处叠加**。按「证据 → 结论」分层写：
+
+1. **P0（已修，§8）**：`SifBindRpc` 从不给客户端建完成信号量（`client->hdr.sema_id = -1`），
+   libmc2 的记忆卡 RPC 永远不完成 → 游戏卡在开机画面轮 `PollSema(6)`。
+   `GOW_POKE_SEMA=6` 只是这个 bug 的**假信号量探针**，把游戏骗过开机画面而已。
+2. **P0（黑屏根因，已修，§10）**：`drawShuffle()` 绑了 `shuffleProgram` 却不更新 `boundProgram`
+   （状态去重缓存，`gs_hw_backend.cpp:2533`），下一个批次起 `glUseProgram` 被去重跳过，
+   **场景的所有批次都在用 shuffle 着色器画**。一行修复。
+3. **P1（已修，§9.11）**：`games/gow1/gow_overrides-jpn.cpp` 里 **28 个美版地址**（26 个全局 + 2 个函数）。
+   已按日版重编译输出 `data/gow1/recomp/out/*.cpp` 里保留的 MIPS 指令注释**逐条反查**改写。
+4. **P2（未修，独立问题）**：`PS2X_GS_HW_SCALE=auto` 在 HD 4400 上每次换档后打 `GL error 0x502`，
+   并在 26 s 左右让进程**静默退出**（143437 号日志）。诊断/游玩时避开 auto，用固定 `--height`。
+
+已被实测**证伪**、不要再往这几条上花时间：
+
+- 「持久映射环无栅栏导致回绕覆盖」（每帧只有约 162 批次 < 2048 槽，§7.1）；
+- 「调色板没有生效 / 采样落到纹素 (0,0)」（§9 的主嫌疑，§10.1 被实测推翻：`uvstq` 范围正常、
+  调色板绑定与内容正确、uIndexed=1）；
+- 「内部分辨率 < 1」「x86-64 VU1 JIT」「深度测试」「alpha test 位域（AREF=96 是游戏自己设的）」与黑屏有关
+  （各有对照实验，§7.1 / §9.9 / §10.1）；
+- 「显示缓冲 `fbp=208` 是空的、拷贝没喂上去」（§9.1：`fbp=208` 里是完整的日版标题画面）；
+- 「阴影体 pass / 软混合回退把画面压黑」（§9.4：输出是纯红爬升 G=B=0，与阴影/混合无关；
+  该纯红爬升来自场景顶点色本身 B=0、R:G≈3.2 的暖色光照，属正常数据）。
+
+---
+
+## 1. 现场证据（都可复现）
+
+### 1.1 黑屏本身
+
+`data/gow1/logs/health-20261030-021242/`（i3-4170 + Intel HD 4400，`GOW_RENDER_HEIGHT=240`）：
+
+| 文件 | 大小 | 内容 |
+|---|---|---|
+| `host_shot_200.png` | 633 979 B | 正常：GOD OF WAR logo + 克雷托斯 + 「战神1完整汉化版」 |
+| `host_shot_500.png` | 633 979 B | 同上 |
+| `host_shot_800.png` | **10 841 B** | **全黑** |
+
+`health-20261030-021120` 同样：`host_shot_40` 黑（还没进片头）→ `150/300/450` 正常 → `600` 77 KB（基本黑）。
+两个独立运行都是「先好后黑」。
+
+### 1.2 时间分桶：GS 在 t≈10–17 s 之间炸了
+
+```
+[gow-perf] t= 5.01 ee= 904 vu=   0 gs=   0.26 iop=854 gwait=3313 upload= 41 flip= 0.40 host=59.11
+[gow-perf] t=10.03 ee= 686 vu= 119 gs= 279.37 iop=323 gwait=4010 upload= 46 flip=18.53 host=56.38
+[gow-perf] t=17.02 ee= 699 vu= 698 gs=4069.05 iop=340 gwait=5950 upload=144 flip= 5.29 host= 9.01
+[gow-perf] t=24.69 ee=1149 vu= 794 gs=9488.13 iop=415 gwait=6103 upload=102 flip= 5.35 host=10.17
+[gow-perf] t=45.94 ee= 740 vu= 789 gs=3975.51 iop=304 gwait=5803 upload= 85 flip= 6.72 host=10.37
+```
+
+- `gs_ms` 从 0.26 / 279 → **4069 / 9488**（15–34 倍），`host_hz` 59 → 9；
+- `guest_flip_hz` 仍有 5–7，说明**guest 没死**，是画不出来；
+- 断点前后日志里出现 `[gs-hw] render target fbp=320 fbw=1 -> 35x275`、`[vu1x] x86-64 JIT on`，即场景切换点。
+
+### 1.3 渲染目标不是问题（已排除）
+
+整份日志只创建了 3 个 RT（`fbp=208/0/320`，`fbw=8/8/1`），无反复重建、无无限增长；
+`PS2X_GS_HW_SCALE` 没开 auto，日志里没有一次 `[gs-hw] internal scale ->`，自适应分辨率**没有抖动**。
+所以「分辨率 governor 抽风」「RT 缓存爆炸」这两个猜想可以划掉。
+
+### 1.4 0x1a97c8 那条：是宿主手调，不是 guest 返回（已定性）
+
+`data/gow1/logs/run98/err.log` 里同一条错误出现 **464 625 次**，且特征一眼可辨：
+
+```
+[guest-branch:missing-target] kind=IndirectJump op=dispatch source=0x0 target=0x1a97c8 ra=0x0 ...
+```
+
+- `source=0x0` + `ra=0x0` = `gowRunGuest()` 里的 `SET_GPR_U32(&call, 31, 0u)`（`gow_overrides-jpn.cpp:161`）；
+- `0x1a97c8` 在日版落在 `sub_001A9540`（`funcmap-jpn.csv:2071`，0x1A9540–0x1A97D0）的尾声里，不是函数入口；
+- 日版没有 `sub_001A97C8`，同尺寸的对应函数是 `sub_001AA168`（`funcmap-jpn.csv:2083`，112 B，与美版一致）。
+
+所以它不是「哪条 `jr $ra` 把 ra 写坏了」，而是**宿主拿美版地址去调日版**。之前计划用
+`PS2X_STRICT_RETURN_DIAGNOSTICS=ON`（全量重编 6507 个函数，20–40 分钟）去找凶手——**那条路可以取消了**。
+
+> **已修（§9.11）**：`gow_overrides-jpn.cpp:134` 现在是 `0x001AA168u`。
+> 注意：光按尺寸配对不够 —— 同尺寸的候选要再按**行为**核对（`:134` 取的是 `+0x54` 处的名字指针，
+> `:182` 的脚本 VM 内建分发器在日版是 `0x001B0490`，`remap_edition.py` 给的 `0x1B0248` 是个 16 B 跳板，**是错的**）。
+
+---
+
+## 2. 主因的机理（为什么「先好后黑」）—— **已证伪，保留作历史**
+
+> **⚠ 这一节描述的机理已被实测证伪（见 §7.1）**：实测每帧只有约 162 个批次，远小于状态环的 2048 槽，
+> 环**不会回绕**。下面保留是为了说明「当时为什么会这么判断」，**不要再照着它去改代码**。
+
+`engine/runtime/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp`：
+
+- 状态块环：`kUniformSlots = 2048`（:653），`uniformStride = 256`（:970）。
+  `pushState()`（:858-877）向持久映射槽位直接写，然后 `(uniformSlot + 1) % kUniformSlots`（**:869**）——**无栅栏**。
+- 顶点环：`kVboRingBytes = 4 MB`（:649），`if (vboOffset + drawBytes > kVboRingBytes) vboOffset = 0;`（**:2664-2665**）
+  然后立刻 memcpy——**无栅栏**。
+- **整个文件 `FenceSync` / `ClientWaitSync` 出现 0 次**（已 grep 确认）。
+- 同一文件 :2836-2837 的注释自己写着「batch counts of 2000-5000」每帧。而实测片头是 **605 批次/帧**
+  （`docs/research/gpu-performance-2026-10-30.md` §8）。
+
+于是：
+
+| 阶段 | 每帧批次 | 环够不够 | 结果 |
+|---|---|---|---|
+| 片头 | ~605 | 2048 够 | GPU 跟得上，不回绕 → 画面正常 |
+| 正式场景 | 2000–5000 | **必回绕 1–3 次** | GPU 落后 → 覆盖在飞数据 → 三角形退化/被裁掉 → 只剩清屏 → **纯黑** |
+
+第二条腿：本机 HD 4400 是 Haswell，Windows 上 GL 只到 **4.3**，`gs_gl.cpp:233-240` 的协商表是 `{4.6,4.5,4.4,4.3}`，
+`glBufferStorage` 是 **GL 4.4** 的功能 → 很可能走的是**回退路径**：
+`MapBufferRange(..., GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT)`（**:2684-2685**）
+**没有 `GL_MAP_UNSYNCHRONIZED_BIT`** → 规范要求等 GPU 读完这段再返回 → **每个批次一次隐式管线同步**。
+这正好解释 `gs_ms` 15 倍暴涨与 host 掉到 9 Hz。
+
+顺带一提：项目里**已经有一个写对了的带栅栏环** `gs_gpu_upload_ring.h:42-62`（`createFence` / `waitFence` 逐块等待），
+但它在整个 runtime 里**没有任何实例化**。修的时候直接照抄这个模式即可，不用新发明。
+
+---
+
+## 3. 修复方案（分阶段，每阶段可独立验收）
+
+> 优先顺序原则：**先花 30 分钟把主因钉死**，再动手；每个阶段结束都能回答「好了没有」。
+
+### Stage 0 — 建立判定基线（约 30 分钟，不动代码）
+
+1. 固定一个可复现命令（当前每次跑的窗口/参数都不一样，没法比）：
+   ```
+   python tools\diag\game_health.py --seconds 60 --height 240 --poke 6 --frame-pc 0x183760 ^
+       --shot 200,500,800,1200 --env GOW_GS_HW_STATS=1 --env GOW_VU1N_X64=1
+   ```
+   （`--shot` 目前只接受单个值，先按现状跑多组，或给它加逗号支持。）
+   > **后来改了**：`--frame-pc` 现在按版本从 profile 自动取（日版 `0x183760`），
+   > `--poke 6` 也不再需要（RPC 完成信号量已修，§8）。上面的命令是**当时**的跑法，留作对照。
+2. **必须拿到一个数**：黑屏前 vs 黑屏后「每帧批次 / 图元数」（`GOW_GS_HW_STATS=1`）。
+   - 若「黑屏后每帧批次 > 2048」→ 主因（环回绕）**坐实**；
+   - 若始终 < 2048 → 主因降级，改查 Stage 3 的悬垂指针。
+3. 记录基线：`gs_ms`、`host_hz`、`flip`、三张 shot 的字节数。写入本文 §5。
+
+### Stage 1 — 给两个环加栅栏（主因修复，P0）
+
+改 `gs_hw_backend.cpp`，照 `gs_gpu_upload_ring.h` 的模式：
+
+- **顶点环**：按「块」管理（`kVboRingBytes` 切成 N 块，建议 8 块 × 512 KB）。
+  跨块时 `glFenceSync` 记录当前块，进入下一块前 `glClientWaitSync`（带超时，超时就降级而不是死等）。
+  等价的低成本兜底：`Present()` 后加一次 `glFinish()`——**先加这个做 5 分钟验证**，能恢复画面就证明因果链成立。
+- **状态块环**：`kUniformSlots` 2048 → 至少要撑住单帧峰值（Stage 0 测出来的批次 × 2），
+  并且同样加块级栅栏；不能只靠「把环放大」（放大只是把崩溃点推后）。
+- **回退路径（无 GL 4.4）**：`MapBufferRange` 补 `GL_MAP_UNSYNCHRONIZED_BIT`（**:2684-2685**），
+  配合显式栅栏使用；没有 `UNSYNCHRONIZED` 时每个批次强制同步，是性能崩塌的直接原因。
+- 顺手把 GL 版本与「是否拿到 `glBufferStorage`」打进启动日志（现在完全看不出走了哪条路，
+  `[gs-hw] state block 256 B per batch, 2048 slots` 这行**两条路径都会打**，是个误导性日志）。
+
+**验收**：Stage 0 的命令跑 60 s，`host_shot_800/1200` 与 `host_shot_200` 同为「有内容」级别（≈600 KB 量级），
+且 `host_hz` 不再塌到 10 Hz 量级（至少回到 30+）。
+
+### Stage 2 — presenter 不再把黑帧当有效帧（P0，诊断 + 降级）
+
+`gs_hw_backend.cpp:3281-3350`：现在先把 `presentFbo` 清成不透明黑（:3286-3287），
+`drawCircuit()` 在 `findTarget(cfbp)` 找不到 RT 时**静默 return**（:3300-3302），
+然后照常 `PublishSharedTexture(...)` 且 `blank=false`、sequence 递增（:3346-3350）。
+主机侧 `gs_host_present.cpp:236-278` 因而既保留不了上一帧，也不报 stalled。
+
+- `drawCircuit` 找不到 RT 时打一条诊断（`[gs-present] display fbp=N has no render target`）；
+- 一帧里两个 circuit 都没画出来时，把该帧标成 `blank`（或干脆不递增 sequence、沿用上一帧），
+  这样「黑屏」会变成「保留最后一帧 + 日志里看得见」，而不是静默全黑。
+
+**验收**：人为让 `findTarget` 失败（临时改 fbp）时，画面保留上一帧且日志有诊断，而不是变黑。
+
+### Stage 3 — 日版 overrides 残留美版地址（P1，**已做**，见 §9.11）
+
+- `games/gow1/gow_overrides-jpn.cpp:134`：`0x001A97C8u` → **`0x001AA168u`** ✓
+  （日版 `sub_001AA168`，112 B，与美版 `sub_001A97C8` 同尺寸；按行为核对：该函数 `lw $a1, 0x54($a0)` 取名字指针）。
+- `:182` 的 `0x001AFAD0u`（脚本 VM 内建分发）：日版是 **`0x001B0490u`** ✓
+  （`audit-addr.txt` 给的 `0x1B0248` 是 16 B 跳板，**错的**；`0x1B0490` 会三次调用 `0x001AA168`）。
+- 另外还改了 26 个全局（warp 状态块、游戏状态块、zone/player、`_impure_ptr`、IPU 表、Kratos 位置、
+  padType、movie struct、view 指针、speed 等），完整对照表见 §9.11。
+- `gowRunGuest()` 的保护**已加**（入口不存在时跳过并打一行日志，不再空转 10 万次刷 46 万行）。✓
+
+**验收**：`set GOW_PLAYER_TRACE=1` 跑 30 s，不再出现 `No exact recompiled function`，日志行数回到正常量级。✓
+
+### Stage 4 — 次级隐患（P2/P3，主因修完再做）
+
+- **P2 悬垂指针**：`targets` 是 `std::vector<RenderTarget>`（:754），`target()` 在 :1132 `emplace_back()` 会整体搬迁；
+  `shuffleDst` / `shuffleSrc` 是裸指针（:692，:1847-1848 赋值），跨批次存活到 `flushShuffle()`（:1870）。
+  只有 :1810-1814 一处做了重定位保护。日志里 `fbp=320` 这个新 RT 的创建时刻恰好是 GS 开始爆炸的那一帧——
+  时序吻合，需排除。最小修法：`targets.reserve(...)` 或改成索引而非指针。
+- **P3**：`palettes.size() > 4096` 时删掉**全部**调色板纹理（:1395-1400），可能删掉正绑定在 unit 上的那张。
+- **P3**：`glErrorChecksLeft` 用完后**永不再补充**（:2838-2839，只有出错才补），
+  所以「日志里没有 GL 错误」**不代表真没有**。修完这个再回头看错误日志。
+
+### Stage 5 — 回归与落文档
+
+1. `python -I tools/disc/identify.py <iso>`、`tools/test/vu1-equiv.sh`（VU1 语义必须保持等价）。
+2. 按 AGENTS.md 的规矩：runtime 改动落成 `engine/patches/NN-*.patch`（一个 patch 一件事，头部写 what/why/实测数字）。
+3. 更新 `docs/research/gpu-performance-2026-10-30.md` §4：删掉「真因是模拟端的执行断层」那段结论，改成本文的定性。
+4. `docs/tested-hardware.md` 记一行。
+
+---
+
+## 4. 每一步的「证伪条件」（别自我印证）
+
+- Stage 1 若加 `glFinish()` 后画面**仍未恢复** → 环回绕不是主因，立刻转 Stage 4 的悬垂指针（用页堆/ASan 复现）。
+- Stage 0 若测出每帧批次始终 < 2048 → 状态环不会回绕，主因降级；此时优先查顶点环（4 MB / 64 B = 65 536 顶点，
+  按每帧图元数换算是否够）与回退路径的隐式同步。
+- Stage 3 若改完 `0x1AA168` 仍报缺失 → 说明日版函数表边界本身有问题，回到 `funcmap-jpn.csv` 查 `sub_001A9540`。
+
+## 5. 风险与回滚
+
+- **环加栅栏会引入等待**：可能反而更慢。必须 Stage 0 先量基线，Stage 1 后对比 `host_hz`；
+  若变慢，退回「放大环 + `glFinish` 兜底」的低成本版本，先保正确再保速度。
+- `glBufferStorage` 路径（有 GL 4.4 的机器：RX 580 / 新 NVIDIA）与回退路径（本机 HD 4400）**必须各测一遍**，
+  别只在 4.3 上调参。
+- 改动都在 `engine/runtime/`（子仓库，未提交）。动手前先 `cd engine/runtime && git diff > ..\..\data\gow1\logs\gs-ring-work.patch`
+  留一份基线；AGENTS.md 要求改动最终落成 `engine/patches/NN-*.patch`。
+
+## 6. 明确不做
+
+- 不做 `PS2X_STRICT_RETURN_DIAGNOSTICS=ON` 全量重编（20–40 分钟）——§1.4 已证明 0x1a97c8 不是 guest 返回问题。
+- 不做 `GOW_RESUME_GUESS=1`——它只是让线程不死但游戏照样不出帧，属于掩盖。
+- 不在没量基线前调 `kUniformSlots` / `kVboRingBytes`——放大环只是把崩溃点推后，不是修复。
+
+---
+
+## 7. 实测结果（2026-10-30 03:00-03:30，i3-4170 + HD 4400，日版/汉化版）
+
+跑法：`python tools\diag\game_health.py --seconds 50..60 --height 240 --poke 6 --frame-pc 0x183760 --shot ...`
+（当时如此。现在 `--frame-pc` 按版本自动取，`--poke 6` 也不再需要，见 §8 / §9.7。）
+
+### 7.1 已证伪的猜想（别再往这几条上花时间）
+
+| 猜想 | 判据 | 结论 |
+|---|---|---|
+| 持久映射环回绕覆盖（原 P0） | `GOW_GS_HW_STATS=1` 实测：黑屏期每 5 s ≈ 5254 批次 / 538976 图元，guest 6.5 fps → **每帧约 162 批次**，远小于状态环的 2048 槽 | **证伪**。环不会回绕。§1 的修复不再是首要项（栅栏仍该加，但不是主因） |
+| 内部分辨率 < 1（240 行 / scale 0.54） | 改 `--height 448`（scale 1.00）后同样变黑：`host_shot_650` 15 227 B vs 之前 965 562 B | **证伪**。与缩放无关 |
+| x86-64 VU1 JIT（`GOW_VU1N_X64=1`） | 关掉 JIT 后 `host_shot_700/1200` 依然是 5 100 B（全黑） | **证伪**。与 VU1 JIT 无关 |
+| `0x1a97c8` 导致主线程 dormant（上一轮的结论） | 本轮所有运行中 `missing targets: none`、`dormant threads: 0`。`0x1a97c8` 只在 `GOW_PLAYER_TRACE`/`GOW_WARP` 下由宿主 `gowRunGuest` 触发（`source=0x0 ra=0x0` 是铁证） | 与本次黑屏**无关**；但仍是真 bug，见 §7.4 |
+| 渲染目标无限增长 / 自适应分辨率抖动 | 整轮只创建 3 个 RT（`fbp=208/0/320`），日志无任何 `[gs-hw] internal scale ->` | 排除 |
+
+### 7.2 现在的定性：显示缓冲和绘制缓冲分家，且绘制缓冲本身就是近黑的 —— **已被 §9 取代**
+
+> **⚠ 本节的定性已被实测推翻**：显示缓冲 `fbp=208` 里不是空的，它装着**完整的日版标题画面**
+> （`DISPDUMP` 导出，见 §9.1）。「分家」这个说法来自当时只看了 `fbp=0` 的像素。
+> 但本节后半段关于「`fbp=0` 本身几乎是黑的」的观察是**对的**，而且 §9.2 把它测得更细了：
+> 近黑的成分是 `CLUT[0] × 顶点色`。下面保留原文作为证据链。
+
+`GOW_GS_HW_DISPLOG=1` + `GOW_GS_HW_DUMPAT=35` 的结果：
+
+- **显示电路从头到尾没变过**：`dispfb1=0x800000090d0` → `fbp=208, fbw=8`，`present=5` 之后再无变化。
+- **黑屏期的批次目标**（dump 60 条）：`fbp=0` × 38 条（3D 场景，TRIANGLE_STRIP，`cmax` 63-187）、
+  `fbp=320` × 15 条（64×512 的小缓冲，后处理）、`fbp=208` × 1 条。
+- 那唯一一条进 `fbp=208` 的是**全屏拷贝**：
+  ```
+  [gs-hw-dump] #55 fb=78 verts=96 fbp=208 fbw=8 fpsm=1 zbp=68 zmsk=1
+                tme=1 tbp=0 tbw=8 tpsm=0 1024x1024 cbp=0 test=31001
+                alpha=8000000064 abe=1 fbmsk=ff000000 prim=6 scis=0-511,0-447
+  [gs-hw-dump-bb] #55 1-513,1-449 ta0=80 ta1=80 aem=1 tfx=0 tcc=1 cmax=128 amax=128 prim=6
+  ```
+  即：把 `fbp=0` 整屏（512×448）拷进显示缓冲 `fbp=208`；`test=31001` = ATE=1 / ATST=NEVER / AFAIL=1，
+  也就是"所有片元都走 alpha 测试失败分支但仍然写颜色"的常见写法（后端在 `gs_hw_backend.cpp:2801-2813` 实现了 AFAIL）。
+- `GOW_GS_HW_RTSRCLOG=1`（本次新增的诊断）确认这次拷贝**确实**直接采样了渲染目标 `fbp=0` 的 GL 纹理
+  （`src=0`，不是走 VRAM 解码）。
+- 但 `fbp=0` 本身几乎是黑的：`GOW_GS_HW_PIXFBP=0 GOW_GS_HW_PIXDUMP=1` 导出的
+  `gs_hw_rt0_300/600/900.ppm`（275×275）统计：
+  - present 300：15 种颜色，其中纯黑 49340/75625，其余是 `\x09\x00\x00`、`\x03\x00\x00` 这类极暗红；
+  - present 600/900：11 种颜色，纯黑 71698/75625，其余 `\x0b\x00\x00`。
+  - 也就是说：**场景画进去了，但结果近乎全黑**（R≈3-11，G=B=0）。
+- `GOW_GS_HW_NOATEST=1`（关掉 alpha 测试，让拷贝无条件整屏画）仍然全黑 → 不是拷贝这一步丢的。
+
+**结论：黑屏不在"拷贝"，而在"场景本身被画成近黑"，以及"显示缓冲只有这一条拷贝在喂"。**
+
+### 7.3 最可能的下一步（按性价比排序）—— **已处理，见 §9.6**
+
+> **⚠ 下面第 1 条（等记忆卡）已解决**（§8：SIF RPC 完成信号量）。
+> 第 2 条（查场景为何近黑）**已排查完**：不是阴影体 pass、也不是软混合回退，
+> 而是每个片元都采到调色板 0 号色（§9.4），剩下两个嫌疑见 §9.6。
+
+1. **先确认游戏是不是卡在等记忆卡**。`GOW_POKE_SEMA=6` 是探针不是修复
+   （`docs/research/jp-boot-state-and-measurements-2026-10-30.md`），本轮日志里 poke 之后
+   `[gow-poke] sema 6 -> 6` 计数一路涨到 6 不再被消费，说明**游戏已经不缺 6 号信号量**，
+   它现在在别的地方等着（guest 仍在 5-7 Hz 出帧、音频正常、CPU 不吃满 —— 完全是"在等"的样子）。
+   用 `GOW_RPC_DIAG=1` 看 `libmc2` 的 RPC 与它带的完成信号量，找出该谁去 signal。
+2. **查场景为什么是近黑**。两个具体嫌疑：
+   - 阴影体（shadow-volume）pass 的"加 255 再加 1"配对只做了一半 → 整屏被压黑
+     （后端注释 `gs_hw_backend.cpp:2262-2266` 描述过这个坑）。
+   - `unsupportedBlend` 软混合回退：实测每帧约 17 个批次走这条路（`gs_hw_backend.cpp:2280`），
+     若其中含全屏 pass，结果就可能整体偏黑。加一条诊断打印这 17 个批次的 `fbp`/包围盒即可区分。
+3. 给两个持久环补栅栏（§1）仍然要做，但它是**正确性隐患**而不是本次黑屏的原因，
+   且没有 `PS2X_GS_HW_SCALE=auto` 时基本踩不到。
+
+### 7.4 顺带修掉的真 bug（已改）
+
+`games/gow1/gow_overrides-jpn.cpp` 的 `gowRunGuest()`：入口地址不是重编译函数时，循环里 `pc` 不会前进，
+于是**每次调用都空转 10 万步**并逐条打印 `No exact recompiled function`（`run98/err.log` 里 464 625 行），
+随后主线程被 dormant。现在入口不存在时直接跳过并打一行日志。
+
+仍待办（**没有**改，因为没验证）：`:134` 的 `0x001A97C8` 是美版地址 —— 但按尺寸配出来的日版候选
+`sub_001AA168`（`funcmap-jpn.csv:2083`，112 B）反汇编出来是「取函数指针 → `jal 0x28AC38`」，
+不像取名字的函数，**不能照抄**。要从日版 ELF 重新定位。`:170` 的 `0x001AFAD0` 在日版函数表里根本不存在。
+
+> **本节的"仍待办"已经做完（§9.11）**：`:134` 改成 `0x001AA168`、`:182` 改成 `0x001B0490`，
+> 另加 26 个全局。定位方法是**按日版重编译输出里的 MIPS 指令注释逐条反查**，而不是按尺寸配对
+> （尺寸相同的候选还要再按行为核对：`remap_edition.py` 给的 `0x1B0248` 是个 16 B 跳板，是错的）。
+
+### 7.5 本次新增的诊断开关（都在 `gs_hw_backend.cpp`，默认关闭）
+
+| 变量 | 作用 |
+|---|---|
+| `GOW_GS_HW_RTSRCLOG=1` | 每次往 `fbp`（默认 208）的带纹理绘制，打印采样源是渲染目标 / 重解释 / 深度 / VRAM 上传 |
+| `GOW_GS_HW_RTFBP=<fbp>` | 配合上面，换一个目标 fbp |
+| `GOW_GS_HW_PIXFBP=<fbp>` | 每 300 次 present 采样该渲染目标的像素（默认采样显示缓冲） |
+| `GOW_GS_HW_PIXDUMP=1` | 配合上面，把该目标整张导出成 `gs_hw_rt<fbp>_<present>.ppm` |
+
+---
+
+## 8. 已修好：SIF RPC 的完成信号量从来没有被创建（03:38-03:50）
+
+### 8.1 现象与定位
+
+`GOW_RPC_DIAG=1` 打出来每一条 RPC 都是 `endParam=0 ... signal=1 nowait=1 sema=0`：
+
+```
+[gow-rpc] sid=00123456 num=104 mode=00000001 send=44 recv=12 endParam=0 handled=1 signal=1 nowait=1 sema=0
+[gow-rpc]   client 00304148: 00000000 00000005 ffffffff 00000001 00000068 00000000 00000000 00000000
+                             00000000 000ec200 ...
+```
+
+对照 `t_SifRpcClientData`（`Syscalls/Helpers/State.h:42-59`：`hdr{pkt_addr, rpc_id, sema_id, mode}` + `command`…），
+`+16` 的 `command` 确实等于 rpc 号（0x68=104 ✓），说明结构体读对了；于是
+`+8` 的 `hdr.sema_id = 0xffffffff`、`+28` 的 `end_function = 0`。
+
+`RPC.cpp:629` 的取值逻辑：
+```cpp
+uint32_t completionSemaphore = static_cast<uint32_t>(client->hdr.sema_id);
+if (completionSemaphore == 0xFFFFFFFFu || completionSemaphore == 0u)
+    completionSemaphore = endParameter;      // = 0
+```
+→ `signalRpcCompletionSema(runtime, 0)`，而它在 `semaId == 0` 时直接 return false（`RPC.cpp:154-161`）。
+**所以阻塞式的 `SifCallRpc` 永远等不到东西。**
+
+根因在 `SifBindRpc`（`RPC.cpp:375`）：`client->hdr.sema_id = -1;` —— 从来没给客户端创建过完成信号量。
+这正是 `docs/research/jp-boot-state-and-measurements-2026-10-30.md` 里记的那句
+"the completion semaphore they carry is 0 … Finding the producer of that signal is the next task"。
+
+后果链：libmc2 的记忆卡 RPC 不完成 → 游戏卡在开机画面轮 PollSema(6) →
+`GOW_POKE_SEMA=6` 是这个 bug 的**假信号量探针**，它把游戏骗过开机画面，
+但记忆卡握手其实没做完 —— 这也是"过了开机画面就黑屏"的背景。
+
+### 8.2 改法
+
+- `Syscalls/Helpers/State.h`：`RpcClientState` 增加 `int semaId = 0;`
+- `Syscalls/RPC.cpp` `SifBindRpc()`：绑定时用调度器建一个信号量（初值 0、上限 1）并写进
+  `client->hdr.sema_id`，同时在 state 里记住以免重复绑定时泄漏。
+- 保留 `GOW_SIF_RPC_SEMA=0` 作为回退开关（默认开）。
+- `play-jpn.cmd`：`GOW_POKE_SEMA=6` 注释掉（不再需要，留着会伪造握手状态）。
+
+### 8.3 验证
+
+| | 改前 | 改后 |
+|---|---|---|
+| `[gow-rpc] sema=` | 全是 `0` | `12 / 3 / 4`（真实 id） |
+| 不加 `GOW_POKE_SEMA` 能否离开开机画面 | 不能（卡在 PollSema(6)） | **能**（画面自行推进到下一屏） |
+
+### 8.4 还没解决的：过了开机画面之后仍然黑屏
+
+修完信号量后画面**仍然**黑（`--height 240` 与 `448` 都是；`GOW_VU1N_X64` 开不开都是）。
+已确认的事实仍然是 §7.2 那几条：显示电路恒为 `fbp=208`，场景画进 `fbp=0`，
+`fbp=0` 的内容是"62073/66000 纯黑 + 少量 R=0x0b 的暗红"。
+游戏进程本身没死（无 missing target、无 dormant、音频在响、guest 5-9 Hz 出帧）。
+
+注意 `GOW_PAD_TEST` 报的 `state=0 levelReady=0` **不可信**：`pending/stage/flashReady` 读出来是
+2840336 / 5191632 / 30150662 这种数量级，说明这些探针地址是美版的、在日版上读到的是别的东西
+（和已知的 `frame_pc` 美版 0x1837B8 vs 日版 0x183760 是同一类问题）。要看游戏状态得先按日版重新定位这些地址。
+
+> **本节已被 §9 取代**：探针地址已按日版重定位（§9.11），改完之后报的是
+> `state=3 pending=1 stage=0 levelReady=0 flashReady=0 movie=0`（合理值，不是垃圾数）；
+> 近黑的成因已定位为「每个片元都采到调色板 0 号色」（§9.4），下面的"下一步"已按 §9.10 重排。
+
+下一步（按性价比）：
+1. 按日版 ELF 重新定位 `gow-pad2` 的状态探针地址，才能判断游戏到底是"在加载"还是"已进入但画不出来"。
+2. 查场景为何近黑：阴影体 pass 的"加 255 再加 1"配对（`gs_hw_backend.cpp:2262-2266` 描述的坑）、
+   或 `unsupportedBlend` 软混合回退（每帧约 17 个批次，`gs_hw_backend.cpp:2280`）。
+3. 两条持久映射环补栅栏（§1）仍是正确性隐患，但不是本次黑屏的原因。
+
+> **本节已被 §9 取代**：上面第 1 条（探针地址）已做完（§9.5），第 2 条的排查结果见 §9.2-§9.4：
+> 近黑**不是**阴影体 pass、也不是软混合回退造成的，而是每个片元都采到了**调色板 0 号色**。
+
+---
+
+## 9. 当前结论（2026-10-30 13:00-14:00）
+
+这一节是**当前有效的结论**，§1-§8 只作历史记录。全部数字来自
+`data/gow1/logs/health-20261030-13xxxx/err.log`（i3-4170 + HD 4400，日版/汉化版）。
+
+### 9.1 显示电路是好的：显示缓冲里有一整幅完整的标题画面
+
+`GOW_GS_HW_DISPDUMP=3` 导出显示缓冲：
+
+```
+data/gow1/logs/health-20261030-131744/gs_hw_disp_208_512x447.ppm
+  P6 275x275  mean=(88,51,27)  unique=8186  dominant=(23,13,6) (14.3%)
+```
+
+转成 PNG 后一眼可见：**完整的日版标题画面**——`GOD OF WAR` logo、克雷托斯半身像、
+「战神1完整汉化版」「DJ凉 版权」。
+
+> `data/gow1/logs/health-20261030-131744/gs_hw_disp_208_512x447.ppm` → PNG 见 §9.8。
+
+⇒ **§7.2 当时写的"显示缓冲和绘制缓冲分家"是错的**：`fbp=208` 里不是空的。
+显示缓冲的写入、拷贝、呈现这一整条链路都是通的。
+
+`GOW_GS_REGDUMP=1` 补上寄存器原始值后，DISPFB/DISPLAY 的归属也清楚了：
+
+| 寄存器 | guest 写过的值 | present 时的值 | 谁写的 |
+|---|---|---|---|
+| `dispfb1` | `0x00001400`（开机值，FBP=0） | `0x800000090d0`（FBP=208, FBW=8） | **宿主 stub** |
+| `frame1` | `0x00080000`（FBP=0, FBW=8） | — | guest |
+| `frame2` | `0x0010800d0`（FBP=208, FBW=8） | — | guest |
+
+guest 自己就用 FRAME1/FRAME2 两个缓冲切换，这没问题；`dispfb1` 由宿主 stub 指向 `fbp=208`
+也正好对上"显示缓冲里有画面"。
+
+### 9.2 场景确实画进了 `fbp=0`，但内容几乎是黑的
+
+`GOW_GS_HW_PIXFBP=0 GOW_GS_HW_PIXDUMP=1`：
+
+| 文件 | mean | 颜色数 | 纯黑占比 |
+|---|---|---|---|
+| `gs_hw_rt0_300.ppm` | (2, 0, 0) | 15 | 65.2 % |
+| `gs_hw_rt0_600.ppm` | (0, 0, 1) | 198 | 93.6 % |
+| `gs_hw_rt0_900.ppm` | (0, 0, 0) | 11 | 94.8 % |
+
+转 PNG 后能看到**暗红色的几何轮廓**（地面的一块多边形 + 底部一个站立的人形）。
+所以：几何体被画了，颜色几乎为零。
+
+### 9.3 每帧的 FBP 批次直方图：拷贝确实每帧都在发生
+
+新增统计（`[gs-hw] batches fbp=N -> count`，每 5 s 一行）：
+
+| fbp | 每 5 s 批次数 | 是什么 |
+|---|---|---|
+| 0 | ≈ 3000 | 3D 场景（FBW=8，PSMCT32） |
+| 208 | ≈ 40 | 整屏拷贝（显示缓冲） |
+| 320 | ≈ 650 | 后处理小缓冲（35×275） |
+
+拷贝批次样本：
+
+```
+[gs-hw-dump] #80 fbp=208 fbw=8 fpsm=1 tme=1 tbp=0 tbw=8 tpsm=0 1024x1024 cbp=0
+             test=31001 alpha=8000000064 abe=1 fbmsk=ff000000
+             bbox 1-513,1-449 prim=6
+```
+
+⇒ 「拷贝没喂上去」被**排除**。
+
+### 9.4 ★ 近黑的真正来源：调色板**没有生效**
+
+**两条路径的差别是贴图格式**：
+
+| 路径 | 批次 | 贴图 | 结果 |
+|---|---|---|---|
+| 标题画面（**正常**） | `fbp=208` 整屏拷贝 | `tbp=0 tpsm=0` = **PSMCT32** 直色 | 画面正确 |
+| 3D 场景（**全黑**） | `fbp=0` | `tbp=3740 tbw=8 tpsm=19` = **PSMT8** 索引色 + CLUT `cbp=3658` | 近黑 |
+
+**先把近黑像素的成分算清楚。** `gs_hw_rt0_300.ppm` 的 15 种颜色**全部**是 `(R, 0, 0)`：
+
+| 颜色 | 像素数 |
+|---|---|
+| (0,0,0) | 49 340 |
+| (9,0,0) | 4 225 |
+| (3,0,0) | 3 027 |
+| (7,0,0) | 2 920 |
+| (4,0,0) | 2 620 |
+| (8,0,0) | 2 590 |
+| (6,0,0) | 2 515 |
+| (5,0,0) | 2 488 |
+| (10,0,0) | 1 775 |
+| (2,0,0) | 1 700 |
+| (11,0,0) | 693 |
+| (1,0,0) | 646 |
+
+`gs_hw_rt0_900.ppm` 同样：11 种颜色，最大 `(11,0,0)`。
+
+着色器把纹素和顶点色合成的方式是（`gs_hw_backend.cpp:453`，TFX=0）：
+
+```glsl
+rgb = vec3(clamp255(t.r * v.r / 128.0), clamp255(t.g * v.g / 128.0), clamp255(t.b * v.b / 128.0));
+```
+
+这些批次的**顶点色 G、B 都大于 0**（例如 v0 = `76,59,40`），而输出里 **G = B 恒等于 0**
+⇒ 被采到的纹素必然满足 **`t.g = t.b = 0`**，只有 R 非零。
+
+再看调色板本身（`GOW_GS_HW_PALDUMP=3740`）：
+
+```
+[gs-hw-pal] tbp=3740 cbp=3658 cpsm=0 csm=0 csa=0:
+  80010102 804b4f8c 809c9fa9 80424471 808b8f98 80383a42 80222337 80b3b7c2 ...
+```
+
+CLUT[0] = `0x80010102` = (2, 1, 1)，**G、B 也不是 0**；
+而且 16 个条目里没有一个是"G=B=0 的纯红"。
+
+⇒ **输出既不是「CLUT 的 0 号色」，也不是「CLUT 里的任何一项」**：
+一条纯红爬升（0…15）只能来自**索引值本身被当成 R 用**，或者**绑了一张错误的（红调）调色板**。
+
+T8 的**数据侧是好的**：
+
+```
+[gs-hw-idx] tbp=3740 page hash 54e1f7fd 512x512 psm=19 tbw=8 (index:count)
+            0:1 1:104 2:796 3:1415 ... 46:7828 57:8376 60:4
+[gs-clut]   load psm=19 cld=1 cbp=3628 ... loaded 256 entries, 256 non-zero
+```
+
+索引纹理里 index 0 只出现 1 次（整页 512×512），索引值域 0…60。
+索引值当 R 用、再乘 `v.r/128`，正好落在 0…15 这个区间（例：index 60 × v.r 23 / 128 = 10.8 ≈ 11）。
+
+⇒ **矛盾出在「调色板没有生效」这一步，不是「数据」那一步。**
+
+### 9.5 ⚠ 更正上一版结论：「GPU 上 vSTQ 为 0」**没有成立**
+
+上一轮把「场景批次 `uvmax=0,0`」当成了「纹理坐标在 GPU 上是 0」的证据。**这条推理是错的**，
+必须更正，否则会照着它去改错的地方：
+
+- `uvmax` 取的是 `max(v.u)` / `max(v.v)`（`gs_hw_backend.cpp:2377`），也就是 **UV 寄存器**的纹素坐标；
+- 片元着色器 `gs_hw_backend.cpp:330` 是
+  `vec2 uv = (uFst != 0) ? vUV : (vSTQ.xy / q) * uTexDim;`
+  ——**只有 `fst=1` 时才用 `vUV`**；
+- 而所有场景批次的 `fst=0`（`[gs-hw-stq] … fst=0`），走的是 `vSTQ` 分支。
+  所以 `uvmax=0` **完全没测到**实际使用的坐标。
+
+实际使用的坐标（CPU 侧 `HwVertex` 里的 `s/t/q`）是**合理的**：
+
+```
+[gs-hw-stq] stq=0.0012,0.0007,0.0014 fst=0 texdim=256x256 uvcalc=223.37,128.00
+[gs-hw-stq] stq=-0.0411,-0.0866,-0.1000 fst=0 texdim=512x512 uvcalc=210.46,443.48
+```
+
+`uvcalc = (S/Q) × texDim`：256×256 贴图取到纹素 (223,128)，512×512 贴图取到纹素 (210,443)，
+都在范围内。⇒ **「场景顶点纹理坐标为 0」这个假设被撤回**，至少目前没有任何证据支持它。
+
+属性传递路径本身看起来也是对的：`aSTQ` = `location 3` = `offsetof(HwVertex, s)`、3 个 float
+（`gs_hw_backend.cpp:991`），`HwVertex` 的 `s,t,q` 由 `addVertex()` 从 guest 顶点原样拷贝
+（`gs_hw_backend.cpp:1672`），shader 里 `vSTQ = aSTQ`（`gs_hw_backend.cpp:185`）。
+
+### 9.6 还剩的三个嫌疑（按性价比）
+
+| # | 嫌疑 | 为什么还活着 | 怎么验 |
+|---|---|---|---|
+| S1 | **调色板根本没被用上**：采样路径绕开了 `indexedTexel()`（`gs_hw_backend.cpp:278-285`）里的 `texelFetch(uIdxPalette, …)`，直接拿了 R8 索引图的 R 通道当颜色 | 输出是「索引值当 R」的纯红爬升，这正是绕过调色板后的样子 | 在 `indexedTexel()` 里临时打印 `idx`、`p` 和 `texelFetch(uIdxPalette, ivec2(idx,0),0)`；同时打印该批次的 `u.indexed` |
+| S2 | **绑了错误的调色板**：`paletteFor()` 的缓存键是 `clutHash ^ (cpsm\|csm\|csa\|psm) ^ TEXA`（`gs_hw_backend.cpp:1377-1379`），而 CLUT 只在 TEX0/TEX2 变化或有传输时才重读（`clutMemo`）。若 guest 改了 CLUT 内容却没改寄存器，就会拿到上一张调色板（标题画面的红橙调很符合观测到的纯红） | 观测到的纯红调与标题画面的橙红一致 | 每个批次打印 `cbp` + `clutHash` + 调色板前 4 项；对比两次 `LoadClut` 之间的 `cbp` 是否变过 |
+| S3 | **STQ 的量级异常**：`q` 是 0.0014 / -0.1 这种奇怪值，而不是常见的 1.0；比例对但绝对值小 | 说明 guest 送的 STQ 形式可能与模拟器按 float32 解码的假设不完全一致；如果真实 Q=1.0 而 S/T 实际是别的量级，`uv` 就会整体落到纹素 (0,0) | 对照日版 ELF 里写 `GS_REG_ST` 的代码，确认它写的是 float32 还是定点 |
+
+> S3 如果成立，能同时解释「uvcalc 看起来合理」和「画面全是 index 0」：
+> 比例看着对是因为 `(S/Q)` 的比值恰好没变，但绝对纹素坐标全落在 0 附近。
+> 这三条必须一起验，不能只看其中一个。
+
+### 9.7 本轮新增的诊断（默认全关）
+
+| 变量 | 作用 |
+|---|---|
+| `GOW_GS_REGDUMP=1` | 打印 frame1/frame2/zbuf1/zbuf2/dispfb1/display1/dispfb2/display2 的原始值（变化时），以及 UV 寄存器 |
+| `GOW_GS_PACKED_DUMP=1` | 打印 PACKED 顶点包入口的 `desc` + `lo`/`hi` + 当前 `s/t/q/u/v`（前 400 条） |
+| `GOW_GS_HW_STATS=1` | 新增每帧 **FBP 批次直方图**（`[gs-hw] batches fbp=N -> count`） |
+| `GOW_GS_HW_DUMPALL=1` + `GOW_GS_HW_DUMPAT=25` + `GOW_GS_HW_DUMPMAX=60` | 批次转储加 `uvmax` 字段，并新增 `[gs-hw-stq]` 行（顶点 STQ 与 uvcalc） |
+| `GOW_GS_HW_DISPDUMP=3` | 导出显示缓冲 `gs_hw_disp_<fbp>_*.ppm` |
+| `GOW_GS_HW_PALDUMP=3740` + `GOW_GS_HW_PALDUMPMAX=2` | 导出该块的索引纹理直方图 + 调色板 |
+| `GOW_CLUT_DIAG=1` | 每次 CLUT 载入的 `psm/cld/cbp/cpsm/csm/csa` 与非零项数 |
+
+复现命令（frame_pc 现在按版本自动取，不用再传 `--frame-pc 0x183760`，也不用 `--poke 6`）：
+
+```bat
+cd C:\Users\nb\Desktop\gow-src-upstream
+python tools\diag\game_health.py --seconds 40 --height 240 ^
+  --env GOW_VU1N_X64=1 --env GOW_SCALER=bilinear --env GOW_GS_HW_STATS=1 ^
+  --env GOW_FAST_BOOT=1 --env GOW_SKIP_FMV=1 ^
+  --env GOW_GS_REGDUMP=1 --env GOW_GS_PACKED_DUMP=1 ^
+  --env GOW_GS_HW_DUMPALL=1 --env GOW_GS_HW_DUMPAT=25 --env GOW_GS_HW_DUMPMAX=60 ^
+  --env GOW_GS_HW_DISPDUMP=3 --env GOW_GS_HW_PALDUMP=3740 --env GOW_GS_HW_PALDUMPMAX=2 ^
+  --env GOW_CLUT_DIAG=1
+```
+
+PPM 工具：`.scratch/ppm_check.py <file.ppm>`（统计）、`.scratch/ppm2png.py <in.ppm> <out.png>`（转图）。
+
+### 9.8 证据文件
+
+| 文件 | 内容 |
+|---|---|
+| `data/gow1/logs/health-20261030-131744/gs_hw_disp_208_512x447.ppm` | 显示缓冲：完整标题画面 |
+| `data/gow1/logs/health-20261030-121514/gs_hw_rt0_{300,600,900}.ppm` | `fbp=0`：近黑的几何轮廓 |
+| `data/gow1/logs/health-20261030-133537/err.log` | 批次转储（含 `uvmax`）+ `[gs-hw-stq]` |
+| `data/gow1/logs/health-20261030-133812/err.log` | `[gs-reg]` 寄存器原始值 |
+| `data/gow1/logs/health-20261030-133937/err.log` | `[gs-packed]` PACKED 顶点包 |
+| `data/gow1/logs/health-20261030-131622/err.log` | FBP 批次直方图 |
+| `data/gow1/logs/health-20261030-132251/err.log` | `[gs-hw-idx]` 索引直方图 |
+| `data/gow1/logs/health-20261030-132057/err.log` | `[gs-clut]` CLUT 载入 |
+
+### 9.9 已证伪清单（不要再往这几条上花时间）
+
+| 猜想 | 判据 | 结论 |
+|---|---|---|
+| 持久映射环回绕覆盖 | 每帧约 162 批次（场景） < 状态环 2048 槽 | **证伪** |
+| 显示缓冲 `fbp=208` 是空的 / 拷贝没喂上去 | `DISPDUMP` 导出到完整标题画面；FBP 直方图里 `fbp=208` 每 5 s ≈ 40 个批次 | **证伪** |
+| 内部分辨率 < 1 | `--height 448`（scale 1.00）同样变黑 | **证伪** |
+| x86-64 VU1 JIT | 关掉 JIT 依然全黑 | **证伪** |
+| 深度测试 / TEST 位域 | `GOW_GS_HW_NODEPTH=1` 仍然黑；且 `test=0x5360b` 下两种位域解码的 ZTE/ZTST 恰好一致 | **证伪**（位域与真机差 6 位的问题另记，但**不是**本次黑屏的原因） |
+| 渲染目标无限增长 / 自适应分辨率抖动 | 整轮只创建 3 个 RT（`fbp=208/0/320`），日志无 `[gs-hw] internal scale ->` | **排除** |
+| 阴影体 pass / `unsupportedBlend` 软混合把画面压黑 | 输出像素是纯红爬升（G=B 恒为 0），与阴影/混合无关 | **排除** |
+| 「GPU 上 vSTQ 为 0」 | `uvmax` 测的是 UV 寄存器路径（`fst=0` 时不用）；实际用的 STQ 在 CPU 侧是合理的（§9.5） | **撤回**（不是证伪，是前提错了） |
+
+### 9.10 下一步（按顺序）
+
+1. **S1 验证**：在 `indexedTexel()` 里临时打印 `p`、`idx`、`texelFetch(uIdxPalette, ivec2(idx,0),0)`，
+   同时打印该批次的 `u.indexed`、`uTex` 的 GL id、`uIdxPalette` 的 GL id。
+   **先做这个**——它能一次性区分「没走索引分支」「索引取错」「调色板取错」三种可能。
+2. **S2 验证**：每个批次打印 `cbp` + `clutHash` + 调色板前 4 项；确认两次 `LoadClut` 之间
+   `cbp`/`clutHash` 有没有按预期变化（`clutMemo` 的失效条件）。
+3. **S3 验证**：从日版 ELF 反查写 `GS_REG_ST` 的代码，确认 ST/Q 的编码形式。
+4. 上面三条都排除后，再回头看 `PACKED` 顶点包（`desc=0x03/0x05` 那条流）——目前只看到前 400 条，
+   场景顶点到底走的是哪条路还没完全枚举。
+5. **不要**改 GS 的 `TEST` 位域解码（与真机差 6 位是真的，但不是黑屏原因，改了会引入未证实的变量）。
+6. 修复落地后按 `AGENTS.md` 落成 `engine/patches/NN-*.patch`，并在 `docs/tested-hardware.md` 记一行。
+
+### 9.11 顺带修掉的：28 个美版地址（完整对照表）
+
+`games/gow1/gow_overrides-jpn.cpp` 里的美版地址已按**日版重编译输出**
+`data/gow1/recomp/out/*.cpp` 里保留的 MIPS 指令注释逐条反查后改写（26 个全局 + 2 个函数）：
+
+| 用途 | 美版 | 日版 | 依据 |
+|---|---|---|---|
+| 名字指针函数 | `0x001A97C8` | `0x001AA168` | `lw $a1, 0x54($a0)` 取名字指针 |
+| 脚本 VM 内建分发 | `0x001AFAD0` | `0x001B0490` | 三次调用 `0x001AA168`（`remap_edition.py` 给的 `0x1B0248` 是 16 B 跳板，**错**） |
+| warp 状态块 | `0x29CAB0/4/8` | `0x29DD30/34/38` | 日版重编译输出 |
+| warp 块附加 | `0x29CAC8` / `0x29CAFC` | `0x29DD48` / `0x29DD7C` | 同上 |
+| 游戏状态块 | `0x29E560` | `0x29F860` | `+0/+4/+8/+0xC/+0x10/pending/levelReady/stage/player` |
+| `_impure_ptr` | `0x2A4294` | `0x2A2A14` | 同上 |
+| IPU 表 | `0x2A1610` / `0x2A1660` | `0x29FD90` / `0x29FDE0` | 同上 |
+| Kratos 位置 | `0x2C7790` | `0x2C6210` | 同上 |
+| padType | `0x2FD9C8` | `0x2FC448` | 同上 |
+| movie player struct | `0x304F20` | `0x303AB8` | 同上 |
+| view 指针 | `0x33104C` | `0x32FBCC` | 同上 |
+| speed | `0x32F1F0` | `0x32DD70` | 同上 |
+| frame delta | `0x29C64C` | `0x29DF14` | 同上 |
+| card（**已写入**） | `0x29BE50` | `0x29DE14` | JP 全局被以 `+0x270/+0x274/+0x278/+0x27C` 访问（`+0x278` 出现 24 次），形状与美版 `*(0x29BE50)+0x278` 一致 |
+| movie struct base | `0x304D10` | `0x303898` | JP `0x189D64: lui $18,0x0030; addiu $16,$18,14488` → `$16=0x303898` |
+| movie struct +0x80（**已写入**） | `0x304D90` | `0x303918` | JP `0x189D3C: sw $2,14616($3)`，`$3=0x300000` → `0x303918` |
+
+仍未证（JP ELF 对这些地址 **0 refs**，先不要动）：`0x29D2B4`（creature 指针）、
+`0x32E848`（server 表）、`0x29DDC0`（name buffer）、`0x29D950`。
+这 4 处目前仍写着美版地址，**只影响诊断输出**（`GOW_ANM_DIAG` 之类），不影响主流程。
+
+> `0x29D74C` 是**有效的日版全局**，不是残留：JP `0x183248: lui $5,0x2A; 0x183264: sw $2,-10420($5)`
+> → `0x29D74C`，与 override 里 `gowStore32(rdram, 0x29D74Cu, total - readGuest32(rdram, 0x336AD4u))` 逐条对应。
+
+---
+
+## 10. 根因与修复：shuffle 路径切换 program 后不恢复（2026-10-30 14:45，✅ 已修）
+
+### 10.1 先把 §9 的三个嫌疑全部排除（都是实测，不是推理）
+
+| 嫌疑 | 实测 | 结论 |
+|---|---|---|
+| S1 调色板没被用上 | `GOW_GS_HW_IDXDIAG=1`（`health-20261030-141002`）：`uIndexed=1 unit0Tex=27 palette=28`，两个采样器 id 不同、调色板 256×1 RGBA8 内容正确 | **排除**。调色板绑定与内容都对 |
+| S2 绑了错误的调色板 | 同上：每个 `cbp` 一个独立 palette id（24/26/28/30…），`pal0` 与 `BuildPalette`（每次从 VRAM 现算）一致 | **排除**。缓存键按 CLUT 失效，无陈旧调色板 |
+| S3 STQ 量级异常 / GPU 上采样 (0,0) | 新增的批次内 UV 全域统计 `[gs-hw-stq] uvstq=`（`health-20261030-142350`）：`uvstq=49,407..250,509`、`89,400..250,498`、`107,403..428,509` —— **批次内 UV 跨度正常且各不相同** | **证伪**。「GPU 上采到 (0,0)」这条结论第二次被推翻，这次是直接测量 |
+
+顺带澄清两个此前的误读：
+
+- **「画面是纯红爬升 ⇒ 调色板没生效」不成立**。场景批次的**顶点色本身**就是 B=0、R:G≈3.2 的暖色光照
+  （`col=23,7,0`、`35,11,0`、`201,62,0`、`76,59,40`，见 `[gs-hw-dump]`），输出 `t.g × v.g / 128 < 1`
+  被 `clamp255` 取整为 0，所以 G=B=0 是**数据的正常结果**，不是渲染错误。
+- `test=0x5360b` 解码出 `AREF=96`（GEQUAL）看起来可疑，但 TEST 寄存器的 AREF 就是 8 位（bit 4-11），
+  96 是游戏自己设的值，且 `AFAIL=1`（FB_ONLY）的失败着色 pass 在 `gs_hw_backend.cpp` 里有实现。**不是 bug。**
+
+### 10.2 决定性的对照：shuffles=0 的画面正常，shuffles>0 的画面全黑
+
+| 画面 | 每 5 s 统计（`[gs-hw] shuffles=...`） | 结果 |
+|---|---|---|
+| 标题画面 | `shuffles=0 draws=1490 batches=95`（141240） | **完全正常** |
+| 3D 场景 | `shuffles=1632 batches=4729`（141240）/ `shuffles=3424 batches=9954`（143437） | **全黑** |
+
+场景期每帧几百次通道搬运（游戏用「16 位视图画 8 px 精灵」在 32 位目标里搬字节，做后处理/雾/粒子）。
+
+### 10.3 根因
+
+`gs_hw_backend.cpp` 的 `drawShuffle()`（1886 行）：
+
+```cpp
+g.UseProgram(shuffleProgram);   // ← 换了 program
+...
+g.BindVertexArray(vao);
+g.BindBuffer(kArrayBuffer, vbo);
+++stats.batches;                // ← 但 boundProgram 没更新
+```
+
+而 2026-10-30 的 GL 调用去重优化（`gpu-performance-2026-10-30.md` §2.3）让普通批次只在
+`boundProgram != program` 时才发 `glUseProgram`（2533 行）。调用链是
+`drawOne()` → **开头先 `flushShuffle()`**（2041 行，把攒的 shuffle 四边形画掉）→ 再走 2533 的去重检查。
+
+于是：**一帧里第一次 shuffle 之后，`boundProgram` 仍声称「绘制程序在绑」，实际绑着的是 shuffleProgram；
+该帧后续所有批次（以及后续所有帧）全部跳过 `glUseProgram`，用 shuffle 着色器栅格化普通几何** → 黑屏，
+且只有 `rescaleTargets()` 里的 `invalidateState()` 能救回来。标题画面 `shuffles=0`，永远踩不到 → 一直正常。
+
+> 这正是「我改了 GPU 的代码才出现」的那一刀：状态去重是新加的，shuffle 路径是更早就有的代码，
+> 加缓存时没有把这条会换 program 的旁路纳入。其余状态（blend/depth/viewport/color mask/scissor/FBO）
+> 在 `drawOne()` 里都是无条件重设的；`boundVao/boundArrayBuffer/boundDrawFbo/boundViewport` 等缓存
+> 声明了但从未被读（死代码），所以 **program 绑定是唯一的泄漏面**。
+
+### 10.4 修复（一行）
+
+`drawShuffle()` 末尾、恢复 VAO/VBO 之后：
+
+```cpp
+// The state dedup would skip the next batch's glUseProgram ... Advertising the
+// shuffle program here makes the next draw() rebind the draw program.
+boundProgram = shuffleProgram;
+```
+
+（改动在 `engine/runtime/` 工作树与 `C:\gbp-clang` 构建里。按 AGENTS.md 落 `engine/patches/NN-*.patch`
+之前，需要先把 GS 后端这批未提交改动整理进 patch 32/46 的更新版，单独给这一行造 patch 会 apply 不上。）
+
+### 10.5 验证（`health-20261030-144642`，60 s，i3-4170 + HD 4400，日版，JIT + 240 行）
+
+`GOW_GS_HW_PIXFBP=0 GOW_GS_HW_PIXDUMP=1` 导出的 `fbp=0`：
+
+| | 修复前（142350 等） | 修复后 |
+|---|---|---|
+| 场景期 fbp=0 | `mean=(0,0,0)`，**unique=1（纯黑）** | `mean=(136,39,6)`，**unique=21 170** |
+| 更晚的 fbp=0 | 同上 | `mean=(142,98,86)`，unique=17 411（含大面积白色过场内容） |
+| 宿主截图 | 5 100 B（全黑） | 25–31 KB（有画面） |
+
+游戏本身能跑进场景（`missing targets: none`、`dormant threads: 0`），黑屏不再出现。
+
+### 10.6 遗留（都不是黑屏）
+
+1. **`PS2X_GS_HW_SCALE=auto` 在 HD 4400 上有独立问题**：换档后打 `GL error 0x502`
+   （GL_INVALID_OPERATION），并在 26 s 左右让进程静默退出（143437，唯一一次）。诊断/游玩用固定 `--height`，
+   auto 待查（怀疑 `rescaleTargets` 的某次调用参数不合法）。
+2. **性能**：修复后场景期 GS 仍占 90% 墙钟（每帧 7000+ 批次、上千 shuffle、每批次 100–400 µs），
+   guest 7–13 fps。这是下一步优化的事，与本次 bug 无关。
+3. patch 落盘（见 10.4）与 `docs/tested-hardware.md` 记一行。
+
+---
+
+## 11. 第二层：黑屏修好之后露出来的画面崩坏（2026-10-30 15:15，✅ 已修）
+
+program 泄漏修掉后场景出了画面，但**进场景立刻**出现：几何错位/条纹、画面重复/滚动、黑块、贴图颜色乱。
+这是**顶点环回绕覆盖**——§3 Stage 1 当年规划过、后来只被证伪了「它是黑屏主因」的那个问题，黑屏一修它就是主要矛盾。
+
+### 11.1 证据
+
+- 顶点环容量 4 MB ÷ 64 B = **65 536 顶点**；
+- 场景期实测（`health-20261030-145231`）每 5 s `draws=784821 batches=7522`，按 5–8 fps 折算
+  **每帧 10–13 万图元 ≈ 30 万+ 顶点** → **每帧回绕约 5 次**；
+- 原代码（`vboOffset = 0` 后直接 memcpy）**无任何栅栏**：GPU 还在读上一圈的顶点，CPU 已经覆盖
+  → 三角形读到撕裂的旧数据 → 条纹/重复/黑块。
+- 状态块环（2048 槽 × 256 B）每帧约 864 批次，可容纳 2.4 帧，**没有回绕**，不是问题。
+
+### 11.2 修复：分块栅栏（`gs_gpu_upload_ring.h` 的模式）
+
+`gs_hw_backend.cpp`：
+
+- 顶点环 **4 MB → 16 MB**（每帧 19–30 MB 顶点，环保住约 0.8 帧，CPU 仍能领先 GPU），分 **4 块 × 4 MB**；
+- 每块一个 `GLsync` 栅栏：跨块/回绕时对**离开的块**放 `glFenceSync`（其位置在该块所有 DrawArrays 之后），
+  对**进入的块**先 `glClientWaitSync` 等它上一轮的栅栏再覆盖；
+- 批次大于单块（>4 MB，实测最大 84 KB，不会发生）退化为回绕到 0 并等全环。
+
+### 11.3 参数为什么是 16 MB / 4 块
+
+第一版用 4 MB 环 × 8 块（512 KB）：每帧 **37 次块跨界**，Intel 驱动每次 sync 操作 1–3 ms →
+guest 从 7 fps 崩到 **1.4–2.5 fps**（`health-20261030-151121`，upload 4.8–7.9 s/5 s）。
+16 MB × 4 块后跨界降到每帧约 1.2 次：guest 回到 **10.4–13 fps**，upload 3.2–3.8 s/5 s
+（`health-20261030-151342`）——栅栏的开销被环容量消化，CPU 与 GPU 仍保有约 0.8 帧的重叠。
+
+### 11.4 验证
+
+`GOW_GS_HW_PIXFBP=0 GOW_GS_HW_PIXDUMP=1`：
+
+| | 崩坏期（145231） | 修复后（151342） |
+|---|---|---|
+| fbp=0 两帧 | 内容错乱、条纹 | `mean=(123,32,5)`/`(130,34,6)`，unique≈19 500，**两帧相似但不同（动画在走）** |
+| 行重复检测（k=1..8 逐字节相同的行对） | — | 34/33/32/…/27，随 k 单调递减 = 天空渐变的自然重复，**无周期性条纹** |
+| guest fps | — | 10.4–13（与修栅栏前持平） |
+
+---
+
+## 12. 第三层：present 也泄漏 program——同一模式的第三处（2026-10-30 16:10，✅ 已修）
+
+### 12.1 发现路径
+
+修掉 11 的回绕后仍有残留崩坏。给 GL 错误检查加现场信息（`GOW_GS_HW_ERRTRACE=1`，`GOW_GS_HW_SCALE=auto` 复现
+`GL error 0x502`），用 errAt 桩二分定位到 **reinterpret 路径（`setupReinterpret`）的每一条 `glUniform*` 都报
+GL_INVALID_OPERATION** —— 而该段之前的 clut 上传 / TexParameter 全部干净。
+
+`glUniform*` 报 0x502 = **当前 program 不是 draw program**。draw 程序里唯一的 `glUniform` 用户就是
+`setupReinterpret`（普通批次的状态全在 UBO 里），所以只有 reinterpret 批次暴露它。
+
+### 12.2 根因
+
+`GSThreadedBackend::Present` 把 present 排进 GS worker 的命令队列（`Enqueue(Op::Present)`）——
+**present 与 draw 同一 GL 上下文**。而 `presentFrame()` 每帧 `g.UseProgram(d.presentProgram)`（3474 行）后
+**既不恢复 draw program，也不更新 `boundProgram`** —— 与 §10 的 shuffle 是同一模式的第三处泄漏。
+
+每次 present 之后、下一次 shuffle 把 program 拉回来之前，所有批次都在用 present 着色器栅格化；
+reinterpret 批次（CT16 视图的后处理采样）的 uniform 因此全部打到 presentProgram 上 → 0x502 + 画面错误。
+标题画面 `shuffles=0` 却不报错，是因为标题没有 reinterpret 批次（没有 `glUniform` 用户）。
+
+> 注意 §10 的 shuffle 修复其实一直在替 present 擦屁股：每帧几百次 shuffle 把 `boundProgram` 改成
+> shuffleProgram，迫使下一批次重新 `UseProgram(program)`。修掉 present 的泄漏后这个巧合不再需要。
+
+### 12.3 修复
+
+`presentFrame()` 恢复 VAO 之后加一行（与 §10.4 同法）：
+
+```cpp
+d.boundProgram = d.presentProgram;
+```
+
+### 12.4 验证（`health-20261030-161019`，60 s，固定 240 行，ERRTRACE 常开）
+
+| | 修复前 | 修复后 |
+|---|---|---|
+| GL 错误（ERRTRACE 常开） | auto 模式每帧 1–3 次 0x502 | **0** |
+| guest fps | 7–13 | **57.7–59.8** |
+| GS 每 5 s | 3850–9000 ms（97 % 瓶颈） | 2235–2479 ms（VU 75 % 成为新瓶颈） |
+| auto 换档 | GL 0x502 + ~26 s 静默退出 | 正常换档（0.40→0.35），跑满全程 |
+
+reinterpret 批次用回正确的 program 后，后处理链恢复正常，GS 的提交开销大幅下降——帧率从 10 fps 级
+直接回到 60 fps 上限。
+
+### 12.5 同一模式的清单（program 生命周期审计）
+
+| 路径 | 换 program | 泄漏 | 状态 |
+|---|---|---|---|
+| `drawOne` | — | — | ✓ |
+| `drawShuffle`（1886） | shuffleProgram | 有 | ✅ §10.4 修复 |
+| `presentFrame`（3474） | presentProgram | 有 | ✅ §12.3 修复 |
+| `buildTables`（1604/1637） | clutProgram | 无（用完恢复） | ✓ |
+| init（948/952） | program→0 | 无（在任何批次之前） | ✓ |
+
+今后任何「`UseProgram` 其他 program」的代码都必须以 `boundProgram = 所绑的program` 收尾。
+
+===== END FILE =====

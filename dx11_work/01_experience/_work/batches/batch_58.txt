@@ -1,0 +1,299 @@
+﻿===== FILE: 新版参考MD与项目差异审查.md | Size=36100 | Hash=C10C81A8A57E =====
+# 新版参考 MD（HW_RT W2 修正版 + 16MB RingBuffer + 批处理）与工程差异审查
+
+- 审查日期：2026-12-19（UTC+8）
+- 输入文档（只读）：
+  - v2：`C:\Users\nb\Downloads\ps2_dx11_gs_hw_rt_w2_ringbuffer (1).md`（35,800 B）
+  - v1：`C:\Users\nb\Downloads\ps2_dx11_gs_hw_rt_w2_ringbuffer.md`
+  - 上轮报告：`C:\Users\nb\Desktop\zhz3\审查结果\参考MD与项目差异审查.md`
+  - 修复说明：`C:\Users\nb\Desktop\zhz3\参考修复\修复说明.md`（FIX-1…FIX-20）
+- 工程（只读，未改任何文件、未构建、未运行游戏、未做 git 改状态操作）：
+  - `PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp`（mtime 2026-12-19 00:57:20，SHA256 `6B45A4ED…62EE9E`，与上轮一致）
+  - 同目录 `gs_frontend.cpp`、`gs_cpu_backend.cpp`；`include\runtime\gs\gs_types.h`；`src\lib\platform\ps2_dx11_present.cpp`；`ps2xRuntime\CMakeLists.txt`
+- 台账基准：`_diag\r11_gate_ledger.md`（最新 01:15）。实测基线（00:20）：presents=200，gpuPrims=8,257,220，gpuDraws=7,907,733（≈39,538/present），avgBatch=1.044，ovl=7,680,258，runCalls=209,204；PS_STATS（01:12）：psAbe=7,016,088（99.98%），psAte=4,481,743（63.9%），psZNA=7,014,943（99.96%），psHwOk=0，shadePx=1,851,700,305（≈40× 过绘）。
+
+## 0. v1 → v2 主要变化（本轮比对基线）
+
+| 项 | v1 | v2 |
+| --- | --- | --- |
+| ABE 映射 | 普通 SRC_ALPHA/INV_SRC_ALPHA 白名单 | **Dual-Source**：SV_Target0 保留原始未缩放 As，SV_Target1.a 专供 `SRC1_ALPHA/INV_SRC1_ALPHA`；新增 `BlendFactorSource`（None/SrcAlphaDoubled/FixFactor）（v2 :115–139、:377–400、:724–727、:873–890） |
+| 渲染路径 | HwRt_EarlyZ / HwRt_AlphaTest / Uav_Software 三态 | 四态，新增 **Discard_Cpu**（ATST=NEVER && AFAIL=KEEP，CPU 侧整图元丢弃）（v2 :87–92、:522–525、:587–589） |
+| 审计统计 | 无 | 新增 `HwRtAuditStats`（totalPrims/hitEarlyZ/hitAlphaTest/culledCpu/各 reject/hwRtDrawCalls/ringDiscardCount）（v2 :94–109、:500、:668、:711） |
+| 合批 Key | blend/depth/部分状态 | `HwRtPipelineKey` **memcmp 全量 Key**：frameReg/zbufReg/scissorReg/fge/fba/dthe/fogColor/atst/aref/tex0/tex1/clamp/texa/clutCacheGen（v2 :157–188、:607–629） |
+| 顶点/常量 | `GsHwVertex{pos,uv,color}`；32B CB | **64B 顶点**（+fog+pad）；**48B CB**（+fge/fba/factorSource/fogColorR/G/B/fixFactorNorm）（v2 :194–217、:671–684、:790–805） |
+| 环缓冲 | 4MB VB / 256KB CB（v1 :177–231） | **16MB `Dx11SafeRingBuffer`**，NO_OVERWRITE 追加，回绕强制 DISCARD 重命名（v2 :224–277、:567–580、:660–668） |
+| FGE 雾效 | 漏斗拒 FGE | PS 内按整数 `>>8` 实现 FGE 雾效（v2 :8、:863–868） |
+| FBA | 漏斗拒 FBA | CB `fbaEnable`，PS 输出 Alpha `|= 0x80`（v2 :210、:678、:885） |
+| ATST 细分 | ATE=1 且 AFAIL=KEEP → AlphaTest | ALWAYS 或 GEQUAL&&AREF==0 → EarlyZ；NEVER&&KEEP → Discard_Cpu；其余非 KEEP → UAV（v2 :517–533） |
+| COLCLAMP | bit0 判定 | 同 v2 :79–81，明确 1=CLAMP / 0=MASK |
+
+---
+
+## 1. v2 新增符号 / 结构 / 假设 vs 工程逐项对照
+
+状态：**已有等价** / **部分已有（差异说明）** / **完全缺失** / **冲突或假设不成立**。行号均为工程文件。
+
+### 1.1 寄存器解码结构
+
+| v2 条目 | 工程现状 | 状态 | 工程证据 |
+| --- | --- | --- | --- |
+| `GsAlphaReg`（A bits0-1/B bits2-3/C bits4-5/D bits6-7/FIX bits32-39） | 无独立结构体；后端 survey 与 PS `rmw` 直接按位取：A=`alpha&3`、B=`(alpha>>2)&3`、C=`(alpha>>4)&3`、D=`(alpha>>6)&3`、FIX=`(alpha>>32)&0xFF` | **部分已有（位定义一致，未封结构体）** | 后端 :387–391；PS :1158–1160；CPU `gs_cpu_backend.cpp:2088–2092`、:3026–3030 |
+| `GsTestReg`（ATE bit0/ATST bits1-3/AREF bits4-11/AFAIL bits12-13/DATE bit14/DATM bit15/ZTE bit16/ZTST bits17-18） | 无结构体；逐位直读 `ctx.test`：ATE=bit0、ATST=bits1-3、AREF=bits4-11、AFAIL=bits12-13、DATE=bit14、DATM=bit15、ZTE=bit16、ZTST=bits17-18 | **部分已有（位定义一致）** | 后端 :356–362、:375；PS shade :1339–1353、:1373；CPU :456–476、:501–505 |
+| `IsColClampEnabled(raw)` = `(raw & 0x1)!=0` | 工程判定为 `st.colclamp != 0`（整寄存器非零即拒）；前端 `m_colclamp = value` 存原始值 | **冲突或假设不成立（待核）** | 后端 :3639–3643；前端 `gs_frontend.cpp:7268–7270`；快照字段 `gs_types.h:243` |
+
+### 1.2 渲染路径与审计统计
+
+| v2 条目 | 工程现状 | 状态 | 工程证据 |
+| --- | --- | --- | --- |
+| `RenderPath{HwRt_EarlyZ, HwRt_AlphaTest, Uav_Software, Discard_Cpu}` | 工程为二元切换：HW 批 / UAV 批，标记 `hwRtActive_`/`hwBatchOk_`；无 EarlyZ/AlphaTest/Discard_Cpu 分流；无 CPU 整图元丢弃 | **部分已有（二元，缺第三/四态）** | 后端 :3738–3744、:4728–4731；HW 注入 PS :1749–1763 |
+| `HwRtAuditStats`（14 个计数器） | 无该结构；工程已有 survey 拒绝计数 `svRej_[SR_*]` 与 `svFba_/svDthe_/svColclamp_` 等，但口径不同、按 step1–9 漏斗归类 | **完全缺失（有等价计数原料，结构需新建）** | 后端 :4808–4829、:5358–5392、:5374–5392；输出行 :5712–5752、:6089–6097 |
+
+### 1.3 Blend / Depth 状态 Key
+
+| v2 条目 | 工程现状 | 状态 | 工程证据 |
+| --- | --- | --- | --- |
+| `BlendFactorSource{None, SrcAlphaDoubled, FixFactor}` | 无枚举；M1 仅一个不透明 blend（`BlendEnable=FALSE`），无因子源概念 | **完全缺失** | 后端 :1948–1951 |
+| `HwRtBlendDescKey{srcBlend,destBlend,blendOp,writeMask,blendEnable,factorSource,fixValue}` | 无 BlendState 缓存与 Key；FBMSK 在 M1 直接整组拒绝，未做通道级 0x00/0xFF 掩码拆分 | **完全缺失** | 后端 :3644–3648；状态创建 :1948–1951 |
+| `HwRtDepthDescKey{depthEnable,depthWriteEnable,depthFunc}` | 无 DepthState 缓存；现有 `hwDepthState` 固定 `DepthEnable=FALSE / WriteMask=ZERO / Func=ALWAYS`，DSV 仅为 M2 预留 | **完全缺失（且硬件深度路径当前关闭）** | 后端 :1957–1961；注释 :1953–1956 |
+
+### 1.4 合批 Key / 顶点 / 常量缓冲
+
+| v2 条目 | 工程现状 | 状态 | 工程证据 |
+| --- | --- | --- | --- |
+| `HwRtPipelineKey`（memcmp 全量：目标/裁剪/混合/后处理/ATST/纹理采样） | 无 Key 结构；批内一致性仅校验 FBP/FBW/PSM 与 scissor（`hwBatchHasTarget_/hwBatchFbp_/…`），纹理/CLUT/TEXA/CLAMP/FOGCOL/DTHE/FBA 未纳入合批签名 | **完全缺失** | 后端 :3710–3735；survey 统计 targetKey 仅 :368–372 |
+| `GsHwVertex` 64B（pos[4]/uv[2]/color[4]/fog/pad[3]） | 无逐顶点 HW 顶点流；工程顶点为 `GSVertex{x,y,z(double),r,g,b,a,q,s,t,u,v,fog}`（`gs_types.h:103–117`），VS 只从 bbox 四角展开，真实三角形/边裁剪在 PS `shade()` 内完成 | **冲突或假设不成立（架构代际不同）** | VS :721–729；PS 边裁剪 :1257–1268；实例身份 VB :1882–1891 |
+| `GsHwDrawCB` 48B（atst/aref/tfx/tcc/useTexture/fge/fba/factorSource/fogColorR/G/B/fixFactorNorm） | 现有 16B slotCb = `{slotBase, probeMode, instMode, pad}`（b0），无 TFX/TCC/ATST/AREF/FOG/FBA/因子源通道；HLSL cbuffer 对应 :694 | **部分已有（缓冲通道不足，需扩 CB 或拆 CB）** | slotCb 创建 :1860–1873；回填 :3521；HLSL :694–701 |
+
+### 1.5 RingBuffer / 提交输入快照
+
+| v2 条目 | 工程现状 | 状态 | 工程证据 |
+| --- | --- | --- | --- |
+| `Dx11SafeRingBuffer`（16MB，DYNAMIC，NO_OVERWRITE/DISCARD，对齐掩码） | 工程有 run 级 primsBuf 环：`ringActive_`/`ringCapacityBytes_`（默认 32MiB，钳 16–64MiB，320B 对齐），`ringDiscardPending_` 软件标志；Map NO_OVERWRITE 追加、回绕/新帧 DISCARD；**无独立 VB 环类、无 ID3D11Fence/Query** | **部分已有（环骨架在，容量/缓冲类型/同步模型不同）** | 后端 :1839–1848、:2076–2105、:4436–4499；discard 标志 :4206–4208、:4450–4463；present.cpp 同样无 fence（:593/:695 仅 DISCARD Map） |
+| `GsPrimSubmitInput`（vertices/vertexCount/abe/tme/fge + 14 个寄存器快照 + bbox） | 工程提交态为 `GSDrawState{context, prim, texa, texclut, pabe, scanmsk, dimx, dthe, colclamp, fogR/G/B, textureW/H, linearFilter}`；寄存器已解码入结构体，未传裸 64 位包 | **部分已有（字段口径见 §2 逐条核对）** | `gs_types.h:233–250`；入口 `Submit` :2302、`SubmitRun` :2373 |
+| `TryMapGsAlphaToDualSourceBlend(abe,pabe,alpha,fbmsk,outKey,stats)` | 无映射函数；M1 直接拒一切 ABE；混合在 PS `rmw` 内整数 8 位现算 `(A-B)*C>>7+D` | **完全缺失（映射层）** | 后端 :3609–3613；PS :1158–1175；CPU :2087–2107、:3274–3276 |
+| `EvaluateHwRtPath(in,outBlend,outDepth,stats)` | 等价物为 `hwEvaluate(...)`，19 项 reason 顺序短路；无 ATST/AFAIL 三路径分流、无 ZTST→D3D11 映射、无 Dual-Source 白名单 | **部分已有（准入骨架在，分流与映射缺）** | 后端 :3578–3685；reason 枚举 :4705–4727 |
+| `OptimizedGsBatcher`（16384 顶点/批，全量 Key，免 bbox 拆批，状态对象缓存） | 无独立合批器；工程 `gpuDraw`/`accumulateRunSlot`/`flushPending` 共用 bbox/D1D2 冲突集；HW 纹理反馈页冲突靠 `hwOwned_/batchColor_/batchZ_` 交集检测 | **完全缺失（HW 独立合批器）** | 后端 :4325、:4540、:4066、:3945–4012、:3669–3682、:4732–4733 |
+
+---
+
+## 2. 工程快照字段可用性核对（v2 直接读取的寄存器在工程是否存在等价字段）
+
+| v2 字段 | 工程承载点 | 字段类型 / 口径 | 结论 | 行号 |
+| --- | --- | --- | --- | --- |
+| `alphaReg` | `GSContext.alpha` | `uint64_t` 原始 ALPHA 寄存器 | **已有等价** | `gs_types.h:190`；后端 :387；CPU :2087 |
+| `testReg` | `GSContext.test` | `uint64_t` 原始 TEST 寄存器 | **已有等价** | `gs_types.h:191`；后端 :356；CPU :456 |
+| `colclampReg` | `GSDrawState.colclamp` | `uint64_t` 原始 COLCLAMP 寄存器（前端存 raw） | **部分已有**：v2 按 bit0 判，工程按 `!=0` 判，极性/位定义需核 | `gs_types.h:243`；前端 :7268–7270；后端 :3639 |
+| `pabeReg` | `GSDrawState.pabe` | **bool**（前端已解码 `value&1`），非原始寄存器 | **部分已有**：可直接当 bool 用；v2 的 `pabeReg&0x1` 适配时改取 bool | `gs_types.h:239`；前端 :7247–7248 |
+| `fbaReg` | `GSContext.fba` | `uint64_t` 原始 FBA 寄存器，后端取 `&1` | **已有等价** | `gs_types.h:192`；后端 :377、:3619；CPU :2117 |
+| `dtheReg` | `GSDrawState.dthe` | `uint64_t` 原始 DTHE 寄存器，后端按 `!=0` 判 | **部分已有**：位定义与 v2 一致；工程仅作排斥门，未见实际抖动施加 | `gs_types.h:242`；前端 :7265–7266；后端 :379、:3634 |
+| `fogcolReg` | `GSDrawState.fogR/fogG/fogB` | **拆分字节**（uint8×3），无打包 24-bit 寄存器 | **部分已有**：落地时需反向打包成 `fogColor`，或改 Key 存三字节 | `gs_types.h:244–246`；前端 :7250–7253 |
+| `scissorReg` | `GSContext.scissor` | 解码结构体 `{x0,x1,y0,y1}`，非打包寄存器 | **部分已有**：Key 可直接存结构体成员；v2 的打包寄存器位需适配器重组 | `gs_types.h:135–141`；后端 :3649–3654 |
+| `zbufReg` | `GSContext.zbuf` | 解码结构体 `{zbp, psm, zmask(bool)}`；ZMSK 在工程为 bool 字段，非寄存器 bit32 | **部分已有**：v2 `(zbufReg>>32)&1` 取 ZMSK 的口径需改为读 `zmask` | `gs_types.h:128–133`；后端 :358、:3598–3603 |
+| `frameReg` | `GSContext.frame` | 解码结构体 `{fbp, fbw, psm, fbmsk}`，非打包寄存器 | **部分已有**：FBMSK 在工程为 32-bit 字段；v2 `(frameReg>>32)&0xFFFFFFFF` 口径需改 | `gs_types.h:120–126`；后端 :3644–3648 |
+| `tex0Reg` | `GSContext.tex0` | 解码结构体（tbp0/tbw/psm/tw/th/tcc/tfx/cbp/cpsm/csm/csa/cld），非打包寄存器 | **部分已有**：TFX=tfx、TCC=tcc 已解码；v2 CB 回填用 `(tex0Reg>>35)&2`/`(>>34)&1`（v2 :674–675），工程直接取字段 | `gs_types.h:143–157`；前端 :7048–7049、:2980–2981 |
+| `tex1Reg` | `GSContext.tex1` | `uint64_t` 原始 TEX1 寄存器 | **已有等价**；但工程 `linearFilter` 另综合 mmag/mmin（见 §3.5），v2 仅取 bit5 口径不全 | `gs_types.h:186`；前端 :7068–7071；linearFilter 见修复说明 FIX-15 |
+| `clampReg` | `GSContext.clamp` | `uint64_t` 原始 CLAMP 寄存器（wrapU/wrapV/minU/maxU/minV/maxV 位域） | **已有等价** | `gs_types.h:189`；CPU :2194–2200、:2798–2799 |
+| `texaReg` | `GSDrawState.texa` | 解码结构体 `{ta0, aem(bool), ta1}`，非打包寄存器 | **部分已有** | `gs_types.h:165–170`；前端 :7285–7289 |
+| `clutCacheGen` | **无对应字段** | 工程仅 `clutChanged_`(bool)/`curClutSlot_`(int32)/`clutSlots_`(int32)，无 CLUT 版本号/失效序号；CLUT 槽位号压入 prim 槽 `CLUTSLOT=78` | **完全缺失（需自研版本号）** | 后端 :4601–4603、:3216、:3233、:2288/:2299/:2334/:3422–3432 |
+
+**字段口径小结**：v2 快照以"裸 64 位寄存器包"为前提；工程已在前端解码为结构体/bool，落地适配器应直接读工程字段，不要重新拼装裸寄存器（ZMSK/FBMSK/FOGCOL/TEXA/SCISSOR/ZBUF/FRAME/TEX0 尤其注意）。`clutCacheGen` 是工程当前没有、必须新增的失效序号。
+
+---
+
+## 3. v2 新主张与工程证据吻合度逐条判定
+
+判定：**成立 / 部分成立 / 不成立 / 无证据**。
+
+### 3.1 FGE 雾 96.94% 图元所需 —— **部分成立**
+
+- 台账 01:12：fge=96.94% 为叠加排斥项之一；`surveySafety` 已在 G1.5 放开 FGE/COLCLAMP（后端 :564、:590–591），但 M1 `hwEvaluate` 仍拒 FGE（`HW_R_FOG`，:3629–3633）。
+- v2 PS 按 `(f*c + (255-f)*fog)>>8` 实现雾效（v2 :864–868）；工程 `shade()` 雾效公式为 `r = ((fr*r)>>8) + ((inv*fogR)>>8)`（:1327–1335），两次移位 vs v2 一次移位求和，边界像素可能差 1，需 A/B 像素比对确认。
+- 前提注意：工程 FGE 用顶点/插值 fog 值（:1316–1317、:1329），v2 顶点流带 `fog` 字段（v2 :198）；工程 `GSVertex.fog` 存在（`gs_types.h:117`）。
+
+### 3.2 Dual-Source 能否消除上轮 FIX-12 的 INV_SRC_ALPHA 偏差 —— **部分成立（仍有 As>128 缺口）**
+
+- 修复说明 FIX-12：旧方案 PS 输出 `2*a/255`，`INV_SRC_ALPHA=1-输出alpha` 按翻倍值求逆，与 PS2 `1-As/128` 非线性对应。
+- v2 双源：Target0.a 保留原始未缩放 As，混合因子走 Target1.a，理论上修掉该求逆偏差（v2 :329、:724–727、:873–890）。
+- **残留不等价**：v2 因子 `blendAlpha = saturate(float(c.a)/128.0f)`（v2 :879），As>128 被钳到 1.0；而工程整数公式 `(A-B)*C>>7+D` 中 C=As 不做饱和钳制，最终 `clampU8` 只钳输出（:1169–1173）。PS2 的 C 可超 1.0（As 上限 255，≈1.99），v2 的 saturate 会在 As>128 场景压低源权重。FIX>0x80 有回退拦截（v2 :389–392），**As>128 无拦截**。
+- 另：Dual-Source Blending 在 HD 4400（FL 11_0）的驱动支持度、Target1 渲染目标绑定属静态审查无法闭环项，需设备实测（修复说明待实测清单同类）。
+
+### 3.3 FBA "输出 Alpha |= 0x80" 与工程实现一致性 —— **基本成立（两处口径差异）**
+
+- 工程 CPU：`if (writeMask.writeAlpha && (ctx.fba&1)!=0 && ctx.frame.psm != GS_PSM_CT24) a |= 0x80`（`gs_cpu_backend.cpp:2117–2119`；另一路径 :5248–5249）。
+- 工程 UAV PS：`if (writeAlpha && ((P(b,FBA)&1)!=0) && fpsm!=1) a = a|0x80`（后端 :1181–1182）。
+- v2 PS：`outA = (g_fbaEnable!=0) ? (c.a|0x80u) : c.a`（v2 :885）。
+- 差异：① 工程要求 **非 CT24（RGB24）** 才置位，v2 未判 CT24；② 工程仅在 writeAlpha 时置位，v2 未区分写 Alpha 掩码。落地须补齐这两个条件。
+
+### 3.4 DTHE 采集后未使用；v2 漏斗漏掉 PSM/重叠/scissor 校验的后果 —— **部分成立（v2 漏斗仍有缺口）**
+
+- 工程侧：DTHE 在 CPU 快速路径与后端均只作排斥门（CPU :2584/:2825/:2866/:3008；后端 :3634–3636、surveySafety :570），静态审查未发现实际抖动（dither）施加代码；"采集后未使用"在本后端软件快速路径上基本属实，但全软件路径是否施加抖动未能在静态审查闭环。
+- v2 `EvaluateHwRtPath` 现状（v2 :496–561）：核对 COLCLAMP → DATE → ATST/AFAIL 分流 → Z 映射 → ABE 映射；**仍漏掉**：帧缓冲 PSM（工程要求 fbpsm==0 CT32，:3590–3594）、Z PSM（zpsm∈{48,49}，survey :580/:599）、TEX-FB/TEX-Z 页重叠（:3669–3682、survey :581/:600）、非法 scissor（:3649–3654）、纹理 PSM/CLUT 配置合法性（:3655–3666）、FBA（v2 仅存 Key 未拒，:617）、DTHE（v2 仅存 Key 未拒，:618）、PABE（v2 已拒 :367）。
+- 后果：这些图元若误入硬件光栅，会产生与 UAV 参考后端不一致的画面；与台账 01:15 红线①③（colclamp 先核、atstAfail/反馈页冲突回退 UAV）方向冲突。修复说明 FIX-8 已列同类缺口，v2 未补全。
+
+### 3.5 ATST==ALWAYS / GEQUAL&&AREF==0 走 EarlyZ、NEVER&&KEEP 走 CPU 丢弃 —— **部分成立**
+
+- 工程 `shade()` ATST 整数比较：NEVER/ALWAYS/LESS/LEQUAL/EQUAL/GEQUAL/GREATER/NOTEQUAL（:1346–1353），与 v2 :909–917 码位一致；AFAIL 写掩码三态（FB_ONLY/ZB_ONLY/RGB_ONLY）已软件模拟（:1357–1366）。
+- 工程 G1.5 `surveyAtstRule` 口径（:552–563）：ATE=0 通；ATST=ALWAYS(1) 无条件通（不论 AFAIL）；AFAIL=KEEP(0) 通；W3 另放 ZB_ONLY(2)。
+- v2 新增两处工程没有的二分：① `ATST==5(GEQUAL) && AREF==0` 数学上永不失败 → EarlyZ（v2 :520）；② `ATST==0(NEVER) && AFAIL==0(KEEP)` → Discard_Cpu（v2 :522–525）。工程现状：NEVER 图元仍进 GPU bbox 光栅后在 PS 内 discard（:1355–1366），无 CPU 侧整图元裁剪；GEQUAL&&0 也未特判。
+- 一致性：v2 的 ALWAYS 直通与工程 G1.5 裁决一致（修复说明附项 5）；其余两分为新增优化，需在工程补路径与计数。
+
+### 3.6 COLCLAMP 极性 bit0 vs 工程整寄存器 —— **待核（v2 bit0 符合手册，工程 `!=0` 偏严；survey 100% 不能静态归因）**
+
+- 前端 `m_colclamp = value` 存原始寄存器（`gs_frontend.cpp:7269`）；后端判定 `st.colclamp != 0`（:3639）。
+- 按 GS Manual：COLCLAMP 为 1 bit（bit0，1=CLAMP 饱和，0=MASK mod 256）。v2 `(raw&0x1)!=0`（v2 :80）符合手册；工程 `!=0` 会在高位有非零噪声时误拒。
+- **不能静态定论**：台账 01:12 记 colclamp 100%（疑似解码/常位待核）。现有证据无法区分"bit0=1 占 100%"还是"高位非零导致 `!=0` 占 100%"。落地前必须核前端实际写入位与 survey 原始值（台账红线①），再决定用 bit0 还是 `!=0`。
+
+### 3.7 16MB RingBuffer vs 工程现有环；fence 与红线符合性 —— **部分成立（fence/同步跟踪缺失）**
+
+- 工程现有环：`ringActive_`（= `PS2X_DX11_RING=1` 且 RUNBATCH）、`ringCapacityBytes_` 默认 32MiB、钳 16–64MiB、320B 对齐（:2076–2105）；追加用 NO_OVERWRITE，回绕/新帧/挂起用 DISCARD（:4436–4499）；`ringDiscardPending_` 为软件标志（:4206–4208、:4450–4463）。
+- 工程**未创建** `ID3D11Fence`、未用 Query 跟踪 GPU 占用（backend 与 present.cpp 全文件无 fence/Query 引用；present.cpp :593/:695 仅 DISCARD Map）。
+- v2 `Dx11SafeRingBuffer`：16MB，NO_OVERWRITE 追加，剩余不足回绕点强制 DISCARD 重命名（v2 :239–269）；`ringDiscardCount` 计数（v2 :108、:668）。
+- 红线对照（台账 Q4 / 01:15）：① 回绕强制 DISCARD —— v2 **满足**；② 禁止无 fence 裸回绕覆盖 —— v2 **部分满足**：DISCARD 重命名整段资源，但 NO_OVERWRITE 段仍隐含"GPU 未占用"假设，无 fence/Query 验证；③ `MapNoOverwriteOnDynamicBufferSRV` 与结构化 SRV+DYNAMIC 兼容性 —— v2 未做设备实测，工程现状也未记录该能力位；④ 不支持则干净回退 —— v2 未提供回退路径。
+- 缓冲类型差异：工程环是 StructuredBuffer（SRV，320B stride，:1845–1846）；v2 环是 VertexBuffer（v2 :575）。两者不能直接互换，落地须决定 HW 顶点流是否另起 VB 环，或保留工程 primsBuf 实例模型。
+
+### 3.8 深度管线现状 vs v2 ZTST→D3D11 比较表 —— **不成立（前提仍未解决）**
+
+- 工程现状：VS 输出 z=0.0（:729）；HW PS 不写 SV_Depth（:1746–1747，刻意保留 Early-Z）；深度状态 `DepthEnable=FALSE / WriteMask=ZERO / Func=ALWAYS`（:1957–1961）；UAV PS 用整数 Z 比较 `zv>=storedZ` / `zv>storedZ`（:1143），未做 0..1 归一化、未做反向深度翻转。
+- v2 深度映射：ZTE→depthEnable、ZMSK→depthWrite、ZTST 2=`GREATER_EQUAL`、3=`GREATER`（v2 :536–545），沿用"PS2 Z 越大越近、已映射反向深度"假设。
+- 判定：该前提在工程**不成立**——既无归一化也无反向深度，比较方向若直接套用会反；且 HW PS 当前不写深度。修复说明 FIX-13 列为待实测项，v2 未补前提。落地 P0 必须先决策：是否写 SV_Depth、Z 如何归一化、比较方向是否需反转为 LESS/LEQUAL。
+
+### 3.9 数字与实测对照 —— **部分成立**
+
+- 实测 gpuDraws=7,907,733 / 200 presents ≈ **39,538 draws/present**，avgBatch=1.044（台账 00:20）；任务书 §1.1 记 ~32,858 draws/present。
+- v2 规格：环 16MB（v2 :570）；单批顶点上限 16,384（v2 :569）；未给 draws/帧目标数。
+- 工程 G2-1（D1D2 tile/页集拆批）实测 avgBatch=1.019、无增益，已封存默认 OFF（台账 00:52）。v2 P2"HW_RT 免 bbox 拆批"的合批收益在工程无实测支撑；其前提（HW 目标与纹理反馈页隔离、单写保证）尚未建立。
+- v2 未引用工程 shadePx=1.85B（≈40× 过绘）与 PS/UAV 占 ~670ms、Draw ~36ms 的定性（台账 00:52）；Early-Z 收益以深度管线建成 + 白名单命中为前提，当前前置条件不具备。
+
+---
+
+## 4. 落地分档（工程落点 + 工作量粗估）
+
+### 4.1 可直接采用（位定义/口径已核对一致，接入工程现有结构即可）
+
+| v2 内容 | 工程落点 | 工作量 |
+| --- | --- | --- |
+| `GsAlphaReg`/`GsTestReg` 位域解码（A/B/C/D/FIX、ATE/ATST/AREF/AFAIL/DATE/DATM/ZTE/ZTST） | 与工程 :387–391、:356–362 对齐；可在后端匿名 namespace 内补小结构体，不另建头 | S（0.5–1 人日） |
+| ATST 七种比较码序与 AREF 整数比较 | 与工程 :1346–1353 一致；AlphaTest PS 可直接复用该比较表 | S（0.5 人日） |
+| FBA 置位语义（补 CT24 / writeAlpha 条件） | 对齐工程 :1181–1182、CPU :2117–2119；v2 :885 补两个判定 | S（0.5 人日） |
+| 白名单 1–7 的 BlendOp 骨架（ADD/SUBTRACT/REV_SUBTRACT；直通/保留/清零） | 映射骨架可参考；工程落点 `hwEvaluate` :3609–3613 分支替换 | M（1–2 人日） |
+| 审计计数器思路（命中/拒绝/裁剪/环回绕次数） | 复用工程 `svRej_*`/`svFba_*` 计数原料（:4808–4829、:5358–5392）重组为 `HwRtAuditStats` 口径 | S（0.5–1 人日） |
+
+### 4.2 需改造后采用（方向可用，但必须先对齐工程口径/补能力实测）
+
+| v2 内容 | 工程落点 | 改造要点 | 工作量 |
+| --- | --- | --- | --- |
+| Dual-Source ABE 映射 | 新建 BlendState 缓存，替换 :1948–1951 单不透明状态；因子走 Target1.a | 补 As>128 拦截或钳制口径与工程整数公式对齐；实测 HD4400 dual-source 支持；Alpha 通道 BlendOpAlpha 语义（修复说明 FIX-17） | L（3–5 人日） |
+| 16MB 安全环 | 对接工程 primsBuf 环生命周期（:1839–1848、:4436–4499）；决定另起 VB 环还是保留 SRV 实例模型 | 先实测 `MapNoOverwriteOnDynamicBufferSRV` + 结构化 SRV+DYNAMIC；补 fence/Query 或保守每帧 DISCARD 回退；消除三模式混切残留（台账 Q4） | M（2–3 人日） |
+| 全量 `HwRtPipelineKey` | 替换工程批内一致性校验 :3710–3735 | 用工程解码字段重组 Key（不要拼裸寄存器）；补 clutVersion 失效序号；memcmp 前清零 padding（v2 :607 思路） | M（2–3 人日） |
+| EarlyZ / AlphaTest 双 PS | 拆分现有注入 HW PS（:1749–1763）；HLSL 整数公式对齐工程 `combineTexture`/`rmw`/`shade` | TFX/TCC 移位口径（:1082–1103）、FGE 雾移位口径（:1327–1335）、AFAIL 写掩码（:1357–1366）逐项 A/B；`[earlydepthstencil]` 仅用于无 discard 路径 | L（3–5 人日） |
+| ATST 细分分流（GEQUAL&&0 → EarlyZ；NEVER&&KEEP → CPU 裁剪） | `hwEvaluate` 分流新增两态；CPU 裁剪计数接入 `HwRtAuditStats` | 与工程 surveyAtstRule :552–563 口径合并；NEVER&&KEEP 图元在提交前丢弃，不进 GPU | M（1–2 人日） |
+
+### 4.3 不适用 / 与工程冲突（不可直接套用）
+
+| v2 内容 | 冲突点 | 工程证据 |
+| --- | --- | --- |
+| TriangleList 逐顶点流 + 硬件 UV/色插值（`GsHwVertex`、`IASetPrimitiveTopology TRIANGLELIST`、`Draw`） | 工程是 instanced prim-block + bbox 四角 VS + UAV PS 软光栅；三角形边裁剪在 PS 内，顶点 Q/透视校正（修复 FIX-14）未处理 | VS :721–729；PS :1257–1268；`GSVertex.q` `gs_types.h:112` |
+| `Texture2D g_tex + SamplerState g_sampler` 直采（v2 :807–808、:845） | 工程纹理经 vram UAV + 页表 + CLUT 软件解码 swizzle/CLUT；直采读不到解码结果 | 后端 :735–737、:827–869 |
+| v2 漏斗缺 PSM/Z PSM/页重叠/scissor/texCfg 校验 | 与工程安全门冲突；这些图元必须回退 UAV | 工程 :3590–3594、:3598–3603、:3649–3666、:3669–3682；survey :579–601 |
+| ZTST→D3D11 比较表（GREATER_EQUAL/GREATER） | 工程深度归一化/反向深度前提不存在；直接套用会反剔除 | 工程 :729、:1143、:1957–1961；v2 :539–545 |
+| v2 帧缓冲/Z 缓冲/TEXA/SCISSOR 等"裸寄存器 Key" | 工程字段已解码为结构体/bool，重新拼寄存器易错位（ZMSK/FBMSK/FOGCOL 尤其） | §2 表；`gs_types.h:120–192` |
+
+### 4.4 缺失需自研（工程与 v2 都没有现成实现）
+
+| 缺口 | 说明 | 工程锚点 |
+| --- | --- | --- |
+| BlendState / DepthState 状态对象缓存 | v2 线性查找缓存（v2 :715–749）可参考；工程现无缓存容器 | 状态创建 :1948–1969 |
+| CLUT 版本号 / 失效序号 `clutCacheGen` | 工程仅 bool 脏标记 + 槽位号；合批键需版本号防"CLUT 已刷新但 Key 不变"错误合批（修复 FIX-9） | :4601–4603、:3233、:3422–3432 |
+| HW↔UAV 路径切换 Transition 钩子 | v2 `TransitionHwRtToUav/TransitionUavToHwRt` 仅声明（v2 :754–755）；工程现有 `activateHwTarget/initHwPagesForBatch/resolveHwRt` 是真实对接对象 | :3757、:3789、:3826 |
+| 合并 cbuffer | v2 48B CB 与工程 16B slotCb 不能双 b0 并存；需扩现有 slotCb 或专用 DYNAMIC CB 的 Map DISCARD 兜底（修复 FIX-2） | :1860–1873、:3521、HLSL :694 |
+| CPU 侧 NEVER&&KEEP 裁剪路径与计数 | 工程无整图元丢弃；需新增提交前过滤 + 审计计数 | 入口 :2302、:2373；计数 :4746–4769 |
+| 深度写入/比较的工程侧实现 | 工程无 SV_Depth 输出、无硬件深度状态切换；P0 需先做可行性决策 | :1746–1747、:1957–1961 |
+
+---
+
+## 5. 差距清单：达到 v2 P0-A…P2 所需改动（文件/函数/行号锚点 + 红线）
+
+### 5.1 P0-A Dual-Source ABE 白名单
+
+- **改**：`ps2_dx11_gs_backend.cpp` `hwEvaluate`（:3578–3685）第 5 项 ABE 拒绝（:3609–3613）→ 调 `TryMapGsAlphaToDualSourceBlend` 白名单映射；新建 BlendState 缓存（替代 :1948–1951 单不透明）。
+- **改**：HLSL 注入 HW PS（:1722–1781）→ 双输出 SV_Target0/SV_Target1；补因子源计算（对齐工程 :1158–1175 整数公式）。
+- **新增**：`HwRtBlendDescKey`/`BlendFactorSource`/`HwRtAuditStats`（工程无对应）。
+- **红线**：台账 01:15 ② 严控 ABE 白名单 + PS2 Alpha 0x80=1.0 缩放，仅精确可映射 OM BlendState 进 HW_RT；As>128/FIX>0x80/Ad/选择子 3/PABE 必须回退 UAV。
+- **工作量**：L（3–5 人日，含 dual-source 设备实测）。
+
+### 5.2 P0-B FGE 雾效 + 整数精确着色
+
+- **改**：HW PS 着色路径对齐工程 `combineTexture`（:1082–1103）与 FGE 雾（:1327–1335）；CB 补 fgeEnable/fogColor 通道（工程 slotCb :1860–1873 需扩）。
+- **风险**：两次移位 vs v2 一次移位求和的边界像素差；HIGHLIGHT/HIGHLIGHT2 叠加项归一化口径（修复 FIX-16）需像素 A/B。
+- **工作量**：M（1–2 人日）。
+
+### 5.3 P0-C ATST/AFAIL 细分 + Early-Z 保护
+
+- **改**：`hwEvaluate` 分流三态（EarlyZ / AlphaTest / UAV）+ Discard_Cpu；拆分无 discard EarlyZ PS 与带 discard AlphaTest PS（工程现单版 :1749–1763）。
+- **对齐**：ATST 比较 :1346–1353；AFAIL 写掩码 :1357–1366；surveyAtstRule :552–563。
+- **红线**：atstAfail 3.17% 与纹理反馈页冲突一律回退 UAV（台账 01:15 ③）；FB_ONLY/ZB_ONLY/RGB_ONLY 单 Pass 硬件不可表达。
+- **工作量**：M（2–3 人日）。
+
+### 5.4 P0-D COLCLAMP 极性核对 + 漏斗审计
+
+- **先核（静态不可闭环）**：前端 COLCLAMP 实际写入位（:7268–7270）与 survey 原始值；确认工程 `!=0`（:3639）与 v2 bit0（v2 :80）哪个符合本游戏实测。
+- **改**：漏斗补回退统计 `rejectColClampMask`；补全工程已有而 v2 漏的 PSM/Z PSM/页重叠/scissor/texCfg 校验（§3.4）。
+- **红线**：台账 01:15 ① 先核 colclamp 位解码，COLCLAMP=1 饱和才匹配 RTV，0 回退 UAV。
+- **工作量**：S–M（0.5–2 人日，核对结论决定改造量）。
+
+### 5.5 P1 16MB 合规 RingBuffer
+
+- **改**：工程 run 环上传（:4436–4499）与环容量配置（:2076–2105）；决定 VB 环 vs 保留 primsBuf SRV 实例模型。
+- **必做实测**：`MapNoOverwriteOnDynamicBufferSRV` 能力；结构化 SRV+DYNAMIC 兼容性；不支持则干净回退 DISCARD，消除三模式混切残留。
+- **同步**：补 fence/Query 跟踪，或保守每帧 DISCARD 重置（修复 FIX-10）；v2 回绕 DISCARD 仅满足半条红线。
+- **红线**：台账 Q4 —— G2-2 RING 须与 HW_RT W2 分开提交、分开 A/B，**严禁混编**；回绕强制 DISCARD、禁止无 fence 裸覆盖；能力实测先行。
+- **工作量**：M（2–3 人日，含回退路径）。
+
+### 5.6 P2 完整 Key + HW_RT 免 bbox 拆批
+
+- **改**：新建 `OptimizedGsBatcher` 等价物；Key 全量（frame/zbuf/scissor/fge/fba/dthe/fog/atst/aref/tex0/tex1/clamp/texa/clutVersion）；HW 路径移除 bbox 重叠拆批，UAV 保留保守拆批。
+- **依赖前置**：P0-A 反馈页隔离落地（复用 `hwOwned_/batchColor_/batchZ_` :3669–3682、:4732–4733）；CLUT 版本号自研（§4.4）。
+- **红线**：台账 Q3 —— 无法证明像素/VRAM 字单写且与纹理反馈页不交 → 回退 `flushPending(0)`，禁改提交序；CPU 判定增量须远小于省下的 draw_ms；禁止逐像素暴算/全屏 memset。工程 G2-1 实测 bbox/tile 无增益（台账 00:52），免拆批收益未证。
+- **工作量**：L（3–5 人日）。
+
+### 5.7 贯穿性验收红线（所有 P0/P1/P2 触碰）
+
+- **COMPARE 双进程**（台账 01:15(b)、Q5）：独立干净进程 `PS2X_GS_COMPARE=0` 测三元组（new_fps↑ + [ft] p50/p95/p99/max + 最长停顿）；独立进程 `COMPARE=1` 验 `[dx11cmp]` 零新增不一致帧；必附 avgBatch/gpuPrims/gpuDraws/draw_ms/upd_ms/push_ms。G3 做 3× 配对 A/B + ctest 全绿终验。
+- **未证安全状态回退**：ZMSK=0、FBA、DTHE、非常规 PSM、TEX-FB/TEX-Z 重叠、非法 scissor 未证等价前，一律保序回退 UAV（任务书 §2 红线）。
+- **禁止项**：禁删真实绘制、禁扩队列掩盖反压、禁改提交序、禁在基线 SHA256 冻结前跑分（台账 00:16/01:15）。
+
+---
+
+## 6. 最高信号结论（15 条，附工程行号依据）
+
+1. **v2 类名/接口在工程全部不存在**：工程类 `GSDx11Backend`（:2016）、工厂 `ps2x_dx11_make_backend`（:6108）；v2 的 `Ps2Dx11GsBackend/GsPrimSubmitInput/GsHwVertex/HwRtPipelineKey/Dx11SafeRingBuffer/OptimizedGsBatcher/TryMapGsAlphaToDualSourceBlend/EvaluateHwRtPath/GsAlphaReg/GsTestReg/HwRtAuditStats` 工程 0 命中。
+
+2. **架构代际冲突未变**：工程 instanced prim-block + bbox 四角 VS + UAV PS 软光栅（:721–729、:1386–1399）；v2 TriangleList 逐顶点流 + 硬件插值 ROP，两种模型不能直接套用。
+
+3. **工程真实准入锚点**：`hwEvaluate` 19 项 reason（:3578–3685、:4705–4727）；survey 漏斗 step1–9（:5398–5407、:5763–5765）；W1/W2/W3 预测器（:577–614）。v2 漏斗未覆盖工程现有 PSM/Z PSM/页重叠/scissor/texCfg 安全门。
+
+4. **0% HW_RT 命中根因与代码一致**：step8 卡 ABE=0（:5405），实测 99.98% ABE=1；M1 第 5 项拒 ABE（:3609–3613）。v2 Dual-Source 白名单是唯一放开路径，但 As>128 缺口未堵。
+
+5. **Dual-Source 部分修复 FIX-12**：双源把 As 留在 Target0、因子走 Target1.a，理论修掉 INV 求逆非线性；但 v2 `saturate(c.a/128)`（v2 :879）对 As>128 钳到 1.0，工程整数公式不钳 C（:1169–1173），As>128 场景仍不等价。
+
+6. **深度管线前提仍不成立**：VS z=0.0（:729）、PS 不写 SV_Depth（:1746–1747）、DepthEnable=FALSE/ALWAYS（:1957–1961）、整数 Z 比较（:1143）；v2 ZTST→D3D11 比较表（v2 :539–545）无归一化/反向深度基础，直接套用会反剔除。
+
+7. **COLCLAMP 结论待核**：工程 `st.colclamp != 0`（:3639）偏严，前端存 raw 值（:7269）；v2 bit0 符合手册（v2 :80）。survey 100% 无法静态归因高位噪声还是 bit0=1，落地前必须核前端写入位（台账红线①）。
+
+8. **FBA 语义基本一致但漏两条件**：工程非 CT24 且 writeAlpha 才置 0x80（:1181–1182、CPU :2117–2119）；v2 PS :885 未判 CT24 与写 Alpha 掩码。
+
+9. **DTHE 在本后端仅作排斥门**：CPU/后端快速路径未见实际抖动施加（CPU :2584/:2825/:2866/:3008；后端 :3634–3636）；v2 把 dthe 存入 Key 但未拒绝，与工程安全门不一致。
+
+10. **ATST 分流口径部分一致**：工程 shade() 整数比较（:1346–1353）与 AFAIL 写掩码（:1357–1366）齐全；surveyAtstRule（:552–563）= ATE=0 / ALWAYS 无条件 / KEEP 通。v2 新增 GEQUAL&&0→EarlyZ、NEVER&&KEEP→CPU 裁剪，工程无此二分。
+
+11. **字段可用性**：alpha/test/fba/tex1/clamp 已有原始寄存器；pabe 是 bool、fogcol 是拆分字节、scissor/zbuf/frame/tex0/texa 是解码结构体；`clutCacheGen` 工程完全缺失（仅 clutChanged_/curClutSlot_/clutSlots_，:4601–4603）。
+
+12. **环缓冲现状**：工程 32MiB primsBuf 环（SRV，320B 对齐，:1839–1848、:2076–2105），NO_OVERWRITE/DISCARD（:4436–4499），软件 `ringDiscardPending_`（:4206–4208）；**无 ID3D11Fence/Query**（backend 与 present.cpp 均无）。v2 16MB VB 环类型不同，不能直接互换。
+
+13. **红线符合性**：v2 回绕 DISCARD 满足"强制重命名"半条；NO_OVERWRITE 段无 fence 验证属风险；`MapNoOverwriteOnDynamicBufferSRV`/结构化 SRV+DYNAMIC 兼容性未实测；无干净回退路径。G2-2 RING 须与 W2 分开提交 A/B，严禁混编（台账 Q4）。
+
+14. **数字对照**：实测 ≈39,538 draws/present、avgBatch 1.044（台账 00:20）；v2 16,384 顶点/批、16MB 环（v2 :569–570），未给 draws 目标。工程 G2-1 bbox/tile 拆批实测 avgBatch 1.019 无增益已封存（台账 00:52），v2 P2 免拆批合批收益无实测支撑。
+
+15. **落地最大缺口**：状态对象缓存、CLUT 版本号、HW↔UAV 切换 Transition、合并 cbuffer、CPU 裁剪路径、硬件深度写入实现——工程与 v2 均无现成实现（§4.4）；全部改动必须挂接 COMPARE=0/1 双进程验收，未证安全状态保序回退 UAV（台账 01:15、Q5）。
+
+===== END FILE =====

@@ -1,0 +1,436 @@
+﻿===== FILE: 任务书-1帧根因取证.md | Size=14664 | Hash=EE21798159C1 =====
+# 第二轮任务书：查清“到底是什么导致 1 帧”的根因取证
+
+## 0. 用户最新指令（最高优先级）
+
+> “继续写任务书然后给子代理，我这个 md 是让你参考的，到底是什么导致 1 帧的必须查清楚。”
+
+解释与执行口径：
+
+- 附件 `C:\Users\nb\Desktop\战神原生PC移植-技术详解.md` **只是参考资料**，不是结论、不是免验证的施工图。里面提到的数字、已证伪项、优化建议，都必须回到当前源码、当前机器和实测证据重新核对；不得因为 MD 写了什么就直接照抄结论。
+- 本轮唯一核心问题：**查清楚“1 帧”到底是什么导致的**。必须给出可证伪、可复现、可定位到代码路径的根因结论，不能只继续堆“优化”或含糊说“老 CPU 慢”。
+- “1 帧”按三类症状同时取证并明确区分，不能混为一谈：
+  1. **只显示 1 帧 / 第一帧后定格**（画面不再更新或窗口看起来冻住）；
+  2. **帧率掉到约 1 FPS**（平均帧间隔约 1000 ms，或周期性出现约 1 秒长卡顿）；
+  3. **单帧卡顿 / 1 帧延迟**（只掉 1 帧或画面慢 1 帧，但平均帧率仍较高）。
+- 必须分别回答：是原版 `v0.6.1` 基线就有，还是第一轮补丁 `zzz-334..337` 引入/放大的？是代码 bug、配置值、主机呈现/同步等待、GS/VU1/EE 调度阻塞、驱动/环境问题，还是纯算力不足？哪一条是“1 帧”的直接因果链？
+- 没有《战神》ISO 时不能伪造实机复现。必须用现有测试、可构造的最小复现（无盘 GL 上下文/合成帧/合成事件循环/单测/静态因果链）把能证的证死；不能证的明确标 `UNVERIFIED` 并写清还缺哪一条证据，禁止脑补成已确认。
+
+## 1. 当前基线与环境（已核验）
+
+- 源码目录：`C:\Users\nb\Desktop\新建文件夹\gow-native-pc`
+- 运行时：`engine\runtime`，当前第二轮基线提交 `1b5658c baseline: round2 after zzz-334..337 integration`。
+- 已交付并合入第一轮补丁（位于 `engine/patches/`）：
+  - `zzz-334-gs-workpoint-ladder.patch`（自动工作点阶梯 + `PS2X_GS_HW_SCALE=auto`）
+  - `zzz-335-gs-frontend-cpu.patch`（全透明批次统计/跳过，默认关闭）
+  - `zzz-336-vu1-oldcpu.patch`（VU1 直方图越界修复 + 热路径削减）
+  - `zzz-337-present-thread-cpu.patch`（呈现可见矩形上传 + 越界修复 + worker 单锁）
+- 上一轮基线提交：`e404124 baseline: v0.6.1 runtime after fetch patch stack`（干净无 334–337，可用于 A/B 对比）。
+- 本机硬件：i3-4170 + Intel HD Graphics 4400；工具链与构建目录由总控/上一轮已准备，优先复用现有环境，不重复下载。
+- 原项目根目录既有 PS3 重签文件（`EBOOT.BIN / data / tool / self / history.txt`）严禁改动。
+- 上一轮报告与红队记录：
+  - `docs\research\old-cpu-optimization-2026-12-17.zh-CN.md`
+  - `docs\research\old-cpu-optimization-review.md`
+
+## 2. 必须逐一检验的“1 帧”嫌疑链（先取证，严禁直接下结论）
+
+以下不是预设答案，而是必须逐项证真/证伪的嫌疑清单；发现新嫌疑必须补入并给证据。
+
+### 嫌疑 A：主循环 / EE 调度 / VBlank 节拍 / 等待与配置
+
+- `ps2_runtime.cpp` 的 `run()` 主循环、`gameThread`、`renderFrame()` 调用频率、`WindowShouldClose`、`m_stopRequested`。
+- `Kernel/EeScheduler.cpp`：`kVBlankPeriod`/`kVBlankDuration`、`eeCyclesToHostDuration`、`scheduleEvent`、`wait_until` 的 `pacingDeadline`/`hostDeadline`、暂停/恢复时间补偿、`m_eventCv` 唤醒条件、`kPaceSteps`。重点核查：是否存在周期/单位换算错误（微秒/纳秒/EE 周期）、坏 deadline 导致每帧等到 ~1 秒、事件丢失导致只触发 1 次 VBlank、线程饥饿或自旋/睡眠。
+- `gow_integracion.cpp`：`gowVentanaFps()` 的 30–360 夹取、`TOBIICHI_VENTANA_FPS`、运行时菜单 `fpsLimite` 的读写路径、`gow_trucos.cpp` 配置加载/保存、配置里异常值（`1`/负数/字符串/空值）是否能绕过夹取让 `SetTargetFPS` 变成 1。
+- `gow_espera.cpp`、`gow_integracion.cpp` 的 `gowIntegracionVBlank`、音频/MPEG/读盘 stub 是否在等待 1 秒或卡死主线程。
+- 输出：精确到函数与行号的因果链，附最小单测/合成时钟测试或日志证据；区分“只显示 1 帧定格”和“稳定 1 FPS”。
+
+### 嫌疑 B：呈现 / 共享纹理 / GL fence / 工作点重建 / VSync
+
+- `gs_host_present.cpp`：`prepare/update/renderFrame` 的完整调用链，`GSSharedPresent::Acquire`、`updateSharedTexture`、`DrawTexturePro`、`EndDrawing`、窗口最小化/焦点丢失/像素尺寸为 0 的分支。
+- `gs_gl.cpp` 的 `GSSharedPresent::Acquire` / `PublishShared` / `PublishSharedTexture` / `releaseReading` / `completed(...)`：共享槽（slot）数量与 `reading/consumed/produced` 状态、`try_to_lock` 失败时复用旧帧、槽位耗尽时 `PublishShared*` 返回 false 的后果；是否出现“只有第一帧被发布/消费，后面永远复用同一帧”或“每个 present 卡在同步等待”。
+- `gs_hw_backend.cpp`：`Present()`、`resizeForWorkpoint()`（`ClientWaitSync(..., 2s)`、fence drain、RT 重建、rollback）、`waitRingSegment()`（1s 等待 + `glFinish`）、`limitFrameLatency()`、`frameLatencyLimit` 默认值、`VSync`/`SwapInterval`、`GOW_GS_HW_SCALE=auto` 下的帧采样与切档。
+- `gs_threaded_backend.cpp` / `gs_stage.cpp`：worker `tick()`、队列等待、`waitIdle`、present 请求是否被合并/丢弃、锁顺序、异常路径是否导致只显示首帧或每秒才 present 一次。
+- **强制 A/B**：当前树（含 334–337）vs `e404124` 基线；至少在无盘 GL 上下文/单元测试/合成队列层面验证。若“1 帧”只在含 334 或 337 时出现，必须锁定到具体改动行并提出修复或回退方案。
+
+### 嫌疑 C：GS 前端 / 内存 / DMA / 包解析 / 提交背压
+
+- `gs_frontend.cpp`：`processGIFPacket`、`submitDraw`、`flushRun`、`processBatch`、`processGIFPacket` 的循环终止条件、`flushQueued`/`present` 边界，是否存在某类 GIF 包卡在 1 帧、只提交首帧、或 `while` 循环退化成每帧等 1 秒。
+- `zzz-335` 的透明批次过滤、`GOW_GS_SKIP_EMPTY` 默认/开启、原子计数器、对 `writeSeq/lastDrawSeq` 的影响是否让 guest 帧检测器误判，导致 `Present` 只触发一次或自动档异常。
+- `ps2_memory.cpp`：`gsWrite`/DMA/GIF/VIF 寄存器和标记路径，`stage.sync`/`flush`/`waitIdle` 是否存在每帧一次的全量等待、丢包或 1 秒阻塞；`ps2_memory` 与 `gs_stage` 的条件变量是否可能丢掉唯一唤醒。
+- 输出：能否构造合成 GIF 包/队列测试复现“第一帧后停更”或“每 1000 ms 仅一帧”。能复现就给出最小用例与代码行；不能就明确证据边界。
+
+### 嫌疑 D：VU1/EE 执行、JIT 编译线程、构建/补丁/启动配置与第一轮补丁回归
+
+- `src/lib/vu/**`、`vu_pcsx2/**`：VU1 解释/AOT/JIT 路径是否有死循环、一次性 flag 卡住、`GOW_VU1_FAST`、JIT 后台编译线程 `ps2_vu1_jit.inl` 的 `sleep_for(m_delayMs)`/唤醒逻辑、任务队列、同步等待；是否第一次走 JIT 后就只剩 1 帧。
+- `zzz-336` 的改动是否引入语义错误/寄存器越界/未初始化影响；运行上一轮 `vu1-equivalence.py` 与相关单测复验，但注意“测试 PASS”不等于实机无 1 帧，需说明测试覆盖边界。
+- 构建/启动链：便携工具链、PGO 配置、旧二进制/旧补丁、启动脚本或 launcher 是否把错误的 `TOBIICHI_VENTANA_FPS` / `PS2X_GS_HW_SCALE` / `GOW_GS_FRAME_LATENCY` / `GOW_VU1_FAST` 等传给运行时；默认配置读取路径是否可能把 `fpsLimite` 设成 1；Render-Texture 初始化失败时的 `RendererFailure` 兜底行为。
+- 检查本机已有日志/配置/构建产物（只读，不改用户数据）：`data/logs`、`*.log`、`*.jsonl`、`*.json`、`%APPDATA%` 中与 `gow-native-pc / tobiichi / gow` 相关的最近文件，看是否有真实 1 FPS 现场证据。
+- 输出：列出已查文件/命令/输出；明确哪些是已确认 bug、哪些只是待实机验证的假设。
+
+## 3. 五人蜂群编组（本轮仍必须实际派出 5 个子代理）
+
+本轮为避免抢文件，**第一阶段全部只读取证**；4 名调查员各自写独立报告文件，不改源码。确认根因后，只允许总控指定的唯一 Owner 在独立边界内写修复补丁，Critic 复核后才可合入。
+
+1. **调查员 A（主循环 / EE 调度 / 配置等待）**
+   - 只读范围：`PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp`、`Kernel/EeScheduler.*`、`gow_integracion.cpp`、`gow_espera.cpp`、`gow_trucos.cpp`、`gow_ajustes_vivo.h`、启动/配置/launcher 脚本与配置读取代码。
+   - 报告：`docs/research/one-frame-rootcause-A-mainloop.md`
+   - 交付：嫌疑 A 的逐项证真/证伪、最小复现/测试证据、精确行号、能解释的“1 帧”症状类型。
+2. **调查员 B（呈现 / 共享纹理 / GL 同步 / 工作点）**
+   - 只读范围：`src/lib/gs/gs_host_present.cpp`、`gpu/gs_gl.cpp`、`gs_shared_present.h`、`gpu/gs_hw_backend.cpp`、`gs_threaded_backend.*`、`include/runtime/gs/gs_workpoint_ladder.h`、`gs_frame_latency.h`。
+   - 报告：`docs/research/one-frame-rootcause-B-present.md`
+   - 交付：嫌疑 B 的逐项证真/证伪；强制对 334/337 做 A/B 归因；给出最小 GL/共享槽/呈现复现或精确代码路径证明。
+3. **调查员 C（GS 前端 / 队列 / DMA / 内存背压）**
+   - 只读范围：`src/lib/gs/gs_frontend.cpp`、`gs_frontend.h`、`gs_draw_filter.h`、`gs_stage.cpp`、`ps2_memory.cpp`、`ps2_memory.h`、相关 GIF/DMA 测试脚本。
+   - 报告：`docs/research/one-frame-rootcause-C-gs-frontend.md`
+   - 交付：嫌疑 C 的逐项证真/证伪；合成包/队列测试结果；若与 B 接口重叠，只给 B 的接口证据，不重复改代码。
+4. **调查员 D（VU1 / JIT / 构建补丁 / 运行环境）**
+   - 只读范围：`src/lib/vu/**`、`vu_pcsx2/**`、`tests/vu1*`、`tools/test/vu1*`、`build.ps1/build.cmd/tools/pipeline/**`、launcher 配置、本机最近日志/配置（只读）。
+   - 报告：`docs/research/one-frame-rootcause-D-vu-build-env.md`
+   - 交付：嫌疑 D 的逐项证真/证伪；A/B 构建与测试复验；本机日志取证；区分代码根因、补丁回归、环境限制。
+5. **红队审查官 Critic（独立复核，不跟随任何调查员结论）**
+   - 只读代码 + 独立跑测试；唯一可写文件：`docs/research/one-frame-rootcause-review.md`。
+   - 职责：
+     - 先独立建立“1 帧根因验收矩阵”：四类症状 × 各嫌疑链 × 证据等级（CONFIRMED/REFUTED/UNVERIFIED）。
+     - 逐份检查 A/B/C/D 报告：是否把猜测写成事实、是否只给“可能”、是否引用过时行号、是否漏做干净基线 A/B、是否伪造日志/测试结果。
+     - 必须独立复跑关键命令，并尝试反驳最强结论；不能找出反证才允许升级为 CONFIRMED。
+     - 最终给出根因结论 `VERDICT: CONFIRMED / PARTIAL / UNRESOLVED`，列出“到底是什么导致 1 帧”的直接因果链、第一轮 334–337 是否有责任、以及最小修复建议。
+     - 发现偷懒/造假/省略，直接写 `[文件:行/命令] 罪证 -> 致命后果 -> 返工标准` 打回；同一调查员 2 次打回后第 3 次仍不合格，上报总控换人。
+
+每个调查员报告统一结构（不得缺项）：
+1. 结论速览（支持的“1 帧”症状类型 + 证据等级）；
+2. 检查过的文件/函数/行号清单；
+3. 实际执行的命令、测试与原始输出摘要（失败也要写）；
+4. 逐条嫌疑：`CONFIRMED / REFUTED / UNVERIFIED` + 因果链 + 证据；
+5. 是否涉及 `zzz-334..337` 回归，及 A/B 结果；
+6. 最小复现步骤或为何当前物理条件无法复现；
+7. 建议的修复/验证（仅建议，未授权不写源码）。
+
+## 4. 执行步骤与收敛规则
+
+1. **冻结基线**：确认运行时 HEAD = `1b5658c`，工作区干净；保留 `engine/patches/zzz-334..337` 不变。
+2. **派发 5 个子代理**：调查员 A/B/C/D 并行只读取证（活跃子代理总数 ≤5；禁止同时跑会写同一 build 目录的命令，需要构建时由总控或 Critic 串行跑，或各用独立副本/目录）。Critic 同步建立矩阵并在报告出现后立即复核。
+3. **证据合流**：总控汇总四份报告，筛出 `CONFIRMED` 因果链；若四位调查员结论冲突，Critic 必须用独立实验裁决，不能投票了事。
+4. **根因确认后的最小修复（仅在确有 CONFIRMED 代码 bug 时）**：
+   - 由总控指定唯一 Owner，在该 bug 的最小文件边界内修复；新补丁从 `zzz-338` 起编号并基于 `1b5658c` 生成；
+   - 必须先写最小复现测试并确认“修前失败/修后通过”，再做干净树 `git apply` + 构建 + verify；
+   - 如果根因是纯算力不足或缺少 ISO 无法实机验证，不得硬造补丁；交付可执行的实机诊断方案与已证伪/未证实清单。
+5. **Critic 终审**：逐条复核根因、A/B、修复（若有）；`UNRESOLVED` 必须继续补证，不能包装成“已完成”。
+6. **交付物**：
+   - 四份调查员报告 + Critic 报告；
+   - 最终总报告 `docs/research/one-frame-rootcause-2026-12-17.zh-CN.md`（由总控整合，不覆盖上一轮报告）；
+   - 如产生修复：新补丁 + 测试输出 + 干净树验证；如无修复：明确根因/未决项与下一步实机取证清单。
+
+## 5. 反偷懒与真实性红线
+
+- 严禁 `...`、`TODO`、`略`、伪代码冒充实现、空测试、删断言。
+- 严禁编造“已复现”“已实测”“FPS=1 是某行导致”的假结论；所有 CONFIRMED 必须附命令输出、测试断言或逐行因果证明。
+- 严禁把 `docs/OPENGL-LOWSPEC-RENDERER-DESIGN` 或《技术详解》里的旧结论当成本机事实；引用必须标注“文档声称，当前代码核对结果：一致/不一致/已过时”。
+- 严禁只查自己熟悉的一层就收工；四名调查员必须覆盖各自清单全部文件和函数，Critic 会抽查遗漏项。
+- 严禁改动用户原始 PS3 文件、上一轮报告、已有 `zzz-000..337` 补丁或未确认归属的源码；第一阶段 4 名调查员只读源码，只写各自报告。
+- 若发现客观阻塞（缺 ISO、便携 CMake 崩溃、无法创建 GL 上下文），直接暴露真实卡点与已尝试命令，不伪造成功；同时给出在无 ISO 条件下可完成的替代取证。
+===== END FILE =====
+===== FILE: 任务书-老CPU性能优化.md | Size=18105 | Hash=B1B4CEBAC7E7 =====
+# 任务书：战神原生 PC 移植（gow-native-pc v0.6.1）老 CPU / 卡顿优化
+
+## 0. 任务授权与证据来源
+
+- 用户附件：`C:\Users\nb\Desktop\战神原生PC移植-技术详解.md`（最高优先级技术依据，以下简称《技术详解》）。
+- 上游仓库：`https://github.com/Vnnc1/gow-native-pc`，已按标签 `v0.6.1` 浅克隆到：
+  `C:\Users\nb\Desktop\新建文件夹\gow-native-pc`。
+- 说明：附件中写的 `C:\Users\nb\Desktop\Igow-build`、`C:\gow-build` 在当前机器不存在；已核验当前主项目目录里的既有 `EBOOT.BIN / data / tool / self` 属 PS3 重签工具文件，与本任务无关，**严禁改动**。
+- 已执行 `build.cmd -Stages fetch`，运行时源码位于：
+  `C:\Users\nb\Desktop\新建文件夹\gow-native-pc\engine\runtime`
+- 运行时基线已本地提交：`e404124 baseline: v0.6.1 runtime after fetch patch stack`。所有新增改动必须以该提交为 diff 基线，生成增量补丁到 `engine/patches/`，不得把已有 147 个补丁重复打进新补丁。
+- 当前机器没有《战神》PS2 光盘镜像，也没有用户的旧 CPU 实机。**禁止编造 FPS、实机耗时或黄金帧结果**；能实测的是编译、`-Stages verify`、无盘单测/微基准、补丁在干净 fetch 上的可应用性。不能实测的收益必须标为“推断/待实机验证”。
+
+## 1. 初始分析结论（总控已核对源码）
+
+### 1.1 为什么旧机器会卡（以《技术详解》和现有代码为准）
+
+1. 双墙模型：`T_gs ≈ T_fixed + max(T_fill, T_submit)`。内部渲染分辨率与每批次提交成本分别卡住 GPU 和 CPU；把分辨率一味降到 0.35× 不会继续变快（实测 0.50× 40.4 fps，0.35× 41.9 fps）。
+2. 文内实测基线：i3-4170 + HD 4400 上 1.00× 24.3 fps、0.50× 40.4 fps、0.35× 41.9 fps；重过场还叠加 VU1 与纹理重解码（`upload_ms` 可达 777 ms/5s）。
+3. 已证伪、禁止重做：每批次 std140 UBO、GL 状态去重缓存、调色板图集跨 CLUT 合批、canonical 状态宽松比较、把 TEXFLUSH 当 no-op、简单复用 TexSubImage2D、提高 GS worker 线程优先级。原因是 Intel 老驱动上实测负收益或无收益。
+4. 当前代码已经落地的能力（不要重复造轮子）：
+   - 顶点环分段 + oversized 回退（`ringAppend`、`oversizedBatches`）；
+   - 纹理 64B 脏块记录与 box 解码（`dirtyBlocks/dirtyLo/dirtyHi`、`redecodeBoxPct`）；
+   - stale display fbp 替换、present 序列防旧帧；
+   - 同状态 run 合并（`SubmitRun`、`PS2X_GS_RUN`）；
+   - VU1 原生 AOT/JIT 快模式（`GOW_VU1_FAST`，语义近似，不逐比特一致）；
+   - 共享纹理零拷贝呈现（`GSSharedPresent`）、CLUT shader 预编译。
+
+### 1.2 已锁定的代码缺口 / 疑似缺陷
+
+1. **`PS2X_GS_HW_SCALE=auto` 实际是坏的**：`gs_hw_backend.cpp:1040` 直接 `std::atof(s)`，`"auto"` 解析为 `0.0` 后 clamp 成 `0.25`，与设计文档第 5.7 节要求的“自动分辨率阶梯”完全不符；固定值解析也不拒绝非法文本。文档第 16.10 节明确“如果只能做一件事就做阶梯”。当前源码没有任何 `WorkPointLadder`/动态尺度实现。
+2. **GS 前端每图元固定开销仍高**：已有同状态 run 合并，但尚未看到全透明批次过滤、热路径重复计算/拷贝削减或 range 快速路径；《技术详解》第 7.3 节把“跳过全透明批次”“删未用 uniform”“前端 range 提交”列为正收益方向。
+3. **宿主呈现路径仍有 CPU 拷贝与重复工作**：`gs_host_present.cpp` 每帧 `std::fill(upload)` + 逐行 `memcpy` + 整张 `UpdateTexture`，并在窗口放大时走双三次/锐化全屏 shader；“只画新帧/整数贴合/少一次全屏 pass”是文档推荐的低风险 ROI。需要结合共享纹理路径逐项核实，不能破坏画面与输入。
+4. **VU1 与线程/内存热路径未做面向老 CPU 的系统审计**：文档指出重过场即使渲染器归零也只有 30–43 fps，VU1 是主墙；需要审查 `src/lib/vu/*`、`gs_threaded_backend.cpp`、`ps2_memory.cpp` 中是否存在可安全削减的分支、拷贝、锁竞争、动态分配或微架构不友好代码，并检查真实 bug。不得重复已被证伪的方向，不得通过改变游戏逻辑或静默降级换帧率。
+
+## 2. 目标与硬约束
+
+### 2.1 目标
+
+在保持画面语义与现有功能不倒退的前提下，交付可应用到干净 `v0.6.1` 源码的增量补丁，显著改善老 CPU / 低端 GPU 的可玩性：
+- 默认/显式 `PS2X_GS_HW_SCALE=auto` 可用，带滞回、冷却、稳定锁定、日志和安全的 RT 重建，避免切换时闪屏或越界；
+- 降低 GS 前端/提交/呈现路径的 CPU 成本，优先做文档中高 ROI、低风险且当前未实现的项目；
+- 审查并修复 VU1 / GS worker / EE 内存与宿主循环中的真实 bug 或低风险热点；
+- 所有改动有回归测试或可复现验证，补丁可干净应用并通过构建/verify。
+
+### 2.2 绝对禁止（违反即打回）
+
+- 禁止 `...`、`// 其余类似`、`TODO`、`略`、伪代码占位、空函数糊弄。
+- 禁止静默降级、删除已有功能、写死假数据、跳过异常捕获、注释掉测试来“通过”。
+- 禁止编造实测结果、日志、FPS、文件变更；所有“通过”必须附命令与真实输出。
+- 禁止修改《技术详解》已证伪的方向（7.4 表）作为“优化”。
+- 禁止跨文件边界写入；每个 Builder 只改自己锁定的文件；任何公共头/构建脚本冲突先上报总控。
+- 禁止动用用户原始 PS3 文件、`data/` 内用户数据、`C:\Users\nb\Desktop\新建文件夹` 根目录既有文件。
+- 禁止两个 Builder 同时写同一文件；禁止并发运行会写同一 build 目录的构建命令。构建/verify 由总控在整合阶段串行执行，或 Critic 在独立验证阶段串行执行。
+- 禁止为了过编译引入未声明的外部依赖或改变运行时 ABI、存档/输入/渲染外部行为。
+- 禁止把 `GOW_VU1_FAST` 等语义近似开关改成默认开启来冒充性能修复。
+
+## 3. 蜂群编组：4 个 Builder + 1 个 Critic（必须实际派出 5 个子代理）
+
+所有子代理先完整阅读：
+1. `C:\Users\nb\Desktop\战神原生PC移植-技术详解.md` 的第 13.11 节及与自身战区相关章节；
+2. `gow-native-pc\AGENTS.md` 中补丁流程、环境变量表、测试门禁；
+3. `gow-native-pc\docs\OPENGL-LOWSPEC-RENDERER-DESIGN-2026-11-05.zh-CN.md` 的第 5.3、5.5、5.7、5.8、5.9、7.3–7.6、9、10.1、11、16 章；
+4. `gow-native-pc\docs\research\performance-experiments.md`（至少 1–60 行和各节标题）。
+
+### Builder 1：GS 后端与自动工作点阶梯
+
+- 唯一写入边界：
+  - `engine/runtime/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp`
+  - 可新增头文件 `engine/runtime/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_workpoint_ladder.h`
+  - 产出补丁：`engine/patches/zzz-334-gs-workpoint-ladder.patch`
+- 任务：
+  1. 修复 `PS2X_GS_HW_SCALE` 解析：支持 `auto`（大小写不敏感、去除空白）、合法固定值范围 `[0.25, 4.0]`、非法值回退到安全默认并打印清晰日志；`auto` 启动时不因 `atof` 变成 0.25。
+  2. 实现 header-only 的 `WorkPointLadder`（纯状态机，可被独立小测试直接包含）：阶梯建议 `{0.35, 0.45, 0.55, 0.70, 0.85, 1.00}`，默认起始档 `0.70` 或基于窗口/设备的安全值；降档阈值 `< target-2`、升档 `> target+1`、3 帧死区；降档冷却 2s、升档冷却 6s；稳定 3 秒锁 10 秒；必须防止在 60 帧上限饱和时误升级/误降级。
+  3. 把阶梯接入 `GSHwBackend` 的帧/呈现节拍：仅在安全点（如 Present 边界、渲染命令之间且 GPU 队列已同步）调整 `scale`；重建所有依赖 `scale` 的 RT/depth/临时资源，且**不能丢当前画面或使用已释放纹理**；如果无法可靠热重建，就实现一次受控的“drain + 重建 + 当前帧从安全状态重绘/保留可恢复内容”的完整方案，不得只改一个 float 导致尺寸失配。
+  4. 打开/关闭方式：默认行为不得破坏用户显式固定值；`auto` 默认启用或可显式启用；保留诊断日志 `[gs-hw] workpoint old -> new (fps ...)`、当前档位/开关状态、切换次数；允许环境变量关闭自动档（例如 `GOW_GS_AUTO_SCALE=0`，命名需与现有风格一致并写进补丁头与文档）。
+  5. 不碰 `gs_frontend.cpp`、`gs_host_present.cpp`、VU1 文件。
+- 验收：
+  - 状态机单测覆盖：连续低帧降档、连续高帧升级但受冷却限制、死区不抖动、稳定后锁定、下限/上限不越界、非法 fps（NaN/负值）不崩溃。
+  - 干净 fetch + 应用全部补丁后可编译；有运行到 `GSHwBackend::Initialize` 的无盘/轻量测试或静态验证（无法跑游戏时要说明并给出可复现命令）。
+  - 补丁头写清 what / why / 是否实测 / 回退开关。
+
+### Builder 2：GS 前端与 CPU 提交热路径
+
+- 唯一写入边界：
+  - `engine/runtime/PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp`
+  - `engine/runtime/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_frontend.h`
+  - 可新增 `include/runtime/gs/gs_draw_filter.h`（header-only 判断/统计）
+  - 产出补丁：`engine/patches/zzz-335-gs-frontend-cpu.patch`
+- 任务：
+  1. 审查 `processGIFPacket`、`submitDraw`、`flushRun`、`sameState`、顶点/纹理/呈现快照热路径，修复真实 bug 与可量化 CPU 开销；不得重做已证伪的状态去重缓存/宽松状态比较。
+  2. 在不改变 GS 混合语义的前提下实现“全透明 / 零贡献批次跳过”：必须先证明条件（如 ABE 开启、所有顶点 alpha 为 0 且混合公式贡献为 0、非 FBMSK 必要情况、非 display copy 等），不确定就只做统计不收收益；跳过时仍要维护 `writeSeq/`目标版本等必要顺序语义（或证明不影响），并加 `skippedTransparent` 统计。
+  3. 评估并实现低风险的 range/fast path 或其他热路径削减（优先减少每图元重复计算、冗余清零、重复状态拷贝、分支误预测）；若 range 提交风险过高，给出源码证据并改做可验证的较小优化，禁止硬塞半成品。
+  4. 不碰 `gs_hw_backend.cpp`、`gs_host_present.cpp`、VU1 文件。
+- 验收：
+  - 现有 `gs_run_tests.cpp` / `tools/test/gs-run-ab-tests.py` 相关测试通过（若需要新测试，新增独立测试文件放 `tools/test/` 并在交付说明中列出，不并发改构建脚本）。
+  - 提交逻辑必须有可验证的语义证明或测试；新增环境变量需有默认/回退。
+  - 输出改动前后可测的微基准或计数证据；不能在无盘环境测游戏 FPS 就明确写“待实机”。
+
+### Builder 3：VU1 与 EE/VU 执行热路径（老 CPU 专项）
+
+- 唯一写入边界：
+  - `engine/runtime/PS2Recomp/ps2xRuntime/src/lib/vu/**`
+  - `engine/runtime/PS2Recomp/ps2xRuntime/include/runtime/vu/**`（若存在）
+  - 生成器文件中与 VU1 生成代码直接相关的文件（如 `PS2Recomp/tools/vu1n_gen.py` 或仓库内实际路径，先定位后上报）
+  - 产出补丁：`engine/patches/zzz-336-vu1-oldcpu.patch`
+- 任务：
+  1. 完整审查 `ps2_vu1_step.inl`、`ps2_vu1_native.inl`、`ps2_vu1_x64.inl`、`ps2_vu1_jit.inl`、`ps2_vu1_tasks.inl`、`ps2_vu1_compiled.inl`、`ps2_vu1_core.cpp`、`ps2_vu1_lower.cpp`、`ps2_vu1_upper.cpp`，找真实 bug、未定义行为、对齐/越界风险与老 CPU 上昂贵的重复工作。
+  2. 只做语义保持（bit-exact 或既有测试允许范围）的优化：例如减少热循环分支/拷贝/临时对象、重复状态计算、不必要的 flush/同步；若新增快路径必须可关闭并有等价性测试。不得把 `GOW_VU1_FAST` 默认打开，不得改变 VU 浮点/标志位语义来“提帧”。
+  3. 检查旧 CPU 指令集假设（SSE4/AVX/AVX2/BMI 等）在 `portable` 构建下是否安全；若发现非 portable 指令误用，修复并给编译/反汇编证据。
+  4. 不碰 GS 文件。
+- 验收：
+  - `vu1-generator-tests.py`、`vu1-equiv.sh`（若环境支持）、`vu1-equivalence.py`、`vu1-task-tests.py` 等可用测试真实运行并记录输出；若依赖 Linux/模拟器无法在本机跑，明确列出物理限制与已跑的替代验证。
+  - 至少一个可复现的无盘微基准或测试证明改动；补丁头写清证据等级。
+
+### Builder 4：宿主呈现、GS worker 与 EE 内存/调度 CPU 路径
+
+- 唯一写入边界：
+  - `engine/runtime/PS2Recomp/ps2xRuntime/src/lib/gs/gs_host_present.cpp`
+  - `engine/runtime/PS2Recomp/ps2xRuntime/src/lib/gs/gs_shared_present.*`
+  - `engine/runtime/PS2Recomp/ps2xRuntime/src/lib/gs/gs_threaded_backend.*`
+  - `engine/runtime/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp`
+  - `engine/runtime/PS2Recomp/ps2xRuntime/src/lib/ee_ref/**`（只读审查后，如确认无冲突可改，但须在交付中列出）
+  - 产出补丁：`engine/patches/zzz-337-present-thread-cpu.patch`
+- 任务：
+  1. 审查宿主呈现每帧路径：`prepare` 中 `std::fill(upload)` + 逐行 `memcpy` + `UpdateTexture`、共享纹理重复呈现、全屏双三次/锐化 shader 的使用条件、重复 `BeginDrawing/DrawTexturePro`、窗口尺寸/缩放分支，找真实 bug 和可削减 CPU/GPU 工作量。特别核对共享纹理与非共享路径的 `RenderTexture` 翻转、行 stride、resize 和空白帧处理。
+  2. 审查 `gs_threaded_backend` 的队列、锁、发布/等待、批处理与丢帧策略；审查 `ps2_memory.cpp` 中 GS 包/标记/入队热路径的重复拷贝、锁粒度、动态分配；修复真实 bug 或做安全优化。不得重做“提高线程优先级”等已证伪项。
+  3. 优先低风险：例如避免无意义的整缓冲区清零、只在内容变化时上传/复制、共享路径避免不必要格式转换、修正越界/竞态/内存泄漏、清理热路径临时分配；任何改变呈现语义的优化必须有开关和回退。
+  4. 不碰 `gs_hw_backend.cpp`、`gs_frontend.cpp`、VU1 文件。
+- 验收：
+  - 现有与 presentation/thread/gs 相关单测与 `-Stages verify` 通过（无盘可跑部分全部跑）。
+  - 提供改动前后可测的微基准/计数或静态证据；不能实测 FPS 就写明待实机。
+
+### Critic（红队审查官，第 5 个子代理）
+
+- 唯一写入边界：只读代码与运行验证；仅可写审查报告 `docs/research/old-cpu-optimization-review.md` 到 `gow-native-pc`（若与总控最终报告重名，由总控指定唯一文件名，禁止与其他 Builder 抢文件）。
+- 任务：
+  1. 在 4 个 Builder 产出后逐补丁审查：偷懒占位、未验证假设、越界/竞态/UB、GPU 资源生命周期、缩放热重建闪屏或悬空纹理、语义回归、环境变量回退、补丁基线污染、格式/日志错误。
+  2. 在整合后的干净源码上独立运行构建/测试/微基准，核对每个“已通过”声明；没有证据一律判“未完成”。
+  3. 输出逐条问题清单：`[文件:行] 罪证 -> 致命后果 -> 必须达到的返工验收标准`，直接打回对应 Builder；最多 2 轮返工，第 3 次仍不合格上报总控换新代理。
+  4. 最终给出 `PASS/FAIL` 结论；PASS 必须列出实际命令与关键输出摘要。
+
+## 4. 总控执行流程（一步一步来）
+
+1. **基线冻结**：确认 runtime 处于 `e404124` 且无未提交改动；保留 `engine/patches` 原始 147 个补丁不变。
+2. **派发 5 个子代理**：4 Builder 并行分析/编码（总计活跃子代理不超过 5，默认 3–5；不要让两个 Builder 同时跑写同一 build 目录的构建），Critic 先读技术文档与现有代码建立审查清单，Builder 产出后立即进入审查。
+3. **整合**：总控按 `zzz-334`→`335`→`336`→`337` 顺序把补丁写入 `engine/patches/`；在临时干净副本或重新 fetch 的 runtime 上按顺序应用，检查无冲突、无重复上下文、无基线污染。
+4. **串行构建与无盘验证**：运行项目支持的构建与 `-Stages verify`（若缺工具链/耗时超限，记录真实卡点，不得伪造）；运行所有新增/相关单测、微基准、VU1 等价性测试。
+5. **红队闭环**：Critic 打回 → 对应 Builder 只改自己边界内文件并重新生成补丁 → 总控重新整合验证；同一问题 3 次不收敛则停止该路径并上报真实失败证据。
+6. **交付**：更新 `engine/README.md` 补丁表（若补丁编号/说明需要登记；注意此文件由总控统一改，Builder 不抢写）与最终技术报告 `gow-native-pc\docs\research\old-cpu-optimization-2026-12-17.zh-CN.md`，最终回复只给：结果结论、实测证据、需要用户拍板事项（若无则省略）。报告必须区分“已实测/源码证据/待实机验证”，包含环境限制与回退开关一览。
+
+## 5. 防失控护栏
+
+- 同时活跃子代理 3–5 个；构建/重测试串行，CPU 占用过高时降为小批次。
+- 同一报错或同一审查意见循环超过 3 次立即中止该路径，保留证据上报，不无限重试。
+- 不批量删除非临时文件、不覆盖用户原始数据、不修改全局系统配置、不访问/下载游戏 ROM/ISO。
+- 子代理被训斥后禁止道歉和情绪废话，只交根因、完整修复、新实测结果；同一代理被打回 2 次后第 3 次仍不合格，立即弃用并换干净上下文替补。
+
+## 6. 最终验收门槛
+
+必须同时满足：
+- 4 个增量补丁均基于 `e404124` 生成、可干净应用、无占位符、有补丁头说明与回退开关；
+- 至少修复 `PS2X_GS_HW_SCALE=auto` 失效这一确定性缺陷，并交付带滞回的可测试 `WorkPointLadder`；
+- 每个 Builder 的改动都有对应测试/微基准/构建输出，Critic 独立复核 `PASS`；
+- 所有无法在本机验证的项目（游戏实机 FPS、旧 CPU 真机 p95、黄金帧）明确标为“待实机验证”，不得宣称已完成；
+- 用户原始附件与原项目文件未被改动。
+===== END FILE =====
+===== FILE: 项目审查与低帧率诊断.md | Size=16062 | Hash=B6EF78D99132 =====
+# 亚洲版 SCAJ_201.44 静态重编译工程审查 · 2026-12-17
+
+## 1. 结论与证据边界
+已有 DX11 样本是持续低吞吐，并非固定在第三帧。最强证据指向图形合成器（GS）后端提交和像素处理；图形队列排满后，向量接口（VIF1）生产者等待，主处理器（EE）又等待 VIF1。不是简单的显示交换慢，也不能仅凭 CPU 侧计时断言 GPU 硬件满载。未启动新游戏、未重新编译；不同版本、脚本、场景不能视为同机同帧受控实验。未对所有文件逐行语义复核，未做专项安全测试。
+
+## 2. 代码与数据流
+`config.toml:6` 选择亚洲版；分析器识别函数、翻译器生成原生C++，注册表按地址分派。运行时承担EE调度、IOP服务、DMA传输、VIF/VU向量处理。图形数据经GIF仲裁与异步队列进入GS前端，再按绘制状态提交至后端，显示帧锁存后交给主循环。不是逐条解释整个PS2。普通启动强制软件Vulkan，DX11脚本默认关闭RD接管，二者不能混算。
+
+## 3. 性能复算
+`_diag/r9_g1_obs3_err.log:2999–3002`：4138毫秒窗口，GS忙4119、空闲0、提交3571、图形队列等待3740、VIF1同步等待3867毫秒。跨线程时间重叠。3039行累计9,260,834图元、8,871,643批、8,615,977次重叠拆批，约97.1%；CPU回退为0。2958及2983行帧率均为3，kicks 从622增至625。3040行8个样本中位间隔667.2毫秒，不代表每秒交付3个新画面。
+
+以下每组取相邻等待、队列和提交日志，各窗口分别除以窗口时长后取中位数。新画面列取首个等待行之后各帧间隔窗口中位数的中位数，非全局分位数；受1秒截断影响。最后一列是末12条呈现计数率中位数。来源 `_diag/<组名>_err.log`，实验开关见对应 `_summary.json`。
+
+组名 | 窗口 | GS忙 | 提交 | 队列等待 | VIF1等待 | 图元/秒 | 新画面间隔ms | 呈现计数/秒
+---|---:|---:|---:|---:|---:|---:|---:|---:
+r7_long240 | 10 | 100.0% | 96.5% | 97.8% | 98.4% | 17946 | 无 | 3.0
+r8_base | 10 | 99.9% | 83.5% | 92.8% | 95.2% | 59747 | 787.6 | 4.0
+r8_nullps | 37 | 99.5% | 87.2% | 70.1% | 79.3% | 211083 | 224.7 | 5.0
+r8_probe2 | 31 | 99.1% | 78.8% | 52.4% | 67.4% | 336991 | 139.8 | 6.5
+r9_g1_obs3 | 33 | 99.9% | 82.2% | 91.7% | 94.4% | 61126 | 760.6 | 4.0
+r9_g2_g15 | 35 | 99.9% | 82.9% | 92.4% | 94.9% | 61271 | 758.5 | 4.0
+
+R8基础组开启整段提交和退化三角形跳过。空像素着色器、跳过绘制只用于分离成本，不能作为修复。两者明显加快但仍慢，说明还需检查上传、驱动调用和前端。R9最新compare3摘要仅11秒，未发现游戏窗口，不能当作画面验证通过。
+
+## 4. 按文件列出的问题、风险与建议
+高=影响核心性能或语义；中=影响特定路径或测量；低=维护或非运行路径。条件风险未视为已复现故障。
+
+### `ApeEscape3_Recomp/PS2Recomp/ps2xAnalyzer/src/elf_analyzer.cpp`
+- **高｜控制流分析｜1386–1407**：BEQL等未命中时跳过延迟槽，但仍应到PC+8；当前条件排除了该后继。 建议：保留未跳转边，单独表示延迟槽是否执行，测试两个方向和函数尾。
+
+### `ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_cpu.cpp`
+- **高｜指令语义｜144–147**：JALR 显式目标寄存器为零时仍写31，可能破坏返回地址。 建议：先保存跳转目标，再按rd写回，由零寄存器规则丢弃写入；补rd=0和31测试。
+
+### `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp`
+- **中｜生命周期·条件风险｜2798–2836**：分离线程长期持有外部GS引用；若重置或关闭期间仍有待处理任务，引用寿命无局部保证。 建议：由运行时持有线程，停止接单、排空任务并等待退出后再释放GS。
+
+### `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/diag/DiagSampler.h`
+- **中｜诊断准确性｜302、342–344、361**：窗口内帧数直接标作每秒帧数，四个未测指标恒为零。 建议：除以真实窗口秒数，未采集显示不可用。
+
+### `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp`
+- **中｜指标含义｜8549–8554**：提交计时包含两次诊断调用，draws 累加的是图元数量，不是驱动绘制次数。 建议：在 SubmitRun 返回处结束计时，拆分图元数、批次数和驱动调用数。
+
+### `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`
+- **高｜性能·实测｜3922–3935、4139–4144、4214–4219、4401–4402**：包围盒相交即拆批；两条路径都如此。观测中每次绘制仅1.044个图元，驱动与像素工作量很高。 建议：先记录按帧的重叠拆批和有效覆盖率；限定无混合、无反馈且深度及写掩码语义可证明等价的连续段走原生光栅。其余保序回退，不直接删除重叠保护。
+- **高｜性能·条件触发｜2038–2053、2328–2346、2888–2924、3318**：默认未启用退化图元跳过或整段提交；回退若有GPU脏页会复制显存并同步映射，可能使流水线串行。优化日志中无CPU回退仍慢，所以不是唯一原因。 建议：按回退原因统计拷贝字节和等待；对退化三角形单独做同帧比对，验证无副作用后再启用。
+- **中｜参数语义·待实机验证｜697–719、4139–4144**：关闭批处理且未走实例绘制时，Draw第二参数是起始顶点而非实例数；传入1与四角表按0起始的约定不一致。不是默认批处理路径。 建议：改用明确的 Draw(4,0)，对照四个顶点和单图元截图验证。
+- **低｜诊断开销｜4208–4212**：传统路径逐图元比较和复制状态模板，仅用于差异计数。 建议：仅在差异诊断开启时执行，比较开启前后吞吐。
+
+### `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp`
+- **高｜并发·条件风险｜47–51、276–293、595–614**：容量判断只看已有字节，允许单包跨过软上限；若消费者睡眠，整批尚未通知就达到上限且还有下一包，生产者可能先等待，双方都无法推进。未在低帧率日志中证实停死。 建议：空队列首次入队立即通知；明确超大包策略。以小容量、多包、消费者初始休眠测进度和顺序。
+
+### `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp`
+- **中｜计时标注｜1612、1701–1709**：等待行标为EE但含图形生产者等待，gsq2 的 draws 也易与真实绘制混淆；重叠时间不可相加。 建议：按线程打印等待及计时窗口，图元与驱动绘制分别命名。
+
+### `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp`
+- **高｜指标失真｜9701–9714、9727、9758–9761、10773–10778**：250毫秒无新帧仍可重呈现，计数在绘制前递增，输出却称GS帧率。即便画面不变也可能显示3–4。 建议：分别按新序号、成功呈现、重复帧计数；用实际时间归一，保留小数。
+- **中｜边界统计｜9732–9755**：首次间隔可为0；超过或等于1000毫秒的停顿被过滤，长卡顿可能不出现在分位数和最大值。 建议：跳过初始化样本，保留长帧并独立记录暂停、失焦、加载和无帧区间。
+- **中｜可观测性｜10795、10806–10829**：交换链说明写死；性能数字为窗口累计，异步后端显示gs_ms=0不能说明GS空闲。 建议：按真实平台打印，补充窗口长度、异步工作线程及未采集标记。
+
+### `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp`
+- **高｜VIF0解包不完整｜807–845**：只在vl=0时写入VU0，其他格式消耗数据却不更新目标，可能读取旧向量。与VIF1等待不是同一问题。 建议：补齐8/16位及打包格式、符号扩展和掩码，按格式及循环参数验证内存。
+
+### `ApeEscape3_Recomp/PS2Recomp/ps2xTest/CMakeLists.txt`
+- **中｜测试发现｜62**：定义测试程序不等于注册测试；当前build目录的ctest -N列出0项。 建议：顶层启用测试并注册对应命令和工作目录，持续集成对零测试失败退出。
+
+### `ApeEscape3_Recomp/build-recomp/_deps/toml11-src/tests/extlib/doctest/examples/range_based_execution.py`
+- **低｜第三方示例｜36**：形参元组解包不兼容Python 3，非游戏运行路径。 建议：升级示例或在函数体解包。
+
+### `ApeEscape3_Recomp/build/_deps/sdl3-src/VisualC/SDL/SDL.vcxproj.filters`
+- **低｜第三方XML｜1463–1464**：多余闭合标签，影响该Visual Studio筛选器，不是当前Ninja帧率原因。 建议：升级或修复依赖源并验证XML，不在构建缓存中长期维护补丁。
+
+### `ApeEscape3_Recomp/scripts/run.ps1`
+- **中｜版本与异常｜26、51、120–131**：默认美版而config.toml:6为亚洲版；Windows PowerShell 5.1无Kill(bool)重载，异常被吞，可能误报已结束后继续阻塞读。 建议：共用配置；按运行时调用受支持的终止方法，验证HasExited，失败返回非零。
+
+### `_diag/r7_build_main_2.bat`
+- **低｜重复快照｜全文**：与同目录r7_build_main_1.bat字节一致；若并行维护会漂移。 建议：归档保留来源，新增实验引用统一模板。
+
+### `_diag/r7_build_main_3.bat`
+- **低｜重复快照｜全文**：与同目录r7_build_main_1.bat字节一致；若并行维护会漂移。 建议：归档保留来源，新增实验引用统一模板。
+
+### `_diag/r7_build_main_4.bat`
+- **低｜重复快照｜全文**：与同目录r7_build_main_1.bat字节一致；若并行维护会漂移。 建议：归档保留来源，新增实验引用统一模板。
+
+### `_diag/r7_build_main_5.bat`
+- **低｜重复快照｜全文**：与同目录r7_build_main_1.bat字节一致；若并行维护会漂移。 建议：归档保留来源，新增实验引用统一模板。
+
+### `_diag/r7_build_main_6.bat`
+- **低｜重复快照｜全文**：与同目录r7_build_main_1.bat字节一致；若并行维护会漂移。 建议：归档保留来源，新增实验引用统一模板。
+
+### `_diag/r7_build_main_7.bat`
+- **低｜重复快照｜全文**：与同目录r7_build_main_1.bat字节一致；若并行维护会漂移。 建议：归档保留来源，新增实验引用统一模板。
+
+### `_diag/r9_pixdiff.py`
+- **中｜图像回归｜88–116**：无NumPy分支的像素最大差忽略透明度，均值用RGB最大差而非四通道均差，跨环境判定不同。 建议：统一RGBA四通道口径，增加仅透明度改变和单通道改变的样本。
+
+### `启动游戏.bat`
+- **中｜平台和路径｜9–22**：强制软件Vulkan及RD，镜像、加载器路径固定，不能当作DX11基准。 建议：启动前检查镜像及驱动配置，输出真实设备和当前后端，按机器配置路径。
+
+### `启动游戏_DX11.bat`
+- **中｜配置污染｜13–29、44–46**：未隔离环境，cmp后可继承比较开关；镜像固定，正常模式未显式设置实验用的两个优化开关。 建议：使用setlocal并明确初始化比较、诊断及后端选项；校验镜像，记录生效配置，保留程序退出码。
+
+## 5. 范围、清单和未完成项
+共 36,911 个文件，含第三方、构建缓存、日志和资源，不含版本库元数据、审查工作目录及本报告。28 条记录涉及 23 个文件，含重复快照。逐文件清单按相对路径排序；“未发现问题”仅指列明检查，非功能合格声明。解析疑点单列，不能直接视作错误。
+
+- 28,757 个文件尝试C/C++语法树解析，其中23,242个生成实现均匹配入口名和注册名。注册表匹配425,142条槽位赋值，按基址、步长、上界、重复槽检查未见异常；非全部指令等价性验证。
+- 1,885个C/C++文件有解析疑点，包含条件编译、宏、非独立片段。另有3个大文件仅文本检查。229个Python源文件或声明文件编译检查、48个PowerShell脚本经5.1语法解析。配置按格式解析，含允许注释的编辑器配置及模板，严格解析失败需按实际格式复核。
+- 其他脚本、着色器和杂项文本仅作基础检查，二进制仅登记。当前构建目录未发现CTest测试，未证明其他测试不可运行。无逐行全覆盖、无全量构建或实机回归结论。
+
+## 6. 建议验收顺序
+1. 先分开计数新画面和重复呈现，保留长帧；固定同一可执行文件、存档、操作轨迹及相同场景，以新序号、帧间隔和画面差异为准。
+2. 对照默认DX11、仅跳退化、再开整段提交，统计复制次数、等待时长及图元/批数；不能直接套用历史提升倍数。
+3. 对重叠最多的绘制段做保序优化，检查深度、透明混合、纹理反馈及回读一致性。不要靠增大队列、删除同步或关闭绘制来提高数字。若提交下降而等待仍高，再按线程分析向量计算与调度。
+
+## 7. 第一轮修复与验证（2026-12-18）
+
+### 已落盘
+- `ps2_runtime.cpp`：新帧与呈现尝试分开计数，`[fps]` 追加 `new_fps`、`present_attempts`、窗口毫秒；仅真实新帧计入原 FPS。`[ft]` 保留一秒以上长帧并丢弃首次无基准样本；`[gt]` 的呈现尝试数独立。未以重复呈现抬高真实帧率。
+- `ps2_dx11_gs_backend.cpp:4144`：无实例绘制路径从 `Draw(4,count)` 改为 `Draw(4,0)`，对齐 `SV_VertexID`、TRIANGLESTRIP 和四角数组。未删除包围盒重叠保护。
+- `ps2xIOP/src/emulator/core/iop_cpu.cpp`：JALR 先锁存旧 `rs` 跳转目标，再向 `rd` 写 `PC+8`，零寄存器写入丢弃。
+- `ps2xIOP/tests/iop_emulator_tests.cpp`：新增 `rd=0/16/31`、`rd=rs=16` 和延迟槽读写新目标寄存器的回归场景。
+- `_diag/r9_pixdiff.py` 与 `_diag/test_r9_pixdiff.py`：PIL 后备路径统一为 RGBA 四通道最大差/均差，拒绝负阈值；双后端交叉测试 6 项通过。
+
+### 验证证据
+- `_diag/test_frame_accounting.py` 将真实计数和长帧片段在 MSVC 编译运行：修复前重复帧计 5 次、长帧样本只剩 1 个且失败；修复后通过。
+- `_diag/test_dx11_vertex_start.py`：修复前顶点范围 `[1,2,3,4]` 越界，改为 `[0,1,2,3]` 后通过。
+- 独立 IOP 全量冒烟 `ps2_iop_emulator_tests.exe` 输出 `passed`；独立构建需临时日志桩，因既有 SPU2 修改引用了主运行时的 `ps2xSafeLog`。
+- `ps2EntryRunner.exe` 已按当前源码增量构建（SHA256 前缀 `F4844031E6BF`，173,209,600 字节）。采用同步日志的 135 秒实跑在首个采样窗口约 53 秒后才出现统计，最终在新启动约 120 秒时因外层命令超时终止；因此此次只作为启动/渲染冒烟，未作同机受控性能改进量。
+- 新日志 `_diag/r7_duo_fix_sync2_err.log`：57 条 `[fps]` 中 45 条真实新帧为 0、6 条为 1；呈现尝试中位数 4 次/秒；`[ft]` 记录 2309.4、3443.3、3890.4、4109.8、5832.8 毫秒长帧。此前日志中的 3～4 FPS 包含每秒约 4 次无新帧呈现，不能当作真实新画面率。
+- 同次新构建 `[dx11]`：455,194 图元、435,164 批、平均批 1.046；重叠冲刷 `ovl=424611`，满批 `full=0`。`[wait]` 最新窗口 VIF1 等待 13,527/13,729 毫秒。瓶颈仍是逐图元拆批和提交，本轮没有宣称已解决 3 FPS。
+
+### 尚待完成的验收
+- 真实画面单帧截图或像素差异对比，验证 `Draw(4,0)` 全四角和各类绘制状态（无现成本轮截图）。
+- 安全合批重构：先区分状态切换与真实像素竞争，对可证明无读写冲突的连续图元扩大合批；保持深度、混合、纹理反馈和回读一致，再以新帧计数、帧间隔及相同操作轨迹做 A/B。
+- 现有 `ctest` 未自动覆盖 IOP 测试；主程序启动到第一窗口的耗时需区分扫描/加载与等待，不能把启动延迟计入游戏帧率。
+
+===== END FILE =====

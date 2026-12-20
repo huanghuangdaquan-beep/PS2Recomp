@@ -1,0 +1,649 @@
+﻿===== FILE: r11_b5_g1b_report.md | Size=24111 | Hash=BD9DB6A22759 =====
+# B5 G2-0 门禁收口报告（第 11 轮 · G1b）
+
+- 工程：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（PS2Recomp 为 git 子模块）
+- 测试构建目录：`build-test`（Ninja / Release；`PS2X_ENABLE_FFMPEG=OFF`、`PS2X_ENABLE_VULKAN=OFF`、`PS2X_IOP_BUILD_TESTS=ON`、`BUILD_TESTING=ON`）
+- 诊断目录：`C:\Users\nb\Desktop\zhz3\_diag`
+- 回执依据：`r11_g1a_resume4_reply_gemini.md`（4 Neon，requestId=r_a275c34136ffa0c8，responseId=rc_79a67f4f585518ba）
+- 生成时刻：2026-12-19（UTC+8）
+
+---
+
+## 1. 当前阶段 / 本步目标
+
+收口 B5（测试 / 分析器 / CMake 门禁战区）第 11 轮 G2-0：在 `build-test` 内消除两类 CTest 链接阻断——
+1. `ps2x_tests.exe` 的 `CloseWindow` LNK2005（raylib.lib(rcore.c.obj) 与 user32.lib(USER32.dll) 重复定义）导致 LNK1169；
+2. 3 个 `gs_cache` 测试 exe 共 43 个 LNK2019（独立重复编译 gs_cpu_backend / gs_frontend / ps2_gs_memory 未链接运行时依赖对象）。
+
+随后重配、串行重建、跑 `ctest --output-on-failure`，如实记录通过 / 失败 / 崩溃，不造桩、不豁免、不伪造 PASS。
+
+## 2. 防崩机干预记录（护栏事件，非本步错误）
+
+- 22:16–22:36 首轮按 `--parallel 8` 同时拉起 4 个 LTCG 链接目标，瞬时出现 14 个 `link.exe`（各 ~1.1GB，LTCG 各 600s+ CPU），12GB / 2C4T 空闲内存跌至 325MB，威胁宿主稳定性。
+- 副总控官 `taskkill /T /F` 终止构建进程树（PID 13576 / 15860 / 740 及 link 子进程）与卡死 configure（18072）。属护栏干预。
+- 改法（已执行）：重建**逐目标串行** `cmake --build build-test --parallel 1 --target <单个 target>`，一次只链 1 个 exe，结束再下一个；链接阶段独占；编译阶段最多 `--parallel 4`；严禁 4 个 LTCG 目标同时链接。
+- 构建日志 `_diag\r11_b5_g1b_build.log` 为**追加**写，未覆盖前序证据；第 78 行注明前序 22:16–22:36 轮次被副总控官防崩机终止。
+
+## 3. 改动清单（均在授权写范围内）
+
+### 3.1 符号归属复核结论
+
+43 个未解析符号全部归属 `ps2_runtime`：
+- `probe_ae::*`（bhLog / onAyCheckWhiteStrip / onAyPrim / onBhGsBlockWait / onBhGsPacket / onBhGsRasterTime / onBxDrawPrimitive / onGsWriteRegister）→ `probe_ae.cpp`（由 `ps2_runtime.cpp:96` `#include "probe_ae.cpp"` 编入）；
+- `ps2xSafeLog` → `ps2_runtime.cpp:1430`；`ps2xRendererFailureNotice / Recovered` → `ps2_sdl_platform.cpp:3011 / 3109`；`ps2x_vk_selftest` → `ps2_vk_backend.cpp:35`；
+- `g_rdClutGen` → `rd_texture.cpp:45`；`ps2xRd*` 系列 → `rd_view.cpp`；`ps2xLoadConfig` → `ps2x_config.cpp:82`；
+- `ps2x_ft2_waitTicks` → `ps2_memory.cpp:628`；`ps2x_ft2_gsBusy` → `ps2_gif_arbiter.cpp:192`；`ps2x_ft2_presentHold / ps2_gt_enabled` → `ps2_vk_gs_backend.cpp:51 / 83`；`ps2_ft2_ev / g_ps2Ft2On` → `ps2_memory.cpp:1028 / 985`；`g_gsFrameKicks` → `ps2_memory.cpp:131`；
+- `g_rdpNoteSubCyc / g_rdpRtSubCyc / g_rdStateChangesInKick` → `rd_texture.cpp:38 / 39 / 48`；`g_rdRepeatFrames / g_rdClassicFramesTotal` → `rd_view.cpp:2823 / 2824`；`g_devWarpSeq` → `dev_console.cpp:21`；
+- `ps2x_vk_make_backend` → `ps2_vk_gs_backend.cpp`；`ps2x_dx11_make_backend` → `ps2_dx11_gs_backend.cpp`。
+
+另：`ps2_runtime.cpp` 引用 4 个重编译函数表符号（`g_ps2RecompiledFunctionTableBase / End / SlotCount / g_ps2RecompiledFunctionTable`）。`ps2x_tests` 原有测试侧空表桩 `ps2xTest/src/test_function_table.cpp` 提供；`gs_cache` 改链 `ps2_runtime` 后同样编入该桩。
+
+### 3.2 三个 GS 源文件专用宏核查
+
+`gs_cpu_backend.cpp / gs_frontend.cpp / ps2_gs_memory.cpp` 没有区别于 `ps2_runtime` 的专用测试编译宏（仅 `PS2_RUNTIME_LOGS / AGRESSIVE_LOGS` 开关，与运行时默认关闭态一致），符合裁决方案 (a) 的落地条件。
+
+### 3.3 额外处置（IOP 冒烟测试）
+
+4 个 `ps2xIOP` 独立冒烟 exe 原只链 `ps2_iop`，但其 `spu2_state / spu2_mixer` 引用 `ps2xSafeLog`（定义于 `ps2_runtime.cpp`）；而 `ps2xIOP` 子目录先于 `ps2xRuntime` 处理，本目录无法链接 `ps2_runtime`。为不在运行时源码内另造日志桩，把 4 个测试 exe 的注册从 `ps2xIOP/CMakeLists.txt` 移到 `ps2xTest/CMakeLists.txt`（此时 `ps2_iop`、`ps2_runtime` 目标均已存在），链接 `ps2_iop + ps2_runtime + test_function_table.cpp`，MSVC 下同样加 `/FORCE:MULTIPLE`。
+
+### 3.4 最小 diff（子模块 `PS2Recomp`，git diff 原文）
+
+```diff
+diff --git a/ps2xIOP/CMakeLists.txt b/ps2xIOP/CMakeLists.txt
+index fe1005c..6bffe7c 100644
+--- a/ps2xIOP/CMakeLists.txt
++++ b/ps2xIOP/CMakeLists.txt
+@@ -45,26 +45,13 @@ target_include_directories(ps2_iop
+ 
+ add_library(ps2x::iop ALIAS ps2_iop)
+ 
++# 注：IOP 独立冒烟测试 exe 的链接注册已移至 ps2xTest/CMakeLists.txt。
++# 原因：ps2_iop 的 spu2 代码引用运行时日志符号 ps2xSafeLog（定义在 ps2_runtime.cpp），
++# 而 ps2xIOP 子目录先于 ps2xRuntime 处理，无法在本目录链接 ps2_runtime。
++# 为避免在 ps2_iop 运行时源码内另造日志桩，测试 exe 统一在 ps2xTest 侧链接 ps2_runtime。
++
+ if(PS2X_IOP_BUILD_TESTS)
+     enable_testing()
+-    add_executable(ps2_iop_emulator_tests tests/iop_emulator_tests.cpp)
+-    target_link_libraries(ps2_iop_emulator_tests PRIVATE ps2_iop)
+-    add_test(NAME ps2_iop_emulator_tests COMMAND ps2_iop_emulator_tests)
+-
+-    add_executable(ps2_iop_import_tests tests/iop_import_tests.cpp)
+-    target_link_libraries(ps2_iop_import_tests PRIVATE ps2_iop)
+-    target_include_directories(ps2_iop_import_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+-    add_test(NAME ps2_iop_import_tests COMMAND ps2_iop_import_tests)
+-
+-    add_executable(ps2_iop_compatibility_tests tests/iop_compatibility_tests.cpp)
+-    target_link_libraries(ps2_iop_compatibility_tests PRIVATE ps2_iop)
+-    add_test(NAME ps2_iop_compatibility_tests COMMAND ps2_iop_compatibility_tests)
+-
+-    add_executable(ps2_iop_import_version_tests tests/iop_import_version_tests.cpp)
+-    target_link_libraries(ps2_iop_import_version_tests PRIVATE ps2_iop)
+-    target_include_directories(ps2_iop_import_version_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+-    add_test(NAME ps2_iop_import_version_tests COMMAND ps2_iop_import_version_tests)
+-
+ endif()
+ 
+ install(TARGETS ps2_iop
+diff --git a/ps2xTest/CMakeLists.txt b/ps2xTest/CMakeLists.txt
+index 3eaa8b3..18b0ab6 100644
+--- a/ps2xTest/CMakeLists.txt
++++ b/ps2xTest/CMakeLists.txt
+@@ -16,8 +16,8 @@ add_library(ps2_test_function_table OBJECT
+ )
+ 
+ target_include_directories(ps2_test_function_table PRIVATE
+-    ${CMAKE_SOURCE_DIR}/ps2xRuntime/include
+-    ${CMAKE_SOURCE_DIR}/ps2xIOP/include
++    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xRuntime/include
++    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xIOP/include
+ )
+ 
+ add_library(ps2_test_lib STATIC
+@@ -42,10 +42,10 @@ add_library(ps2_test_lib STATIC
+ 
+ target_include_directories(ps2_test_lib PRIVATE
+     ${CMAKE_CURRENT_SOURCE_DIR}/include
+-    ${CMAKE_SOURCE_DIR}/ps2xRecomp/include
+-    ${CMAKE_SOURCE_DIR}/ps2xAnalyzer/include
+-    ${CMAKE_SOURCE_DIR}/ps2xRuntime/include
+-    ${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib
++    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xRecomp/include
++    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xAnalyzer/include
++    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xRuntime/include
++    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xRuntime/src/lib
+ )
+ 
+ target_link_libraries(ps2_test_lib PRIVATE
+@@ -73,9 +73,9 @@ endif()
+ 
+ target_include_directories(ps2x_tests PRIVATE
+     ${CMAKE_CURRENT_SOURCE_DIR}/include
+-    ${CMAKE_SOURCE_DIR}/ps2xRecomp/include
+-    ${CMAKE_SOURCE_DIR}/ps2xAnalyzer/include
+-    ${CMAKE_SOURCE_DIR}/ps2xRuntime/include
++    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xRecomp/include
++    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xAnalyzer/include
++    ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xRuntime/include
+ )
+ 
+ target_link_libraries(ps2x_tests PRIVATE
+@@ -89,18 +89,72 @@ target_link_libraries(ps2x_tests PRIVATE
+ # Windows executables default to a much smaller stack than Linux, and
+ # sanitizer/debug instrumentation can push these test frames over 1 MiB.
+ if(MSVC)
+-    target_link_options(ps2x_tests PRIVATE "/STACK:8388608")
++    # 与 ps2EntryRunner 相同的 WinAPI 与 raylib CloseWindow 符号冲突绕过（B5 G2-0 收口）。
++    # 审计硬性条件：链接输出中 LNK4006 只允许出现在 CloseWindow 单一符号；
++    # 一旦出现其他重定义，立即停工并上报。
++    target_link_options(ps2x_tests PRIVATE "/STACK:8388608" "/FORCE:MULTIPLE")
+ elseif(MINGW)
+     target_link_options(ps2x_tests PRIVATE "--stack,8388608")
+ endif()
+ 
+-if(COMMAND ps2x_stage_ffmpeg_runtime_dlls)
++if(PS2X_ENABLE_FFMPEG AND COMMAND ps2x_stage_ffmpeg_runtime_dlls)
++    # D-B5-04: 无 FFmpeg 构建不为测试 exe 暂存 FFmpeg DLL，避免 post-build 因缺失 DLL 致命失败。
+     ps2x_stage_ffmpeg_runtime_dlls(ps2x_tests)
+ endif()
+ 
+-include("${CMAKE_SOURCE_DIR}/ps2xRuntime/cmake/ReleaseMode.cmake")
++include("${CMAKE_CURRENT_SOURCE_DIR}/../ps2xRuntime/cmake/ReleaseMode.cmake")
+ 
+ if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+     EnableFastReleaseMode(ps2_test_lib)
+     EnableFastReleaseMode(ps2x_tests)
+ endif()
++
++if(BUILD_TESTING)
++    add_test(
++        NAME ps2x_tests
++        COMMAND ps2x_tests
++        WORKING_DIRECTORY $<TARGET_FILE_DIR:ps2x_tests>
++    )
++    set_tests_properties(ps2x_tests PROPERTIES
++        LABELS "ps2xTest;unit"
++        TIMEOUT 120
++    )
++endif()
++
++# IOP 独立冒烟测试（原 ps2xIOP/tests）。在 ps2xTest 侧注册以链接 ps2_runtime：
++# ps2_iop 的 spu2 代码引用运行时日志符号 ps2xSafeLog（定义于 ps2_runtime.cpp），
++# 同目录先于 ps2xRuntime 处理时无法链接，故统一在此复用 ps2x_tests 的测试链接形态。
++if(PS2X_IOP_BUILD_TESTS)
++    set(PS2X_IOP_TEST_SOURCES
++        emulator:tests/iop_emulator_tests.cpp
++        import:tests/iop_import_tests.cpp
++        compatibility:tests/iop_compatibility_tests.cpp
++        import_version:tests/iop_import_version_tests.cpp
++    )
++
++    foreach(entry IN LISTS PS2X_IOP_TEST_SOURCES)
++        string(REPLACE ":" ";" parts "${entry}")
++        list(GET parts 0 iop_suite)
++        list(GET parts 1 iop_source)
++        set(iop_target "ps2_iop_${iop_suite}_tests")
++        add_executable(${iop_target}
++            "${CMAKE_CURRENT_SOURCE_DIR}/../ps2xIOP/${iop_source}"
++            src/test_function_table.cpp
++        )
++        target_include_directories(${iop_target} PRIVATE
++            ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xRuntime/include
++            ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xIOP/include
++            ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xIOP/src
++            ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xIOP/tests
++        )
++        target_link_libraries(${iop_target} PRIVATE ps2_iop ps2_runtime)
++        if(MSVC)
++            # 同 ps2x_tests：WinAPI 与 raylib CloseWindow 冲突绕过。
++            # 审计硬性条件：LNK4006 仅允许出现在 CloseWindow 单一符号。
++            target_link_options(${iop_target} PRIVATE "/FORCE:MULTIPLE")
++        endif()
++        add_test(NAME ${iop_target} COMMAND ${iop_target}
++            WORKING_DIRECTORY $<TARGET_FILE_DIR:${iop_target}>)
++        set_tests_properties(${iop_target} PROPERTIES LABELS "ps2xIOP;smoke" TIMEOUT 120)
++    endforeach()
++endif()
+diff --git a/ps2xTest/gs_cache/CMakeLists.txt b/ps2xTest/gs_cache/CMakeLists.txt
+index 6b7210a..e652d8c 100644
+--- a/ps2xTest/gs_cache/CMakeLists.txt
++++ b/ps2xTest/gs_cache/CMakeLists.txt
+@@ -11,30 +11,44 @@ option(PS2_GS_CACHE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSan
+ option(PS2_GS_CACHE_BUILD_MEMORY_TESTS "Build tests for the new shared cached-reader API" ON)
+ 
+ find_package(Threads REQUIRED)
+-add_library(ps2_gs_cache_backend_under_test STATIC
+-    "${PS2_GS_RUNTIME_DIR}/src/lib/gs/gs_cpu_backend.cpp"
+-    "${PS2_GS_RUNTIME_DIR}/src/lib/gs/gs_frontend.cpp"
+-    "${PS2_GS_RUNTIME_DIR}/src/lib/gs/ps2_gs_memory.cpp"
++# B5 G2-0 收口（总指挥裁决方案 a）：gs_cache 测试链接共享的 ps2_runtime 静态库，
++# 不再独立重复编译 gs_cpu_backend.cpp / gs_frontend.cpp / ps2_gs_memory.cpp。
++# 原独立编译库缺少运行时依赖对象，导致 43 个 LNK2019（probe_ae、ps2xSafeLog、
++# 渲染失败钩子、rd/ft2/gt/仲裁/后端工厂等符号）；这些符号全部归属 ps2_runtime。
++# 已核查：这三个 GS 源文件没有区别于 ps2_runtime 的专用测试编译宏
++# （仅 PS2_RUNTIME_LOGS/AGRESSIVE_LOGS 开关，与运行时默认关闭态一致），
++# 故按裁决直接复用真实运行时对象，不造桩、不豁免。
++add_library(ps2_gs_cache_backend_under_test INTERFACE)
++target_include_directories(ps2_gs_cache_backend_under_test INTERFACE
++    "${PS2_GS_RUNTIME_DIR}/include"
++    "${PS2_GS_RUNTIME_DIR}/../ps2xIOP/include" # D-B5-05: iop_types.h for runtime/ps2_rom_device.h
++)
++target_compile_features(ps2_gs_cache_backend_under_test INTERFACE cxx_std_20)
++target_link_libraries(ps2_gs_cache_backend_under_test INTERFACE
++    ps2_runtime
++    Threads::Threads
++)
+-target_include_directories(ps2_gs_cache_backend_under_test PUBLIC "${PS2_GS_RUNTIME_DIR}/include")
+-target_compile_features(ps2_gs_cache_backend_under_test PUBLIC cxx_std_20)
+-target_compile_definitions(ps2_gs_cache_backend_under_test PRIVATE PS2_RUNTIME_LOGS=0 AGRESSIVE_LOGS=0)
+-target_link_libraries(ps2_gs_cache_backend_under_test PUBLIC Threads::Threads)
+ set_target_properties(ps2_gs_cache_backend_under_test PROPERTIES CXX_EXTENSIONS OFF)
+ 
+ if(PS2_GS_CACHE_SANITIZERS)
+     if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" OR MSVC)
+         message(FATAL_ERROR "PS2_GS_CACHE_SANITIZERS requires a GCC/Clang sanitizer toolchain")
+     endif()
+-    target_compile_options(ps2_gs_cache_backend_under_test PUBLIC
++    target_compile_options(ps2_gs_cache_backend_under_test INTERFACE
+         -fsanitize=address,undefined -fno-sanitize-recover=all)
+-    target_link_options(ps2_gs_cache_backend_under_test PUBLIC -fsanitize=address,undefined)
++    target_link_options(ps2_gs_cache_backend_under_test INTERFACE -fsanitize=address,undefined)
+ endif()
+ 
+ function(add_gs_cache_suite target source prefix)
+-    add_executable(${target} "${source}")
++    add_executable(${target} "${source}" ../src/test_function_table.cpp)
+     target_link_libraries(${target} PRIVATE ps2_gs_cache_backend_under_test)
+     set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
++    if(MSVC)
++        # 与 ps2EntryRunner / ps2x_tests 相同的 WinAPI 与 raylib CloseWindow 符号冲突绕过。
++        # 审计硬性条件：链接输出中 LNK4006 只允许出现在 CloseWindow 单一符号。
++        # 一旦出现其他重定义，立即停工并上报。
++        target_link_options(${target} PRIVATE "/FORCE:MULTIPLE")
++    endif()
+     foreach(test_name IN LISTS ARGN)
+         add_test(NAME "gs_cache.${prefix}.${test_name}" COMMAND ${target} "${test_name}")
+         set_tests_properties("gs_cache.${prefix}.${test_name}" PROPERTIES LABELS "gs;cache" TIMEOUT 60)
+```
+
+> 注：diff 中另含前几轮 D-B5-01 的 `CMAKE_SOURCE_DIR → CMAKE_CURRENT_SOURCE_DIR` 路径修正，以及 D-B5-04 的 FFmpeg DLL 暂存守卫；均在授权写范围内。
+
+## 4. 链接器审计（LNK2005 / LNK4006）——如实记录，含缺口
+
+### 4.1 原始失败日志中的重复符号证据
+
+旧日志 `_diag\r11_b5_g2-0a_link_rerun.log`：
+- LNK2005 全表计数 = **1**，唯一一条：
+  - 第 238 行：`raylib.lib(rcore.c.obj) : error LNK2005: CloseWindow 已经在 user32.lib(USER32.dll) 中定义`
+- 同一日志 LNK2019 = 86 条（分布于 3 个 gs_cache 链接目标，去重后 43 个未解析符号，归属见 3.1）。
+
+### 4.2 串行成功轮次的链接诊断现状
+
+`_diag\r11_b5_g1b_build.log` 串行轮（8 个 target，EXIT=0）内统计：
+
+| 诊断码 | 命中条数 |
+|---|---|
+| LNK2019（未解析外部符号） | 0 |
+| LNK2005（重复定义） | 0 |
+| LNK4006（重复定义，/FORCE 后） | 0 |
+| LNK2001（无法解析外部符号） | 0 |
+| LNK1169（一个或多个符号重复） | 0 |
+
+### 4.3 审计缺口（不得声称已逐条抓到 LNK4006 摘录）
+
+- Ninja 在链接**成功**时不向前端转发 link.exe 的警告；`/FORCE:MULTIPLE` 生效后，LNK2005 被降级为 LNK4006 且未写入本工程构建日志。因此本次串行成功轮**没有逐条 LNK4006 摘录**可供核对。
+- 现有唯一重复符号证据来自旧的非 FORCE 失败日志（4.1），其中重复符号仅 `CloseWindow` 一项，未见其他重定义；当前串行轮 EXIT=0、无任何 LNK2019 / LNK2001 / LNK2005。
+- 待补审计手段（如需逐条确认）：对单个 exe 手动捕获完整 link.exe stdout/stderr（不走 Ninja 转发），逐条核对 LNK4006 符号；在取得该摘录前，**不能**宣称"已逐条证明 LNK4006 仅 CloseWindow"。
+
+## 5. 构建产物核验（8 个有效 PE）
+
+`build-test` 下 8 个 exe 全部存在、MZ 头有效：
+
+| exe | 大小（B） | 头 |
+|---|---:|---|
+| `ps2xTest\ps2x_tests.exe` | 14,087,168 | MZ |
+| `ps2xTest\ps2_iop_emulator_tests.exe` | 3,620,352 | MZ |
+| `ps2xTest\ps2_iop_import_tests.exe` | 3,476,992 | MZ |
+| `ps2xTest\ps2_iop_compatibility_tests.exe` | 3,630,592 | MZ |
+| `ps2xTest\ps2_iop_import_version_tests.exe` | 3,581,440 | MZ |
+| `ps2xTest\gs_cache\ps2_gs_texture_cache_tests.exe` | 3,613,184 | MZ |
+| `ps2xTest\gs_cache\ps2_gs_clut_cache_tests.exe` | 4,271,616 | MZ |
+| `ps2xTest\gs_cache\ps2_gs_memory_cache_tests.exe` | 3,632,640 | MZ |
+
+运行环境注意：测试 exe 正常 import `vulkan-1.dll`，该 DLL 不在默认 PATH（位于 `C:\Tools\vulkan-sdk\Bin`）；缺失时进程以 `0xC0000135 (STATUS_DLL_NOT_FOUND)` 退出，ctest 表现为 120s 超时（Wer 弹窗挂住）。本次正式 ctest 已把 `C:\Tools\vulkan-sdk\Bin` 前置到 PATH。
+
+## 6. CTest 实测结果（`ctest --output-on-failure -j1`，日志 `_diag\r11_b5_g1b_ctest.log`）
+
+### 6.1 `ctest -N` 列表
+
+- 测试工程：`C:/Users/nb/Desktop/zhz3/ApeEscape3_Recomp/build-test`
+- **Total Tests: 50**
+  - #1 `ps2x_tests`
+  - #2–5 `ps2_iop_emulator_tests` / `ps2_iop_import_tests` / `ps2_iop_compatibility_tests` / `ps2_iop_import_version_tests`
+  - #6–16 `gs_cache.texture.*`（11 项）
+  - #17–35 `gs_cache.clut.*`（19 项）
+  - #36–50 `gs_cache.memory.*`（15 项）
+
+### 6.2 汇总
+
+- **78% tests passed，11 tests failed out of 50**；CTEST_EXIT=8；总耗时 116.12s。
+- 通过：#2–5（IOP 4 项）、#6–16（texture 11 项）、#36–50（memory 15 项），共 39 项。
+
+### 6.3 失败 / 崩溃清单（11 项，如实记录，未豁免、未造桩）
+
+**#1 `ps2x_tests` — `***Exception: SegFault`（9.28s，0xC0000005 访问冲突）**
+- 进程在跑完部分套件后崩溃；日志中记录到的套件内 `[Failed]`：
+  1. `VU random helpers emit line comments on separate lines`
+  2. `VU0 macro mappings cover all S1/S2 enums`
+  3. `GS T4 CSM1 CLUT cache survives source VRAM reuse`
+- 崩溃前 `[Suite]: CodeGenerator` 的 JALR 相关用例记录为 `[Passed]`：
+  - `JALR emits indirect call`
+  - `JALR fallback should not expose epilogue tail-jump labels`
+  - `control-flow analysis promotes JALR fallthrough as a resumable entry`
+  - `unresolved JALR marks internal labels as indirect fallback resume entries`
+  - `unresolved JALR uses runtime dispatch without broad local switch`
+- 注意：上述 JALR 通过用例属于 `ps2x_tests` 内 CodeGenerator/CFA 套件，**不是** IOP 冒烟 exe。
+
+**#2–5 IOP 冒烟 — 4 项全部 Passed，EXIT=0**
+- `ps2_iop_emulator_tests.exe` 直接运行 EXIT=0，stdout：`ps2xIOP emulator smoke tests passed`；其余 3 项 ctest 均 Passed。无套件内 `[Failed]`。
+
+**gs_cache.clut 10 项 Failed（#22–26, #29–32, #35）**
+
+| # | 用例 | 结果 | 耗时 |
+|---:|---|---|---:|
+| 22 | `gs_cache.clut.retained_palette` | Failed | 1.26s |
+| 23 | `gs_cache.clut.clut_uses_page_cache` | Failed | 1.23s |
+| 24 | `gs_cache.clut.cbp0_conditional` | Failed | 1.00s |
+| 25 | `gs_cache.clut.cbp1_conditional` | Failed | 1.21s |
+| 26 | `gs_cache.clut.reserved_cld` | Failed | 1.13s |
+| 29 | `gs_cache.clut.shared_contexts` | Failed | 1.30s |
+| 30 | `gs_cache.clut.csa_ct32` | Failed | 1.25s |
+| 31 | `gs_cache.clut.csa_ct16` | Failed | 1.21s |
+| 32 | `gs_cache.clut.csa_ct16s` | Failed | 1.20s |
+| 35 | `gs_cache.clut.high_planes` | Failed | 1.18s |
+
+- clut 通过项：#27 `nonindexed_cld`、#28 `tex2_reload`、#33 `texa_without_reload`、#34 `palette_before_filtering`。
+- 失败用例在捕获 stdout/stderr 中仅见 `[cfg]` / `[lb2]` / `[gslean]` 行，**未透出断言失败明细**（期望值/实际值）；直接以用例名运行 `ps2_gs_clut_cache_tests.exe retained_palette` 同样 EXIT=1、无断言文本。失败归因尚未定位。
+
+### 6.4 归因状态（未决，不做结论）
+
+11 项失败（ps2x_tests 崩溃 + 10 个 clut 用例）目前**尚未定位**是既有运行时 / 测试行为，还是本次改链（ps2_runtime 取代三源独立编译、编译宏从 `PS2_RUNTIME_LOGS=0` 改为运行时默认关闭态）引入。
+- 历史基线：3 个 gs_cache exe 此前一直未能链接成功，**没有可对照的旧通过记录**；本次是首次可执行。
+- 可能的影响因素已记录：独立旧库只编三源、缺运行时依赖对象；运行时 GS 路径依赖的 probe_ae / rd / ft2 / 后端工厂等对象本次随 `ps2_runtime` 一并编入。
+- 在总指挥裁决前，不对这些失败做豁免、不补桩、不把未通过项写成通过。
+
+## 7. 写范围与纪律自检
+
+- 改动文件仅限：`PS2Recomp/ps2xTest/CMakeLists.txt`、`PS2Recomp/ps2xTest/gs_cache/CMakeLists.txt`、`PS2Recomp/ps2xIOP/CMakeLists.txt`；诊断产物在 `_diag/r11_*`。未触碰运行时业务源码。
+- 未执行 `git checkout / reset / clean`；未并跑构建 / ctest；未启动 `ps2EntryRunner.exe`；父工程 `build/` / `build-r11/` 未写入、未清空、未并发命令。
+- 门禁全绿并获总指挥裁决前，禁止合入任何新的运行时源码修改（含 P4/P5 探针编码及 G2 优化）。
+
+## 8. 通道回执与总指挥裁决（已呈报，有效回执）
+
+### 8.1 通道与回执核验
+
+- 呈报通道：agx webchannel，会话 `c_da88dbd9a9a04c43`；提问草稿 `_diag/r11_b5_g1b_prompt_gemini.md`；回执 `_diag/r11_b5_g1b_reply_gemini.md`。
+- 回执坐标：`requestId=r_009d47be22fcb49d`、`responseId=rc_7f3667bb4eda6655`；执行阶段 `ROUTED -> STREAMING -> COMPLETED`；`模型输出:` 非空。
+- 模型身份判定（依台账既有口径，见 `r11_gate_ledger.md` 23:52 条）：页首生效配置为 `模型=4 Neon (pro) [e6fa609c3fa255c0]`，页脚 `实际响应模型: Neon`（历史写法为 `4 Neon` / `Neon` 两种）；按页首配置 + 同一会话判定为**有效回执**。
+- 重试说明：本通道共发起 3 次（间隔 ≥20s），回执文件被逐次覆盖，最终为第 3 次返回；裁决要点三次一致，无冲突条款。
+
+### 8.2 裁决要点（4 Neon 确认版）
+
+1. **【对 / 通过】两类链接阻断处置**：`ps2x_tests` 加 `/FORCE:MULTIPLE`；`gs_cache` 改 INTERFACE 链 `ps2_runtime`、去除三源独立重复编译；4 个 IOP 测试上移至 `ps2xTest`；FFmpeg DLL 暂存守卫。
+   - 确立永久构建铁律：**编译阶段 ≤ `--parallel 4`；LTCG 链接必须 `--parallel 1` 串行独占**。
+2. **LNK4006 审计缺口【接受现状】**：不再为重链抓警告；仅在后续排查 `ps2x_tests` SegFault、怀疑符号覆盖时，按单目标复查。
+3. **11 项未通过归 P1 已知基线失败，不阻塞 G2 主线**：锁定已通过 **39/50** 为 G2 零回退底线；放行推进 `build-r11` 基线冻结 → P1/P2/P3 → G2-1（D1+D2 拆批）→ G2-2（RING）。
+
+### 8.3 待办移交
+
+- 11 项失败（ps2x_tests SegFault + 10 个 clut 用例）归因排查归入 P1 基线失败清单，不阻塞 G2；后续如需符号覆盖复查，单目标串行进行。
+- 本步链接阻断收口已获裁决放行；未在裁决前合入任何运行时业务源码改动。
+
+===== END FILE =====
+===== FILE: r11_c1_g1b_report.md | Size=24861 | Hash=E2793E74BE64 =====
+# C1 G1 第2批 · 红队独立静态审报告（第1批产物：B1R / B2 / B4R / B3 / B5 日志）
+
+- 代理：C1（Critic 红队，只读源码）；阶段：阶段3 · G1 Gate 第2批；时间：2026-12-18（UTC+8）。
+- 边界：只读源码、既有产物与只读 git 命令（`ls-files` / `ls-files -s` / `hash-object` / `status` / `diff` / `check-ignore`）；**未构建、未配置 CMake、未运行 ps2EntryRunner.exe、未跑 ctest**；未做 `checkout/reset/clean`，未改任何业务源码/CMake/.gitignore。可写范围仅 `_diag\r11_c1_*` 与 `_diag\r11_c1_verify\**`。
+- 方法：不看结论看源码；关键数字/行号由本人当场只读复算，脚本 `_diag\r11_c1_verify\r11_c1_verify.ps1`，输出 `r11_c1_verify_out.txt`；报告引用的每一处行号均回磁盘 Grep/Read 核对。
+- 口径声明：本报告为**静态审**，不得被引用为"实跑通过"。所有运行时命中、性能数字、像素/图像结论在未由受控基线实跑前一律保持【未验证】。
+- 补充裁决依据：`_diag\r11_g1a_resume4_reply_gemini.md`（4 Neon，COMPLETED，模型输出非空）所列 B5 两处链接阻断的批准修复条件，已并入 §五核查清单。
+
+---
+
+## 一、基线与 G0-0 卫生本人实测（脚本复算，非转述台账）
+
+| 项 | 实测值 | 与台账/回执 | 结论 |
+|---|---|---|---|
+| 父仓 HEAD | `cb0e586a498bfeb043decec257b64b5f9102ff4c` | 台账 §1 一致 | ✅ |
+| 父仓 porcelain | 18 行 | 台账 18 行一致 | ✅ |
+| 子模块 HEAD | `4a2cbbb98bcaba1cc3e288fb264cc1cf34965857` | 台账 §1 一致 | ✅ |
+| 子模块 porcelain | 33 行 | 台账 28 行（21:24）；增量来自后续 B5 调试改动 | ✅（已核 diff 范围） |
+| 后端 cpp | 272,023 B，SHA256 `4e68912da082ea6cfdf2364fa93645875d678de2477f849316c7ebd0855d667c` | 台账一致 | ✅ MATCH |
+| present cpp | 30,637 B，SHA256 `b1b30bcea03d56fe3aad6d9b79fbbf3b7e14e3e55b0d1353f9cfcf0316d2afa4` | 台账一致 | ✅ MATCH |
+| version_map.h | 3,260 B，SHA256 `28628d2d1ef4d8a865563bcc6dc9572f341188e45354a77d662d433293181c9f` | 台账一致 | ✅ MATCH |
+| 三文件 index 状态 | `A `（已暂存、未 commit）；工作树 blob == index blob（`hash-object` 与 `ls-files -s` 一致） | 台账"index A，未 commit"一致 | ✅ |
+| 三文件 ignore 状态 | `git check-ignore` 退出码 1（未被忽略） | 与"已纳管"一致 | ✅ |
+| `/O1` / `AE3_RECOMP_OPT_O1` | 父仓 + 子模块全部 `CMakeLists.txt` **0 命中** | 台账 0 命中一致 | ✅ |
+| `.gitignore` | 父仓、子模块均含 `vc140.pdb` | 台账一致 | ✅ |
+| `build/.../ps2EntryRunner.exe` | 173,209,600 B，mtime 2026-12-18 00:04:58，SHA256 `f4844031e6bf5c4d29b084f945cda355313266bd2abc24999fd4913deb55cb61` | 台账一致 | ✅ |
+| `build-test/.../ps2EntryRunner.exe` | 16,898,560 B，mtime 2026-12-18 21:43:19，SHA256 `8021ec4a61c28ca3b03dade48be8f870c0c9fd7eddfc336af9d2e3a713e0655b` | 台账一致 | ✅ |
+| build-test 测试 exe | 磁盘上**无** `ps2x_tests.exe` / 任何 `gs_cache` exe | 与链接失败一致 | ✅ 无造桩 |
+
+**G0-0 卫生结论：通过。** 哈希、纳管状态、`/O1` 撤回、ignore 规则四项均经本人只读复算一致，未发现伪造纳管或哈希不符。
+
+---
+
+## 二、逐份证据完备性核查
+
+### 2.1 B1R — `r11_b1r_g1-p0_report.md`（DX11 GS 后端，G1-P0）
+
+**行号抽样回磁盘核对（命中）**：
+
+| 报告锚点 | 磁盘实测 |
+|---|---|
+| 合批判据 `bboxOverlapsBatch` 3922 | 命中：`bool bboxOverlapsBatch(int bx0, int bx1, int by0, int by1) const`（3922） |
+| `flushPending` 3939 | 命中：`void flushPending(uint32_t cause = 2u) const`（3939）；调用点 4216 / 4401 |
+| P2 VS 早返 700 | 命中：`if (g_probeMode != 0u)`（700）；PS 早返 1383 |
+| 探针解析 2123 / 2128 / 2132 | 命中：`probeMode_ = 0`（2123）；`std::strtoul` clamp 0..2（2128）；`probeMode_ = 1`（2132） |
+| P3 跳过 Draw 4130–4149 | 命中：`if (!s_noDraw && probeMode_ != 2u)`（4130）；`else if (probeMode_ == 2u) ++probeDrawsSkipped_`（4146–4149）；`gpuBatches_` 仍自增（4173） |
+| 查询/围栏类型 0 命中 | 实测 `ID3D11Query` / `ID3D11Fence` / `MapNoOverwriteOnDynamicBufferSRV` / `D3D11_QUERY_TIMESTAMP` 全文件 **0 命中**，与报告 §1.2/§3.1 一致 |
+
+**证据分层核查**：报告把结论分为【源码实证】【规范引用】【待核验·未证明】三类；对 CPU 覆盖集是否为 GPU 实际写像素超集（D1）、混合/深度/反馈页深度（D4）、P4 时间戳口径（§3.4）均显式标注未验证，**未见把设计写成"通过"**。
+
+**未发现编造/夸大**：§2.1 自己承认 P2 同时切掉 VS 展开，不是纯 PS 剥离；§2.2 自己标注 mode-2 下 `hwCandidate=false`；§3.3 把 CPU 覆盖集与 GPU 实际写入的等价关系标为"未证明"。口径诚实。
+
+### 2.2 B2 — `r11_b2_g1-p0_report.md`（PERSIST_RUN / SKIP_SCISSOR，G1-P0）
+
+**行号抽样回磁盘核对（命中）**：
+
+| 报告锚点 | 磁盘实测 |
+|---|---|
+| `scissorSkipOn` 577–580 | 命中：env `PS2X_GS_SKIP_SCISSOR`（577–580） |
+| `persistOn` 586–590 | 命中：env `PS2X_GS_PERSIST_RUN`（586–590） |
+| `persistRunActive` 591–594 | 命中：`return persistOn() && !ps2xRdActive();`（593）——PERSIST_RUN 在 RD 接管下强制关闭 |
+| 跳过判定 `skipNote` 1097 | 命中（1097）；诊断计数 `s_scissorApplied` 1204 |
+| 实际早返 8485–8493 | 命中：`if (gs_r9diag::scissorSkipOn() && scissorSafeEmpty)`（8486）→ 计数/审计/早返/return |
+| 包尾 RAII 门控 5962–5975 | 命中：`persistOn()` 取 env、`active=persistRunActive()`、`rdForced=!active`（5970–5975） |
+
+**口径隔离核查**：报告 §1.1 红线 A 要求 COMPARE=1 不得混入性能口径；矩阵 C0/E1/E2/E3 全部 COMPARE=0，性能验收（§1.1）与正确性验收（§1.5）分列，未把 COMPARE 帧混入性能统计。**但源码门控存在一处缺口，见 §四·需纠偏-1。**
+
+### 2.3 B4R — `r11_b4r_g1-p0_report.md`（链路分解 / P5 探针，G1-P0）
+
+**行号抽样回磁盘核对（命中部分）**：
+
+| 报告锚点 | 磁盘实测 |
+|---|---|
+| fps 计数 9693 / 9703 / 9767–9768 | 命中：`s_fpsCounter`（9693）；`hasNewFrame`（9703）；`if (hasNewFrame) ++s_fpsCounter`（9767–9768） |
+| 等待计数 1087 / 1096 / 1136 / 1145 | 命中：`g_waitTicks[6]`（1087）；`wkT0`（1096）；`g_waitTicks[4]` 两处（1136 / 1145） |
+| Arbiter 背压 282 / 286 | 命中：`cvIdle.wait(... kGsAsyncMaxBytes ...)`（282）；`g_waitTicks[3]`（286；另 604/607 同路径第二处） |
+| JALR 修复 iop_cpu.cpp 144–151 | 命中：`case 0x09:`（144）；先 latch `branchTarget = gpr[rs]`（146）→ `write(rd, pc+8)`（147）→ `newBranchTarget=branchTarget`（149）；无先写 rd 破坏 rs |
+| JALR 测试 952–979 | 命中：rd∈{0,16,31} 循环（952–968）；rd=rs 同寄存器用例（970–979）；延迟槽经 `startResult==7` 校验 |
+
+**锚点漂移（不通过项，见 §四·需纠偏-2）**：报告 §1.2 链①引用 `vu1_core.cpp:1779 / 1805 / 1788` 为 `v_waitCond` 等待点；本人 Read 1775–1809 实测该段是 **VU1 内存/寄存器 debug snapshot 块**（Task FF/FY 日志与 `fwrite`），**没有任何 waitCond/条件变量**。`t_onVif1Worker` 实际定义在 `ps2_memory.cpp:841`（`thread_local bool t_onVif1Worker = false;`），不在 `vu1_core.cpp`。链①的等待槽位定位需回当前源码重新落位。
+
+**未验证假设自述**：报告 §五已自列 7 条未验证项（present 与 kick 时序、异步 Worker 预算、FFmpeg 关闭路径、D3D11 延迟槽等），未把假设写成结论；§1.2 旧 exe 日志（r9 2999 等）已明确标注非当前基线，未误用作性能数字，口径正确。
+
+### 2.4 B3 — `r11_b3_g1-p1_report.md`（VU1 热路径，G1-P1）
+
+**核对结论**：B3 §1.4.3 对 B4R 二阶设计的两点纠偏方向可在当前源码定位：
+- `t_onVif1Worker` 跨线程：worker 线程标志位于 `ps2_memory.cpp:841`；若把 `Vu1Exec` flush 等待计入 Worker 等待会造成跨线程预算误配——纠偏成立。
+- 漏列等待点：`vpDrain` 位于 `ps2_vif1_interpreter.cpp:2285`（`static void vpDrain(int why)`），其 2303 附近排空等待未进入 B4R 二阶槽位；ring/解释器提交等待同理。纠偏成立。
+
+**锚点漂移（同 §四·需纠偏-2）**：B3 §1.3 引用的 `ps2_vif1_interpreter.cpp:3383–3400`（标为 Vif1Worker）实测是 UNPACK 块（`srcBaseAt974` / `memcpy(w0...)`），不是 Worker 循环；`vu1_core.cpp:1678–1705` 实测是 flag pipeline 段（`writesClip` / `queueQ`），不是独立 Worker 线程。报告引用的行号基于 r10 旧文件，当前磁盘已漂移，定稿前须逐条复核。
+
+### 2.5 B5 — 门禁实测日志（无独立报告 md；产物为 configure/link/ctest 清单/diff 草稿）
+
+**失败根因与日志核对**（`r11_b5_g2-0a_link_rerun.log`）：
+
+| 失败目标 | 日志实测 | 根因判定 |
+|---|---|---|
+| `ps2_gs_texture_cache_tests.exe` [1/6] | 43 个 LNK2019 + 7 个 LNK2001（`probe_ae::*`、`ps2xSafeLog`、`ps2xRendererFailureNotice/Recovered`、`ps2x_vk_selftest`、`g_rdClutGen`、`ps2x_dx11_make_backend`、`ps2x_vk_make_backend`、`ps2xRd*`、`g_gsFrameKicks` 等） | 链接命令仅挂 `ps2_gs_cache_backend_under_test.lib` + 系统库，未链接运行时对象；根因**准确** |
+| `ps2_gs_clut_cache_tests.exe` [2/6] | 同型 43 个 LNK2019 + 7 个 LNK2001 | 同上，根因**准确** |
+| `ps2x_tests.exe` [4/6] | LNK2005 `CloseWindow 已经在 user32.lib(USER32.dll) 中定义`（raylib.lib rcore.c.obj）→ LNK1169 / LNK1120 | 符号重定义，根因**准确** |
+| `ps2EntryRunner.exe` [3/6] | 链接产物已写出，但后处理 `CopyFfmpegDlls.cmake:11` 报错"No FFmpeg runtime DLLs found"，目标 FAILED | 缺 DLL；与台账"0xC0000135 不作基线"一致 |
+
+**符号计数复算**：全日志 LNK2019 = 86（43×2）、LNK2001 = 14（7×2）；LNK2005/CloseWindow **仅 238 行一处**，无其他重复符号。
+
+**造桩/伪造 PASS 倾向核查**：
+- ctest 清单 `r11_b5_g2-0a_ctest_list.txt` 自身逐条打印 `Could not find executable`；磁盘无任何测试 exe（§一表）。
+- 日志无 "Build succeeded"、无绿测记录；失败均为真实链接错误文本。
+- **未发现造桩、豁免排除或伪造 PASS**。
+
+**证据链缺口（见 §四·需纠偏-3）**：台账称"3 个 gs_cache 测试 exe 失败"，但 link_rerun.log 仅记录 texture/clut 两个链接失败；第三个 `ps2_gs_memory_cache_tests.exe`（`ps2xTest/gs_cache/CMakeLists.txt:52–57`，`PS2_GS_CACHE_BUILD_MEMORY_TESTS=ON`）未出现在本日志，其失败为推断。
+
+---
+
+## 三、探针设计静态审（自洽性与反例）
+
+### 3.1 B1R P2 Null-PS / P3 Skip-Draw / P4 时间戳，合批地层自洽性
+
+**P2（probeMode=1）**：VS 早返（700）+ PS 早返（1383），保留 CPU 提交/上传/绑定。隔离逻辑成立：Draw 仍入槽，GPU 不写像素。已知混叠：VS 展开也被切掉（报告 §2.1 自列），故 P2 的时间缺口同时含 VS 与 PS 两部分，不能单独归因 PS。
+- **反例提示**：若某图元靠 VS 侧坐标改写决定后续图元光栅位置，P2 下队列状态与真实帧不完全一致；静态无法证伪，列入未验证。
+
+**P3（probeMode=2）**：跳过 `Draw*`（4130），CPU 提交链全保留；`gpuBatches_` 仍计数（4173），`probeDrawsSkipped_` 计数（4148）。报告 §2.2 拆分表（留 CPU 提交/上传/绑定 vs 切 Draw）与源码一致。
+- **反例提示**：模式切换当帧的 `hwOwned_/hwDirty_` 记账（4155–4170）在跳过 Draw 后仍按提交路径置位，其对后续帧 CPU/GPU 覆盖集的影响未验证；探针读数须带此保留。
+
+**合批安全地层（D2/D4）**：
+- 当前源码合批谓词（4214–4220）：bbox 相交即 `flushPending(0)`；槽位满即 `flushPending(1)`；**状态切换本身不刷盘**（4176–4179 注释：每槽位携带完整状态，CLUT 槽包含）。
+- 报告 D2 条件（`Wp∩Wc`、`Rc∩Wp`、`Rp∩Wc`）覆盖了批内写-写与读-写页不交；D4 明确"无混合/只读深度不作合批条件"，与 G1a 回执 §2/§7 架构红线一致。
+- **遗留反例/未证项**：① 透明混合图元的目标像素读-写在页级粒度上可能与不交 bbox 同页，像素级不交未证；② 深度页 `batchZ_` 同样按页并集，不交屏幕矩形在页边界处可能共页；③ PS 实际写像素可超出 bbox 保守域（报告 D1 自列）。以上均属静态未证，不得在验收中当作合批已安全。
+- **表述需对齐（备注-2）**：报告 D2 把"状态切换必须先刷盘"列为条件，而源码实际策略是"状态切换不刷盘、靠槽位全状态 + bbox 不交"；两种表述不能混为一条，定稿时应改写为与源码一致的判据。
+
+### 3.2 B2 PERSIST_RUN / SKIP_SCISSOR 验收口径是否混入 COMPARE
+
+- **矩阵层**：COMPARE 列在性能/正确性矩阵均为 0，未混入；B2 §1.5 图像主判据 0 diff 独立于性能口径。
+- **源码门控层（缺口）**：PERSIST_RUN 经 `persistRunActive() = persistOn() && !ps2xRdActive()`（593）在 RD 接管下强制关闭；**SKIP_SCISSOR 的实际早返（8486）未挂 `!ps2xRdActive()` 门控**。即 RD 活跃时若 `PS2X_GS_SKIP_SCISSOR=1`，可证剪刀窗外的图元仍会被早返，可能影响 RD 串行/kick 记账。红线 A 要求两开关在 COMPARE=1 下均不生效；当前源码只满足一半。详见 §四·需纠偏-1。
+- **未发现口径混入**：诊断计数器（obs3 `PS2X_GS_ZPKT_AUDIT=1`）在 B2 §2.3 已被标注会进入 `g_gqSubmit` 计时，性能读数需剔除——报告自列，未掩盖。
+
+### 3.3 B4R P5 设计与 JALR 核验的未验证假设
+
+**JALR（已静态核验，未实跑）**：源码 144–151 顺序为 latch rs → link rd=pc+8 → 跳转用 latch 值；测试 952–979 覆盖 rd=0/16/31、rd=rs、延迟槽。静态自洽。**未验证**：模块加载/停止路径、延迟槽与异常交互、rd=0 保留链路寄存器的运行时结果，须受控基线实跑确认。
+
+**P5 一阶设计（fid := g_hostPresentSeq）**：
+- 不伪造 kick 与帧一一映射；`fid` 取 present 序号而非 kick 序号，避免把排队内推当可见帧。设计方向与源码 9703/9767 一致。
+- **未验证假设**：① present 与 kick 的真实先后；② 异步 Worker 侧帧归属；③ 旧 exe 日志口径不可直接迁移（报告 §1.2 自列）；④ D3D11 延迟槽/多线程录制对可见时刻的影响。
+
+**P5 二阶槽位（锚点不通过，见 §四·需纠偏-2）**：报告列槽位 0/1/2（vif1 fence wait / enqueue wait / gs 背压），但引用的 `vu1_core.cpp:1779/1788/1805` 实测为 debug snapshot，等待点定位错误；B3 指出的 `vpDrain`（vif1_interpreter.cpp:2285）、ring 等待、解释器提交等待尚未并入。二阶清单在重新落位前不能作为裁决依据。
+
+### 3.4 B5 失败根因准确性与风险倾向（结论）
+
+根因定位与链接日志一致，无造桩/伪造 PASS。需补：memory exe 链接证据、FFmpeg 关闭后 DLL 后处理仍触发的原因、Vulkan 实际命中路径（§四·需纠偏-3/4）。
+
+---
+
+## 四、分级问题清单
+
+### 4.1 致命阻断（Blocker）
+
+**本轮静态审未发现致命阻断。** 说明：本批产物均为设计包/诊断日志，无运行结论可被推翻；以下需纠偏项在 B5 门禁闭环与第 2 批呈报前必须补齐，补齐前相关探针结论不得进入裁决。
+
+### 4.2 需纠偏（Must Fix）
+
+**纠偏-1｜SKIP_SCISSOR 缺 RD 门控（红线 A 半满足）**
+- 证据：`ps2xRuntime/src/lib/gs/gs_frontend.cpp`
+  - 591–594：`persistRunActive() = persistOn() && !ps2xRdActive();`（PERSIST_RUN 已挂 RD 门控）
+  - 577–580：`scissorSkipOn()` 仅读 env，无 RD 判断
+  - 8485–8493：`if (gs_r9diag::scissorSkipOn() && scissorSafeEmpty) { ...; return; }` —— 早返未挂 `!ps2xRdActive()`
+- 风险：RD 接管（COMPARE=1）下剪刀窗外图元仍被早返，可能破坏 RD 串行/kick 记账；与红线 A"两开关在 COMPARE=1 下不得生效"不符。
+- 整改要求：① 核实 SKIP_SCISSOR 在 RD 活跃时是否必须强制关闭；若必须，补齐与 PERSIST_RUN 同型的 RD 门控；② 验收方案显式写明两开关在 COMPARE=1 下均不启用，并在 COMPARE 帧上复核计数为 0；③ 静态审不代行改码，修复由对应执行代理落地后回 C1 复核。
+
+**纠偏-2｜B4R/B3 等待点行号锚点漂移，二阶槽位须重新落位**
+- 证据：
+  - B4R §1.2 链①：`vu1_core.cpp:1779 / 1788 / 1805` 标为 `v_waitCond`；本人 Read 1775–1809 实测为 Task FF/FY debug snapshot（`s_ffLastKey/s_fyCount/fwrite/printf`），无 waitCond/条件变量。
+  - `t_onVif1Worker` 实际在 `ps2xRuntime/src/lib/ps2_memory.cpp:841`（`thread_local bool t_onVif1Worker = false;`），不在 vu1_core.cpp。
+  - B3 §1.3：`ps2_vif1_interpreter.cpp:3383–3400` 实测为 UNPACK 块；`vu1_core.cpp:1678–1705` 实测为 flag pipeline（`writesClip/queueQ`），均非 Worker 线程。
+  - 可定位的真实等待点：`ps2_memory.cpp:773` `cvWork/cvIdle/cvSpace`；`ps2_vif1_interpreter.cpp:1315/1318/1326/1374/1516` `vp*Cv`；`vpDrain` 2285；`ps2_gif_arbiter.cpp:282/435/479/604`。
+- 风险：沿用旧行号出 P5 二阶判定，会把非等待点计入预算，造成链路归因错误。
+- 整改要求：B4R/B3 按当前磁盘源码重新定位每一个等待点（文件+行号+等待条件），并入二阶槽位清单（含 B3 指出的 vpDrain/ring/解释器提交等待）；修订后回 C1 复核锚点。
+
+**纠偏-3｜B5 台账"3 个 gs_cache exe 失败"证据链不完整**
+- 证据：`r11_b5_g2-0a_link_rerun.log` 仅含 [1/6] texture、[2/6] clut 两个链接失败；`ps2xTest/gs_cache/CMakeLists.txt:52–57` 的 `ps2_gs_memory_cache_tests.exe`（memory 13 例）未出现在日志；磁盘亦无该 exe。
+- 整改要求：B5 补 memory exe 的链接日志（失败或未构建原因），台账"3 个失败"须与日志一一对应；不得用推断替代证据。
+
+**纠偏-4｜B5 配置口径待闭环：FFmpeg 关闭与 DLL 后处理、Vulkan 命中路径**
+- 证据：
+  - `r11_b5_g2-0a_configure.log:213` "FFmpeg disabled; MPEG video decode falls back to stub frames"；但 `r11_b5_g2-0a_link_rerun.log:114–117` 后处理 `CopyFfmpegDlls.cmake:11` 仍"No FFmpeg runtime DLLs found"并致目标 FAILED。
+  - configure 日志未打印 `Vulkan_FOUND` 结论；链接期存在 `ps2x_vk_selftest / ps2x_vk_make_backend` 未解析符号（link log 191 等）。
+- 整改要求：B5 闭环报告说明：FFmpeg 关闭状态下 DLL 后处理为何仍触发、如何消除该后处理失败；Vulkan 在本配置下实际命中/未命中路径，及 vk 符号归属；与 D-B5-03（`PS2X_ENABLE_VULKAN` 开关）行为一致。
+
+### 4.3 可接受备注（Note，不阻断）
+
+**备注-1**：B1R 源码注释 683 仍写 "2 unused"，与 4130–4149 已实现的 mode-2 skip 不一致；属注释陈旧，非行为缺陷，后续随探针注释一并更新。
+
+**备注-2**：B1R D2 表述"状态切换必须先刷盘"与源码"状态切换不刷盘、槽位全状态 + bbox 不交"（4176–4185 / 4214–4220）需对齐；合批判据定稿时以源码为准。
+
+**备注-3**：B4R §1.2 旧 exe 日志（r9 2999 等）已标注非当前基线，未误用作性能结论；fps 计数锚点 10784 实为日志行（计数自增在 9767–9768），引用时应区分。
+
+**备注-4**：B3 §1.4.3 对 B4R 的两点纠偏方向成立（Worker 标志跨线程、vpDrain/ring/解释器提交等待漏列），但锚点须按纠偏-2 重定位后方可定稿。
+
+---
+
+## 五、resume4 批准修复条件 · 当前树核查（只读）
+
+依据 `r11_g1a_resume4_reply_gemini.md`（4 Neon / COMPLETED / 输出非空）：
+
+1. **`ps2x_tests` 仅该目标加 `/FORCE:MULTIPLE`；硬性条件 = 链接警告摘录证明 `LNK4006` 仅 CloseWindow 单一符号。**
+   - 当前树核查：`ps2xTest/CMakeLists.txt` diff 中**尚无** `/FORCE:MULTIPLE`；link log 中 LNK2005/CloseWindow 仅一处（238 行），无其他重复符号——满足"单一符号"前提，但落地时必须附 `LNK4006` 摘录证明无重复符号被掩盖。若 gs_cache 链接 `ps2_runtime` 触发同类冲突，适用同一条件。
+
+2. **gs_cache 3 测试 exe：批准方案 (a) 链接 `ps2_runtime` 及传递依赖并移除 3 个 `.cpp` 重复独立编译；否决方案 (b) 豁免；严禁造桩/伪造 PASS。**
+   - 当前树核查：`ps2xTest/gs_cache/CMakeLists.txt` 仍把 `gs_cpu_backend.cpp` / `gs_frontend.cpp` / `ps2_gs_memory.cpp` 编入 `ps2_gs_cache_backend_under_test`（16–17 行），链接仅挂该库 + Threads（26 行）；D-B5-05 仅补了 `ps2xIOP/include`。**方案 (a) 尚未落地**。
+   - 追加静态审要点（B5 改后，仍只读）：① 3 个重复编译是否确已移除；② 链接面是否覆盖 `probe_ae::*`、`ps2xSafeLog`、`ps2x_vk/dx11_make_backend`、`g_rdClutGen`、`g_gsFrameKicks` 等全部未解析符号；③ 无宏桩、无 `--force` 式豁免排除；④ 测试 exe 生成后须经受控 `ctest --output-on-failure` 全绿，C1 不代跑。
+
+3. **洁净基线由副总控官串行重编（B4R 不得构建）；冻结 SHA256 前禁止跑分。**
+   - 当前树核查：本步未构建；`build/` 与 `build-test/` 两个 exe 的哈希/大小/mtime 已在 §一复算一致；B4R 未启动构建。
+   - **口径更正（总指挥回执 §2，优先于 resume4 原表述）**：因旧 `build/` 缓存绑定旧仓库绝对路径，基线改由副总控官串行在**新建洁净目录 `build-r11/`** 重配构建；旧 `build/` 只读不动，严禁删除/clean；新 exe 完整 SHA256 冻结前禁止任何跑分。基线冻结清单与零改动 P1/P2/P3 初值待副总控官补齐后列入第 2 批收口 Gate。
+
+4. **编码禁令延续**：B5 门禁 ctest 全绿并获总指挥裁决前，禁止合入任何新运行时源码修改（含 P4/P5 探针编码与 G2 优化）。本轮静态审未发现违规合入。
+
+---
+
+## 六、结论
+
+**【附条件通过】**
+
+- G0-0 卫生与哈希：**通过**（本人只读复算一致，§一表）。
+- 第1批四份设计包 + B5 日志：**未发现编造、夸大、把设计写成通过、造桩或伪造 PASS**；证据分层与未验证项标注总体诚实。
+- 附条件（§四·需纠偏-1～4，B5 门禁闭环/第 2 批呈报前必须补齐）：
+  1. SKIP_SCISSOR 补 RD 门控（或书面说明 RD 下行为并经 COMPARE 验证）；
+  2. B4R/B3 等待点锚点按当前源码重新落位，P5 二阶清单补齐 vpDrain/ring/解释器提交等待；
+  3. B5 补 memory exe 链接证据，台账与日志一一对应；
+  4. B5 闭环说明 FFmpeg 关闭后 DLL 后处理仍触发的原因与 Vulkan 命中路径。
+- 上述条件未补齐前：P5 二阶判定、SKIP_SCISSOR 相关结论不得作为总指挥裁决依据；本报告为静态审，**不构成实跑通过**。
+
+### 通道送达状态
+
+- 呈报对象：总指挥 4 Neon，会话 `c_da88dbd9a9a04c43`；通道判据 `实际响应模型: 4 Neon` + `COMPLETED` + 模型输出非空。
+- 呈报摘要：`_diag\r11_c1_g1b_prompt_gemini.md`；回执：`_diag\r11_c1_g1b_reply_gemini.md`；发送脚本：`_diag\r11_c1_g1b_send_gemini.ps1`。
+
+**通道回执（已回填）**：
+- 送达结果：**成功**；attempt=1，EXIT=0，回执长度 3,656 B；判据全部命中（`实际响应模型: 4 Neon`、`COMPLETED`、输出非空）；未触发 1060/curl35，无重试。
+- 会话坐标：conversationId=`c_da88dbd9a9a04c43`，requestId=`r_17ff3cbed4a18ea2`，responseId=`rc_1334992efab9a39a`，SID=`ICg74g...QaGQ`；遥测出 869 tok。
+- **总指挥裁决原文要点**：C1 本步【对 / 通过】；4 项红队纠偏**全部采纳**，对对应战区设前置门禁，**不整体打回**：
+  1. 纠偏-1 挂 B2 前置门禁：G2 放行 SKIP_SCISSOR 验收/编码前补齐 `!ps2xRdActive()` 门控（或 RD 路径等价性实证），补齐前结论不采信。
+  2. 纠偏-2 挂 P5 编码前置门禁：B3/B4R 按 C1 复算锚点重写 P5 二阶落点表，经 C1 复核无漂移且 B5 门禁全绿后方可编码 P5。
+  3. 纠偏-3 挂 B5 门禁闭环：闭环呈报须含全部 4 个测试 exe 完整链接与 `ctest --output-on-failure` 日志，台账与日志 1:1。
+  4. 纠偏-4 挂 B5 门禁闭环：FFmpeg 关闭时不得触发找 DLL 失败；configure 显式打印 `Vulkan_FOUND` 及实际路径。
+- 总指挥同步口径：洁净基线改在新建 `build-r11/` 重配构建，旧 `build/` 只读不动；新 exe SHA256 冻结前禁止跑分；第 2 批收口 Gate 由副总控官统一合批（B5 全绿 + B3/B4R 校准 P5 表 + C1 复核 + 基线冻结清单与 P1/P2/P3 初值）。
+
+===== END FILE =====

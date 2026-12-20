@@ -1,0 +1,682 @@
+﻿===== FILE: r16_builder_a_report.md | Size=29370 | Hash=CB6D38F270B6 =====
+# R16 第二阶段 Builder-A 报告（CTest 根因修复 / 取证 / 移交）
+
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`
+- 诊断目录：`C:\Users\nb\Desktop\zhz3\_diag`
+- 依据：`r16_critic_report.md` §8.5 / §8.7 放行约束
+- 阶段：R16 第二阶段（先补 480-line 分类，再按允许范围落地修复）
+- 约束遵守：本轮**未编译、未跑游戏、未并发测试进程**；未删除任何用例、未放宽断言、未改期望值变绿；`ps2xTest/CMakeLists.txt`、`ps2xTest/src/main.cpp`、`ps2_memory.cpp`、`ps2_runtime.cpp`、R16 备份均**未改动**。
+
+---
+
+## 1. 基线失败逐项定性（CTest 11 项 + 套件内联 Failed）
+
+基线日志：`r11_b5_g1b_ctest.log:379-391`（78% tests passed，11 failed out of 50）。
+
+| # | CTest 项 / 套件内用例 | 定性 | 处置 |
+|---|---|---|---|
+| 1 | `ps2x_tests`（SEGFAULT，0xC0000005，退出码 -1073741819） | **测试夹具叠加产品候选**：转储证据显示崩溃在 480-line 用例 lambda 内越界读（产品返回帧高被压至 240 行）；崩溃窗口在 GIF DMA chain IRQ 用例前后，另有 Builder-D 候选（§4.4） | 未改越界文件；取证见 §4.1，移交总控/D |
+| 2 | `gs_cache.clut.retained_palette` | **产品候选**（CLUT 状态机）；读回 0x0 | 未改产品文件；锚点 §4.3 |
+| 3 | `gs_cache.clut.clut_uses_page_cache` | **产品候选**；读回 0x0（CLD=1 未使纹理页缓存失效） | 同上 |
+| 4 | `gs_cache.clut.cbp0_conditional` | **产品候选**；期望 0x8000F800，残留 0x800000F8（CBP 匹配跳过判定） | 同上 |
+| 5 | `gs_cache.clut.cbp1_conditional` | **产品候选**；同上 | 同上 |
+| 6 | `gs_cache.clut.reserved_cld` | **产品候选**；期望 0x800000F8，残留 0x8000F800（保留 CLD 未保持调色板） | 同上 |
+| 7 | `gs_cache.clut.shared_contexts` | **产品候选**；期望 0x8000F800，残留 0x800000F8（双绘制上下文共用 CLUT 临时缓冲） | 同上 |
+| 8 | `gs_cache.clut.csa_ct32` | **产品候选**；期望 0x8000F800，读回 0x0（最高 CSA bank 不可读） | 同上 |
+| 9 | `gs_cache.clut.csa_ct16` | **产品候选**；期望 0x8000F800，读回 0x80000000（CT16 半透明黑） | 同上 |
+| 10 | `gs_cache.clut.csa_ct16s` | **产品候选**；同上 | 同上 |
+| 11 | `gs_cache.clut.high_planes` | **产品候选**；期望 0x8000F800，读回 0x0（高位 nibble 复用同一缓存物理字节） | 同上 |
+| 内联 A | `VU0 macro mappings cover all S1/S2 enums`（`code_generator_tests.cpp:1292`） | **夹具路径缺陷**：测试运行期以 CWD 相对路径重开 `instructions.h`，构建目录无 include 树 → 枚举空；非产品 Bug | **已修复**（§3.1） |
+| 内联 B | `VU random helpers emit line comments on separate lines`（`code_generator_tests.cpp:2042`） | **陈旧期望**：产品已重构为 `ps2x_vu0_rnext/rinit/rxor` helper，旧断言仍校验内联变量/注释子串；已核对 helper 实现与运行时语义 | **已修复**（§3.2） |
+| 内联 C | `sceGsSyncVCallback ... callback stack`（`ps2_gs_tests.cpp:4145`） | **陈旧期望**：实测 `[reserveAsyncCallbackStack] sp=0x000f7ff0`，落在新池 `[0x000C8000, 0x000F8000)`；旧阈值 `0x01F00000` 属 C333 迁移前布局 | **已修复**（§3.3） |
+| 内联 D | `latched host presentation preserves 480-line display height`（`ps2_gs_tests.cpp:1641-1685`） | **产品候选**（Critic §8.5 漏分类项，本轮补齐）：非隔行 480 用例被产品高度减半逻辑压至 240；测试按 640×480 取末行越界读，直接触发 #1 SEGFAULT | 未改越界文件；取证 §4.2 |
+| 内联 E | `GS T4 CSM1 CLUT cache survives source VRAM reuse`（`ps2_gs_tests.cpp:2597-2663`） | **产品候选**（与 #2–#11 同组）：期望 `kExpectedColor=0x800000FF`，实际残留 `kWrongColor=0x8000FF00` | 未改产品文件；锚点 §4.3 |
+| 内联 F | `GIF DMA chain IRQ stops only when TIE is set`（`ps2_memory_tests.cpp:1783-1829`） | **Builder-D 产品候选**（只读取证，未改文件）：5 条失败（无 TIE 链应成功 / TIE 清 IRQ tag 不应停链 32B / 有 TIE 链应成功 / TIE 置 IRQ tag 停链 16B） | 移交 D；证据 §4.4 |
+
+> 颜色格式 0xAABBGGRR：kRed=0x800000F8，kGreen=0x8000F800，kBlue=0x80F80000。
+> 通过项佐证：memory 套件 ct32/ct24/ct16/ct16s/t8/t4/z32/z24/z16/z16s/alias_lanes/physical_tag_aliases 全部 PASS，说明 VRAM 存储层读/写往返无 Bug。
+
+---
+
+## 2. 本轮交付物清单
+
+| 文件 | 状态 | 说明 |
+|---|---|---|
+| `PS2Recomp\ps2xTest\src\code_generator_tests.cpp` | 已改（允许范围） | 路径解析 + VU0 宏用例 + VU random helper 断言 |
+| `PS2Recomp\ps2xTest\src\ps2_gs_tests.cpp` | 已改（允许范围） | 异步栈池常量 + SyncV SP 区间断言 |
+| `_diag\r16_normal_exit_test.ps1` | 新建（249 行） | 可控正常退出/关窗/关闭信号 harness，结果落 `_diag\exit_logs\` |
+| `_diag\r16_builder_a_report.md` | 本文件 | 逐项根因、行号、diff 统计、CMake 补丁、验证命令 |
+| `_diag\tools\parse_dump.py / threads.py / pdata.py / disasm.py / strings.py` | 已写（复用） | 无调试器环境下的 minidump 解析/反汇编/字符串取证 |
+
+未改的允许产品文件：`PS2Recomp\ps2xRuntime\src\lib\gs\ps2_gs_memory.cpp`（CLUT 根因不在该文件，见 §4.3 排除证据）；`ps2xTest\gs_cache\**`（10 项 CLUT 失败为产品后端候选，测试断言本身不放宽）。
+
+---
+
+## 3. 已落地修复（允许文件内）
+
+### 3.1 VU0 macro 路径解析 — `code_generator_tests.cpp`
+
+**根因**：原用例以 CWD 相对路径重开 `instructions.h`；CTest 从构建目录启动，源码树不在 CWD 下，`ifstream` 失败 → S1/S2 枚举列表为空 → 用例失败。属夹具路径缺陷，与产品生成器无关。
+
+**改动**：
+- 新增 `resolveInstructionHeaderPath()`（`code_generator_tests.cpp:98-119`）：
+  - 以编译期 `__FILE__` 派生测试源目录，拼 `../../ps2xRecomp/include/ps2recomp/instructions.h` 并探测可读；
+  - 若定义了 CMake 注入宏 `PS2X_TEST_INSTRUCTIONS_H`（绝对路径），优先返回该宏；
+  - 均不可用时返回空串，交由既有 CWD 候选列表兜底。
+- VU0 宏用例候选路径（`code_generator_tests.cpp:1293-1300`）：解析值优先，保留原三条 CWD 相对路径兜底。
+
+**断言语义**：未改期望；仍要求 S1/S2 枚举非空、逐值映射生成。
+
+### 3.2 VU random helper 断言 — `code_generator_tests.cpp:2042-2059`
+
+**根因**：产品已把 VRNEXT/VRINIT/VRXOR 重构为运行时 helper（`ps2x_vu0_rnext/rinit/rxor`），旧断言仍在内联 LFSR 局部变量/已删除注释子串上匹配，必然失败。
+
+**等价核对（先核 helper 语义再改断言，未回退内联）**：
+- 生成端：`ps2xRecomp\src\lib\vu_translation_helpers.cpp:187-193`（VRNEXT→`ps2x_vu0_rnext(ctx)`）、`:867-880`（VRINIT→`ps2x_vu0_rinit(ctx, src); // C320: R = 0x3F800000 | (fs & 0x7FFFFF)`）、`:882-894`（VRXOR→`ps2x_vu0_rxor(ctx, src); // C320: R = 0x3F800000 | ((R ^ fs) & 0x7FFFFF)`）。
+- 运行时：`ps2_runtime.cpp:7921-7945`；rnext LFSR 反馈 `(r<<1) ^ (((r>>4)^(r>>22))&1)`。
+
+**改动**：断言改为校验
+- VRNEXT 调用点 `ps2x_vu0_rnext(ctx)`；
+- VRINIT 调用点 `ps2x_vu0_rinit(ctx` + 保留 C320 注释 `// C320: R = 0x3F800000 | (fs & 0x7FFFFF)`；
+- VRXOR 调用点 `ps2x_vu0_rxor(ctx` + 保留 C320 注释 `// C320: R = 0x3F800000 | ((R ^ fs) & 0x7FFFFF)`。
+
+**待核事项**：旧内联实现已从生成器移除且未留存备份；helper 抽头 bit 4/22 与旧内联是否逐值等价，需运行时侧再核（§6.1）。本轮断言仅对齐当前生成输出，未做语义回退。
+
+### 3.3 SyncV 回调栈池区间 — `ps2_gs_tests.cpp:43-45, 4145-4149`
+
+**根因**：产品异步回调栈位于 EE 内核区 `[0x000C8000, 0x000F8000)`（`ps2_runtime.cpp:2603-2606` floor/top；`:3478-3479` reset 路径；`:7496-7538` `reserveAsyncCallbackStack`）。旧断言阈值 `0x01F00000` 属 C333 迁移前旧布局；实测 SP=`0x000f7ff0` 已在新池内，旧阈值误判为失败。
+
+**改动**：
+- 新增常量 `kAsyncCallbackPoolFloor=0x000C8000u`、`kAsyncCallbackPoolTop=0x000F8000u`（`:43-45`）。
+- 断言（`:4145-4149`）由 `>=0x01F00000` 改为区间 `[floor, top)`；**保留**“必须进预留栈、不复用调用者栈”的断言（`callbackSp != kGsCallbackCallerSp`）。
+
+### 3.4 diff 统计
+
+仓库文件未被 git 跟踪（`git ls-files` 为空），无法用 `git diff --stat`；以下为按本轮编辑实际落点的行号与规模：
+
+| 文件 | 新增 | 删除/替换 | 当前总行数 |
+|---|---|---|---|
+| `code_generator_tests.cpp` | resolver 函数 22 行（`:98-119`）；VU0 候选块 8 行（`:1293-1300`，替换原 4 行）；helper 断言 18 行（`:2042-2059`，替换原 18 行） | 0 删用例；断言未放宽 | 2072 |
+| `ps2_gs_tests.cpp` | 栈池常量 3 行（`:43-45`）；SP 区间断言 5 行（`:4145-4149`，替换原 4 行） | 0 删用例；断言未放宽 | 4625 |
+| `r16_normal_exit_test.ps1` | 新建 249 行 | — | 249 |
+
+---
+
+## 4. 移交项（证据锚点 + 建议；未改越界文件）
+
+### 4.1 SEGFAULT 取证（#1）
+
+**环境**：本机无 cdb/WinDbg（VS2022 BuildTools 未装调试器组件，Windows Kits 10 无 Debuggers 目录）；HKLM 写 WER LocalDumps 被拒（medium integrity 非管理员）；WER 无历史报告。改用 Sysinternals 官方 Procdump（`https://download.sysinternals.com/files/Procdump.zip`）`-x` 由 Procdump 启动既有 `ps2x_tests.exe` 抓全量 minidump。
+
+**转储产物**：`_diag\crashdumps\ps2x_tests.exe_261220_013107.dmp`（256,990,321 字节，2026-12-20 01:31:08）。
+
+**解析结果**（`tools\parse_dump.py / threads.py / pdata.py / disasm.py / strings.py`）：
+
+| 项 | 值 |
+|---|---|
+| ExceptionCode | `0xC0000005`（访问违例） |
+| 访问类型 | ExceptionInformation[0]=0（读访问） |
+| 故障地址 | `0x1cb373cb6a0` |
+| RIP | `0x7ff661535f80`（exe 内 RVA `0x75f80`；函数 begin RVA `0x75b10`，由 `.pdata` 定位） |
+| 故障指令 | `cmp byte ptr [rax+0x12b600], 0x12` |
+| RAX | `0x1cb372a00a0`；故障地址 = RAX + `0x12b600` |
+| RBP / RSP | `0x6f455e3060` / `0x6f455e2f60` |
+| 崩溃线程 | TID=4720；共 9 线程，其余 8 个空闲于 ntdll |
+| 堆缓冲大小 | ≈ `0x98000` 字节（640×240×4 = `0x96000` 量级） |
+| 函数字符串引用 | 命中 480-line 测试文案（“480-line”、“last row” 等） |
+
+**定性**：崩溃发生在 480-line 用例 lambda 内部的越界读——产品返回的宿主帧高度被压缩为 240 行，测试按 640×480 取末行（偏移 `0x12b600` = 479×640×4）越界读堆分配。崩溃窗口在不同运行间不固定（堆/线程非确定性）；首次复现日志停在 “GIF DMA chain IRQ” 用例之后。转储帧指向的产品候选见 §4.2；GIF DMA chain 侧候选见 §4.4，未在该处抓到转储帧。
+
+**移交建议**：
+1. 先修 §4.2 高度减半判定，消除 240 行帧上的末行越界读；
+2. 若 SEGFAULT 复现，按同一路径再抓 dump，核对 RIP 是否落在 GIF DMA / PS2Memory 析构 / 异步 VIF1 残留路径（§4.4）；
+3. 测试侧不应为绕过崩溃而裁剪末行断言（违反红线）。
+
+### 4.2 480-line 产品候选（内联 D）
+
+**用例**：`ps2_gs_tests.cpp:1641-1685`——`pmode=1`，`smode2=0`（非隔行），display1 `dw=639, dh=479`，期望宿主帧 640×480；末行像素 `0x12/0x34/0x56/0x78`。
+
+**对照通过用例**：`ps2_gs_tests.cpp:1687-1742`——`smode2=1`（隔行），`dh=447`→期望 448，通过。
+
+**产品锚点**：`ps2xRuntime\src\lib\gs\gs_frontend.cpp:4355-4357`：
+
+```cpp
+height = dh + 1u;
+if (height > 448u && height <= 896u)
+    height = (height + 1u) / 2u;
+```
+
+**候选根因**：该减半按高度阈值 `>448` 判定，而非按隔行标志（`smode2`/interlace）。非隔行 480（dh=479→480）被误减半到 240；隔行用例因 dh=447→448 未触发阈值而通过。
+
+> **状态更新（§8.1）**：Critic §9 已放行 `gs_frontend.cpp`，本根因已按隔行判定修复（`:4355-4362`），隔行 448/240 既有行为保留；待总控编译后复跑确认。
+
+### 4.3 10+1 CLUT 产品候选（#2–#11、内联 E）
+
+**失败分组**（verbose 原文已留存，`PS2X_VERBOSE_LOG=1`，否则 stderr 被 `ps2_runtime.cpp` initStderrRedirection 重定向到 NUL）：
+
+| 用例 | 失败原文 | 分组 |
+|---|---|---|
+| retained_palette | `initial palette: expected 0x800000f8, got 0x0` | 读回 0（黑） |
+| clut_uses_page_cache | `CLD=1 alone does not invalidate the texture page buffer: expected 0x800000f8, got 0x0` | 读回 0（黑） |
+| cbp0_conditional | `matching CBP skips load, not switches palettes: expected 0x8000f800, got 0x800000f8` | 残留旧调色板 |
+| cbp1_conditional | 同上 | 残留旧调色板 |
+| reserved_cld | `reserved CLD leaves palette unchanged: expected 0x800000f8, got 0x8000f800` | 残留旧调色板 |
+| shared_contexts | `both drawing contexts share one CLUT temporary buffer: expected 0x8000f800, got 0x800000f8` | 残留旧调色板 |
+| csa_ct32 | `highest CSA bank is readable: expected 0x8000f800, got 0x0` | CSA bank 不可读 |
+| csa_ct16 | `highest CSA bank is readable: expected 0x8000f800, got 0x80000000` | CT16 半透明黑 |
+| csa_ct16s | 同上 | CT16 半透明黑 |
+| high_planes | `same cached physical bytes supply the high nibble: expected 0x8000f800, got 0x0` | 高位 nibble 复用 |
+| T4 CSM1（`ps2_gs_tests.cpp:2597-2663`） | 期望 `0x800000FF`，残留 `0x8000FF00` | 残留旧调色板 |
+
+**排除证据（允许产品文件 `ps2_gs_memory.cpp` 无 CLUT 根因）**：
+- memory 套件 ct32/ct24/ct16/ct16s 等全部 PASS，佐证 VRAM 存储 Read/Write 对称、往返正确；
+- `gs_texture_page_cache.h:15-31`：`Resolve` 未命中即从 vram 整页 `memcpy` 新快照，不服务陈旧零页；`Invalidate` 仅清缓存基址；
+- `ps2_gs_memory.cpp` 内未发现 CLUT 槽位/CBP 比较/CSA bank 选择代码。
+
+**产品后端锚点**（`ps2xRuntime\src\lib\gs\gs_cpu_backend.cpp`；§9 已放行，本轮已修两项，见 §8.2/§8.3）：
+- `:1010-1057` `LoadClut`：CLD 0/6/7 skip；1 直接加载；2/3 记 CBP；4/5 CBP 同则 skip；
+- `:1059-1162` `LoadClutUnlocked`：CLUT 临时缓冲装载、CSA/nibble 排布；
+- `:2149-2185` `LookupCLUT`：调色板查表与 bank 选择；
+- `:1193-1199` `ReadTextureVramUnlocked`；
+- 前端触发：`gs_frontend.cpp:7090`（TEX0）、`:7121`（TEX2）。
+
+**移交建议**：
+1. 打开 `tn1/clutload` probe（`gs_cpu_backend.cpp:1024-1025, 1039, 1047`），逐项复核：CLD 跳过分支、CBP 相等比较、CSA bank 读出、CT16 半透明位、高低位 nibble 复用；
+2. 优先排查“读回 0”组（retained_palette / clut_uses_page_cache / csa_ct32 / high_planes）：CLUT 源读取地址（cbp→byte）与写调色板地址是否一致、页缓存是否在 TEX0 重配后失效；
+3. “残留旧调色板”组重点看 `LoadClutUnlocked` 是否在 CBP 匹配跳过路径上未刷新临时缓冲，以及双上下文缓冲隔离；
+4. 排查前不放宽 CLUT 断言、不改期望值。
+
+### 4.4 GIF DMA chain IRQ（Builder-D 候选，内联 F）
+
+**用例**：`ps2_memory_tests.cpp:1783-1829`，`PS2Memory` 直测；CHCR `0x104`（无 TIE）/ `0x184`（STR+CHAIN+TIE）；DMA tag REF+IRQ / END；期望无 TIE 时链跑完 32B，有 TIE 时 IRQ tag 停链 16B。
+
+**失败原因**（5 条）：chain run without TIE / IRQ tag should not stop / chain with TIE / IRQ tag stops。
+
+**产品路径**：`ps2_memory.cpp`（Builder-D 所有权，**未改**）——GIF DMA tag 解析、TIE 门控、链缓冲捕获回调生命周期。建议 D 侧核对：IRQ tag 在 TIE 清时是否误停链；TIE 置时是否正确在 IRQ tag 处截断；捕获 vector 移动语义/回调悬空。
+
+---
+
+## 5. 需总控串行应用的 CMake 补丁
+
+> 约束：`ps2xTest/CMakeLists.txt` 归 Builder-C，本轮未直接编辑。以下为可选加固补丁，由总控串行应用。测试侧 `__FILE__` 派生已兜底，不打补丁亦可工作；补丁用于消除“构建目录无 include 树”的环境依赖。
+
+**目标**：测试代码所在目标（基线推断为 `ps2_test_lib`；以实际 `ps2xTest/CMakeLists.txt` 目标名为准）。
+
+**补丁文本**（追加到 `ps2xTest/CMakeLists.txt`）：
+
+```cmake
+# R16: 注入 instructions.h 绝对路径，供测试夹具解析（PS2X_TEST_INSTRUCTIONS_H）
+target_compile_definitions(ps2_test_lib PRIVATE
+    PS2X_TEST_INSTRUCTIONS_H="${CMAKE_CURRENT_SOURCE_DIR}/../ps2xRecomp/include/ps2recomp/instructions.h")
+```
+
+**校验要点**：
+- 若目标名不是 `ps2_test_lib`，替换为实际测试库目标；
+- `CMAKE_CURRENT_SOURCE_DIR` 在 `ps2xTest` 下，`../ps2xRecomp/include/ps2recomp/instructions.h` 相对路径已核对存在；
+- 若总控另有 include 路径统一注入方式，可忽略本补丁，`__FILE__` 派生路径为最终兜底。
+
+---
+
+## 6. 验证命令（串行；环境变量先行）
+
+### 6.1 环境准备（PowerShell）
+
+```powershell
+$repo = "C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp"
+$env:PS2X_VERBOSE_LOG = "1"   # 必须，否则 FAIL 文本被重定向到 NUL
+$env:PATH = "$repo\build-r11\PS2Recomp\ps2xRuntime;$repo\build\PS2Recomp\ps2xRuntime;$env:PATH"
+```
+
+### 6.2 串行跑既有测试 exe（同一时刻仅一个测试进程）
+
+```powershell
+# ps2x_tests（含 VU0 宏 / VU random / SyncV / 480-line / T4 CSM1 / GIF DMA chain）
+& "$repo\build-test\ps2xTest\ps2x_tests.exe"
+
+# CLUT 缓存套件
+& "$repo\build-test\ps2xTest\gs_cache\ps2_gs_clut_cache_tests.exe"
+
+# memory / texture 缓存套件（回归佐证存储层）
+& "$repo\build-test\ps2xTest\gs_cache\ps2_gs_memory_cache_tests.exe"
+& "$repo\build-test\ps2xTest\gs_cache\ps2_gs_texture_cache_tests.exe"
+```
+
+### 6.3 CTest（总控串行评测）
+
+```powershell
+cd "$repo\build-test"
+ctest -j1 --output-on-failure
+```
+
+### 6.4 正常退出 / 关窗 harness（供 T1–T9 join 效果评测）
+
+脚本：`_diag\r16_normal_exit_test.ps1`。默认 exe：`build-r11\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`（173 MB，同目录有 .pdb）。
+
+```powershell
+# 关窗（WM_CLOSE；无主窗口时自动回退 CTRL_BREAK_EVENT）
+& "C:\Users\nb\Desktop\zhz3\_diag\r16_normal_exit_test.ps1" -Mode CloseWindow -Tag "r16_close"
+
+# 关闭信号（CTRL_BREAK_EVENT）
+& "C:\Users\nb\Desktop\zhz3\_diag\r16_normal_exit_test.ps1" -Mode Signal -TimeoutSeconds 30 -Tag "r16_signal"
+
+# 指定 exe / 参数 / 工作目录
+& "C:\Users\nb\Desktop\zhz3\_diag\r16_normal_exit_test.ps1" `
+    -ExePath "$repo\build-r11\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe" `
+    -Arguments "game.elf" -WorkDir "$repo\build-r11\PS2Recomp\ps2xRuntime"
+```
+
+**脚本行为与安全边界**：
+- 启动进程并保留精确 PID；只对本 PID 操作，**不按进程名/标题枚举误杀**；
+- 模式：`CloseWindow`（枚举属主窗口 PostMessage WM_CLOSE，找不到窗口回退信号）、`Signal`（GenerateConsoleCtrlEvent CTRL_BREAK_EVENT；CTRL_CLOSE_EVENT 不能由 API 跨进程投递）、`Terminate`（仅超时兜底）；
+- 记录：退出码、启动/退出时间、是否超时、是否宽限强杀、残留 PID（主进程 + 子进程递归）；结果 JSON 落 `_diag\exit_logs\<tag>_<stamp>_result.json`，stdout/stderr 落同目录日志；
+- harness 退出码：0 正常退出；3 非零退出；4 残留进程；5 宽限强杀；6 harness 错误。
+
+**主程序退出链参考**：`ps2_runtime.cpp:11062` `WindowShouldClose`→requestStop→`:11072-11081` ft3Thread.join→`:11086-11089` gameThread.join→`:11103` `CloseWindow`。T1–T9 脱离/守护线程（如 GsWorker `ps2_gif_arbiter.cpp:607`）不在此 join 范围；残留检测由脚本观察 PID 是否退出，线程级残留需结合 dump/线程数复核。
+
+---
+
+## 7. 未决 / 待核事项
+
+1. **VU helper LFSR 数值等价**：旧内联实现已移除且未留存备份；`ps2_runtime.cpp:7940-7945` 的 rnext 反馈抽头 bit 4/22 与旧内联是否逐值等价，需运行时侧再核。本轮测试断言仅对齐当前生成输出，未回退内联。
+2. **SEGFAULT 复现转储**：当前 dump 帧指向 480-line 越界读；GIF DMA chain / PS2Memory 析构 / 异步 VIF1 残留路径尚未抓到转储帧。若修 §4.2 后仍崩，按 §4.1 方法再抓 dump 定位。
+3. **CLUT 产品后端**：`gs_cpu_backend.cpp` 不在本人允许清单，10+1 项未改；待 D/总控按 §4.3 锚点与 probe 复核后回归。
+4. **480-line 语义裁决**：非隔行 480 高度是否应保持 480，属 Builder-C/总控裁决；`gs_frontend.cpp:4355-4357` 减半条件待确认是否应改为隔行判定。
+5. **未编译验证**：本轮受约束未编译；测试侧改动（路径解析、断言文本、常量）需在总控串行编译后按 §6 复跑确认。
+
+---
+
+## 8. R16 最后一批产品修复（Critic §9 放行；本阶段落地）
+
+> 放行文件：`gs_cpu_backend.cpp`、`gs_frontend.cpp`（总控已备份到 `_diag\r16_backup\ps2xRuntime\src\lib\gs\`，备份未触碰）。`ps2_gs_memory.cpp` 本轮**未改动**（存储层已被通过的 memory 套件佐证无 Bug）。`ps2_memory.cpp`（D）、`ps2_runtime.cpp`（C）、`ps2xTest/CMakeLists.txt`、`main.cpp` 未改。
+
+### 8.1 480-line 高度减半（`gs_frontend.cpp:4355-4362`）
+
+**根因**：原 `if (height > 448u && height <= 896u) height=(height+1u)/2u` 只按高度阈值折半；非隔行（`smode2=0`）的 480 帧被误压到 240，宿主演示帧分配不足，测试按 640×480 取末行越界读（即 §4.1 SEGFAULT 触发点）。
+
+**修复**：折半改为仅在隔行模式（`request.smode2 & 1`，INT 位；位 1 为 frameMode，与 `ps2_vk_gs_backend.cpp:1980`、`gs_cpu_backend.cpp:740-742` 解码一致）下生效：
+
+```cpp
+height = dh + 1u;
+const bool interlaced = (request.smode2 & 1ull) != 0ull;
+if (interlaced && height > 448u && height <= 896u)
+    height = (height + 1u) / 2u;
+```
+
+**既有行为保护**：隔行 448 用例（`ps2_gs_tests.cpp:1687-1742`，dh=447→448）不进入折半分支；隔行 480 帧仍按场高折半到 240，未改动该路径语义。
+
+### 8.2 CLUT CSM1 源地址旋绕（`gs_cpu_backend.cpp:1097`）
+
+**根因**：`doSwizzle` 原条件 `!fourBit && (sixteenBit || (thirtyTwoBit && ...))`，把 4 位索引纹理（T4）排除在 CSM1 位 3/4 旋绕之外。测试夹具 `gs_test_support.h:174` 的 `palette()` 按旋绕位置写调色板；后端对 T4 却按未旋绕坐标读，读错槽位返回 0。
+
+**修复**：去掉 `!fourBit &&`，T4 同样按 CSM1 旋绕坐标读取：
+
+```cpp
+const bool doSwizzle = (sixteenBit || (thirtyTwoBit && s_clut32Swizzle == 1));
+```
+
+**覆盖用例**：`retained_palette`、`clut_uses_page_cache`、`csa_ct32`、`high_planes`、`GS T4 CSM1 CLUT cache survives source VRAM reuse`（内联 E，`ps2_gs_tests.cpp:2597-2663`）。
+
+### 8.3 绘制期 CLUT 重载尊重 CLD 跳过（`gs_cpu_backend.cpp:1494-1503`）
+
+**根因**：提交时的 CLUT 刷新条件原为 `(s_clutDrawtimeReload==1 || effCbp != s_lastLoadedClutCbp) && effCbp != 0`。其中 `effCbp` 与上次已装载 CBP 不同就强制从 VRAM 重载，绕过了 TEX0/TEX2 写入时 `LoadClut` 对 cld 0/6/7 与条件跳过（4/5）的判定：
+- 双绘制上下文共享同一 CLUT 缓冲时，切回上下文按 CBP 差重载，把另一上下文刚装载的调色板覆盖；
+- 保留型 CLD（6/7）本应保持当前缓冲，绘制期重载却从 VRAM 读回新调色板。
+
+**修复**：绘制期刷新改为仅在显式开关 `PS2X_GS_CLUT_DRAWTIME_RELOAD=1` 且 CBP 变化时触发；TEX0/TEX2 写入路径的 `LoadClut` 已负责装载/跳过，不再用 CBP 差兜底重载：
+
+```cpp
+if (s_clutDrawtimeReload == 1 && effCbp != s_lastLoadedClutCbp && effCbp != 0u)
+{
+    LoadClutUnlocked(ctx.tex0, state.texclut);
+}
+```
+
+**覆盖用例**：`cbp0_conditional`、`cbp1_conditional`、`reserved_cld`、`shared_contexts`。
+
+### 8.4 diff 统计（对比 `_diag\r16_backup`）
+
+| 文件 | 替换行 | 新增行（含注释） | 净变更 |
+|---|---|---|---|
+| `gs_frontend.cpp` | 1（折半判定行） | 5（注释 4 + `interlaced` 1） | +5 / -1 |
+| `gs_cpu_backend.cpp` | 2（`doSwizzle`、绘制期重载条件） | 6（注释 6，条件行并入替换） | +6 / -2 |
+| `ps2_gs_memory.cpp` | 0 | 0 | 未改 |
+
+仓库文件未被 git 跟踪；上表由 `Compare-Object` 逐行比对备份得出。
+
+### 8.5 预期转绿 / 连带关系
+
+**预期随 8.1 转绿**：`latched host presentation preserves 480-line display height`。
+
+**预期随 8.2 转绿**：`retained_palette`、`clut_uses_page_cache`、`csa_ct32`、`high_planes`、`GS T4 CSM1 CLUT cache survives source VRAM reuse`。
+
+**预期随 8.3 转绿**：`cbp0_conditional`、`cbp1_conditional`、`reserved_cld`、`shared_contexts`。
+
+**SEGFAULT 连带判定**：§4.1 转储帧（RVA `0x75f80`，故障指令 `cmp byte [rax+0x12b600],0x12`）落在 480-line 用例 lambda 的末行越界读，与 8.1 为**同一根因连带**：产品把帧高压到 240 → 末行偏移越界。8.1 落地后该越界分配应消除；若 SEGFAULT 仍复现，需按 §4.1 方法再抓 dump，核对是否落在 GIF DMA / PS2Memory 析构 / 异步 VIF1 残留路径（§4.4，Builder-D 候选，未改）。
+
+### 8.6 复核后仍需观察的项（未在本轮猜测性改动）
+
+- **`csa_ct16` / `csa_ct16s`**：首装源读返回 0（`clutload` 记录 `firstEntryColor=0x00000000`），16 位槽位出现半透明黑。memory 套件 ct16/ct16s 直读直写往返 PASS，存储层排除；定位在 `gs_cpu_backend.cpp` LoadClutUnlocked CT16 源坐标/槽位（`:1077-1119`）与 LookupCLUT CT16 mask（`:2149-2185`）。本轮未在缺编译/实机条件下做猜测性修改。建议总控串行编译后：
+  1. 开 `PS2X_RD_CLUTLOG=1` 复跑两个 CT16 用例，对照 `rd_texture.cpp:1373-1383` 的未旋绕回退路径；
+  2. 核对 CT16 CSM1 源是否应与 CT32 一致做位 3/4 旋绕，以及 `csa=31` 目的基址（496）是否越界占用 32 位槽高位；
+  3. 若定位为存储层问题，再在 `ps2_gs_memory.cpp` 允许范围内修。
+- **`GIF DMA chain IRQ`**（`ps2_memory_tests.cpp:1783-1829`）：Builder-D 候选，证据见 §4.4，未改文件。
+
+### 8.7 验证命令（串行，编译由总控执行）
+
+环境变量与 §6.1 相同；同一时刻仅一个测试进程：
+
+```powershell
+# 480-line 用例（ps2x_tests 内）
+& "$repo\build-test\ps2xTest\ps2x_tests.exe"
+
+# CLUT 缓存套件（逐项；失败名即 §8.5 用例）
+& "$repo\build-test\ps2xTest\gs_cache\ps2_gs_clut_cache_tests.exe" retained_palette
+& "$repo\build-test\ps2xTest\gs_cache\ps2_gs_clut_cache_tests.exe" cbp0_conditional
+& "$repo\build-test\ps2xTest\gs_cache\ps2_gs_clut_cache_tests.exe" csa_ct16
+
+# 回归：memory / texture 缓存套件不得回退
+& "$repo\build-test\ps2xTest\gs_cache\ps2_gs_memory_cache_tests.exe"
+& "$repo\build-test\ps2xTest\gs_cache\ps2_gs_texture_cache_tests.exe"
+
+# 全量 CTest
+cd "$repo\build-test"; ctest -j1 --output-on-failure
+```
+
+### 8.8 R10-1：`decodeDisplaySize` 隔行门控（`gs_cpu_backend.cpp:662-685`）
+
+**根因**：与 §8.1 同源残留——`decodeDisplaySize()` 仍用固定阈值 `if (outHeight > 448u && outHeight <= 896u)` 折半，未按 SMODE2 INT 隔行标志门控，非隔行 480 在 CPU 后端 Present 路径同样被压到 240。
+
+**改动**（仅 `gs_cpu_backend.cpp`）：
+- 签名新增 `uint64_t smode2` 参数：
+  `void decodeDisplaySize(uint64_t display64, uint64_t smode2, uint32_t &outWidth, uint32_t &outHeight)`（`:662`）；
+- 折半条件改为隔行门控，与 `gs_frontend.cpp:4355-4362` 一致：
+  ```cpp
+  const bool interlaced = (smode2 & 1ull) != 0ull;
+  if (interlaced && outHeight > 448u && outHeight <= 896u)
+      outHeight = (outHeight + 1u) / 2u;
+  ```
+- 调用点更新（全文件仅 2 处，均传 `request.smode2`）：
+  - `:5491` `decodeDisplaySize(request.display1, request.smode2, width1, height1);`
+  - `:5492` `decodeDisplaySize(request.display2, request.smode2, width2, height2);`
+
+**自检**：
+- 全文件 `decodeDisplaySize` 引用 3 处（定义 1 + 调用 2），无遗漏；无头文件前向声明需同步；
+- 括号配平：`{` 734 / `}` 734，diff 0；
+- 备份口径：`_diag\r16_backup\ps2xRuntime\src\lib\gs\gs_cpu_backend.cpp`（261884 字节，12/16 基线），备份未触碰；
+- 隔行 448/240 既有行为保留：隔行 480 帧仍折半，非隔行帧不再折半。
+
+**本轮 diff（相对备份，decodeDisplaySize hunk）**：签名 1 行、注释 4 行、`interlaced` 常量 1 行、门控 `if` 1 行；替换旧阈值 `if` 1 行；调用点 2 行各补 `request.smode2`。
+
+### 8.9 进展更正（总控首轮 21 失败复核）
+
+- 20 项 `gs_cache` CLUT/texture 的 `0xc0000409`（STATUS_STACK_BUFFER_OVERRUN）根因在 **Builder-C**：日志 daemon `std::thread` 改 joinable 后测试未调 `ps2xLogShutdown` 静态析构 terminate；C 侧加 RAII 静态析构修复中。
+- `ps2x_tests` 崩溃实为 **ucrtbase `std::abort`**（非 SEGFAULT）：480-line 修复生效后跑到 `PS2RuntimeExpansion` 的 `dispatchGuestBranch` 缺目标用例，产品代码无条件 `std::abort` 无视 `MissingFunctionPolicy`；C 侧修复中。
+- 本节 A 侧 480-line / CLUT 产品修复方向经复核有效；§8.6 两个 CT16/CT16S 观察项仍待编译后复核。
+
+===== END FILE =====
+===== FILE: r16_builder_b_audit.md | Size=21834 | Hash=247CBB404221 =====
+# R16 第一阶段 · Builder-B 只读审计报告
+
+- 审计时间：2026-12-20
+- 角色：Builder-B（GS 前端 / 仲裁器 / Studio / 启动脚本）
+- 纪律：本轮**只读**，未改任何产品文件；未执行 cmake/ninja/cl/msbuild/ctest/runner/GUI/实机；未触碰 `_diag\r16_backup\`。
+- 背景：R15 已 PASS（`_diag\r15_report.md`）；arbiter 线程生命周期在 R15 判 **ARCH_DEFER**（r15_report.md §项16），本轮补源码级取证、停机/排空/join 接口设计与编译/执行验证方案。
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`；源码根：`PS2Recomp\`。
+
+---
+
+## 1. arbiter 线程生命周期审计（任务 1）
+
+### 1.1 证据清单（文件 : 行号 : 符号）
+
+| # | 文件 | 行号 | 符号 / 内容 |
+|---|---|---|---|
+| A1 | `ps2xRuntime\src\lib\gs\ps2_gif_arbiter.cpp` | 67–71 | `PacketPool &packetPool()`：`static PacketPool *p = new PacketPool();`（进程静态池，泄漏留用） |
+| A2 | 同上 | 127–131 | `GsAsyncState &gsAsync()`：`static GsAsyncState *s = new GsAsyncState();`（注释：detached worker 活到静态销毁之后） |
+| A3 | 同上 | 314–436 | `void gsAsyncWorker()`：worker 入口；两段无限循环 L335–362（batch-pop 关）、L376–434（batch-pop 开） |
+| A4 | 同上 | 340、385 | 等待谓词仅 `!st.q.empty()`；**无 stop 谓词** |
+| A5 | 同上 | 350、409 | worker 回调 `st.fn(pkt.data(), …)`（GS 光栅化） |
+| A6 | 同上 | 599–609 | `GifArbiter::drain()`：首次启动置 `st.started=true`、`st.fn=m_processFn`，L607 `std::thread(gsAsyncWorker).detach()` |
+| A7 | 同上 | 197 | `std::atomic<bool> s_gsAsyncStarted{false};` |
+| A8 | 同上 | 440–454 | `ps2_gs_async_fence()`：等 `st.q.empty() && !st.busy`（现有排空点） |
+| A9 | 同上 | 486–498 | `ps2_gs_async_wait_ticket()`：按 `processedPkts >= ticket` 等待 |
+| B1 | `ps2xRuntime\src\lib\ps2_runtime.cpp` | 2597–2649 | `~PS2Runtime()`：`requestStop()` L2604、`ps2xDevConsoleShutdown()` L2605、IOP reset L2606–2607、音频 L2609–2621、调试 UI L2623–2627、SDL/窗口 L2629–2636、`m_loadedModules.clear()` L2638；**全文无 `ps2_gs_async_fence/stop/join` 调用**（Grep 仅命中析构 2597 与异常打印 2643/2647） |
+| B2 | 同上 | 2758–2759 | `m_gifArbiter.setProcessPacketFn([this](…){ …; m_gs.processGIFPacket(data,size); })`：lambda 捕获 `this`（PS2Runtime*） |
+| B3 | `ps2xRuntime\include\ps2_runtime.h` | 552–554 | 成员声明顺序：`PS2Memory m_memory;` → `GifArbiter m_gifArbiter;` → `GS m_gs;`；析构逆序：**`m_gs` 先于 `m_gifArbiter` 销毁** |
+| C1 | `ps2xRuntime\src\lib\Kernel\EeScheduler.cpp` | 2817–2855 | `PresentLatchWorker`：已改造为 joinable——`std::mutex m; std::condition_variable cv; std::thread worker;` + `pending/dirty/started/stop/ticket/gs`；`stopAndDrain()` L2829–2849 |
+| C2 | 同上 | 2829–2849 | `stopAndDrain()`：加锁置 `stop=true`、清 `pending/dirty`、`gs=nullptr`、把 `worker` 移到局部 `toJoin`、解锁、`cv.notify_all()`、`toJoin.join()`、复位 `stop` |
+| C3 | 同上 | 449–454 | `~EeScheduler()`：`requestStop()` L452 → `stopPresentLatchWorker()` L453 |
+| C4 | 同上 | 456–458 | `EeScheduler::reset()`：开头 `stopPresentLatchWorker()`（跨 reset/restart 排空 join） |
+| C5 | 同上 | 2912 | PresentLatchWorker 经 `ps2_gs_async_wait_ticket(t)` 等待 arbiter 队列 |
+
+### 1.2 当前启停时序（现状取证）
+
+```
+启动
+  init → m_memory.setGifArbiter(&m_gifArbiter)            (ps2_runtime.cpp:2760)
+  首个 GifArbiter::drain() → st.started=true
+    st.fn = 绑定 this 的 lambda → m_gs.processGIFPacket   (L2758-2759)
+    std::thread(gsAsyncWorker).detach()                  (L607)
+  worker 循环：cvWork 等待 q 非空 → 取包 → 解锁 → st.fn(…) → 回收缓冲 → 重新加锁 → notify cvIdle
+
+运行期同步点
+  ps2_gs_async_fence()      等 q.empty && !busy          (arbiter L440-454)
+  ps2_gs_async_wait_ticket() 等 processedPkts >= ticket   (arbiter L486-498)
+  EeScheduler PresentLatchWorker 靠 ticket 排序 present  (EeScheduler L2877/L2912)
+
+关闭（现状，无 arbiter 停机）
+  ~PS2Runtime()
+    requestStop()                                          (L2604)
+    ps2xDevConsoleShutdown()                               (L2605)
+    m_iopSubsystem.reset() / m_iopHost.reset()             (L2606-2607)
+    音频 / 调试 UI 回调 / SDL 或 CloseWindow / modules 清理
+    └ 成员逆序析构：m_eeScheduler → … → m_gs → m_gifArbiter → m_memory
+  detached GsAsyncWorker 始终未被通知、未被 join；进程退出时随线程一起消亡
+```
+
+### 1.3 风险判定：存在真实 UAF / 残留窗口（属实，非纯理论）
+
+**证据链（关闭路径）**
+1. `~EeScheduler()` 只停 PresentLatchWorker（C3）；arbiter 的 GsAsyncWorker **没有任何停机入口**（A3/A4/A6）。
+2. 成员逆序析构：`m_gs` 在 `m_gifArbiter` 之前销毁（B3）；而 worker 回调经 `st.fn` 持有指向 `this` 的 lambda（B2）。若销毁期间仍有在途/排队包，worker 回调进入已析构的 `GS` 对象 → **悬垂指针解引用（UAF）/崩溃**。
+3. `detach()` 后 `std::thread` 对象不复存在，runtime 侧**无法补 join**；worker 寿命被设计成绑进程（A1/A2 注释、L61/L129）。
+4. **reset/restart 路径**：`EeScheduler::reset()` 只停 latch（C4），不停 arbiter；`GsAsyncState` 与 `q` 为进程静态、跨 reset 保留。旧批次未排空的包可能被处理进新的 `m_gs`，造成顺序/状态污染（缺运行期证据，但时序上成立）。
+5. 现有 `ps2_gs_async_fence()`（A8）只在运行期排序点被调用；析构路径无 fence（B1），不能兜底排空。
+
+**死锁 / 时序竞态分析（针对后续修复，非现状缺陷）**
+
+- 生产者（VIF1 worker / `drain()`）持 `st.m` 在 `cvIdle` 上背压等待；worker 在回调前后释放/重获锁（L347→L354、L404→L428）。**停机线程 join worker 时绝不能持有 `st.m`**，否则 worker 回调后重获锁即死锁。
+- stop 谓词必须挂到 `cvWork` 等待：`!st.q.empty() || st.stop`；收到 stop 后按既定策略排空或丢弃剩余包，再退出；退出前 `flushRecycleStash()`（现有 `WorkerExitGuard` L365–371）。
+- 停机时需 `cvIdle.notify_all()`，让任何在 fence / wait_ticket 上等待的线程返回；fence 必须容忍 stop 状态。
+- 停机后新提交要被拒绝：`drain()` 检查 `st.stop`，不入队（或复位 `started`），避免把包交给已停机 worker。
+- 生产者线程本地挂起的 `t_gsPending` / `t_gsBatch` 必须在停机前 flush（参照 `ps2_gs_async_batch(false)`）。
+- 内存归属：worker 改为 joinable 后，“detached  worker 活过静态销毁”的前提消失，`PacketPool` 可由 `GsAsyncState` 值持有（或 `unique_ptr`），静态 new 的泄漏理由随之消除；`GsAsyncState` 本身仍被既有静态访问函数引用，最小改动先不动该结构。
+
+### 1.4 建议接口设计（本轮不改，供 Critic / 总控排期）
+
+**arbiter TU 内新增（Builder-B 名下）**
+
+```cpp
+// 幂等：未 started 直接返回；停止生产者后调用，排空/清队并 join worker。
+extern "C" void ps2_gs_async_shutdown();
+
+// 可选：reset/restart 用——先 shutdown，再清空 q/计数/字节，允许下次 drain 重新 spawn；
+// 若决定进程生命周期内只停一次，则不暴露 reset，shutdown 后保持 stopped。
+extern "C" void ps2_gs_async_reset();
+```
+
+`GsAsyncState` 拟增成员（对齐 `PresentLatchWorker` 既有模式 C1/C2）：
+
+```cpp
+std::atomic<bool> stop{false};   // 或 bool 由 m 守护
+std::thread       worker;        // 替代 detached；spawn 时赋值，shutdown 时移局部 join
+```
+
+worker 循环改造要点：
+1. `cvWork.wait` 谓词：`!st.q.empty() || st.stop`；
+2. 唤醒后若 `st.stop`：排空（或丢弃）剩余 `q`，`flushRecycleStash()`，退出循环；
+3. `st.fn` 回调仍在锁外执行；回调后再按现账更新 `queuedBytes/processedPkts/busy`；
+4. `drain()` 入队前检查 `st.stop`，停机后拒绝提交。
+
+**调用点（Builder-C 文件，仅列建议，不代改）**
+
+- `~PS2Runtime()`（`ps2_runtime.cpp:2597–2649`）：在 `requestStop()` 之后、`m_gs` 成员析构之前插入 `ps2_gs_async_shutdown()`；时序上先停 EE/VU1 生产者 → 停 PresentLatchWorker → 排空并 join arbiter worker → 再拆 GS/音频/窗口。
+- `EeScheduler::reset()`（`EeScheduler.cpp:456–458`）：与 `stopPresentLatchWorker()` 并列调用 `ps2_gs_async_shutdown()`（或 `_reset()`），避免旧包进入新会话。
+
+### 1.5 最小止血方案（若架构改动需排期，过渡期可先做）
+
+- **止血 1（低风险）**：`~PS2Runtime()` 析构体在拆 GS 之前先调 `ps2_gs_async_fence()`，把现存队列排空到 `!busy`；不解决 detached worker 不退出的根本问题，但收窄“销毁后仍在回调”的窗口。
+- **止血 2（诊断）**：在 worker 回调入口/退出计数打点；析构路径记录 `q.size()/busy/processedPkts`，为后续 join 改造留取证。
+- **不可做**：在持有 `st.m` 的路径里直接 join；把 worker 改成裸 `std::thread` 却不补 shutdown 调用点（析构期 join 未 joinable 线程是 UB）；在无停止谓词时强杀线程。
+
+---
+
+## 2. ps2xStudio 编译缺口与低成本编译方案（任务 2）
+
+### 2.1 证据清单
+
+**顶层 CMake**：`PS2Recomp\CMakeLists.txt`
+- L22 `option(PS2X_BUILD_STUDIO "Build ps2xStudio" ON)`；L101–103 `add_subdirectory("ps2xStudio")`；Android 强制 OFF（L29）。
+
+**Studio CMake**：`ps2xStudio\CMakeLists.txt`
+- FetchContent：imgui `docking` L11–16；imgui_colortextedit `master` L18–23；imgui_club `main` L25–30；imgui_file_dialog `master` L32–37；SDL2 `release-2.32.10` L44–49；`MakeAvailable` L54；file-dialog 单独 Populate L56–59。
+- `find_package(OpenGL REQUIRED)` L61。
+- IMGUI 源 L63–71；`imgui_lib` L73；colortextedit L82；club memory editor L90；filedialog L98。
+- 源/头 GLOB：`src/*.cpp` L109、`include/*.hpp` L110；可执行 `ps2xStudio` L112。
+- include 目录 L118–123：`include`、`../ps2xAnalyzer/include`、`../ps2xRecomp/include`、`../ps2xTest/include`。
+- 链接 L125–135：`imgui_lib / imgui_colortextedit_lib / imgui_memory_editor_lib / imgui_filedialog_lib / ps2_recomp_lib / ps2_analyzer_lib / ps2_test_lib / SDL2::SDL2 / OpenGL::GL`；WIN32 追加 `SDL2::SDL2main` L138。
+- 条件对象链接 `ps2_test_function_table` L114–116；`ReleaseMode.cmake` L145；FastRelease L147–152。
+
+**Studio 源文件清单**（`ps2xStudio\`）
+- `src\main.cpp`、`src\GUI.cpp`、`src\ui\StyleManager.cpp`
+- `include\GUI.hpp`、`include\StudioState.hpp`、`include\ui\StyleManager.hpp`
+- `external\Font\Font_1.ttf`、`Font_2.ttf`（运行期字体，CMake 无拷贝/安装规则）
+
+**头文件依赖**
+- `main.cpp` L1–7：`imgui.h`、`imgui_impl_sdl2.h`、`imgui_impl_opengl3.h`、`SDL.h`、`SDL_opengl.h`、`GUI.hpp`、`StudioState.hpp`。
+- `GUI.cpp` L1–7：`GUI.hpp`、`ui/StyleManager.hpp`、`imgui.h`、`imgui_internal.h`、`imgui_memory_editor.h`、`TextEditor.h`、`ImGuiFileDialog.h`。
+- `StudioState.hpp` L15–20：`ps2recomp/elf_analyzer.h`、`config_manager.h`、`ps2_recompiler.h`、`types.h`、`../../ps2xTest/include/MiniTest.h`；L76 `std::shared_ptr<ps2recomp::ElfAnalyzer>`。
+- `elf_analyzer.h` 实际位置：`ps2xAnalyzer\include\ps2recomp\elf_analyzer.h`（经 analyzer include 目录解析）。
+
+**既有构建状态（取证）**
+- `build\`、`build-recomp\`、`build-r11\`、`build-test\` 的 `CMakeCache.txt` 均为 `PS2X_BUILD_STUDIO:BOOL=OFF`。
+- 全仓库递归搜索：**无 `ps2xStudio.exe`**（从未在本 checkout 构建过）。
+- `build\_deps\`：`imgui-src`（v1.92.7）/`imgui-build`/`imgui-subbuild`、raylib、rlimgui、**sdl3**；**无 SDL2-src、无 colortextedit/club/file-dialog 源码**。
+- `build\CMakeCache.txt`：`FETCHCONTENT_BASE_DIR` 指向旧 chat 路径；已有 label 为 IMGUI/RAYLIB/RLIMGUI/SDL3；**SDL2 label 不存在**。
+- 被链接的底层库目标：`ps2_recomp_lib`（ps2xRecomp/CMakeLists：rabbitizer + ps2_recomp_lib）、`ps2_analyzer_lib`（链接 ps2_recomp_lib + nlohmann_json）、`ps2_test_lib` + `ps2_test_function_table`（ps2xTest）。
+
+### 2.2 可行编译方案（按成本从低到高，本轮均未执行）
+
+**方案 A — 独立构建目录完整配置（推荐，需网络或预置依赖）**
+
+```powershell
+# 仅示意，未执行；工具链/生成器由总控统一决定
+cmake -S PS2Recomp -B build-studio -DPS2X_BUILD_STUDIO=ON
+cmake --build build-studio --target ps2xStudio
+```
+
+前置条件：
+- CMake ≥ 3.21；MSVC 或 clang 工具链；OpenGL（Windows 链接 `opengl32`）。
+- 网络可访问 GitHub：imgui docking、ImGuiColorTextEdit、imgui_club、ImGuiFileDialog、SDL2 release-2.32.10（5 个 FetchContent）；或离线预置 `_deps` / 用 `FETCHCONTENT_SOURCE_DIR_<LABEL>` 指向本地镜像。
+- 复用判断：imgui label 与现有 `build\_deps\imgui-src` 同名，仅当 `FETCHCONTENT_BASE_DIR` 指向同一目录时可复用；SDL2/colortextedit/club/file-dialog 在现有 `_deps` 缺失，必须拉取。
+- 链接阶段依赖 `ps2_recomp_lib / ps2_analyzer_lib / ps2_test_lib` 已先构建；`ps2_test_function_table` 对象按目标存在条件链接。
+
+**方案 B — 单 TU 语法检查（无 FetchContent、不链接，低成本摸底）**
+
+- `StudioState.hpp` 自身**不包含** imgui/SDL；其外部依赖为 recomp 头（ps2xRecomp/include）、analyzer 头（ps2xAnalyzer/include/ps2recomp/elf_analyzer.h）、test `MiniTest.h`（ps2xTest/include）。
+- 可用一个 stub TU 仅 `#include "StudioState.hpp"`，clang `-fsyntax-only` 或 MSVC `/Zs`，配三个 include 目录，核验 recomp/analyzer/test API 表面、`std::future/mutex/atomic` 用法与常量/枚举漂移。
+- 覆盖盲区：`GUI.cpp` / `main.cpp` 的 imgui/SDL 调用不在此检查内；imgui_internal/TextEditor/ImGuiFileDialog/SDL2 头仍需方案 A 才能编译。
+- 前置阻塞：先确认 `elf_analyzer.h` 传递包含的头能被现有 recomp 头解析；`MiniTest.h` 自包含。
+
+**方案 C — 离线复用**：把 5 个 FetchContent 仓库预置到本地镜像，`FETCHCONTENT_SOURCE_DIR_*` 指入；其余同方案 A。
+
+### 2.3 编译侧缺口与风险（留档）
+
+1. **API 漂移未验证**：Studio 从未在本 checkout 构建，`StudioState.hpp` 与 recomp/analyzer 头之间的签名/类型漂移无编译证据；方案 B 先摸底，方案 A 闭环。
+2. **SDL2 与 SDL3 共存**：runtime 前端走 SDL3（`PS2X_ENABLE_SDL3:BOOL=ON`），Studio 链接 SDL2；两套 SDL 运行时同时进入链接需排查符号冲突（imgui SDL2 backend）。
+3. **测试库目标**：`ps2_test_function_table` 为条件对象链接；须确保 `ps2_test_lib` 与该目标均已构建。
+4. **字体资产**：`external\Font\*.ttf` 无 CMake 拷贝/安装规则；构建后运行期字体路径需人工核对。
+5. **网络依赖**：首次配置无离线预置时，5 个 FetchContent 全部依赖 GitHub 可达性。
+
+---
+
+## 3. run.ps1 与两个 bat 的实际执行验证方案（任务 3）
+
+### 3.1 证据清单
+
+**`ApeEscape3_Recomp\scripts\run.ps1`**（L1–182）
+- 参数：`TimeoutSeconds=15` L25；`ElfPath="SCAJ_201.44"` L26；`AdditionalArgs` L27；`CheckOnly` L28；`CheckOnly` 把超时压到 2s L33–35。
+- 预flight：runner 路径 L38–39；`Test-Path` 失败 `exit 1` L41–44；ELF 解析 L46–54，失败 `exit 1` L51–53；日志目录 L57–60。
+- 进程：`Start-Process -PassThru` L84；输出/错误读者 L89–92；轮询循环 L97–110。
+- 超时强杀 L114–148：PS7+ 且反射到 `Kill(bool)` → `$process.Kill($true)` L124–127；5.1/.NET Framework 走 `taskkill.exe /PID $process.Id /T /F` L130–137，按 `$LASTEXITCODE` 检查并兜底 `Kill()`；外层 catch 记录失败 L139–147，内层兜底失败亦记录 L142–146（无空 catch）。
+- 退出码：`$exitCode = $process.ExitCode` L174；`Dispose()` L175；`$timedOut` → `exit 124` L179–180；否则 `exit $exitCode` L182。
+- `finally`：释放读者/流、删除临时 out/err L166–173。
+
+**`C:\Users\nb\Desktop\zhz3\启动游戏.bat`**（L1–42）
+- `setlocal` L3；环境变量 L10–18；`VK_ICD_FILENAMES` L21；`PATH` L24；ELF 存在性预检 L26–31（`exit /b 1` L30）；runner 预检 L33–37（`exit /b 1` L36）；启动 L39；`endlocal` L40；`pause` L41。
+
+**`C:\Users\nb\Desktop\zhz3\启动游戏_DX11.bat`**（L1–50）
+- `setlocal` L3；环境 L14–21；`PS2X_SDL_RD=0` L23；`PS2X_GS_COMPARE=` 清空 L24；`rd` 分支 L25；`cmp` 分支置 `COMPARE=1` L26；`VK_ICD/PATH` L30–31；预检 L33–38、L40–44；诊断回显 L46；启动 L47；`endlocal` L48；`pause` L49。
+
+**运行前提（本机 Test-Path 取证，均为 True）**
+- runner：`build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`
+- ELF：`SCAJ_201.44`（仓库根）
+- ISO：`C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso`
+
+### 3.2 验证步骤（串行、可清理；不得并行跑游戏）
+
+**前置门禁**
+1. 先枚举 `ps2EntryRunner` 进程：`Get-Process ps2EntryRunner -ErrorAction SilentlyContinue`；记录 PID 列表，基线必须为空。
+2. 全程一次只跑一个游戏进程；上一轮未完全终止前不得启动下一轮。
+
+**A. run.ps1 短时启动 + 终止**
+1. `.\scripts\run.ps1 -CheckOnly`（2s 超时边界）。
+2. 观察：超时路径是否走到任务树强杀；日志写入 `logs\run_<timestamp>.log`；临时 out/err 是否被 `finally` 删除。
+3. 退出码核验：
+   - 被超时强杀 → 脚本 `exit 124`；
+   - runner 自行退出 → 回传 `$process.ExitCode`；
+   - 预flight失败 → `exit 1`。
+4. 终止后再次枚举进程：若有残留子进程，`taskkill.exe /PID <pid> /T /F` 兜底；记录 PID 与进程树。
+5. 环境变量作用域：PS 脚本本身不设置 `PS2X_*`；子进程继承父 shell 环境；在全新 shell 中确认默认 `PS2X_GS_COMPARE` 未定义。
+
+**B. 普通 bat 环境隔离**
+1. 全新 `cmd` 中启动 `启动游戏.bat`；游戏退出（或被终止）后，在同一父 shell 执行 `set | findstr /I "PS2X"`：`setlocal/endlocal` 作用域内应**不残留**任何 `PS2X_*` 变量。
+2. 预检失败路径（ELF/runner 缺失）返回 `exit /b 1`；正常启动后 `ERRORLEVEL` 为 exe 退出码，但 bat 末尾是 `endlocal` + `pause`，**未显式 `exit /b %ERRORLEVEL%`**（见 3.3 缺口）。
+
+**C. DX11 bat 分支变量**
+1. 无参启动：诊断回显 L46 应显示 `PS2X_GS_COMPARE=`（空）、`PS2X_SDL_RD=0`。
+2. `启动游戏_DX11.bat cmp`：`COMPARE=1`；`启动游戏_DX11.bat rd`：`SDL_RD=1`。
+3. 退出后父 shell 复查无 `PS2X_*` 残留；`VK_ICD_FILENAMES`/`PATH` 增补随 `endlocal` 回滚。
+
+**D. 清理与回滚检查**
+- 日志：`logs\run_*.log`；临时文件由脚本 `finally` 删除；bat 不写临时文件。
+- 运行期写入：`studio_settings.ini`、`output\`（Studio 路径，本次游戏脚本不涉及）；确认无多余配置落盘。
+
+### 3.3 执行侧缺口与风险（留档，本轮不改）
+
+1. **退出码读取点**：run.ps1 L174 读取 `$process.ExitCode`；若强杀路径 `WaitForExit(3000)` 超时且进程仍存活，访问 `ExitCode` 可能抛异常；当前 catch 只包裹强杀段（L117–147），未覆盖 L174 读取。建议后续在退出码读取处补保护。
+2. **bat 退出码不显式回传**：两个 bat 启动 exe 后未 `exit /b %ERRORLEVEL%`；调用方只能拿到预检的 1 或 bat 末尾状态，exe 真实退出码不可靠透出。
+3. **GUI/显示依赖**：SDL 窗口可能阻塞；超时按进程树终止；无人值守环境勿并行跑；stdout/stderr 以日志为准。
+4. **进程树兜底**：`taskkill /T /F` 依赖系统 `taskkill.exe`；极端情况下 runner 再生子进程需人工复核进程树。
+
+---
+
+## 4. 建议修改清单（汇总，供 Critic 复核 / 总控排期）
+
+| 序号 | 文件（归属） | 建议改动 | 优先级 | 本轮状态 |
+|---|---|---|---|---|
+| R16-1 | `ps2_gif_arbiter.cpp`（Builder-B） | `GsAsyncState` 增 `std::atomic<bool> stop` + `std::thread worker`；worker 等待谓词加 stop；新增 `ps2_gs_async_shutdown()`（幂等、排空/清队、notify、局部 join）；`drain()` 停机后拒绝提交；`PacketPool` 改值持有 | 高 | 仅设计，未改 |
+| R16-2 | `ps2_runtime.cpp`（Builder-C，建议点） | `~PS2Runtime()` 在 `requestStop()` 后、`m_gs` 析构前调 `ps2_gs_async_shutdown()` | 高 | 未代改 |
+| R16-3 | `EeScheduler.cpp`（Builder-C，建议点） | `reset()` 与 `~EeScheduler()` 并列调用 arbiter shutdown/reset，避免旧包进入新会话 | 中 | 未代改 |
+| R16-4 | `ps2xStudio\CMakeLists.txt` / 源（Builder-B 域） | 方案 A 完整配置闭环；方案 B 先做 `StudioState.hpp` 单 TU 语法摸底；核查 SDL2/SDL3 链接符号冲突、字体资产拷贝规则 | 中 | 未编译 |
+| R16-5 | `scripts\run.ps1`（Builder-B） | L174 退出码读取补异常保护；强杀后等待复检进程存活 | 低 | 未改 |
+| R16-6 | 两个 `.bat`（Builder-B） | 启动 exe 后显式 `exit /b %ERRORLEVEL%`，回传真实退出码 | 低 | 未改 |
+
+## 5. 本轮未决项 / 取证限制
+
+- arbiter 析构 UAF 目前为时序与指针链取证，**尚无运行期崩溃样本**；需 R16 实现 shutdown 后在实机/runner 退出路径复核。
+- Studio 编译缺口未经过任何编译器验证；方案 B 的 stub TU 是否可脱离 FetchContent 编译，需在实现步确认 `elf_analyzer.h` 传递包含可解析。
+- run.ps1/bat 的执行验证为本轮方案设计，未实际启动游戏；串行门禁与清理步骤待执行步落实。
+- 未改 `r16_backup\` 内任何基线；未新增/删除用户文件。
+
+===== END FILE =====

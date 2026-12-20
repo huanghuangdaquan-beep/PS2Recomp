@@ -1,0 +1,850 @@
+﻿===== FILE: README.es.md | Size=15725 | Hash=A3C40AA247EB =====
+<div align="center">
+
+# God of War — Tobiichi Port
+
+[English](README.md) · [Türkçe](README.tr.md) · **Español**
+
+**Un port nativo para PC de *God of War* (PlayStation 2, NTSC-U `SCUS-97399`) para Linux y Windows.
+El código del juego se recompila estáticamente de MIPS a C++; el hardware de la PS2 no se emula, se sustituye por
+código nativo.**
+
+![Plataforma](https://img.shields.io/badge/plataforma-Linux%20%7C%20Windows%20x64-0078D6)
+![Lenguaje](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
+![Renderizador](https://img.shields.io/badge/renderizador-OpenGL-5586A4?logo=opengl&logoColor=white)
+![Lanzador](https://img.shields.io/badge/lanzador-Qt%206-41CD52?logo=qt&logoColor=white)
+![Basado en](https://img.shields.io/badge/basado%20en-PS2Recomp-8A2BE2)
+![Licencia](https://img.shields.io/badge/licencia-GPL--3.0-blue)
+
+</div>
+
+---
+
+> [!IMPORTANT]
+> Este repositorio **no contiene archivos del juego** (ISO, ejecutable, módulos IRX, datos `.PAK`) ni código generado a
+> partir de ellos. Necesitas **tu propia copia legal** de *God of War* para PS2 (versión de EE. UU., `SCUS-97399`). El
+> instalador lo genera todo en tu ordenador a partir de tu imagen del disco; nada derivado del juego sale de él.
+
+## Índice
+
+- [Sobre el nombre](#sobre-el-nombre)
+- [Qué es](#qué-es)
+- [Características](#características)
+- [Requisitos](#requisitos)
+- [Instalación en Windows](#instalación-en-windows)
+- [Instalación en Linux](#instalación-en-linux)
+- [Jugar](#jugar)
+- [Rendimiento](#rendimiento)
+- [Actualizar](#actualizar)
+- [Solución de problemas](#solución-de-problemas)
+- [Cómo funciona](#cómo-funciona)
+- [Estructura del repositorio](#estructura-del-repositorio)
+- [Colaboradores](#colaboradores)
+- [Créditos y licencia](#créditos-y-licencia)
+
+## Sobre el nombre
+
+El proyecto toma su nombre de **Origami Tobiichi** (鳶一折紙), personaje del anime y las novelas ligeras
+***Date A Live*** (DAL).
+
+## Qué es
+
+En lugar de emular la PlayStation 2 instrucción a instrucción, este proyecto **traduce el ejecutable original del
+juego (`SCUS_973.99`) a C++** con [PS2Recomp](https://github.com/ran-j/PS2Recomp) y lo compila como un programa
+nativo. Alrededor del código del juego hay un runtime que hace de forma nativa el trabajo del hardware de la PS2:
+
+| Parte de la PS2 | En este port |
+|---|---|
+| **CPU EE** (código del juego) | Recompilada a C++ (~6.400 funciones) |
+| **VU1** (microcódigo de la unidad vectorial) | Compilado por adelantado a C++ a partir del microcódigo que usa el juego |
+| **GS** (gráficos) | Renderizador nativo en OpenGL con render targets en la GPU, resolución interna 1×–4× |
+| **IOP** (procesador de E/S) | Los módulos IRX del juego, compilados por adelantado a C++ |
+| **Sonido, mando, tarjeta de memoria, vídeos** | Servicios nativos: motor de sonido, mando/teclado/ratón, tarjeta `.ps2`, vídeos MPEG-2 (libmpeg2) |
+
+## Características
+
+| | |
+|---|---|
+| **Lanzador** | Tarjeta gráfica, ventana/pantalla completa, resolución, relación de aspecto, filtro de imagen, resolución interna, límite de cuadros, teclado, trucos — en turco, inglés y español |
+| **Panorámico** | Cámara Hor+ real (16:9, 16:10, 21:9) basada en el parche de PCSX2; los vídeos pasan a las versiones panorámicas del propio juego y llenan la pantalla |
+| **Imagen** | Bilineal suave o bicúbico con realce ajustable, FXAA opcional |
+| **Vídeos** | Todos los vídeos se reproducen de forma nativa, a velocidad real y con su sonido |
+| **Aspecto original** | Los iconos de botones de PlayStation y el HUD del propio juego |
+| **Teclado y ratón** | Distribución completa y reasignable; cualquier mando funciona también |
+| **Fijar objetivo** | **Alt** fija el enemigo más cercano; mover el ratón a izquierda o derecha cambia de objetivo |
+| **Combate ágil** | Los ataques y bloqueos salen antes de una voltereta, y una pulsación de ataque perdida se reintenta un momento |
+| **Menú de trucos** | **F2** en la partida: inmortalidad, matar de un golpe, magia y Furia de los Dioses infinitas, orbes al máximo, todas las mejoras y poderes, desbloquear todos los extras |
+| **FPS en pantalla** | Cuadros del juego y de la ventana en una esquina (opción del lanzador) |
+
+## Requisitos
+
+- **La imagen de tu disco de *God of War* (EE. UU., `SCUS-97399`)** como archivo `.iso` (unos 8 GB). Créala desde tu
+  propio disco con cualquier programa de copia de DVD.
+- **20 GB libres en disco** (el disco extraído, unos 8 GB, más la compilación).
+- **Una CPU x86 de 64 bits** (4 núcleos o más recomendados; en Windows debe tener **AVX2**, como toda CPU Intel desde
+  2013 y toda AMD desde 2015) y **8 GB de RAM** (16 GB recomendados al compilar).
+- **Una GPU con OpenGL 4.3 o superior**: cualquier tarjeta NVIDIA/AMD o los gráficos integrados de una CPU
+  Intel/AMD reciente.
+- **Windows 10/11 x64** o una distribución **Linux** (Arch/CachyOS, Ubuntu 24.04+, Fedora 40+ o similar).
+- Tiempo: la primera compilación tarda **30–90 minutos** según la CPU. Las actualizaciones solo recompilan lo que
+  cambia.
+
+## Instalación en Windows
+
+1. **Descarga el proyecto.** Pulsa **Code → Download ZIP** en GitHub y descomprímelo, o con Git:
+   ```bat
+   git clone https://github.com/YYOzcan/Tobiichi-Port.git
+   ```
+   Si puedes, usa una ruta corta y sin caracteres especiales (por ejemplo `C:\Juegos\Tobiichi-Port`).
+2. **Copia tu imagen del disco** en la carpeta `game` del proyecto con el nombre `God of War.iso`.
+3. **Solo la primera vez — instala las herramientas.** Abre la carpeta del proyecto, escribe `cmd` en la barra de
+   direcciones, pulsa Intro y ejecuta:
+   ```bat
+   instalar.cmd -Herramientas
+   ```
+   Instala con `winget` Git, Python 3 y Visual Studio 2022 Build Tools (compilador de C++, CMake y Ninja). Windows
+   pide permiso de administrador: acéptalo. Tarda 15–30 minutos y después sigue solo con el paso 4.
+4. **Compila.** Si las herramientas ya están instaladas, basta con **hacer doble clic en `instalar.cmd`**. El
+   instalador:
+   1. extrae el disco en `game\` (después ya no hace falta la `.iso`);
+   2. compila el recompilador y traduce `SCUS_973.99` a C++;
+   3. compila el juego (`ps2EntryRunner.exe`) y el lanzador — si Qt 6 no está instalado, lo descarga solo en
+      `herramientas\qt`;
+   4. **optimiza**: el juego se abre solo durante 4 minutos y juega el principio del primer nivel con pulsaciones
+      automáticas. **No toques el teclado ni el ratón en este paso.** Guarda el microcódigo de VU1 y los módulos del
+      IOP que usa el juego y los recompila como código nativo (mucho más rápido);
+   5. crea el acceso directo **God Of War - Tobiichi Port** en el escritorio y en el menú Inicio.
+5. **Juega** desde el acceso directo. En el lanzador revisa una vez la pestaña **Archivos** (todo debería estar
+   detectado) y pulsa **JUGAR**.
+
+Opciones: `instalar.cmd -Iso "D:\ruta\God of War.iso"` usa una imagen de otra carpeta; `-SinOptimizar` omite el paso
+4.4; `-Optimizar` lo repite más adelante.
+
+## Instalación en Linux
+
+1. **Instala las dependencias.**
+   - **Arch / CachyOS / Manjaro:**
+     ```bash
+     sudo pacman -S --needed base-devel cmake ninja python git qt6-base qt6-declarative qt6-svg
+     ```
+   - **Ubuntu / Debian:**
+     ```bash
+     sudo apt install build-essential cmake ninja-build python3 git libgl-dev libx11-dev libxrandr-dev \
+       libxinerama-dev libxcursor-dev libxi-dev libxkbcommon-dev libwayland-dev libasound2-dev qt6-base-dev qt6-declarative-dev \
+       qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-dialogs \
+       qml6-module-qtquick-effects qml6-module-qtquick-shapes qml6-module-qtquick-particles qml6-module-qtcore
+     ```
+   - **Fedora:**
+     ```bash
+     sudo dnf install gcc-c++ cmake ninja-build python3 git mesa-libGL-devel libX11-devel libXrandr-devel \
+       libXinerama-devel libXcursor-devel libXi-devel libxkbcommon-devel wayland-devel alsa-lib-devel \
+       qt6-qtbase-devel qt6-qtdeclarative-devel
+     ```
+2. **Descarga el proyecto:**
+   ```bash
+   git clone https://github.com/YYOzcan/Tobiichi-Port.git
+   cd Tobiichi-Port
+   ```
+3. **Copia tu imagen del disco** a `game/God of War.iso` (o pasa su ruta en el siguiente paso).
+4. **Ejecuta el instalador:**
+   ```bash
+   ./instalar.sh                                  # o: ./instalar.sh "/ruta/God of War.iso"
+   ```
+   Hace lo mismo que en Windows: extrae el disco en `game/`, genera el código C++, compila el juego y el lanzador,
+   **optimiza** (el juego se abre solo 4 minutos — no toques el teclado ni el ratón) y añade
+   **God Of War: Tobiichi Port** al menú de aplicaciones.
+   Opciones: `--sin-optimizar`, `--optimizar [segundos]`, `--jobs N`.
+5. **Juega** desde el menú de aplicaciones o con `launcher/build/tobiichi-launcher`. Sin el lanzador: `./run_gow.sh`.
+
+## Jugar
+
+**Teclado y ratón (distribución por defecto, reasignable en el lanzador):**
+
+| Acción | Tecla | Acción | Tecla |
+|---|---|---|---|
+| Moverse | **W A S D** | Esquivar (stick derecho) | **Ctrl + W A S D** |
+| Ataque ligero (□) | **Clic izquierdo** | Ataque fuerte (△) | **Clic derecho** |
+| Saltar (✕) | **Espacio** | Agarrar (○) | **F** |
+| Bloquear (L1) | **Q** | R1 | **E** |
+| L2 / R2 (magia) | **Mayús / Ctrl** | Furia de los Dioses | **V** |
+| Magias 1–4 | **1 2 3 4** | Espada de Artemisa (L1 + R1) | **Clic central** |
+| Cruceta | **Flechas** | Cámara (stick derecho) | **I J K L** |
+| Start / Select | **Intro / Tab** | Fijar objetivo | **Alt** (el ratón cambia de objetivo) |
+
+**Atajos:** **F2** menú de trucos · **F11** pantalla completa · **F1** panel de desarrollo. **Mandos:** DualShock 4,
+DualSense, Xbox y otros funcionan directamente (con vibración en Windows).
+
+**Tarjeta de memoria:** las partidas se guardan en `game/Mcd001.ps2` (tarjeta compatible con PCSX2; puedes copiar ahí
+la tuya de PCSX2).
+
+## Rendimiento
+
+La lógica del juego va atada al VBlank de 60 Hz de la PS2, así que **el juego nunca pasa de 60 cuadros/s**; el port lo
+mantiene a velocidad real (pierde cuadros en lugar de ir a cámara lenta).
+
+- **GPU dedicada (NVIDIA/AMD):** lo normal es 60 cuadros/s con resolución interna 2×–3×.
+- **Gráficos integrados** (por ejemplo Radeon 680M): 1×–2×. Medido en el combate de la cubierta del barco a 1×:
+  50–60 cuadros/s con el perfil de energía *rendimiento*; con batería o *ahorro de energía* baja el reloj de la CPU y
+  con él los cuadros.
+- Lo más pesado es el hilo de VU1 (CPU). Repetir la optimización después de jugar zonas nuevas
+  (`./instalar.sh --optimizar` / `instalar.cmd -Optimizar`) convierte más de ese trabajo en código nativo.
+
+## Actualizar
+
+```bash
+git pull
+./instalar.sh          # Windows: instalar.cmd
+```
+Solo se recompilan los archivos que cambian; el disco extraído y el código de VU1/IOP guardado se conservan.
+
+## Solución de problemas
+
+| Problema | Solución |
+|---|---|
+| "No encuentro la ISO" | Ponla en `game/God of War.iso` o pasa su ruta al instalador. Solo funciona la versión de EE. UU. (`SCUS-97399`). |
+| El juego va lento | Ejecuta la optimización (`--optimizar`); elige resolución interna 1× o 2×; en portátiles usa el perfil de energía *rendimiento*. |
+| El lanzador no compiló en Linux | Instala los paquetes de Qt 6 de arriba y vuelve a ejecutar `./instalar.sh`. `./run_gow.sh` juega sin él. |
+| Windows: "falta Visual Studio" | Ejecuta `instalar.cmd -Herramientas`. |
+| Pantalla negra o cierre en una GPU antigua | El renderizador necesita OpenGL 4.3; actualiza el controlador gráfico. |
+| ¿Dónde están los registros? | Lanzador: **Otros → Último registro del juego**. Instalador: `build-gen/` (`recomp.log`, `optimizar.log`). |
+
+## Cómo funciona
+
+```mermaid
+flowchart LR
+    ISO[Tu ISO de God of War] --> X[instalar: extraer en game/]
+    X --> ELF[SCUS_973.99]
+    ELF --> R[ps2_recomp]
+    M[config/funcmap.csv<br/>recomp.template.toml] --> R
+    R --> C[~6.400 archivos C++]
+    O[src/gow_overrides.cpp] --> B[CMake + Ninja]
+    C --> B
+    RT[Runtime de PS2Recomp<br/>GS, VU1, IOP, sonido] --> B
+    V[Código de VU1 e IOP<br/>guardado por instalar] --> B
+    B --> G[ps2EntryRunner]
+    L[Lanzador] -->|ajustes| G
+```
+
+Más: [`docs/ULTIMATE.md`](docs/ULTIMATE.md) (esta versión), [`docs/waffle/`](docs/waffle/README.md) (documentación
+del runtime de Waffle565, en inglés), [`docs/`](docs/) (registro de la investigación y notas anteriores).
+
+## Estructura del repositorio
+
+```
+.
+├── instalar.sh / instalar.cmd / instalar.ps1   # instaladores (Linux / Windows)
+├── run_gow.sh                                  # jugar sin el lanzador (Linux)
+├── game/                                       # aquí va tu disco extraído (git lo ignora)
+├── config/                                     # mapa de funciones y configuración del recompilador (con el parche panorámico)
+├── src/                                        # reemplazos propios del juego (gow_overrides.cpp)
+├── PS2Recomp/                                  # recompilador y runtime (GS, VU1, IOP, sonido, mando, tarjeta de memoria)
+├── launcher/                                   # God Of War: Tobiichi Launcher (Qt 6)
+├── tools/                                      # generadores de código de VU1/IOP, extractor de ISO, diagnóstico
+└── docs/                                       # documentación
+```
+
+## Colaboradores
+
+<table>
+  <tr>
+    <td align="center"><a href="https://github.com/YYOzcan"><img src="https://github.com/YYOzcan.png?size=100" width="100" alt="YYOzcan"/><br/><b>YYOzcan</b></a><br/>Tobiichi Port: port a Linux, lanzador, panorámico, extras de juego, integración</td>
+    <td align="center"><a href="https://github.com/Waffle565"><img src="https://github.com/Waffle565.png?size=100" width="100" alt="Waffle565"/><br/><b>Waffle565</b></a><br/><a href="https://github.com/Waffle565/God-Of-War-Native-Port">God-Of-War-Native-Port</a>: renderizador nativo del GS, IOP y VU1 compilados a C++, vídeos, sonido, tarjeta de memoria</td>
+    <td align="center"><a href="https://github.com/KIexster"><img src="https://github.com/KIexster.png?size=100" width="100" alt="KIexster"/><br/><b>KIexster</b></a><br/><a href="https://github.com/KIexster/god-of-war-recomp">god-of-war-recomp</a>: la cadena de recompilación de God of War, el compilador de VU1 y las correcciones del runtime en que se basa este port</td>
+  </tr>
+</table>
+
+## Créditos y licencia
+
+- [**PS2Recomp**](https://github.com/ran-j/PS2Recomp) de ran-j y colaboradores — recompilador y runtime (GPL-3.0).
+- [**Fork del runtime de SotC de LightVelox**](https://github.com/LightVelox/PS2Recomp/tree/ac9efa070638ad3b3accd284de6f898d5ab271d1) (Taylor N. Albarnaz) — contexto OpenGL del GS y correcciones del EE (GPL-3.0).
+- [**PCSX2**](https://github.com/PCSX2/pcsx2) — referencia para la verificación; intérprete de VU y código de referencia del EE (GPL-3.0+).
+- Panorámico basado en el parche "Widescreen 16:9" de PCSX2 para SCUS-97399 de nemesis2000 y CRASHARKI.
+- [libmpeg2](https://libmpeg2.sourceforge.io/) (GPL-2.0+), [raylib](https://www.raylib.com/) (zlib), [Dear ImGui](https://github.com/ocornut/imgui) (MIT), [Qt 6](https://www.qt.io/) (LGPL-3.0), fuente [Cinzel](https://github.com/NDISCOVER/Cinzel) (SIL OFL 1.1).
+- *God of War* © Sony Interactive Entertainment / Santa Monica Studio. Este proyecto no está afiliado ni respaldado
+  por Sony. No se distribuye contenido del juego. *Date A Live* y Origami Tobiichi © Koushi Tachibana / Tsunako /
+  KADOKAWA.
+
+El código de este repositorio se publica bajo la **Licencia Pública General de GNU v3.0**, como PS2Recomp. Ver
+[`LICENSE`](LICENSE).
+
+===== END FILE =====
+===== FILE: README.md | Size=6366 | Hash=5112446EC641 =====
+# Research notes (index)
+
+Working documents for whoever continues the project (a person or another AI). Each one says what was
+done, how it was measured, and what is left.
+
+Newest first: by the date in the file name, and inside one date by the time the file was last changed.
+The one document whose name carries no date (`vu1-x64-jit.md`) is listed last.
+
+| Document | Subject |
+|---|---|
+| [gow1-visual-bugs-postmortem-2026-10-30.md](gow1-visual-bugs-postmortem-2026-10-30.md) | The full post-mortem of the JP visual-bug campaign (in Chinese): five layered root causes fixed in one day (shuffle leaks the GL program -> black screen; present leaks it too + the vertex ring wraps unfenced -> corrupted picture; dangling shuffle target pointers; the TFX HIGHLIGHT additive term written as +v.a instead of the constant 0x80 -> white fragments), the falsified detours (uv=(0,0), the palette, the red ramp that is really warm vertex lighting), the new diagnostics (`GOW_GS_HW_ERRTRACE/FLICKERLOG/SHIFTLOG/SW_DIAG`), the software rasteriser (`PS2X_GS_RENDERER=sw`) and the CLI reference for renderer/resolution |
+| [renderer-and-resolution-cli-2026-10-30.md](renderer-and-resolution-cli-2026-10-30.md) | The CLI reference for the renderer switch and the resolution knobs, the software-rasteriser design and its known bottleneck, the fourth fix (dangling shuffle target pointers -> stable target ids) and the SHIFTLOG verdict on the reported "rolling" (3 frames at the intro's scene change, registers constant: the game's own cut) |
+| [black-screen-battle-plan-2026-10-30.md](black-screen-battle-plan-2026-10-30.md) | The JP black-screen campaign (in Chinese): the reproducible evidence chain, the falsified hypotheses, the SIF RPC completion semaphore (§8), and the FIXED root causes of §10-§12 (the shuffle path leaves the wrong GL program bound; the vertex ring wraps unfenced; present leaks the program too) |
+| [gpu-performance-2026-10-30.md](gpu-performance-2026-10-30.md) | 60 fps on weak GPUs (in Chinese): the GS batch cost, one uniform block instead of 38 glUniform calls, the persistent mapping rings, the adaptive internal resolution (`PS2X_GS_HW_SCALE=auto`) and the window size as the real cut in the frame rate |
+| [jp-boot-state-and-measurements-2026-10-30.md](jp-boot-state-and-measurements-2026-10-30.md) | How the JP build gets in: the SIF RPC completion-semaphore bug (`SifBindRpc` never created the client's semaphore) and its fix, the `GOW_POKE_SEMA` probe that masked it, and the `game_health.py` measurement recipe with the GS/upload timings |
+| [jp-widescreen-patch-desync-2026-10-29.md](jp-widescreen-patch-desync-2026-10-29.md) | The USA wide-screen field-of-view block copied into the JP template with only the addresses remapped: 120 mismatching instructions in `sub_00169560` and the boot deadlock at `0x45000000` |
+| [yuanbao-repair-plan-2026-10-29.md](yuanbao-repair-plan-2026-10-29.md) | Repair plan for the external Yuanbao (元宝) diagnosis (in Chinese): 6 blockers, the proposed fix per blocker, 8 AI repair prompts, and the points where that external opinion does not match the repo |
+| [jp-edition-boot-fixes-2026-10-29.md](jp-edition-boot-fixes-2026-10-29.md) | JP edition boot blockers: the OpenGL 4.6 -> 4.3 negotiation, the IOP drive id (`0x29D5C4` = 1), the NULL server list on an empty queue, the inverted EE thread priority order and the 73 analyzer NOP patches in the JP template |
+| [optimization-tasks-2026-10-29.md](optimization-tasks-2026-10-29.md) | The optimisation backlog for the port on the i3-4170 (in Chinese): the 30 audited findings turned into tasks T1-T16 with their expected gains, the acceptance gates and the rollback order |
+| [recompiler-optimization-review-2026-10-29.md](recompiler-optimization-review-2026-10-29.md) | Review of the MIPS-to-C++ path and the runtime: the branch trace ring written on every guest branch, the MMIO hash lookup per decoded instruction, the O(n^2) function map load, and the dispatch that is already O(1) |
+| [jp-edition-port-2026-10-29.md](jp-edition-port-2026-10-29.md) | Porting the runtime to the Japanese edition SCAJ_973.99: its own function map (`funcmap-jpn.csv`), recompiler template and overrides, the address drift between the two builds and the edition support in the pipeline |
+| [recompiler-speed-review-2026-10-28.md](recompiler-speed-review-2026-10-28.md) | Recompiler speed on the i3-4170: the wall clock of every pipeline stage (~14 min recompile, ~20 min C++ build, ~40 min total), what the recompiler already does well and the findings ranked by effect |
+| [roadmap-2026-10-27.md](roadmap-2026-10-27.md) | Code survey and next phases: direct JAL calls, dispatch/memory fast paths, ThinLTO/cache/PGO, 60 fps (early FINISH, chain, CD reads, pacing), audio, ISO/texture mods, FSR/DXGI/DLSS limits, GoW2 hook (patches 28-47) |
+| [cutscene-audio-2026-10-26.md](cutscene-audio-2026-10-26.md) | Reproduced PT-BR A01MP02 channel-block misalignment; original-disc control, raw PCM comparison and correction plan |
+| [audio-standalone-mods-2026-10-26.md](audio-standalone-mods-2026-10-26.md) | Mixer overflow regression, direct launch, audio diagnosis, HUD and mod compatibility roadmap |
+| [jit-delivery-2026-10-26.md](jit-delivery-2026-10-26.md) | Patches 19-23, disc scan/cache, miss capture, incremental compilation, launcher integration, real-game JIT validation and next patches |
+| [vu1-jit-prototype-2026-10-26.md](vu1-jit-prototype-2026-10-26.md) | VU1 code for every area: disc extraction (tools/disc/vu1_from_disc.py), background clang compiler (patch 17) |
+| [handoff-2026-10-25-performance-phases.md](handoff-2026-10-25-performance-phases.md) | Performance phases 1-5 (patches 10-13), frame timeline, how to measure |
+| [ps2-ports-review-2026-10-25.md](ps2-ports-review-2026-10-25.md) | Review of other PS2 ports (rac-rs, PS2Recomp, SpartanPort) that produced the phases |
+| [vu1-x64-jit.md](vu1-x64-jit.md) | The in-process x86-64 VU1 JIT (engine/patches/18, 27): design, contracts with the dispatcher, speed work to AOT parity, tests and measurement scripts, how to extend it, bugs found, risks |
+
+Rules that hold for all of them: runtime changes are new `engine/patches/NN-*.patch` files (never edit an applied patch's
+context), game data never leaves `data/`, and measurements name the machine and the settings.
+
+===== END FILE =====
+===== FILE: README.pt-BR.md | Size=6843 | Hash=8801B149F02D =====
+<div align="center">
+
+# God of War — Native PC
+
+[English](README.md) · **Português (Brasil)**
+
+Um port nativo para PC de *God of War* (PS2, NTSC-U `SCUS-97399`), feito recompilando estaticamente o código MIPS
+R5900 para C++, com launcher instalador, compilação em um clique, suporte a traduções de fãs e meta de 60 fps.
+
+![platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)
+![C++](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
+![build](https://img.shields.io/badge/build-CMake%20%2B%20Ninja-064F8C?logo=cmake&logoColor=white)
+![based on](https://img.shields.io/badge/based%20on-PS2Recomp-8A2BE2)
+![status](https://img.shields.io/badge/status-experimental-orange)
+![license](https://img.shields.io/badge/license-GPL--3.0-blue)
+
+</div>
+
+> [!IMPORTANT]
+> Este repositório **não contém arquivos do jogo**. Você precisa da sua própria cópia de God of War. O runtime nativo
+> (**PS2Recomp**, ampliado por Waffle565, KIexster e pelo port Tobiichi) é **obrigatório**; o launcher o baixa, ele não
+> fica guardado aqui. Atribuição completa: [`CREDITS.md`](CREDITS.md).
+
+## Conteúdo
+
+- [O que é](#o-que-é)
+- [Obrigatório: o runtime PS2Recomp](#obrigatório-o-runtime-ps2recomp)
+- [Requisitos](#requisitos)
+- [Como usar](#como-usar)
+- [Desempenho](#desempenho)
+- [Traduções e idiomas](#traduções-e-idiomas)
+- [God of War II](#god-of-war-ii)
+- [Estrutura](#estrutura)
+- [Créditos e licença](#créditos-e-licença)
+
+## O que é
+
+O executável do jogo (`SCUS_973.99`) é traduzido de MIPS para C++ pelo **PS2Recomp** e compilado como um programa
+Windows. O hardware do PS2 (GS, VU1, IOP, som, controle, memory card) é substituído por código nativo — não é um
+emulador. Este projeto junta o trabalho de vários autores (veja [`CREDITS.md`](CREDITS.md)) num instalador único:
+
+- **Launcher com instalação**: verifica os requisitos, **baixa o runtime PS2Recomp**, identifica sua ISO, compila o
+  jogo com barra de progresso e abre o jogo — tudo na mesma janela.
+- **Uma ISO basta**: a original (USA) ou uma tradução de fãs reconhecida. Com várias ISOs (ex.: a original e a
+  traduzida) cada idioma fica jogável e o launcher **pergunta em qual idioma você quer jogar**.
+- **Otimizado para 60 fps**: o código da VU1 e do IOP vira código nativo; enquanto você joga, o código novo é gravado
+  e "Acelerar áreas visitadas" o compila.
+
+## Obrigatório: o runtime PS2Recomp
+
+Sem o runtime nada é recompilado nem roda. Ele **não faz parte deste repositório**: o launcher (**Instalação →
+Baixar runtime**) ou o `build.cmd` o baixa em `engine/runtime/`, na versão fixada em
+[`engine/runtime.toml`](engine/runtime.toml) (Tobiichi-Port, que inclui o PS2Recomp de ran-j com as extensões de
+Waffle565 e KIexster), e aplica [`engine/patches`](engine/patches).
+
+## Requisitos
+
+| | |
+|---|---|
+| Sistema | Windows 10/11 64 bits |
+| Processador | x86-64 com **AVX2** (Intel 2013+, AMD 2015+); 4 núcleos ou mais |
+| Memória | 8 GB (16 GB recomendado para compilar) |
+| Placa de vídeo | OpenGL 4.3+ |
+| Disco | ~25 GB livres (disco extraído + compilação) |
+| Ferramentas | [Git](https://git-scm.com/download/win), [Python 3](https://www.python.org/downloads/windows/); o compilador C++ (clang, llvm-mingw) é baixado pela primeira compilação. [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) só para `-Toolchain msvc` ou para compilar o launcher |
+| Jogo | Sua ISO de **God of War (NTSC-U, SCUS-97399)** ou uma tradução reconhecida |
+
+## Como usar
+
+1. Tenha o launcher, de um destes jeitos:
+   - **Instalador (mais fácil):** baixe `gow-native-pc-setup.exe` em
+     [Releases](https://github.com/Vnnc1/gow-native-pc/releases), execute e clique em **INSTALAR** (sem
+     administrador, só para o seu usuário). Ele cria atalhos no Menu Iniciar / área de trabalho e uma entrada em
+     *Aplicativos* do Windows para desinstalar.
+   - **Pelo código-fonte:** clone este repositório e rode, na pasta dele:
+
+     ```bat
+     build.cmd -Stages launcher
+     ```
+
+     Na primeira vez ele baixa o Qt 6 (cerca de 1 GB). Ao terminar, aparece **`God of War Launcher.lnk`** na pasta
+     do repositório: dê dois cliques.
+2. No launcher → aba **Instalação**:
+   1. instale o que faltar em **Requisitos**;
+   2. **Baixar runtime**;
+   3. **Adicionar ISO…** (uma ou mais);
+   4. **Instalar e compilar** — a primeira vez leva cerca de 15 a 30 minutos, conforme o processador (baixa uma vez o
+      compilador clang, llvm-mingw); com "Otimizar para 60 fps" o jogo abre sozinho por 4 minutos e é compilado de novo
+      no fim (não mexa).
+3. **JOGAR**. Em **Outros → Idioma do jogo** você troca o idioma.
+
+Pelo terminal: `build.cmd -Discs "D:\God of War (USA).iso"` (exemplos no [`build.cmd`](build.cmd)).
+
+## Desempenho
+
+O jogo é limitado a 60 quadros por design (a lógica segue o VBlank de 60 Hz do PS2). Resultados medidos e relatados
+em várias máquinas, com cada combinação de código testada: [`docs/tested-hardware.md`](docs/tested-hardware.md).
+A mesma configuração pode dar resultados diferentes em outra máquina — trate a tabela como referência.
+
+## Traduções e idiomas
+
+Traduções de fãs são reconhecidas pelo executável (`games/gow1/game.toml`, `[[editions]]`). Uma tradução que só muda
+dados (textos) roda sozinha ou sobre o disco original: [`docs/translations.md`](docs/translations.md).
+
+## God of War II
+
+Planejado: a arquitetura é por jogo (`games/<id>/`), mas o port do GoW II ainda não existe. O que falta:
+[`games/gow2/README.md`](games/gow2/README.md).
+
+## Estrutura
+
+```
+engine/     runtime.toml (qual runtime baixar) + patches numerados (com origem e motivo em cada um)
+games/      perfis por jogo: gow1 (jogável), gow2 (planejado)
+launcher/   o launcher Qt 6: instalação + jogo
+installer/  o instalador .exe da release (Win32, junta launcher + ferramentas num arquivo; build.cmd -Stages installer)
+tools/      disc/ (identificar, extrair, preparar discos), pipeline/ (compilação)
+docs/       arquitetura, hardware testado, traduções, como adicionar um jogo
+data/       (gerado, fora do git) discos preparados, saves, logs, código gravado
+```
+
+Para quem for manter o código (inclusive IAs): [`AGENTS.md`](AGENTS.md).
+
+## Créditos e licença
+
+GPL-3.0 — veja [`LICENSE`](LICENSE). Este projeto é derivado do PS2Recomp (ran-j), do God-Of-War-Native-Port
+(Waffle565), do god-of-war-recomp (KIexster) e do Tobiichi-Port (YYOzcan); a lista completa e o que veio de cada um
+está em [`CREDITS.md`](CREDITS.md). God of War é marca registrada da Sony Interactive Entertainment.
+
+Repositório: `https://github.com/Vnnc1/gow-native-pc`
+
+===== END FILE =====
+===== FILE: README.tr.md | Size=15431 | Hash=61A6AE1080EF =====
+<div align="center">
+
+# God of War — Tobiichi Port
+
+[English](README.md) · **Türkçe** · [Español](README.es.md)
+
+***God of War*'un (PlayStation 2, NTSC-U `SCUS-97399`) Linux ve Windows için yerel PC portu.
+Oyunun kodu MIPS'ten C++'a statik olarak yeniden derlenir; PS2 donanımı emüle edilmez, yerel kodla değiştirilir.**
+
+![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20x64-0078D6)
+![Dil](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
+![Çizici](https://img.shields.io/badge/çizici-OpenGL-5586A4?logo=opengl&logoColor=white)
+![Başlatıcı](https://img.shields.io/badge/başlatıcı-Qt%206-41CD52?logo=qt&logoColor=white)
+![Temel](https://img.shields.io/badge/temel-PS2Recomp-8A2BE2)
+![Lisans](https://img.shields.io/badge/lisans-GPL--3.0-blue)
+
+</div>
+
+---
+
+> [!IMPORTANT]
+> Bu depo **hiçbir oyun dosyası içermez** (ISO, çalıştırılabilir dosya, IRX modülleri, `.PAK` verisi) ve bunlardan
+> üretilmiş kod da içermez. PS2 için *God of War*'un **kendi yasal kopyanız** gerekir (ABD sürümü, `SCUS-97399`).
+> Kurulum her şeyi sizin bilgisayarınızda, sizin disk kalıbınızdan üretir; oyundan türetilen hiçbir şey dışarı çıkmaz.
+
+## İçindekiler
+
+- [İsim hakkında](#i̇sim-hakkında)
+- [Bu nedir?](#bu-nedir)
+- [Özellikler](#özellikler)
+- [Gereksinimler](#gereksinimler)
+- [Windows'ta kurulum](#windowsta-kurulum)
+- [Linux'ta kurulum](#linuxta-kurulum)
+- [Oynamak](#oynamak)
+- [Performans](#performans)
+- [Güncelleme](#güncelleme)
+- [Sorun giderme](#sorun-giderme)
+- [Nasıl çalışır?](#nasıl-çalışır)
+- [Depo yapısı](#depo-yapısı)
+- [Katkıda bulunanlar](#katkıda-bulunanlar)
+- [Emeği geçenler ve lisans](#emeği-geçenler-ve-lisans)
+
+## İsim hakkında
+
+Proje adını ***Date A Live*** (DAL) anime ve hafif roman serisinin karakteri **Origami Tobiichi**'den (鳶一折紙)
+alır.
+
+## Bu nedir?
+
+Bu proje PlayStation 2'yi komut komut emüle etmek yerine **oyunun orijinal çalıştırılabilir dosyasını
+(`SCUS_973.99`) C++'a çevirir** ([PS2Recomp](https://github.com/ran-j/PS2Recomp) ile) ve yerel bir programa derler.
+Oyun kodunun etrafında, PS2 donanımının işini yerel olarak yapan bir çalışma ortamı (runtime) bulunur:
+
+| PS2 parçası | Bu portta |
+|---|---|
+| **EE CPU** (oyun kodu) | C++'a yeniden derlenmiş (~6.400 fonksiyon) |
+| **VU1** (vektör birimi mikrokodu) | Oyunun kullandığı mikrokoddan önceden C++'a derlenir |
+| **GS** (grafik) | GPU render target'larıyla yerel OpenGL çizicisi, iç çözünürlük 1×–4× |
+| **IOP** (G/Ç işlemcisi) | Oyunun IRX modülleri önceden C++'a derlenir |
+| **Ses, kol, hafıza kartı, videolar** | Yerel servisler: ses motoru, kol/klavye/fare, `.ps2` hafıza kartı, MPEG-2 videolar (libmpeg2) |
+
+## Özellikler
+
+| | |
+|---|---|
+| **Başlatıcı** | Ekran kartı, pencere/tam ekran, çözünürlük, en-boy oranı, görüntü filtresi, iç çözünürlük, kare hızı sınırı, klavye düzeni, hileler — Türkçe, İngilizce ve İspanyolca |
+| **Geniş ekran** | PCSX2 yamasına dayalı gerçek Hor+ kamera (16:9, 16:10, 21:9); videolar oyunun kendi geniş ekran sürümlerine geçer ve ekranı doldurur |
+| **Görüntü** | Yumuşak bilinear ya da ayarlanabilir keskinlikte bikübik, isteğe bağlı FXAA |
+| **Videolar** | Tüm videolar yerel olarak, gerçek hızda ve sesiyle oynar |
+| **Orijinal görünüm** | Oyunun kendi PlayStation düğme simgeleri ve HUD'u |
+| **Klavye ve fare** | Tamamen yeniden atanabilir klavye/fare düzeni; her kol da çalışır |
+| **Hedef kilitleme** | **Alt** en yakın düşmana kilitlenir; fareyi sağa/sola oynatınca hedef değişir |
+| **Çevik dövüş** | Yuvarlanmadan saldırı ve blok daha erken çıkar; kaçan saldırı tuşu kısa süre yeniden denenir |
+| **Hile menüsü** | Oyunda **F2**: ölümsüzlük, tek vuruşta öldürme, sınırsız büyü ve Rage of the Gods, maksimum küre, tüm yükseltmeler ve güçler, tüm ekstralar |
+| **Ekranda FPS** | Oyun ve pencere kare hızı köşede (başlatıcı seçeneği) |
+
+## Gereksinimler
+
+- ***God of War* (ABD, `SCUS-97399`) diskinizin kalıbı**, `.iso` dosyası olarak (yaklaşık 8 GB). Kendi diskinizden
+  herhangi bir DVD kopyalama aracıyla çıkarın.
+- **20 GB boş disk alanı** (açılmış disk ~8 GB, artı derleme).
+- **64 bit x86 işlemci** (4 çekirdek ve üzeri önerilir; Windows'ta **AVX2** desteği gerekir — 2013 sonrası her Intel ve
+  2015 sonrası her AMD işlemcide vardır) ve **8 GB RAM** (derleme sırasında 16 GB önerilir).
+- **OpenGL 4.3 veya üstünü destekleyen GPU**: herhangi bir NVIDIA/AMD kart ya da yeni bir Intel/AMD işlemcinin
+  tümleşik grafiği.
+- **Windows 10/11 x64** ya da bir **Linux** dağıtımı (Arch/CachyOS, Ubuntu 24.04+, Fedora 40+ vb.).
+- Süre: ilk derleme işlemciye göre **30–90 dakika** sürer. Sonraki güncellemeler yalnızca değişeni yeniden derler.
+
+## Windows'ta kurulum
+
+1. **Projeyi indirin.** GitHub'da **Code → Download ZIP**'e tıklayıp açın ya da Git ile:
+   ```bat
+   git clone https://github.com/YYOzcan/Tobiichi-Port.git
+   ```
+   Mümkünse özel karakter içermeyen kısa bir yol kullanın (örneğin `C:\Oyunlar\Tobiichi-Port`).
+2. **Disk kalıbınızı** projenin `game` klasörüne kopyalayın ve adını `God of War.iso` yapın.
+3. **Yalnızca ilk sefer — derleme araçlarını kurun.** Proje klasörünü açın, adres çubuğuna `cmd` yazıp Enter'a basın
+   ve şunu çalıştırın:
+   ```bat
+   instalar.cmd -Herramientas
+   ```
+   Bu, `winget` ile Git, Python 3 ve Visual Studio 2022 Build Tools'u (C++ derleyicisi, CMake ve Ninja) kurar. Windows
+   yönetici izni ister; onaylayın. 15–30 dakika sürer, ardından 4. adıma kendiliğinden geçer.
+4. **Derleyin.** Araçlar zaten kuruluysa **`instalar.cmd`'ye çift tıklamanız** yeterli. Kurulum:
+   1. diski `game\` klasörüne açar (sonrasında `.iso` gerekmez);
+   2. yeniden derleyiciyi derler ve `SCUS_973.99`'u C++'a çevirir;
+   3. oyunu (`ps2EntryRunner.exe`) ve başlatıcıyı derler — Qt 6 kurulu değilse `herramientas\qt` içine otomatik
+      indirilir;
+   4. **optimize eder**: oyun 4 dakika boyunca kendiliğinden açılır ve otomatik tuş basışlarıyla ilk bölümün başını
+      oynar. **Bu adımda klavyeye ve fareye dokunmayın.** Oyunun kullandığı VU1 mikrokodu ve IOP modülleri kaydedilip
+      yerel kod olarak yeniden derlenir (çok daha hızlı);
+   5. masaüstüne ve Başlat menüsüne **God Of War - Tobiichi Port** kısayolu ekler.
+5. Kısayoldan **oynayın**. Başlatıcıda bir kez **Dosyalar** sekmesine bakın (her şey otomatik bulunmuş olmalı) ve
+   **OYNA**'ya basın.
+
+Seçenekler: `instalar.cmd -Iso "D:\yol\God of War.iso"` başka klasördeki kalıbı kullanır; `-SinOptimizar` 4.4.
+adımı atlar; `-Optimizar` onu sonradan tekrarlar.
+
+## Linux'ta kurulum
+
+1. **Bağımlılıkları kurun.**
+   - **Arch / CachyOS / Manjaro:**
+     ```bash
+     sudo pacman -S --needed base-devel cmake ninja python git qt6-base qt6-declarative qt6-svg
+     ```
+   - **Ubuntu / Debian:**
+     ```bash
+     sudo apt install build-essential cmake ninja-build python3 git libgl-dev libx11-dev libxrandr-dev \
+       libxinerama-dev libxcursor-dev libxi-dev libxkbcommon-dev libwayland-dev libasound2-dev qt6-base-dev qt6-declarative-dev \
+       qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-dialogs \
+       qml6-module-qtquick-effects qml6-module-qtquick-shapes qml6-module-qtquick-particles qml6-module-qtcore
+     ```
+   - **Fedora:**
+     ```bash
+     sudo dnf install gcc-c++ cmake ninja-build python3 git mesa-libGL-devel libX11-devel libXrandr-devel \
+       libXinerama-devel libXcursor-devel libXi-devel libxkbcommon-devel wayland-devel alsa-lib-devel \
+       qt6-qtbase-devel qt6-qtdeclarative-devel
+     ```
+2. **Projeyi alın:**
+   ```bash
+   git clone https://github.com/YYOzcan/Tobiichi-Port.git
+   cd Tobiichi-Port
+   ```
+3. **Disk kalıbınızı** `game/God of War.iso` olarak kopyalayın (ya da yolunu sonraki adımda verin).
+4. **Kurulumu çalıştırın:**
+   ```bash
+   ./instalar.sh                                  # ya da: ./instalar.sh "/yol/God of War.iso"
+   ```
+   Windows'takiyle aynı adımları yapar: diski `game/` içine açar, C++ kodunu üretir, oyunu ve başlatıcıyı derler,
+   **optimize eder** (oyun 4 dakika kendiliğinden açılır — klavyeye ve fareye dokunmayın) ve uygulama menüsüne
+   **God Of War: Tobiichi Port** ekler.
+   Seçenekler: `--sin-optimizar`, `--optimizar [saniye]`, `--jobs N`.
+5. Uygulama menüsünden ya da `launcher/build/tobiichi-launcher` ile **oynayın**. Başlatıcısız: `./run_gow.sh`.
+
+## Oynamak
+
+**Klavye ve fare (varsayılan düzen, başlatıcıdan değiştirilebilir):**
+
+| Hareket | Tuş | Hareket | Tuş |
+|---|---|---|---|
+| Yürü | **W A S D** | Kaçınma (sağ çubuk) | **Ctrl + W A S D** |
+| Hafif saldırı (□) | **Sol tık** | Ağır saldırı (△) | **Sağ tık** |
+| Zıpla (✕) | **Boşluk** | Tut (○) | **F** |
+| Blok (L1) | **Q** | R1 | **E** |
+| L2 / R2 (büyü) | **Shift / Ctrl** | Rage of the Gods | **V** |
+| Büyü 1–4 | **1 2 3 4** | Blade of Artemis (L1 + R1) | **Orta tık** |
+| Yön tuşları (D-pad) | **Ok tuşları** | Kamera (sağ çubuk) | **I J K L** |
+| Start / Select | **Enter / Tab** | Hedef kilitleme | **Alt** (fare hedef değiştirir) |
+
+**Kısayollar:** **F2** hile menüsü · **F11** tam ekran · **F1** geliştirici paneli. **Kollar:** DualShock 4,
+DualSense, Xbox ve diğer kollar doğrudan çalışır (Windows'ta titreşimli).
+
+**Hafıza kartı:** kayıtlar `game/Mcd001.ps2` dosyasına gider (PCSX2 uyumlu kart; PCSX2 kartınızı buraya
+kopyalayabilirsiniz).
+
+## Performans
+
+Oyunun mantığı PS2'nin 60 Hz VBlank'ine bağlıdır; **oyunun kendisi 60 FPS'in üstüne çıkmaz**. Port onu gerçek hızda
+tutar (yavaşlamak yerine kare atlar).
+
+- **Harici GPU (NVIDIA/AMD):** iç çözünürlük 2×–3×'te 60 FPS olağandır.
+- **Tümleşik grafik** (örneğin Radeon 680M): 1×–2×. Gemi güvertesi dövüşünde 1×'te ölçülen: *performans* güç
+  profiliyle 50–60 FPS; pilde/*güç tasarrufunda* işlemci saati düşer, kare hızı da düşer.
+- En ağır kısım VU1 iş parçacığıdır (CPU). Yeni bölgeler oynadıktan sonra optimizasyon adımını tekrarlamak
+  (`./instalar.sh --optimizar` / `instalar.cmd -Optimizar`) bunun daha fazlasını yerel koda çevirir.
+
+## Güncelleme
+
+```bash
+git pull
+./instalar.sh          # Windows: instalar.cmd
+```
+Yalnızca değişen dosyalar yeniden derlenir; açılmış disk ve kaydedilmiş VU1/IOP kodu korunur.
+
+## Sorun giderme
+
+| Sorun | Çözüm |
+|---|---|
+| "ISO'yu bulamıyorum" | `game/God of War.iso` olarak koyun ya da yolunu kuruluma verin. Yalnızca ABD sürümü (`SCUS-97399`) çalışır. |
+| Oyun yavaş | Optimizasyon adımını çalıştırın (`--optimizar`); iç çözünürlüğü 1× ya da 2× seçin; dizüstünde *performans* güç profilini kullanın. |
+| Linux'ta başlatıcı derlenmedi | Yukarıdaki Qt 6 paketlerini kurup `./instalar.sh`'i yeniden çalıştırın. `./run_gow.sh` onsuz da oynatır. |
+| Windows: "Visual Studio yok" | `instalar.cmd -Herramientas` çalıştırın. |
+| Eski GPU'da siyah ekran ya da çökme | Çizici OpenGL 4.3 ister; ekran kartı sürücüsünü güncelleyin. |
+| Günlükler nerede? | Başlatıcı: **Diğer → Son oyun günlüğü**. Kurulum: `build-gen/` (`recomp.log`, `optimizar.log`). |
+
+## Nasıl çalışır?
+
+```mermaid
+flowchart LR
+    ISO[God of War ISO'nuz] --> X[instalar: game/ içine açma]
+    X --> ELF[SCUS_973.99]
+    ELF --> R[ps2_recomp]
+    M[config/funcmap.csv<br/>recomp.template.toml] --> R
+    R --> C[~6.400 C++ dosyası]
+    O[src/gow_overrides.cpp] --> B[CMake + Ninja]
+    C --> B
+    RT[PS2Recomp runtime<br/>GS, VU1, IOP, ses] --> B
+    V[instalar'ın kaydettiği<br/>VU1 ve IOP kodu] --> B
+    B --> G[ps2EntryRunner]
+    L[Başlatıcı] -->|ayarlar| G
+```
+
+Daha fazlası: [`docs/ULTIMATE.md`](docs/ULTIMATE.md) (bu sürüm, İspanyolca), [`docs/waffle/`](docs/waffle/README.md)
+(Waffle565'in runtime belgeleri, İngilizce), [`docs/`](docs/) (araştırma günlüğü ve eski notlar, İspanyolca).
+
+## Depo yapısı
+
+```
+.
+├── instalar.sh / instalar.cmd / instalar.ps1   # kurulum (Linux / Windows)
+├── run_gow.sh                                  # başlatıcısız oynatma (Linux)
+├── game/                                       # açılmış diskiniz buraya gelir (git yok sayar)
+├── config/                                     # fonksiyon haritası ve yeniden derleyici ayarları (geniş ekran yaması dahil)
+├── src/                                        # oyuna özel düzeltmeler (gow_overrides.cpp)
+├── PS2Recomp/                                  # yeniden derleyici ve runtime (GS, VU1, IOP, ses, kol, hafıza kartı)
+├── launcher/                                   # God Of War: Tobiichi Launcher (Qt 6)
+├── tools/                                      # VU1/IOP kod üreticileri, ISO açıcı, tanılama araçları
+└── docs/                                       # belgeler
+```
+
+## Katkıda bulunanlar
+
+<table>
+  <tr>
+    <td align="center"><a href="https://github.com/YYOzcan"><img src="https://github.com/YYOzcan.png?size=100" width="100" alt="YYOzcan"/><br/><b>YYOzcan</b></a><br/>Tobiichi Port: Linux portu, başlatıcı, geniş ekran, oynanış ekleri, birleştirme</td>
+    <td align="center"><a href="https://github.com/Waffle565"><img src="https://github.com/Waffle565.png?size=100" width="100" alt="Waffle565"/><br/><b>Waffle565</b></a><br/><a href="https://github.com/Waffle565/God-Of-War-Native-Port">God-Of-War-Native-Port</a>: yerel GS çizicisi, C++'a derlenmiş IOP ve VU1, videolar, ses, hafıza kartı</td>
+    <td align="center"><a href="https://github.com/KIexster"><img src="https://github.com/KIexster.png?size=100" width="100" alt="KIexster"/><br/><b>KIexster</b></a><br/><a href="https://github.com/KIexster/god-of-war-recomp">god-of-war-recomp</a>: bu portun üzerine kurulduğu God of War yeniden derleme hattı, VU1 derleyicisi ve runtime düzeltmeleri</td>
+  </tr>
+</table>
+
+## Emeği geçenler ve lisans
+
+- [**PS2Recomp**](https://github.com/ran-j/PS2Recomp) — ran-j ve katkıda bulunanlar: yeniden derleyici ve runtime (GPL-3.0).
+- [**LightVelox'un SotC runtime çatalı**](https://github.com/LightVelox/PS2Recomp/tree/ac9efa070638ad3b3accd284de6f898d5ab271d1) (Taylor N. Albarnaz) — OpenGL GS bağlamı ve EE düzeltmeleri (GPL-3.0).
+- [**PCSX2**](https://github.com/PCSX2/pcsx2) — doğrulama için referans; VU yorumlayıcısı ve EE referans kodu (GPL-3.0+).
+- Geniş ekran, nemesis2000 ve CRASHARKI'nin SCUS-97399 için PCSX2 "Widescreen 16:9" yamasına dayanır.
+- [libmpeg2](https://libmpeg2.sourceforge.io/) (GPL-2.0+), [raylib](https://www.raylib.com/) (zlib), [Dear ImGui](https://github.com/ocornut/imgui) (MIT), [Qt 6](https://www.qt.io/) (LGPL-3.0), [Cinzel](https://github.com/NDISCOVER/Cinzel) yazı tipi (SIL OFL 1.1).
+- *God of War* © Sony Interactive Entertainment / Santa Monica Studio. Bu proje Sony ile bağlantılı değildir ve Sony
+  tarafından onaylanmamıştır. Hiçbir oyun içeriği dağıtılmaz. *Date A Live* ve Origami Tobiichi © Koushi Tachibana /
+  Tsunako / KADOKAWA.
+
+Bu depodaki kod, PS2Recomp gibi **GNU Genel Kamu Lisansı v3.0** ile yayımlanır. Bkz. [`LICENSE`](LICENSE).
+
+===== END FILE =====
+===== FILE: recompiler-optimization-review-2026-10-29.md | Size=9126 | Hash=0D3BE8B8BD95 =====
+# Review of the recompiler and of the MIPS to C++ path
+
+**Scope.** The code that turns the MIPS of the game into C++ (`engine/runtime/PS2Recomp/ps2xRecomp`), the runtime
+that runs the generated code (`engine/runtime/PS2Recomp/ps2xRuntime`) and the pipeline that drives both
+(`tools/pipeline/build.ps1`). The companion document `recompiler-speed-review-2026-10-28.md` has the timings of
+the first build on this machine; this one is about the code itself.
+
+**How the numbers were taken.** Everything below was read in the tree of this branch and, where a cost is claimed,
+measured on this machine (i3-4170, 2 cores, 11.9 GB RAM, clang from llvm-mingw, Release + LTO). The recompile of
+the game produced 6 510 files in 14 min (the USA build: 6 418 files in the same time), and the C++ build of those
+files took 25 min with the unity batches of 8 files.
+
+## Findings
+
+| # | severity | where | what |
+|---|---|---|---|
+| 1 | medium | `ps2_runtime.cpp:1571` | every guest branch writes a trace ring that only a diagnostic reads |
+| 2 | medium | `ps2_recompiler.cpp:2139` | a hash lookup per decoded instruction for the MMIO table |
+| 3 | low | `elf_parser.cpp:2221` | the function map is loaded in O(n²) |
+| 4 | low | `ps2_runtime.cpp:1580` | a checkpoint check on every inter-function transfer |
+| 5 | info | `ps2_runtime.cpp:1221` | the function table is dense: the dispatch is already O(1) |
+| 6 | info | the generated code | `ctx->pc` is written once per basic block, not per instruction |
+
+### 1. The guest branch trace ring is written on every branch (medium)
+
+`PS2Runtime::dispatchGuestBranch` (`ps2_runtime.cpp:1562`) starts with
+
+```cpp
+{ const uint32_t pos = g_gowRingPos.load(std::memory_order_relaxed); g_gowRingPos.store(pos + 1u, std::memory_order_relaxed);
+  g_gowRing[pos & 255u] = {sourcePc, targetPc, ctx ? (uint32_t)_mm_cvtsi128_si32(ctx->r[31]) : 0u, (uint32_t)kind}; }
+```
+
+The ring is 256 entries of 16 bytes (`ps2_runtime.cpp:1551`) and its only reader is `gowDumpBranchRing`
+(`ps2_runtime.cpp:1552`), which prints it when a diagnostic asks for it. Every guest call and every guest jump
+therefore pays an atomic load, an atomic store and a 16-byte write to a shared array, plus the read of the guest
+`$ra` out of the context, and the cost is paid by the EE thread on the hot path.
+
+**Change.** Record the ring only when a trace is armed: a global `std::atomic<bool> g_gowRingArmed` set by the
+environment variable that enables the dump (`GOW_TRACE_BRANCH`), and the recording block behind
+`if (g_gowRingArmed) [[unlikely]]`. The dump then prints the branches of the window in which it was armed.
+
+**How to measure.** The EE thread time of the `optimize` run (the profile of `tools/pipeline/build.ps1`, stage
+`optimize`) before and after; the difference is the cost of the ring on the guest call path.
+
+### 2. A hash lookup per decoded instruction for the MMIO table (medium)
+
+The recompiler marks the instructions that touch a hardware register:
+
+```cpp
+Instruction inst = m_decoder->decodeInstruction(address, rawInstruction, !m_config.lowMemoryMode);
+auto mmioIt = m_config.mmioByInstructionAddress.find(address);
+if (mmioIt != m_config.mmioByInstructionAddress.end()) { inst.isMmio = true; inst.mmioAddress = mmioIt->second; }
+```
+
+(`ps2_recompiler.cpp:2137-2144`; the table is a `std::unordered_map<uint32_t, uint32_t>` built in
+`config_manager.cpp:165`). The game has 6 507 functions and about 6.5 M instructions, so the recompile does 6.5 M
+hash lookups over a table of 235 entries: the lookup misses, but it is still a hash of the address, a bucket walk
+and a compare per instruction.
+
+**Change.** The table is tiny and the addresses are decoded in increasing order inside a function, so a cursor over
+a sorted vector of (address, value) replaces the hash: keep the index of the last entry that is below the current
+address and advance it while the next entry is below (the lookups of a function are then amortised O(1)). The
+alternative, which is cheaper still, is to resolve the MMIO accesses once per function (the analyzer already
+computes them, `m_mmioByInstructionAddress` in the analyzer) and to hand the recompiler a per-function list.
+
+**How to measure.** The `recompile` stage of the pipeline (`data/<game>/logs/recomp.log` and the time of the
+stage): the recompile is 14 min on this machine.
+
+### 3. The function map is loaded in O(n²) (low)
+
+`ElfParser::loadGhidraFunctionMap` (`elf_parser.cpp:2115`) reads the map of the recompiler (`ghidra_output` in the
+template, 6 507 rows for this game) and, for every row, walks the functions it has already added to remove the ones
+whose name is auto-generated and whose address is not in the map:
+
+```cpp
+m_extraFunctions.erase(std::remove_if(m_extraFunctions.begin(), m_extraFunctions.end(),
+    [&](const Function &func) { return IsAutoGeneratedName(func.name) && !mapStarts.contains(func.start); }), m_extraFunctions.end());
+```
+
+(`elf_parser.cpp:2221-2227`, inside the loop that starts at `elf_parser.cpp:2145`). With n rows the loop walks
+O(n²) function records, then sorts and deduplicates the whole list twice more (`elf_parser.cpp:2229-2263`).
+
+**Change.** Collect the rows first, build one `unordered_map<start, index>` of the map, and filter the extracted
+functions in a single pass afterwards; the sort is then over the merged list, not per row.
+
+**How to measure.** The time of the `recompile` stage (a few hundred milliseconds today; it matters when the map
+grows).
+
+### 4. A checkpoint check on every inter-function transfer (low)
+
+`dispatchGuestBranch` asks the scheduler whether it is time to give the other threads a turn:
+
+```cpp
+if (m_eeScheduler && eeCheckpointDue(EeScheduler::kGuestDispatchCycles)) { return false; }
+```
+
+(`ps2_runtime.cpp:1580`). The comment above it explains the reason: the backward edges inside a generated
+function already use `eeCheckpointDue()`, and this bounds the straight-line call chains. The check is cheap, but it
+is on the path of every guest call and it is not free when the scheduler is not there (`m_eeScheduler` is null in
+the tests).
+
+**Change.** Nothing to change now; it is a finding to keep in mind if the dispatch is ever measured: the cost is
+one predictable branch plus the counter update inside `eeCheckpointDue`.
+
+### 5. The function table of the runtime is dense: the dispatch is already O(1) (info)
+
+`generatedFunctionTableSlot` (`ps2_runtime.cpp:1221`) maps an address to a slot with two comparisons and a shift
+(the table covers the whole `.text` of the build), and `hasFunction` (`ps2_runtime.cpp:1260`) is the same test.
+The comment at `ps2_runtime.cpp:1597` records that this replaced a double lookup. There is nothing to gain here:
+the dispatch of a guest call is a bounds check, an array read and an indirect call.
+
+### 6. `ctx->pc` is written once per basic block, not per instruction (info)
+
+The generated code writes the guest program counter at the end of every basic block (972 writes in a 4 694-line
+function, `sub_00145318_0x145318.cpp` of the Japanese build). The write is what the diagnostics read to know where
+the guest is (`live pc=`), and it is what the host threads compare to detect that the guest is blocked. It is not
+per instruction, so the cost is bounded by the number of basic blocks; a build with the profiler would show whether
+the cache line of `ctx->pc` is shared with the data the VU1 and GS workers write (a false sharing that would cost
+more than the store itself).
+
+## The MIPS to C++ path itself
+
+The translation is not the bottleneck of the *game* (the guest code is a small part of the frame: the VU1 worker
+and the GS are the expensive part, see `docs/waffle/performance.md`), but it is the bottleneck of the *build*:
+6 507 functions in 14 min, and then 25 min to compile the 6 510 files that come out.
+
+- The register locals of patch 08 (the generated code keeps the guest registers in local variables) already removed
+  22 % of the EE thread time; the same idea applied to the *host* state (the context fields that the generated code
+  writes back) would be the next step of the same kind.
+- The unity batches (8 files on a machine with less than 24 GB, `build.ps1`) are what keeps the C++ build inside a
+  reasonable time on two cores: 817 targets instead of 6 510.
+- The recompile itself is a single pass per function (`decodeAllFunctionsOnce` in the analyzer, the decoding cache
+  of the recompiler); the pending-entry fix-up loop (`ps2_recompiler.cpp:492-520`) rebuilds a sorted vector of the
+  boundary starts for every batch of pending entries, which is the part that grows with the number of functions.
+
+## Open questions
+
+- The cost of the `ctx->pc` store in the generated code (false sharing with the worker threads) was not measured:
+  it needs a run with the profiler of the host.
+- The 6.5 M hash lookups of finding 2 were estimated from the instruction count, not measured: the recompile stage
+  would have to be profiled (`perf` is not available on this machine).
+- The O(n²) of finding 3 was read in the code, not measured: it is a few hundred milliseconds on this map, so it is
+  only worth fixing when the map grows.
+
+===== END FILE =====

@@ -1,0 +1,421 @@
+﻿===== FILE: r10_b1r_g2-0_prompt.md | Size=7489 | Hash=06570D3BE135 =====
+# G2-0 只读复核提交 · B1R（N6 携带项复核 + RING CreateBuffer 追查）
+
+## 1. 阶段与身份
+
+- 当前阶段/步骤：G2 · Step G2-0（门禁与携带项清零，只读/方案阶段）；时间：2026-12-18（UTC+8）。
+- 提交代理：B1R（DX11 GS 后端战区）。前序：G1-S1、G1-S2 均已通过（G1-S2 Gemini 单通道终裁【对／通过】【放行进入 G1 Gate 汇总】，conv `c_21dcc14cc59f9bcc`，回执 `_diag\r10_b1r_g1-s2_reply_gemini.md`）。
+- 裁决通道：按 17:25 用户指令，**Gemini 4 Neon 单通道**；GPT 停用，不以缺少 GPT 回执为阻塞。
+- 纪律：本步未编译、未实跑 `ps2EntryRunner.exe`、未改源码/CMake/测试/配置/默认开关、未做 git 写操作；证据分层【源码实证】/【规范引用】/【待核验·未证明】。
+
+## 2. 基线锚点（本人当场只读命令实测）
+
+- 执行依据：《第10轮蜂群优化任务书（G0修订2版）.md》；G1 Gate 终裁【通过 / 附条件放行进入 G2】（回执 `_diag\r10_deputy_g1-gate_reply_gemini.md`）。
+- git HEAD：`cb0e586a498bfeb043decec257b64b5f9102ff4c`；`git status --porcelain` **17 行（6 M + 11 ??）**。
+- 主后端源码：`PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp`，272,023 B，SHA256 前缀 `4E68912DA082`；`ctest -N` Total Tests: 0（仅 CTest 未注册）。
+- 常量：`kPrimBytes=320B`、`kRunMaxPrims=512`（单 run 160 KiB）。
+
+## 3. 复核结论（关键证据内联；完整报告 `_diag\r10_b1r_g2-0_report.md`）
+
+### 3.1 N6-① `makeStructured` 返回 false 后的外层调用链
+
+- 构造器（cpp 1500–1525）：`CreateBuffer`/`CreateShaderResourceView` 非 S_OK 即 `return false`；Desc 字段 `ByteWidth/Usage/BindFlags/CPUAccessFlags/MiscFlags=BUFFER_STRUCTURED/StructureByteStride=4`。
+- initDx11Ctx 内失败点（逐行定位）：1781 vramBuf、1787 vramUav、1793 vramStaging、1805 页表缺失、1814 页表总长不符、1819 tablesBuf、1826 clutBuf、1838 primsBuf（RING）、1864 slotCb、1884 slotInstBuf；每点 `return false`。
+- 外层 `Initialize`（2228–2260）：`dxReady_=initDx11Ctx(...)`；false → `dxFailed_=true` 粘性 + `ps2xRendererFailureNotice("dx11-gs", initFailDetail_)`。**除这些失败点外，initDx11Ctx 内未发现其他早返分支**；设备创建失败走 HW→WARP 兜底（1557–1580），两者均失败才 `return false`；`g_dx.tried` 缓存二次调用返回缓存结果（1532–1533）。
+- 下游兜底（本 TU 实证）：`Submit` 2319 `!dxReady_`→cpuDraw；`SubmitRun` 2352/2405/2419/2457/2478 回逐图元；`pullGpu` 2890–2891 未就绪返回；`pushGpu` 2836–2840 跳过。
+- **未核验**：`Initialize` 之外后端实例持有/重建链属跨 TU，本步不推断为已兜底。HW_RT 目标创建失败只禁用 HW_RT（1894 注释、1964–1968 门控），与主缓冲失败回退不同。
+
+### 3.2 N6-② `ringFirst=ringRunBaseSlot_+batchFirst_` 与 slotCb/SV_InstanceID 两模式偏移叠加
+
+- VS 着色器（cpp 697–713）：
+```hlsl
+const uint base = (g_instMode != 0u)
+    ? (slotIdx * STRIDE + BBOX)
+    : ((iid + g_slotBase) * STRIDE + BBOX);
+```
+- 后端三分支（3968–4007）：
+  - **A RING（ringActive_）**：`startInstanceLocation=0`；`ringFirst=ringRunBaseSlot_+batchFirst_`（3979）；`updateSlotBase(ringFirst, forceLegacyInst=true)` → `instWord=0`（3481–3482）；cbuffer `{ringFirst, probeMode, 0, 0}`；着色器 legacy 公式 `iid+ringFirst`，批次第 k 槽读 `ringRunBaseSlot_+batchFirst_+k`。
+  - **B INST_SLOT（非 ring）**：`startInstanceLocation=batchFirst_`（3993）；identity VB 带 `SLOTID=i`（1875–1877）；`g_instMode=1` 初始化常驻；着色器 `slotIdx*STRIDE`，VS 收到绝对槽 `i+batchFirst_`；无逐批次 Map。
+  - **C legacy 无 INST_SLOT**：`g_slotBase=batchFirst_`（3995）；公式 `iid+batchFirst_`。
+- 非 run legacy 批次复位 `g_slotBase=0`（4008–4030）；INST_SLOT 模式 VS 忽略 `g_slotBase`。
+- **静态结论**：两模式索引叠加链路在源码内闭环；RING 路径因 identity VB 仅 512 条、无法寻址 ring 偏移（3976–3978 注释），强制走 cbuffer 基址。PS 端槽位由 VS/PS 各自按 cbuffer(b0)/identity VB 计算，不经 VS 插值器传槽位（PS cbuffer 734、PS 体 1385、HW PS 1696）。**未证明**：三模式同帧混合切换时 cbuffer/identity VB 残留状态与着色器行为，无运行时 trace。
+
+### 3.3 N6-③ RING CreateBuffer Desc / 回退 / 能力探测现状
+
+- 实际 Desc（1832–1839 + 1503–1511）：ringActive 时 `Usage=DYNAMIC`、`BindFlags=SHADER_RESOURCE`、`CPUAccessFlags=CPU_ACCESS_WRITE`、`MiscFlags=BUFFER_STRUCTURED`、`StructureByteStride=4`、`ByteWidth=ringCapacityBytes_`。
+- **规范冲突（已登记，创建合法性待实测）**：【规范引用】Microsoft Learn `D3D11_RESOURCE_MISC_FLAG` Remarks：「The D3D11_RESOURCE_MISC_FLAG cannot be used when creating resources with D3D11_CPU_ACCESS flags.」`BUFFER_STRUCTURED`（MISC）与 `CPU_ACCESS_WRITE` 同 Desc；本步未编译未实跑，CreateBuffer 实际返回、Debug Layer 级别、WARP/REF 兜底均未实测。创建期无「换 Desc 重建缓冲」运行时回退；外层除 `dxReady_=false`+失败通知外的其他早返分支，本 TU 内未发现（跨 TU 未核验）。
+- **能力探测现状**：`MapNoOverwriteOnDynamicBufferSRV`（D3D11.1，`D3D11_FEATURE_D3D11_OPTIONS`）是独立前置条件；现有 `CheckFeatureSupport`（1592–1597）仅门控 INST_SLOT、读 `ConstantBufferOffsetting` 记日志；**全文件未查询 `MapNoOverwriteOnDynamicBufferSRV`**（grep 无命中）；本 TU 无 `ID3D11Query`/fence。目标 GPU（HD 4400）支持性【待核验】。
+
+## 4. 未验证 / 后续阻塞项
+
+1. CreateBuffer 目标 GPU 实际返回、Debug Layer 级别、WARP/REF 表现；2. `MapNoOverwriteOnDynamicBufferSRV` 设备支持性；3. 无 fence/Query 在途跟踪，回绕/帧内 DISCARD 是否波及在途槽位【未证明】；4. 三模式同帧混合切换残留状态与着色器行为【未证明】；5. 后端实例跨 TU 持有/重建链【未核验】；6. 后缀重提重复/遗漏等价性（待 CMP_DETAIL 逐帧验证）。
+
+## 5. 请裁决
+
+请先确认已读到关键锚点：HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；porcelain 17 行（6 M + 11 ??）；cpp SHA 前缀 `4E68912DA082`；`kPrimBytes=320B`、`kRunMaxPrims=512`；RING primsBuf 为 DYNAMIC+CPU_ACCESS_WRITE+SRV+BUFFER_STRUCTURED（stride=4），MISC 与 CPU_ACCESS 冲突已登记、合法性待实测，源码未查询 `MapNoOverwriteOnDynamicBufferSRV`。
+
+再判断：N6-①外层早返链、N6-②两模式索引叠加、N6-③RING Desc/回退/能力探测的静态追查是否完备、行号可定位、未把未证项写成已证？有无走偏或新风险？是否放行进入 G2 硬件静态审计与后续分项修复？
+
+## 6. 附件清单（全文见报告与台账）
+
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b1r_g2-0_report.md`（本步完整复核报告：行号、原文摘录、未验证项索引）
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_issue_ledger.md`（28 条台账）
+
+## 7. 裁决说明（致 Gemini 4 Neon，本步唯一裁决通道）
+
+本步由 Gemini 4 Neon 单通道评审，无 GPT 通道参与。请独立核对正文内联的源码行号/原文，对证据完备性、口径条件化、未验证项标注给出明确「对/错」与「放行/不放行」裁决；若有缺口需返工，请按原文逐条列出。
+
+===== END FILE =====
+===== FILE: r10_b1r_g2-0_reply_gemini_attempt1.md | Size=4080 | Hash=F5E8CEEDA235 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=Zi2LTH...YDgw)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_21dcc14cc59f9bcc requestId=r_ab32b3a09db0608d responseId=rc_ea80977f3986554e
+Agent 状态更新:
+  - 核验 RING 缓冲追查及逻辑分支的合规性
+  - 确认 G2-0 关键锚点与静态证据
+  - 任务因证据文件缺失而挂起等待用户补全.
+模型输出:
+**裁决结论：正文摘要口径与逻辑【对（待原文核验）】；G2-0【暂不放行——核心证据文件 `r10_b1r_g2-0_report.md` 未上传且未内联，无法完成独立源码原文核验】**。  
+此阻塞属**投递缺漏**，不判定 B1R 内容错误，不计入内容打回，无需重做分析；请像 G1-S2 那样将 `r10_b1r_g2-0_report.md` 全文逐字内联到下一轮即可完成终裁。
+
+### 1. 已收到正文关键锚点复述
+
+以下锚点已在本轮正文中读到（基线锚点与已通过的 G1-S2 一致）：
+
+- git HEAD：**`cb0e586a498bfeb043decec257b64b5f9102ff4c`**
+- `git status --porcelain`：**17 行（6 `M` + 11 `??`）**
+- 主后端 `ps2_dx11_gs_backend.cpp` SHA256 前缀：**`4E68912DA082`**；`ctest -N`：**`Total Tests: 0`**（仅未注册）
+- 常量：**`kPrimBytes = 320 B`**、**`kRunMaxPrims = 512`**（单 run 160 KiB）
+- RING `primsBuf`：**`DYNAMIC + CPU_ACCESS_WRITE + SHADER_RESOURCE + BUFFER_STRUCTURED`（`stride = 4`）**，`MISC` 与 `CPU_ACCESS` 规范冲突已登记、创建合法性待实测，且源码未查询 **`MapNoOverwriteOnDynamicBufferSRV`**
+
+### 2. 阻塞缺口清单（按原文逐条列出）
+
+第 6 节所列 `r10_b1r_g2-0_report.md` **未随本轮消息上传，亦未内联于正文**（`r10_issue_ledger.md` 已在上一轮附录 B 收到，无需重复附），导致以下新增核验点仅有行号摘要、缺少源码原文，无法满足第 7 节独立核对要求：
+
+1. **N6-① 外层早返与失败链原文缺失**：缺少 `g_dx.tried` 缓存（1532–1533）、HW→WARP 设备创建兜底（1557–1580）、`initDx11Ctx` 各失败点与 HW_RT 门控（1781–1884、1894、1964–1968）及 `Initialize`（2228–2260）的源码原文，无法独立确认不存在其他早返分支。
+2. **N6-② 两模式索引叠加 C++ 侧原文缺失**：正文仅内联了 VS HLSL 3 行（697–713），缺少 `slotInstBuf` 构造（1875–1877）、`updateSlotBase`（3481–3482）以及 `flushPending` 三分支与非 run 复位（3968–4030）的源码原文。
+3. **N6-③ 能力探测原文缺失**：缺少 `CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS)`（1592–1597）的源码原文（`makeStructured` 1500–1525 与 `primsBuf` 1832–1840 已在上一轮附录 A 核对过）。
+
+### 3. 基于正文摘要的预审意见与核验重点
+
+单就已收到的摘要而言，B1R 严格遵守 G2-0 只读纪律，未把未验证项写成已验证，对 N6-①/②/③ 的边界与 6 条后续阻塞项划定清晰、无走偏。补传 `r10_b1r_g2-0_report.md` 原文后，我将重点核对两处技术细节（非返工项）：
+
+- **N6-② 模式互斥/残留状态**：核对 `ringActive_` 与 `instSlotActive_` 在源码中是否互斥，以及 `updateSlotBase(ringFirst, forceLegacyInst=true)` 写入 `instWord = 0` 后，若同会话存在分支切换，是否会影响依赖 `g_instMode = 1` 常驻的 INST_SLOT 路径；同时核对 PS 端读取槽位索引是通过 VS 插值器传递还是直接读取 `slotCb`（b0）。
+- **N6-① `initDx11Ctx` 全路径早返**：对照 1532–1968 与 2228–2260 原文确认无遗漏早返分支。
+
+### 4. 下一步
+
+请直接将 `r10_b1r_g2-0_report.md` 全文逐字内联到下一轮消息中（无需重复粘贴台账）。核对源码原文无出入后，即可当场给出 G2-0 最终放行裁决。
+生成遥测: 出 969 tok · 解码 120.5 t/s (峰值 157) · 端到端 24.3 t/s · 首字 27.7s · 总 39.6s
+
+===== END FILE =====
+===== FILE: r10_b1r_g2-0_reply_gemini.md | Size=273 | Hash=4E1FFC0997D1 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=nX-g6u...NOxw)
+执行阶段: FAILED
+服务端错误:
+  - code=1060 message=Precondition check failed.
+
+===== END FILE =====
+===== FILE: r10_b1r_g2-0-hw_prompt_with_report.md | Size=21990 | Hash=EF624519641F =====
+# G2-0-HW 只读静态审计提交 · B1R（DX11 GS 后端硬件审计）
+
+## 1. 阶段与身份
+
+- 当前阶段/步骤：G2 · Step G2-0-HW（只读/方案阶段）；时间：2026-12-18（UTC+8）。
+- 提交代理：B1R（DX11 GS 后端战区）。前序：G1-S2 已通过（conv `c_21dcc14cc59f9bcc`）；G1 Gate 【通过 / 附条件放行进入 G2】（conv `c_59dac6f675d8f047`）。
+- 裁决通道：按 17:25 用户指令，**Gemini 4 Neon 单通道**；GPT 停用，不以缺少 GPT 回执为阻塞。
+- 纪律：本步未编译、未实跑 `ps2EntryRunner.exe`、未改源码/CMake/测试/配置/默认开关、未做 git 写操作；证据分层【源码实证】/【规范引用】/【待核验·未证明】。
+
+## 2. 基线锚点（本人当场只读命令实测）
+
+- git HEAD：`cb0e586a498bfeb043decec257b64b5f9102ff4c`；`status --porcelain` **17 行（6 M + 11 ??）**。
+- 主后端：`PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp`，272,023 B，SHA256 前缀 `4E68912DA082`；`ctest -N` Total Tests: 0。
+- 分区：该 cpp + 同区共享头 `ps2xRuntime\include\runtime\gs\`；VK/CPU/frontend/arbiter/memory 归其他代理。
+
+## 3. 审计范围（详见附录 A 报告全文）
+
+1. RING Desc 与 WRITE_NO_OVERWRITE 生命周期：DYNAMIC+CPU_ACCESS_WRITE+SRV+BUFFER_STRUCTURED 规范冲突、能力探测缺失、在途槽位跟踪现状。
+2. #06 批处理：保序等价连续段、重叠保护未删。
+3. #07 回退：脏页复制/同步映射/退化三角形/设备移除粘性禁用。
+4. #08 Draw(4,0) 与实例化 DrawInstanced 条件。
+5. #09 诊断开关门控现状。
+6. M2 rev3 撤销「ZMSK=0 禁回退」：HW_RT 白名单拒绝后保序回退 UAV，未见禁回退残留。
+7. 显存/纹理/混合/深度/采样/着色器/图元提交正确性静态核查。
+
+## 4. 登记缺陷/观察（HW-B1R-NN，报告 §三 逐条含行号/原文/影响/风险/修法/复现/与 28 条重复）
+
+- HW-B1R-01（中，未实测）：RING 结构化 SRV 缓冲 MISC/CPU_ACCESS 规范冲突。
+- HW-B1R-02（中，未证明）：动态缓冲无在途跟踪，`MapNoOverwriteOnDynamicBufferSRV` 未探测。
+- HW-B1R-03（中，未证明）：RING/INST_SLOT/legacy 混切 cbuffer 残留（instWord/g_slotBase 未回写）。
+- HW-B1R-04（低，重复台账 06）：bbox 相交拆批，保序连续段。
+- HW-B1R-05（低–中，重复台账 07）：回退脏页复制/同步映射/退化三角形。
+- HW-B1R-06（低，重复台账 08）：Draw(4,0) 已修口径，待复验。
+- HW-B1R-07（低，重复台账 09）：诊断/逐图元比较开销，env 门控。
+- HW-B1R-08（低，新观察）：超大矩形页集合保守 setAll。
+- HW-B1R-09（低，rev3 现状核查）：HW_RT M1 白名单与 ZMSK 回退，未见禁回退残留。
+- HW-B1R-10（低，观察记录）：混合/深度/采样/雾语义映射，待帧级 pixdiff 边界覆盖。
+
+## 5. 未验证 / 未覆盖（报告 §四，不得判为已证）
+
+CreateBuffer 实际返回/Debug Layer/WARP；动态缓冲在途安全；三模式混切残留；跨 TU 实例持有链；传输路径/纹理页缓存深度核验；PSM 编解码边界；后缀重提等价性。
+
+## 6. 请裁决
+
+请先确认已读到基线锚点：HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；porcelain 17 行；cpp SHA 前缀 `4E68912DA082`；RING primsBuf 为 DYNAMIC+CPU_ACCESS_WRITE+SRV+BUFFER_STRUCTURED（stride=4），规范冲突已登记、合法性待实测。
+
+再判断：审计分区是否正确、每条登记是否行号可定位、未证项是否条件化标注、与台账 06/07/08/09 的重复关系是否如实、有无走偏或遗漏的高风险项？是否放行进入后续分项修复调度？若有缺口需返工，请按原文逐条列出。
+
+## 7. 附件清单（全文见附录 A 内联报告）
+
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b1r_g2-0-hw_report.md`（本步完整审计报告）
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_issue_ledger.md`（28 条台账）
+
+## 8. 裁决说明（致 Gemini 4 Neon，本步唯一裁决通道）
+
+本步由 Gemini 4 Neon 单通道评审，无 GPT 通道参与。请独立核对正文内联的源码行号/原文，对证据完备性、口径条件化、未验证项标注、重复关系给出明确「对/错」与「放行/不放行」裁决；若有缺口需返工，请按原文逐条列出。
+
+
+---
+
+## 附录 A · G2-0-HW 审计报告全文（逐字内联，文件：r10_b1r_g2-0-hw_report.md）
+
+# G2-0-HW · DX11 GS 后端硬件静态审计报告 · B1R
+
+- 阶段：G2 · Step G2-0-HW（只读静态审计，不编译/不实跑/不改源码/不做 git 写操作）。
+- 分区：`PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp` 及同区共享头（`ps2xRuntime\include\runtime\gs\`）。VK/CPU/frontend/arbiter/memory 归 B2/B3/B4R，不在本报告分区。
+- 基线锚点：git HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；`status --porcelain` 17 行（6 M + 11 ??）；后端 cpp 272,023 B，SHA256 前缀 `4E68912DA082`；`ctest -N` Total Tests: 0。
+- 证据等级：【源码实证】行号+原文摘录；【规范引用】MS Learn；【待核验·未证明】无运行时 trace，不得当作已证。
+- 台账基线：`_diag\r10_issue_ledger.md` 28 条；本报告每条登记「与 28 条是否重复」。
+
+## 一、复核范围与方法
+
+1. 设备/缓冲创建：D3D11CreateDevice HW→WARP 兜底、`makeStructured`、primsBuf/VRAM/UAV/Staging/slotCb/slotInstBuf 创建与失败点。
+2. 缓冲生命周期：RING `DYNAMIC + CPU_ACCESS_WRITE + SRV + BUFFER_STRUCTURED` 的 Desc 与 Map 路径；pushGpu/pullGpu 屏障；在途槽位跟踪。
+3. 批处理与提交顺序：SubmitRun 填充/上传/Phase 2 累积；#06 保序连续段；#07 回退（脏页复制/同步 Map/退化三角形）；#08 Draw 调用；#09 诊断开关。
+4. 着色器语义：VS/PS cbuffer、实例槽位寻址、纹理采样与 TFX/TCC 合成、雾、ATE/DATE/混合/深度测试/深度写入/FBMSK/目标 Alpha 保留。
+5. HW_RT M1 路径：白名单、混合状态一致性、纹理-目标重叠拒绝、RTV/DSV/混合/光栅/裁剪/视口绑定；ZMSK 回退（M2 rev3 撤销「ZMSK=0 禁回退」）现状。
+6. 共享头：`gs_backend.h` 后端接口、`ps2_gs_common.h` 位深/步长/页基址/钳位辅助函数。
+
+## 二、逐区核查结论
+
+### 2.1 RING Desc 与 WRITE_NO_OVERWRITE 数据生命周期
+
+- 【源码实证】primsBuf Desc（1832–1839，构造器 1503–1511）：ringActive 时 `Usage=DYNAMIC`、`BindFlags=SHADER_RESOURCE`、`CPUAccessFlags=CPU_ACCESS_WRITE`、`MiscFlags=BUFFER_STRUCTURED`、`StructureByteStride=4`、`ByteWidth=ringCapacityBytes_`。
+- 【规范引用】MS Learn `D3D11_RESOURCE_MISC_FLAG` Remarks：MISC 标志不可与 `D3D11_CPU_ACCESS` 标志并用。本 Desc 同含 `BUFFER_STRUCTURED`（MISC）与 `CPU_ACCESS_WRITE`（CPU_ACCESS）；在严格驱动/Debug Layer 下 `CreateBuffer` 是否返回合法缓冲，目标 GPU（HD 4400）未实测，属【待核验】。
+- 【源码实证】能力探测：`CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS)`（1592–1597）仅门控 INST_SLOT，记录 `ConstantBufferOffsetting`；全 TU 未查询 `MapNoOverwriteOnDynamicBufferSRV`（grep 无命中）；本 TU 无 `ID3D11Query`/fence，无在途槽位跟踪。
+- 【源码实证】生命周期：pushGpu 2834–2860 先 `unbindGpuState()` 再按脏页 `UpdateSubresource` vramBuf；pullGpu 2888–2927 先解绑再 `CopyResource`+同步 `Map`；CLUT 上传前 `flushPending()` 防回绕覆盖引用槽（3399–3410）。
+- 【待核验·未证明】回绕/帧内 DISCARD/NO_OVERWRITE 是否波及在途槽位；无 fence/Query 证据，不能判为已安全。
+
+### 2.2 #06 批处理（保序等价连续段，不删重叠保护）
+
+- 【源码实证】SubmitRun 2439–2456 按提交序逐图元填充，失败槽保持零且不参与绘制；2472–2477 一次性上传 N 槽；Phase 2 2505–2526 按序累积，重叠/状态变化/填充失败先 `flushPending` 再回退，失败段从 `runFailFirst_` 整段重提（2516–2525），未跳槽、未打乱提交序。
+- 【源码实证】bbox 相交仍拆批（台账 06 现象）；裁剪/包围盒在 fillPrimFields 3312–3315 钳到裁剪矩形。
+- 结论：保序连续段语义在源码内闭环；重叠保护未被删除。性能侧拆批频率属台账 06 范围，本步不重做优化判定。
+
+### 2.3 #07 回退路径（脏页复制/同步映射/退化三角形）
+
+- 【源码实证】回退触发：runBegin 非 0（2419–2434）、全部填充失败（2457–2469）、上传失败（2478–2490）、槽位失败（2515–2525）均回逐图元 legacy 路径；legacy 路径 `cpuDraw` 前 `flushPending`+`pullGpu` 全同步（2929–2937）。
+- 【源码实证】脏页复制：pushGpu 按 `hostNewer_` 位集逐页 `UpdateSubresource`（2851–2858）；pullGpu `CopyResource` 整缓冲后 `Map` 读回（2901–2922）；`Map` 失败走 `latchDeviceRemoved` 粘性禁用 GPU 路径（2904–2917、2867–2886）。
+- 【源码实证】退化三角形：行列式 `denom = (fy1-fy2)*(fx0-fx2)+(fx2-fx1)*(fy0-fy2)`，`fabs(denom) < 0.001f` → `FILL_TRI_DEGEN` 失败（3315–3319）；bbox 空 → `FILL_TRI_BBOX_EMPTY`（3325–3329）。
+- 结论：回退链完整；脏页复制/同步映射的串行等待量级属台账 07 性能条件触发，需运行时统计，本步不判缺陷成立。
+
+### 2.4 #08 Draw(4,0)
+
+- 【源码实证】4139–4144：`useInstancedDraw = batchEnabled_ || (instSlotActive_ && runMode_)`；真 → `DrawInstanced(4, count, 0, startInstanceLocation)`；假 → `Draw(4, 0)`，注释明确 SV_VertexID 取四角 [0..3]，第二参非实例数。与台账 08 已修口径一致；残留 vertex-range 正确性待截图/顶点范围复验（台账 08 验收动作）。
+
+### 2.5 #09 诊断开关
+
+- 【源码实证】诊断/探测项均由 env 门控：`PERF_PROBE`（2125–2128）、`NULL_PS`（2130–2132）、`FRAME_DIAG`/`PRIM_DIAG`/`COVERED_PX`（2136–2142）、`HW_RT_SURVEY`/`SURVEY_EVERY`（2149–2152）、`UPD_DIAG`/`UPD_EVERY`（2158–2161）；probeMode 1 跳纹理/着色/UAV 写，2 跳 Draw（4130–4148）。诊断开销归属台账 09。
+
+### 2.6 M2 rev3 撤销「ZMSK=0 禁回退」与保序 UAV 回退
+
+- 【源码实证】hwEvaluate 3575–3580：`ztst=(test>>17)&3`；`if (!ctx.zbuf.zmask || ztst != 1u) { reason=HW_R_Z_WRITE; return false; }`。即 ZMASK=0（禁深度写）或 ZTST≠ALWAYS 的图元被拒绝 HW_RT，回退到逐槽 UAV 着色器路径；未见「ZMSK=0 时连 UAV 回退也禁止」的残留判断。
+- 【源码实证】回退保序：noteHwEligibility 3666–3728 内任一不满足即 `hwBatchOk_=false`，整批由 UAV 路径提交；混合状态不一致（frame/fbw/psm/裁剪矩形）标 `HW_R_MIXED_STATE` 回退（3696–3712）。
+- 结论：rev3 撤销后的回退方向在源码内成立；UAV per-slot 写入保持图元提交序。
+
+### 2.7 GS 显存/纹理/混合/深度/采样/着色器/图元提交正确性
+
+- 【源码实证·混合】rmw 1146–1173：ABE 按 asel/bsel/csel/dsel 取源/目/固定色，公式 `(A-B)*C >> 7 + D`，clampU8；PABE 按逐图元 alpha≥0.5 门控（1149）；FBA 置 Alpha 高位（1174–1175）；FBMSK 保留目标位（1178–1180）；目标 Alpha 保留（1181–1182）；16 位格式回 5551（1183–1184）。
+- 【源码实证·深度】DATE 目标 Alpha 测试 1115–1127；深度测试 zmethod 2=`zv>=storedZ`、3=`zv>storedZ`（1131–1137）；深度写入仅在 `writeDepth && !(flags&F_ZMASK)`（1188–1189）。
+- 【源码实证·采样】sampleTexture 1035–1066：FST 直接 1/16 纹理坐标，非 FST 透视除 q（`fabsQ(q)` 护 1.0，219/1033）；最近点/线性双线性；combineTexture 1071–1097 按 TFX 0/1/2/3 合成，TCC 选 Alpha 源。
+- 【源码实证·雾】FGE 线性插值雾色 1320–1328；ATE 分类写 RGB/Alpha/Depth 允许位 1332–1361。
+- 【源码实证·HW_RT 绑定】3881–3918：VS/PS、tables/clut/prims SRV、slotCb、RTV/DSV、UAV u0=null/u1=vram、实例 VB/布局、TRIANGLESTRIP、视口、光栅、裁剪、不透明混合/深度状态；R8-2 注释 UAV 与 SV_Target 寄存器空间冲突（3890–3893）。
+- 【源码实证·共享头】`ps2_gs_common.h`：位深 9–34、步长 36–40、页基址 42–45、钳位 47–59；`gs_backend.h`：Submit/SubmitRun/LoadClut/Transfer/Flush/Present/Clear/ReadVram/WriteVram/Snapshot/Snapshot 接口契约。
+
+## 三、缺陷/观察登记（HW-B1R-NN）
+
+> 等级：高/中/低。「是否复现」标注：需运行时复现的给出复现方式；纯静态观察标「静态，待运行时验证」。与 28 条对应：见台账编号。
+
+### HW-B1R-01 · RING 结构化 SRV 缓冲 MISC/CPU_ACCESS 规范冲突（未实测合法性）
+- 文件:行号：`ps2_dx11_gs_backend.cpp:1832–1839`；构造器 `1503–1511`。
+- 原文摘录：`MiscFlags=BUFFER_STRUCTURED`、`CPUAccessFlags=CPU_ACCESS_WRITE`、`BindFlags=SHADER_RESOURCE`、`Usage=DYNAMIC`。
+- 证据/推导：【规范引用】MISC 与 CPU_ACCESS 不可并用；【源码实证】Desc 同含两类标志；创建期无换 Desc 重建缓冲的运行时回退。
+- 影响：严格驱动下 `CreateBuffer` 可能失败，RING 快速路径不可用并回退 legacy；宽松驱动/ WARP 可能放行。
+- 风险等级：中。
+- 建议修法：先实测目标 GPU `CreateBuffer` 返回与 Debug Layer 级别；若冲突，改用 DYNAMIC+CPU_WRITE 的非结构化 SRV 缓冲并在着色器内解包，或按 `MapNoOverwriteOnDynamicBufferSRV` 能力选择路径。
+- 是否需复现：是。方式：`PS2X_DX11_RING=1` 实跑抓 D3D Debug Layer 输出/`CreateBuffer` HRESULT；WARP 对照。
+- 与 28 条：未登记；与 G2-0 携带项 N6-③ 同源。
+
+### HW-B1R-02 · 动态缓冲无在途槽位跟踪，能力位未探测
+- 文件:行号：`1592–1597`；全 TU 无 `ID3D11Query`/fence。
+- 原文摘录：`CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &opt, sizeof(opt))`；仅记录 `ConstantBufferOffsetting`。
+- 证据/推导：【源码实证】未查询 `MapNoOverwriteOnDynamicBufferSRV`；无 fence/Query 跟踪在途绘制；DYNAMIC 回绕/DISCARD 是否覆盖在途槽位无证据。
+- 影响：高帧率回绕时可能读到/覆盖尚未消费的槽位内容（静念，未证明）。
+- 风险等级：中。
+- 建议修法：探测并记录 `MapNoOverwriteOnDynamicBufferSRV`；必要时用 Query/fence 或双缓冲代际槽位避免在途覆盖。
+- 是否需复现：静态，待运行时验证；方式：CMP_DETAIL 逐帧 pixdiff + 回绕压测。
+- 与 28 条：未登记；与 G2-0 未验证项 2/3 同源。
+
+### HW-B1R-03 · 三模式切换 cbuffer/实例槽残留（instWord/g_slotBase 未回写）
+- 文件:行号：`3979–3980`（RING 强制 inst=0）、`3989–3994`（INST_SLOT 仅设 StartInstanceLocation）、`4016–4025`（非 run 复位：instSlotActive_ 时不复位 g_slotBase）、PS 公式 `1385`、instWord 写入 `3481–3482/3488–3495/3517`。
+- 原文摘录：`const uint32_t ringFirst = ringRunBaseSlot_ + batchFirst_; updateSlotBase(ringFirst, /*forceLegacyInst=*/true)`；`else if (instSlotActive_) { startInstanceLocation = batchFirst_; }`；`else if (!instSlotActive_ && !updateSlotBase(0u))`；PS `const uint b = (iid + g_slotBase) * STRIDE;`。
+- 证据/推导：【源码实证】RING 批次把 instWord=0 写入 cbuffer；其后进入 INST_SLOT 批次时分支只设 StartInstanceLocation，未调 `updateSlotBase` 恢复 instWord=1；非 run 复位在 instSlotActive_ 时跳过 g_slotBase 清零。VS instMode 走 SLOTID，PS legacy 公式取 `iid+g_slotBase`；若同帧 legacy/RING→INST_SLOT 切换，残留 g_slotBase 可能使 PS 读错槽位。
+- 影响：模式混切帧可能出现贴图/颜色串槽（静念，未证明；无运行时 trace）。
+- 风险等级：中。
+- 建议修法：批次分支入口统一规整 cbuffer（instWord 与 g_slotBase 按当前模式重置），或 PS 侧也引入 instMode 分支按 SLOTID/StartInstanceLocation 寻址；混切场景补 CMP_DETAIL 用例。
+- 是否需复现：静态，待运行时验证；方式：构造同帧 RING/INST_SLOT/legacy 混切序列，逐帧比对 VRAM。
+- 与 28 条：未登记；与 G2-0 §2 残留观察同源。
+
+### HW-B1R-04 · bbox 相交即拆批（保序连续段，重叠保护保留）
+- 文件:行号：`3213–3330`；累积/回退 `2505–2526`。
+- 证据/推导：【源码实证】包围盒相交即拆批；未删重叠保护；顺序由累积-flush 保持。
+- 影响：性能侧平均批大小偏低（台账 06 现象）。
+- 风险等级：低（性能，非正确性）。
+- 建议修法：待 G2 保序等价连续段优化或 HW_RT 逐状态路径，经裁决后实施。
+- 是否需复现：是，运行时统计拆批频率/ovl 分母（台账 06 验收动作）。
+- 与 28 条：重复（台账 06）。
+
+### HW-B1R-05 · 回退脏页复制/同步映射/退化三角形路径
+- 文件:行号：`2851–2858`、`2901–2922`、`2904–2917`、`3315–3319`、`3325–3329`。
+- 证据/推导：【源码实证】回退链含整缓冲 CopyResource+同步 Map；退化三角形按行列式阈值判失败；Map 失败粘性禁 GPU。
+- 影响：回退时可能串行等待（台账 07 性能条件触发）；退化跳过等价性待同帧比对。
+- 风险等级：低–中（条件触发）。
+- 建议修法：统计回退原因/拷贝字节/等待；退化三角形同帧比对无副作用后再考虑跳过。
+- 是否需复现：是，运行时采集（台账 07 验收动作）。
+- 与 28 条：重复（台账 07）。
+
+### HW-B1R-06 · 非批处理实例路径 Draw 调用（已修口径）
+- 文件:行号：`4139–4144`。
+- 证据/推导：【源码实证】legacy 用 `Draw(4,0)`，四角 SV_VertexID；实例化条件 `batchEnabled_ || (instSlotActive_ && runMode_)`。
+- 影响：正确性已按台账 08 修复；残留 vertex-range 待复验。
+- 风险等级：低。
+- 建议修法：截图/顶点范围测试复验（台账 08 验收动作）。
+- 是否需复现：是，复验。
+- 与 28 条：重复（台账 08）。
+
+### HW-B1R-07 · 诊断/逐图元状态模板比较开销
+- 文件:行号：`2136–2161`；legacy 逐图元比较区间（台账 09 所指 4208–4219 附近，以当前源码为准）。
+- 证据/推导：【源码实证】诊断项 env 门控；关闭时不应执行比较。
+- 影响：诊断开启时吞吐下降（台账 09）。
+- 风险等级：低。
+- 建议修法：仅差异诊断开启时执行比较；比较开关前后吞吐。
+- 是否需复现：是，开关前后基准。
+- 与 28 条：重复（台账 09）。
+
+### HW-B1R-08 · 超大矩形纹理/目标页集合保守 setAll（观察项）
+- 文件:行号：`285–296`。
+- 原文摘录：`if (r1 < r0 || c1 < c0 || uint64_t(r1-r0+1u)*(c1-c0+1u) > 4096u) { out.setAll(); return; }`。
+- 证据/推导：【源码实证】页集合超出 4096 格即全标脏；保守正确，但会扩大脏页/回退/同步范围。
+- 影响：极端大矩形可能放大回退与同步成本（静念）。
+- 风险等级：低。
+- 建议修法：记录触发频率；如成为性能问题再做分页精确裁剪。
+- 是否需复现：静态，待运行时验证。
+- 与 28 条：未登记（新观察）。
+
+### HW-B1R-09 · HW_RT M1 白名单与 ZMSK 回退现状（未见禁回退残留）
+- 文件:行号：`3556–3660`、`3666–3728`、`3880–3918`。
+- 证据/推导：【源码实证】非三角/非 CT32/zmask=0/ztst≠1/DATE/ABE/PABE/FBA/ATE/FGE/DTHE/COLCLAMP/FBMSK/裁剪越界/纹理-目标重叠逐项拒绝；拒绝后整批回退 UAV；未见「ZMSK=0 禁止 UAV 回退」的残留分支。
+- 影响：M1 覆盖面保守属设计内；回退保序。
+- 风险等级：低。
+- 建议修法：后续按 M1 扩展计划逐项放开白名单，每项配 CMP_DETAIL 用例。
+- 是否需复现：静态，待运行时验证。
+- 与 28 条：未登记（rev3 现状核查项）。
+
+### HW-B1R-10 · 混合/深度/采样/雾语义映射（未发现静态缺陷）
+- 文件:行号：`1099–1190`、`1035–1097`、`1320–1328`、`1332–1361`。
+- 证据/推导：【源码实证】混合式、ATE/DATE、深度比较、FBA/FBMSK/目标 Alpha 保留、TFX/TCC、雾插值与 PS2 常见语义一致；逐边界 PSM 编码仍需 CMP_DETAIL 帧级验证。
+- 风险等级：低（观察记录）。
+- 建议修法：帧级 pixdiff 覆盖 CT32/CT24/CT16/T4/T8/Z16/Z24/Z32 边界。
+- 与 28 条：未登记。
+
+## 四、未验证 / 未覆盖清单（不得写成已证）
+
+1. 各 CreateBuffer/CreateSRV/CreateRTV/DSV 在目标 GPU 实际返回、Debug Layer 级别、WARP 表现【未实测】。
+2. `MapNoOverwriteOnDynamicBufferSRV` 设备支持性；在途槽位回绕安全【未证明】。
+3. 三模式（RING/INST_SLOT/legacy）同帧混切的 cbuffer/identity VB 残留与着色器行为【未证明，HW-B1R-03】。
+4. 后端实例跨 TU 持有/重建链、设备移除/重置后的跨实例恢复【未核验】。
+5. 传输路径 `BeginTransfer`/`UploadImage`/`GetTransferSnapshot`/`SnapshotVram`、纹理页缓存与 CLUT 槽位淘汰深度核验【本步未覆盖，归相关代理/后续步】。
+6. 共享头 PSM 编解码（`ps2_gs_psmct16/32/t4/t8.h`）边界位深与缩放【仅登记归属，未逐函数核验】。
+7. 后缀重提重复/遗漏等价性【待 CMP_DETAIL 逐帧验证】。
+
+## 五、证据索引
+
+- 设备创建兜底：1557–1580；feature 探测：1592–1597；缓冲失败点：1781/1787/1793/1805/1814/1819/1826/1838/1864/1884。
+- 缓冲 Desc：1832–1839、1503–1511；push/pull：2834–2860、2888–2927；粘性禁用：2867–2886。
+- 批处理：2419–2490、2505–2526；Draw：4130–4149；ELIGIBILITY：3556–3728；HW 绑定：3880–3918。
+- 着色器：VS 697–713；PS cbuffer 734；采样 1035–1097；rmw 1099–1190；PS main 1379–1392；HW PS 1742–1754。
+- 共享头：`gs_backend.h` 22–54；`ps2_gs_common.h` 9–59。
+
+===== END FILE =====
+===== FILE: r10_b1r_g2-0-hw_prompt.md | Size=4344 | Hash=264D75C8C4A0 =====
+# G2-0-HW 只读静态审计提交 · B1R（DX11 GS 后端硬件审计）
+
+## 1. 阶段与身份
+
+- 当前阶段/步骤：G2 · Step G2-0-HW（只读/方案阶段）；时间：2026-12-18（UTC+8）。
+- 提交代理：B1R（DX11 GS 后端战区）。前序：G1-S2 已通过（conv `c_21dcc14cc59f9bcc`）；G1 Gate 【通过 / 附条件放行进入 G2】（conv `c_59dac6f675d8f047`）。
+- 裁决通道：按 17:25 用户指令，**Gemini 4 Neon 单通道**；GPT 停用，不以缺少 GPT 回执为阻塞。
+- 纪律：本步未编译、未实跑 `ps2EntryRunner.exe`、未改源码/CMake/测试/配置/默认开关、未做 git 写操作；证据分层【源码实证】/【规范引用】/【待核验·未证明】。
+
+## 2. 基线锚点（本人当场只读命令实测）
+
+- git HEAD：`cb0e586a498bfeb043decec257b64b5f9102ff4c`；`status --porcelain` **17 行（6 M + 11 ??）**。
+- 主后端：`PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp`，272,023 B，SHA256 前缀 `4E68912DA082`；`ctest -N` Total Tests: 0。
+- 分区：该 cpp + 同区共享头 `ps2xRuntime\include\runtime\gs\`；VK/CPU/frontend/arbiter/memory 归其他代理。
+
+## 3. 审计范围（详见附录 A 报告全文）
+
+1. RING Desc 与 WRITE_NO_OVERWRITE 生命周期：DYNAMIC+CPU_ACCESS_WRITE+SRV+BUFFER_STRUCTURED 规范冲突、能力探测缺失、在途槽位跟踪现状。
+2. #06 批处理：保序等价连续段、重叠保护未删。
+3. #07 回退：脏页复制/同步映射/退化三角形/设备移除粘性禁用。
+4. #08 Draw(4,0) 与实例化 DrawInstanced 条件。
+5. #09 诊断开关门控现状。
+6. M2 rev3 撤销「ZMSK=0 禁回退」：HW_RT 白名单拒绝后保序回退 UAV，未见禁回退残留。
+7. 显存/纹理/混合/深度/采样/着色器/图元提交正确性静态核查。
+
+## 4. 登记缺陷/观察（HW-B1R-NN，报告 §三 逐条含行号/原文/影响/风险/修法/复现/与 28 条重复）
+
+- HW-B1R-01（中，未实测）：RING 结构化 SRV 缓冲 MISC/CPU_ACCESS 规范冲突。
+- HW-B1R-02（中，未证明）：动态缓冲无在途跟踪，`MapNoOverwriteOnDynamicBufferSRV` 未探测。
+- HW-B1R-03（中，未证明）：RING/INST_SLOT/legacy 混切 cbuffer 残留（instWord/g_slotBase 未回写）。
+- HW-B1R-04（低，重复台账 06）：bbox 相交拆批，保序连续段。
+- HW-B1R-05（低–中，重复台账 07）：回退脏页复制/同步映射/退化三角形。
+- HW-B1R-06（低，重复台账 08）：Draw(4,0) 已修口径，待复验。
+- HW-B1R-07（低，重复台账 09）：诊断/逐图元比较开销，env 门控。
+- HW-B1R-08（低，新观察）：超大矩形页集合保守 setAll。
+- HW-B1R-09（低，rev3 现状核查）：HW_RT M1 白名单与 ZMSK 回退，未见禁回退残留。
+- HW-B1R-10（低，观察记录）：混合/深度/采样/雾语义映射，待帧级 pixdiff 边界覆盖。
+
+## 5. 未验证 / 未覆盖（报告 §四，不得判为已证）
+
+CreateBuffer 实际返回/Debug Layer/WARP；动态缓冲在途安全；三模式混切残留；跨 TU 实例持有链；传输路径/纹理页缓存深度核验；PSM 编解码边界；后缀重提等价性。
+
+## 6. 请裁决
+
+请先确认已读到基线锚点：HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；porcelain 17 行；cpp SHA 前缀 `4E68912DA082`；RING primsBuf 为 DYNAMIC+CPU_ACCESS_WRITE+SRV+BUFFER_STRUCTURED（stride=4），规范冲突已登记、合法性待实测。
+
+再判断：审计分区是否正确、每条登记是否行号可定位、未证项是否条件化标注、与台账 06/07/08/09 的重复关系是否如实、有无走偏或遗漏的高风险项？是否放行进入后续分项修复调度？若有缺口需返工，请按原文逐条列出。
+
+## 7. 附件清单（全文见附录 A 内联报告）
+
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b1r_g2-0-hw_report.md`（本步完整审计报告）
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_issue_ledger.md`（28 条台账）
+
+## 8. 裁决说明（致 Gemini 4 Neon，本步唯一裁决通道）
+
+本步由 Gemini 4 Neon 单通道评审，无 GPT 通道参与。请独立核对正文内联的源码行号/原文，对证据完备性、口径条件化、未验证项标注、重复关系给出明确「对/错」与「放行/不放行」裁决；若有缺口需返工，请按原文逐条列出。
+
+===== END FILE =====

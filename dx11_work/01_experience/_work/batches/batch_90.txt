@@ -1,0 +1,680 @@
+﻿===== FILE: q18.md | Size=8657 | Hash=6E6385D4AC72 =====
+## 第十八章　背景知识：PS2 图形链路从零讲起
+
+要理解为什么「VIF1 解析错位」会导致黑屏，需要先知道 PS2 的图形数据是怎么「流」到屏幕上的。这一章不假设读者有任何 PS2 架构基础，从最基础的名词讲起。
+
+### 18.1 一条数据的旅程
+
+PS2 里画一帧画面的数据流，大致是：
+
+```
+EE 主 CPU ──▶ VIF1（数据搬运/格式转换）──▶ VU1（矢量处理单元，跑微程序）──▶ VIF1 的 XGKICK？不—— 是 VU1 的 XGKICK 指令 ──▶ GIF（图像格式打包器）──▶ GS（图形合成器）──▶ 显示器
+```
+
+更细一点说：
+
+1. **EE（Emotion Engine）**：主 CPU，MIPS R5900 核心。游戏的主逻辑、物理、AI 都跑在这上面。它通过 DMA 通道把「显示列表」数据塞给 VIF1。
+2. **VIF1（VU1 Interface）**：一个「解释器 + 格式转换器」。它逐条解析 EE 发来的「VIF 指令包」（每个指令 4 字节命令字 + 若干载荷），干的事情包括：把顶点的各个分量（位置、颜色、UV 等）解包（UNPACK）进 VU1 的数据内存（称为「VU1 数据区」，一块 16KB 的 RAM）；设置 VU1 的「作业表指针」（tops）与循环缓冲（base、ofst）；启动 VU1 微程序（MSCAL/MSCALF/MSCNT）；把一些「直接数据」（DIRECT/DIRECTHL）原样转发给 GIF。
+3. **VU1（Vector Unit 1）**：一个带 16KB 指令内存和 16KB 数据内存的矢量处理器，可以跑游戏自带的「微程序」（microcode）。典型的微程序做的是「把顶点从世界坐标变换到屏幕坐标」「光照计算」「蒙皮」等。VU1 算完后，用 `XGKICK` 指令把数据区里的一段打包成 GIF 格式「踢」给 GIF。
+4. **GIF（Graphics Interface）**：图形接口，负责把 VU1（或 EE 经 VIF1 直接）发来的数据按 GIF 包格式（GIFtag + 数据）排队送给 GS。GIF 有 3 条路径：path1（VIF1 直通，常用于 DIRECT 转发的包）、path2（VU1 的 XGKICK）、path3（EE 的 GIF 通道）。
+5. **GS（Graphics Synthesizer）**：图形合成器，相当于「超级光栅化器 + 帧缓冲」。它解析 GIFtag 里的寄存器列表（REGLIST）或打包模式（PACKED），把三角形光栅化成像素写进它的帧缓冲（显存），按显示时序输出到屏幕。
+
+### 18.2 「指令流」为什么这么脆弱
+
+VIF1 的解析完全是**线性**的：从一块数据的第 0 字节开始，读 4 字节命令字，决定这是哪条指令、载荷有多长，然后跳过载荷继续读下一条——直到整块数据读完。这里没有任何「帧同步」「包长度校验」之类的冗余。
+
+这意味着：
+
+- 只要有一条指令的「载荷长度」被解释错（比如少读了 16 字节或多读了 16 字节），**后面所有字节的边界就全部错位**；
+- 错位之后，原本是载荷的字节会被当成命令字，原本是命令字的字节会被当成载荷——解析出来的指令就变成一堆「看着像指令、其实是数据」的东西；
+- 这些假指令会做各种莫名其妙的事：往 VU1 数据区写垃圾、启动 VU1 从错误的地址跑微程序、往 GIF 发假包。
+
+R16-D 正是干了「把后面的字节当成图像数据吞掉 128 个 qword」这件事——吞完之后 `pos` 跳过了 128×16=2048 字节，下一个要读的 4 字节就落在了一个完全不对的位置上。
+
+### 18.3 VIF1 的几个核心概念
+
+**qword**：VIF1 和 VU1 的基本数据单位，16 字节（= 4 个 32-bit 字 = 4 个 float）。所有长度（UNPACK 的 num、DIRECT 的 imm、tops/base/ofst）都以 qword 计。
+
+**tops / base / ofst**：VU1 数据内存的「环形缓冲」三兄弟。`base` 是缓冲区起点，`ofst` 是缓冲区长度，`tops` 是当前写指针。VIF1 的 UNPACK 会写到 `tops` 处并自增；每帧切换到另一半缓冲（D_OFFSET 触发，`tops` 在 base 与 base+ofst 之间交替）。所以你在 vitrace 里会看到 `top=0` 与 `top=514` 交替出现——0x202=514，意味着 ofst 是 514 个 qword。
+
+**双缓冲（DBF）**：VIF1 的状态寄存器有一位 DBF，MSCAL 时翻来翻去决定 tops 取 base 还是 base+ofst。
+
+**VU1 的数据内存里什么都有**：既有「顶点数据」，也有「微程序用的常量/参数」。后者往往放在 1008 号以后的高位 qword（比如 vfbdump 里看到的 `params q1008`、`q1010`、`q1013`、`q1014`、`q1017`、`q1018`、`q1023`）。**一旦 VIF1 错位，这些「参数区」会被垃圾覆盖**——这正是 vfbdump #1 里 q1018 全 0、n==0 guard 失败的原因。
+
+### 18.4 VIF1 指令集速览
+
+VIF 指令用 32 位命令字编码，最高 8 位是 opcode（最高位是 IRQ 标志）：
+
+| 指令 | opcode | 作用 |
+|---|---|---|
+| NOP | 0x00 | 空操作 |
+| STCYCL | 0x01 | 设置 UNPACK 的循环参数 cl/wl |
+| OFFSET | 0x02 | 设 ofst，tops=base |
+| BASE | 0x03 | 设 base |
+| ITOP | 0x04 | 设 itop |
+| STMOD | 0x05 | 设 UNPACK 掩码模式 |
+| MSKPATH3 | 0x06 | 掩码 path3 |
+| MARK | 0x07 | 标记 |
+| FLUSHE | 0x10 | 等 VIF1 队列空 |
+| FLUSH | 0x11 | 等 VIF1 到 GIF 的传输完成 |
+| FLUSHA | 0x13 | 等 VIF 全部完成 |
+| MSCAL | 0x14 | 从 imm 地址启动 VU1 微程序 |
+| MSCALF | 0x15 | 同 MSCAL，但中止当前 VU1 程序 |
+| MSCNT | 0x17 | 从中断处继续 |
+| STMASK | 0x20 | 设掩码（4 个 32 位字） |
+| STROW | 0x30 | 写掩码行（3 个字载荷） |
+| STCOL | 0x31 | 写掩码列（3 个字载荷） |
+| MPG | 0x4A | 加载微程序指令 |
+| DIRECT | 0x50 | 把 imm 个 qword 直接转发给 GIF（path1） |
+| DIRECTHL | 0x51 | 同 DIRECT，带「HL」标志 |
+| UNPACK | 0x60–0x7F | 解包数据到 VU1 数据内存 |
+
+### 18.5 UNPACK 的位结构
+
+UNPACK 的 opcode 有 5 个位是「参数」：`0b011 m vv vl`。其中 vn（2 bit）= 分量数-1，vl（2 bit）= 位宽选择，m（1 bit）= 是否用掩码。不同的组合对应不同的解包格式（V2-32、V3-32、V4-32、V4-16、V4-8、V3-16 等等，一共十几种）。每条 UNPACK 后面跟 `num` 个 qword 的数据（`num` 由命令字中间 8 位给出），具体每个 qword 里放多少有效数据由 vn/vl 决定。
+
+在 vitrace 里你会看到像 `UNPACK cmd=0x6C dest=28 num=2 mode=2 row=…` 这样的行：`0x6C = 0b0110_1100` → m=1（用掩码）、vn=3（4 个分量）、vl=0（32 位）。**当掩码生效时，目标地址的写入是按 row/col 掩码逐位决定的**——这解释了为什么「一条带掩码的 UNPACK」能把 row/col 里的数据「按位拷」到 VU1 数据区。
+
+### 18.6 GIF 包与 GS
+
+GIF 包由 16 字节的 GIFtag 开头：`NLOOP`（循环次数）、`EOP`（包结束标志）、`PRE`（前导）、`PRIM`（图元类型）、`FLG`（数据格式：PACKED / REGLIST / IMAGE）、`NREG`（寄存器数）等。后面跟 `NLOOP × NREG` 个数据字。GS 收到后按图元（点/线/三角形/精灵）光栅化进帧缓冲。
+
+`FLG=IMAGE` 的包很特殊：它不是用来画三角形的，而是「直接往 GS 的帧缓冲/纹理缓冲里传像素数据」。本作里出现的「IMAGE 包」多半是游戏用来「直接写显存」的（比如把一张位图铺到屏幕）。
+
+### 18.7 显示输出：DISPFB / DISPLAY / SMODE2
+
+GS 画完之后，要告诉显示器「从哪块帧缓冲、以什么幅度、多大尺寸显示」。相关寄存器：
+
+- **DISPFB1/2**（0x70 / 0x90）：帧缓冲基址、行宽（fbw）、像素格式（psm）；
+- **DISPLAY1/2**（0x80 / 0xA0）：显示区域的水平/垂直位置、尺寸（DW/DH）、放大倍数（MAGH/MAGV）；
+- **SMODE1/2**（0x10 / 0x20）：显示模式（隔行与否、同步时序等）；
+- **SYNCH1**（0x40）：同步信号相关。
+
+这是一个「寄存器偏移」的坑：`SMODE2` 在 0x20，`SYNCH1` 在 0x40。读错偏移的后果是「隔行与否」的判断用了另一个寄存器的位——本次 SMODE2 的 bug 就属于这一种。
+
+### 18.8 为什么「错位」最终表现为「黑屏」
+
+把链路串起来：VIF1 错位 → VU1 数据区被垃圾覆盖（参数区全 0）→ 微程序跑到一半各种 guard 失败（n==0、未知 handler）→ 快引擎 fallback 暴涨、慢解释器也卡（因为它同样跑在这些垃圾指令上）→ EE 侧卡在「等 GS 完成 / 等 VU1 完成」的同步点上（`vsyncTick` 不再增长、`eePc=0x27BC60`）→ 没有任何新帧被提交给 DX11 呈现 → 屏幕定格在「最后一帧」或者一片黑 → 「黑屏」。
+
+所以「黑屏」从来不是一个「图形后端的问题」，它只是最末端的一环。**要治黑屏，得从最上游的「数据入口」开始治。**
+===== END FILE =====
+===== FILE: q19.md | Size=7756 | Hash=4728CB213E96 =====
+## 第十九章　背景知识：VU1 微程序与「快引擎」
+
+### 19.1 VU1 是什么样的处理器
+
+VU1（Vector Unit 1）是 PS2 的「矢量协处理器」，专为顶点运算这类「对很多 4 分量浮点向量做同样运算」的活设计。它有：
+
+- **32 个向量寄存器 vf00～vf31**，每个 128 位（4 个 32 位 float 的 x/y/z/w 分量）；其中 vf00 恒为 (0,0,0,1)；
+- **16 个整数寄存器 vi00～vi15**，16 位；vi00 恒为 0；
+- 累加器 ACC、状态寄存器 STATUS、标志、Q 除法结果寄存器、P（EFU）结果寄存器等；
+- **4KB 的指令内存（micro memory）**：一条微指令 64 位（8 字节），两条指令打包成 128 位，所以可寻址 512 条指令；
+- **16KB 的数据内存（VU1 数据区）**：1024 个 qword，记为 q0～q1023。
+
+每个「微程序」就是游戏写好并加载进来的一段代码 + 一张「作业表」（data memory 里的一块结构，入口地址由 MSCAL 的 imm 指定）。
+
+### 19.2 一条微指令长什么样
+
+一条 VU 微指令是 64 位，分为「upper」32 位与「lower」32 位，两者同一拍执行（VLIW 式）：
+
+- **upper**：浮点运算，比如 `ADD`、`SUB`、`MUL`、`MADD`、`MAX`、`MIN`、`FTOI`（float→int）、`ITOF`、`ABS`、`NEG`、`CLAMP` 等，作用于 vf 寄存器；
+- **lower**：整数运算 + 访存 + 分支，比如 `IADD`、`IADDIU`、`ILW`、`ISW`、`LQ`、`SQ`、`LQI`、`SQI`、`LQD`、`SQD`、`B`、`BAL`、`JR`、`JALR`、`IBEQ`、`IBGEZ`、`XGKICK`、`E`（结束程序）等。
+
+在「快引擎」的 handler 语义里，你会看到把这条微指令的效果翻译成 C++ 的写法，例如：
+
+- `0x0050`：`XGKICK 1023` —— 把 VU1 数据区里从 1023 号 qword 开始的一段数据「踢」给 GIF 路径2；
+- `0x0060`：`JR vi15` —— 跳到 vi15 保存的返回地址；
+- `0x0070`：`vi2 -= vi12; vi13 = vi2 + vi12;` —— 一种「流式」跳转，把 vi2 减去 vi12 得到新基址再加回去；
+- `0x0088`：`XGKICK vi13; vi13 += vi2;` —— 按 vi13 指定的数据地址踢数据，然后把地址前移 vi2。
+
+### 19.3 「快引擎」是什么，为什么要它
+
+`ps2_vu1_core.cpp` 里本来有一个「通用解释器」：逐条读 64 位微指令，按位段解码、模拟执行。它的优点是「什么程序都能跑」，缺点是「每跑一条指令都要做一堆位段拆解和 switch」——在 PS2 的实时节奏（一秒几百次 kick、每次几十到几百条指令）下，纯解释太慢。
+
+于是有了 **VU1 快引擎**（`vu1_func.inc`）：
+
+- 它把「游戏实际用到的微程序」拆成一小段一小段的「块」，每块的地址（指令内存里的字节地址）叫 `h`（源码里 `const uint32_t h = (vi1 << 3) & 0x3FFF`，即 `vi1` 是指令序号，×8 变字节地址）；
+- 在 `switch(h)` 里，**为每个常见块手写一段等价的 C++**——这就是那 36 个 handler（0000、0050、0060、0070、0088、0C80、0AF0、0B40、15E0、1900、1C48、1EE0、1EF0、3160、00A8、0840、0CC0、1090、02E0、0628、0640、1720、1A68、0198、01C8、0B38、1910、1CD8、32A0、0560、0AE0、0C38、1CC0、1E50、2E20、2E88）；
+- 只有当「当前镜像的签名命中」时，才允许走快引擎：`imageSelect(hash, code)` 会为 16KB 的 VU1 代码镜像算哈希，比对 36 组签名（`HSig`），生成一个 36 位的 mask；某个块的签名没命中，就绝不能走它对应的 handler；
+- 一旦快引擎「不认识」当前这一步（handler 没写、或者 handler 内部的 guard 失败），就**fallback**：整段回滚（UndoLog），交回通用解释器。
+
+### 19.4 「taken / fallback」这两个数字
+
+`[vfunc]` 行里的 `taken=… fallback=…` 是快引擎的计数器：
+
+- `taken`：快引擎成功「接住」并执行完的「kick」次数；
+- `fallback`：快引擎没能接住、退回通用解释器的次数。
+
+正常运行时这两个数字的关系是：`taken` 很大、`fallback` 很小（本例是 0）。如果 `fallback` 一路涨而 `taken` 不动，说明快引擎「每次都被打回」。
+
+**关键点**：fallback 本身**不是错误**，它是设计好的「降级通道」——快引擎接不住就交给解释器，游戏照样应该能跑。所以「fallback 多」只说明「快引擎不喜欢现在跑的东西」，并不能直接说「快引擎有 bug」。
+
+本次排查正是利用了这个认识：先看 fallback，然后问「降级之后为什么还是卡死？」——因为「跑的东西本身」就是垃圾（VIF1 错位造成的）。
+
+### 19.5 为什么「垃圾数据」会让快引擎疯狂 fallback
+
+`vu1FuncRun` 的入口白名单是：` pc == 0x08 || pc == 0x40`（还有 3 个 fx-program 特例）。当 VIF1 错位后，MSCAL 的 `pc` 可能变成 0x9898、0xA8A8、0xB0B0 这类值（vitrace 里出现过 `MSCALF pc=0x9898`），这些入口直接被拒（`s_fbPc=0xF001`）。
+
+即使入口侥幸是 0x08，进去之后 `vi1 = ilw(vu, top, 0)` 读到的「第一条指令的地址」也变成了垃圾（比如 0x0E00、0x33E8、0x29F0……）。`h = (vi1<<3)&0x3FFF` 落到 36 个 handler 之外 → switch default → fallback。
+
+vfbdump 的 8 条样本正好展示了这个链条：`#0 pc=0008 top=001C fbPc=0E00`（入口合法，但第一个块的 h=0x0E00 不认识）→ `#1 pc=0040 top=0303 fbPc=1C48`（1C48 认识，但 guard 检查 `n = ilw(vu,1018,3)` 为 0 失败）→ 后面 `#2～#7` 的 fbPc 五花八门。
+
+### 19.6 fx-program 与「镜像签名」
+
+源码里有三个「fx 程序」特例：`0x0000`、`0x04A0`、`0x0A18`。它们不走 handler switch，而是直接调用 `fxProgram0000/04A0/0A18`，且要求镜像的 mask bit63 置位。
+
+「镜像签名」是一组「代码段 + 哈希」的比对：`kHandlerSigs[36]` 的每项给出「起始 pc、包含的若干代码范围（r[9][2]）、该范围的哈希」，运行时对 16KB 镜像的对应范围做哈希，匹配了就置对应的 mask 位。
+
+**这也是为什么「镜像哈希变了」会成为嫌疑**：如果游戏加载了新的微程序、代码范围对不上签名，mask 就会缺位，进而 handler 被拒（`0x4000|h` 型 fbPc）。本次确实有人怀疑过 `img: d6b2281a` 是不是新镜像——最后核对：哈希一直是 `0x86503d3905e35276` 对应的 `d6b2281a`，而且 `logs\vucode_u1_d6b2281aa7efd05a.bin` 只有一份，没有「新镜像」。
+
+### 19.7 UndoLog：为什么 fallback 不会留下「半截效果」
+
+快引擎的每个写操作（写 vf、写 vi、写数据区、改状态）都会先记一条「撤销日志」（UndoLog）。当它中途失败（handler 返回 false）时，按日志把改动逐条还原，再交回解释器重跑。
+
+这解释了两件事：
+
+1. **为什么 vfbdump 里看到的垃圾不是快引擎写的**——快引擎失败时已经回滚；垃圾来自「VIF1 把像素值当指令去解包」这一步（UNPACK dest=28/30 写进去的）；
+2. **为什么「快引擎 fallback 多」还能运行那么久**——因为每次 fallback 都把状态恢复到了「进入前」，慢解释器再按同一份（错的）数据继续跑。
+
+### 19.8 把 VU1 放回整条链路
+
+把这一章和第十八章合起来：VIF1 负责把数据送进 VU1 的数据区并启动微程序；VU1 微程序（快引擎或解释器）负责计算并 XGKICK 出 GIF 包；GIF 把包交给 GS；GS 画进帧缓冲；显示逻辑把帧缓冲送到屏幕。
+
+「快引擎 fallback 暴涨」之所以是最早的报警器，是因为它是这条链上**第一个有计数器的环节**。上游的 VIF1 没有计数器，它只会「默默地把字节解析错」——直到下游的 VU1 把它暴露出来。这就是为什么「症状出现在 VU1，根因却在 VIF1」。
+===== END FILE =====
+===== FILE: q20.md | Size=6253 | Hash=8F0E7974EA99 =====
+## 第二十章　日志阅读实战：三份日志逐段精读
+
+这一章带读者实际「读一遍」三份日志：故障日志、消融成功日志、修复后日志。目的不是重复前面的结论，而是训练「看到一行日志知道它在说什么」的能力。
+
+### 20.1 故障日志（修复前）的典型段落
+
+修复前的运行（以 `r16_hwrt_probe_90s` / R16 故障现场为代表）日志，从头到尾的节奏是这样的：
+
+**开头阶段（启动：正常）**
+
+启动后前若干秒，日志看起来是健康的：`[fps]` 每秒一行，`FPS` 有值，`vsyncTick` 在涨，`kicks` 在累积，`taken` 也在涨。`[dx11]` 与 `[dx11p] first frame: …` 说明首帧早已呈现。
+
+**进入故障阶段（开始卡）**
+
+大概在「公布 logo / 早期过场」之后，日志出现这样的变化：
+
+- `[fps]` 行的 `FPS` 从个位数掉到 0，`kicks` 不再涨、`vsyncTick` 不再涨；
+- `[vfunc]` 行里 `taken=321` 固定不动，`fallback=191 → 639 → 1087 → 1535 → …` 每次报告都在涨；
+- `[prof]` 行显示 `fps=1 ee_ms=885.45 gs_ms=0.00 xfer_ms=0.02 present_ms=9.18 prims=0 pixels=0`——**ee_ms 很大而 prims=0**：EE 在空转等待，GS 没收到新的图元；
+- `[ft]` 行 `n=1 p50=11652.3 … max=11652.3 ms`——单帧耗时 11 秒多；
+- `[gs:warn] IMAGE packet truncated #1 … expected=2048` 之类出现 8 条（注意：R15 基线也有，不是故障特征）；
+- `[probe] …`、`[ee:irq] dmac cause=8 delivered with no registered handler (unmatched=2)` 等持续刷屏。
+
+**怎么读这一段**：`vsyncTick` 不涨 = 「EE 在等同步」；`prims=0` = 「没有任何新东西被画」；`taken` 不动 + `fallback` 涨 = 「快引擎被反复打回」；`ee_ms` 大 = 「卡在 EE 侧」。四条合起来指向「某处死等」。
+
+### 20.2 消融成功日志（NO_R16D）的对照
+
+`r17_nor16d_err.log`（只加了 `PS2X_VIF1_NO_R16D=1`）与故障日志对照：
+
+- `FPS 9–11`，`vsyncTick 911`，`taken=1576320`，`fallback=0`；
+- `[vfunc]` 的 `img:` 行显示 `d6b2281a:1576320/1576320/0/8`——runs=taken、fb=0，说明每一次 kick 都被快引擎接住；
+- 截图是正常的标题画面：月亮、角色群像、标题文字。
+
+这一段的读法：**同样的环境、同样的输入、只多了一个环境变量**，一切就恢复正常。从「taken=321/fallback 持续涨」到「taken=1576320/fallback=0」，量级差了一万倍——这不是「好了一点」，是「根本原因被绕开了」。
+
+### 20.3 修复后日志（fix1）的完整脉络
+
+`r17_fix1_err.log` 的典型行（按出现顺序）：
+
+```
+[probe] bq display DISPFB=0x0000000000001070 DISPLAY=0x0037F9FF0203328C -> w=512 h=896 fbw=8 psm=0
+[dx11p] first frame: tex=640x512 crop=640x448 valid=640x448 swap=1600x900 …
+[sdl-frame] upload #2 640x512 stride=2560 bytes=1310720 …
+[fps] FPS: 9 (observed new frames/sec), kicks=…, vsyncTick=…, …
+[vfunc] taken=1567488 fallback=0 …
+[dx11] presents=630 empty=… gpuPrims=8975280 gpuDraws=307672 avgBatch=29.172 cpuPrims=0 …
+```
+
+读法：
+
+- `[probe] bq display … h=896`：`UploadFrame` 按 DISPLAY 寄存器算出的高度是 896——这是 SMODE2 bug 的表现（见第十一章）。它不影响「有没有画面」，只影响「显示多少行」；
+- `[dx11p] first frame: … crop=640x448 valid=640x448`：DX11 呈现器的首帧用了 640x448 的裁剪，与 SDL 侧的 896 并存——两处裁剪分别来自不同的代码路径；
+- `presents=630` 在 60 秒内 = 每秒约 10.5 帧，与 FPS 9–10 吻合；
+- `avgBatch=29.172` = 每个 draw call 平均 29 个图元，说明合批是正常的（如果图元数为 0 就说明没东西可画）；
+- `cpuPrims=0` = 没有走 CPU 软件光栅化的兜底路径（说明 GPU 路径完全接管了）。
+
+### 20.4 三种「看起来像坏」但其实正常的日志
+
+1. **`[gs:warn] IMAGE packet truncated`**：8 条，R15 基线也有。正常。
+2. **`[ee:irq] dmac cause=8 delivered with no registered handler (unmatched=2)`**：R15 基线也有，属于「这个中断没人接」，见怪不怪。
+3. **`[vfunc]` 里的 `offbits=8`**：`img: d6b2281a:…/…/…/8` 的最后一个 8 表示 36 个签名里有 8 个没命中。因为有些 handler 的代码段在本作镜像里本来就不出现，属于正常。
+
+**教训**：判断「日志是不是坏消息」的正确方式是「跟健康基线对比」，而不是「看见 warn 就慌」。
+
+### 20.5 日志对比的三个层次
+
+- **层一：行级对照**。把两份日志同一类行（`[fps]`、`[vfunc]`、`[dx11]`）逐字段比。比如 FPS 行里的 `vsyncTick`，健康值 900+，故障值停住。
+- **层二：量级对照**。taken 321 vs 1567488、fallback 1535 vs 0、presents 630 vs 0——不用看细节，量级就能分出好坏。
+- **层三：结构对照**。健康日志里各类行「按节拍出现」（每秒一条 fps、定期 vfunc、周期 dx11）；故障日志里出现「某类行停更、另一类行刷屏」。这种「结构变化」往往是最早的信号。
+
+### 20.6 实操：五步读一份未知日志
+
+1. 找 `[fps]` 的最后几行：`FPS` 与 `vsyncTick` 是否在增长？
+2. 找 `[vfunc]` 的最后一行：`taken`/`fallback` 的比例？
+3. 找 `[dx11]` 的最后一行：`presents`、`gpuPrims` 是否在涨？
+4. 找错误/警告：`[gs:warn]`、`[ee:irq]` 是否有新面孔？
+5. 找时间线：最后一次「正常」到第一次「不正常」之间发生了什么？
+
+按这五步走一遍「r17_fix1」——你会得到「一切正常」的结论；走一遍「R16 故障」——你会得到「vsyncTick 停、fallback 涨、prims=0」的三连症状。
+
+### 20.7 一份「日志体检表」
+
+| 指标 | 健康区间（60 秒默认跑） | 故障特征 |
+|---|---|---|
+| FPS | 7～11 | 0 |
+| vsyncTick | 700～950 | 不增长 |
+| taken | 80 万～160 万 | 停在几百 |
+| fallback | 0 | 持续上涨 |
+| presents（DX11） | 数百 | 0 或不涨 |
+| gpuPrims | 数百万～900 万 | 0 |
+| 截图 UniqueColorsSampled | 数百以上 | 个位数 |
+| `[probe] bq display` 高 | 448 | 896（SMODE2 未修时） |
+
+有了这张表，任何人拿到一份日志 30 秒内就能判断「这次跑是好的还是坏的」。
+===== END FILE =====
+===== FILE: q21.md | Size=9634 | Hash=D64373053DCA =====
+## 第二十一章　常见问题 FAQ
+
+**Q1：这次黑屏的根因用一句话说是什么？**
+答：R16 在 `ps2_vif1_interpreter.cpp` 的 `processVIF1Data` 主循环顶部新增了一段「R16-D pending IMAGE 续传」逻辑。它在 `m_vif1PendingPath2ImageQwc != 0` 且下一个 opcode 不是 DIRECT/DIRECTHL 时，把后续的 128（或 4）个 qword 当作图像数据吞掉、合成 PATH2 IMAGE 包发出。实际上 DIRECT 之后跟的是正常的 VIF1 指令，于是指令流错位，VU1 数据区被垃圾污染，VU1 微程序跑飞，fallback 暴涨，EE 卡死，黑屏。
+
+**Q2：怎么确认不是快引擎（VU1 解释器）自己的 bug？**
+答：用 `PS2X_VU1_FUNC=0` 把快引擎关掉、走慢解释器，结果同样卡死（vsyncTick 停在 534，eePc=0x27BC60，截图 avg 0.13）。如果快引擎有 bug，关掉它应该就好了，但并没有。
+
+**Q3：为什么说「fallback 暴涨」不是根因？**
+答：fallback 是「上游数据错了」的后果。快引擎接不住垃圾指令才 fallback；把快引擎关掉照样死，所以它只是最先报警的那个计数器。
+
+**Q4：R16-D 具体是哪段代码？现在还在吗？**
+答：是 `processVIF1Data` 主循环顶部 `if (!g_r16dOff && m_vif1PendingPath2ImageQwc != 0u)` 开头的块，约 59 行。修复时已整段删除，原址留了一条 `// NOTE (R17 fix): …` 注释说明删除原因。
+
+**Q5：为什么不能「收紧条件」保留 R16-D，而是直接删？**
+答：R16-D 的前提假设就是错的——它假设「DIRECT 后面一定是图像数据的延续」。日志证明 DIRECT 后面是正常 VIF1 指令（`peek=00000000` 是 NOP 的字节）。在错误的前提上加条件，只是「把错误适用范围缩小」，仍有翻车的可能。而 R15 的语义（pending 只在 DIRECT 分支内流转）已经被 R15 基线与 NO_R16D 两次验证是好的，所以恢复 R15 语义最稳妥。
+
+**Q6：`PS2X_VIF1_NO_R16D=1` 这个开关还在吗？**
+答：已删。它只是排查阶段的消融开关，修复后连同 `[r16d]` 日志、`g_r16dOff` 一并清理了（grep 确认无残留）。
+
+**Q7：`[r16d]` 日志里的 `pos=2584 pending=128` 是什么意思？**
+答：在一块 7520 字节的 VIF1 数据块里，pos=2584 处（`size/4 - 1 - pending` 的边界）开始，`m_vif1PendingPath2ImageQwc` 还欠 128 个 qword，于是 R16-D 就把 pos 后面的 128 个 qword（2048 字节）吞了。`peek=00000000` 表示「被吞位置的第一个命令字是 0」——它本该是一条 NOP（或更长指令的开头），不是图像数据。
+
+**Q8：为什么每个 7520 字节的块里会固定出现 128 和 4？**
+答：这是该帧的 VIF1 数据布局决定的：DIRECT 载荷里最后一段 IMAGE 包按 GIFtag 的 NLOOP 计算「还差多少 qword 没到位」，正好算出来 128（之后可能在另一处再欠 4）。每帧数据内容一样，所以每一帧都重现同样两个数字。
+
+**Q9：为什么 R15 没有这个问题？**
+答：R15 的 DIRECT 分支里已经有一个完整的状态机：`pending` 只在 DIRECT 分支内流转——「欠账」在 DIRECT 结束时记下，在下一个 DIRECT 载荷的开头兑现。中间的 STROW/STCOL/UNPACK/MSCAL 等照常执行。所以 R15 不会错位。
+
+**Q10：那 R16-D 原本想解决什么？**
+答：看起来是想处理「IMAGE 包的数据跨 DIRECT 边界、被正常指令隔开」这种假设场景（比如以为 DIRECT 的载荷之后，接下来的指令之间还夹着图像数据）。但从实际日志看，这种情形并不存在；它破坏的是正常流程。
+
+**Q11：为什么 8 条 `IMAGE packet truncated` 不是问题？**
+答：R15 基线（正常版）同样有这 8 条，而且修复后的 fix1/fix2 也有；它们出现在 vbl≈236 附近，是早期过场里某个 tag-only chunk 的已知现象。修 bug 不要顺手改它（见第十七章）。
+
+**Q12：什么是 SMODE2 修复？跟黑屏有关吗？**
+答：是排查中顺带发现的另一个独立 bug：`ps2_runtime.cpp` 的 `UploadFrame` 里 `read64(0x12000000 + 0x0040)` 读的其实是 SYNCH1（0x40），SMODE2 在 0x20。修正后 `[probe] bq display` 的高度从 896 变成 448。它和黑屏没有因果关系，只是显示裁剪高度的修正。
+
+**Q13：修复后为什么 FPS 是 9–10，而不是 60？**
+答：这是「这个重编译运行时在软件层面模拟 VU/EE/GS」的固有开销，标题画面阶段的帧率就是 9～11（NO_R16D 消融那次是 9–11）。正常与否看的是 fallback=0、vsyncTick 在增长、画面正常，而不是看 60。
+
+**Q14：fix2 的 FPS 7、vsyncTick 743 比 fix1 的 9–10、912 低，是修坏了吗？**
+答：不是。两次都 fallback=0、画面正常、截图有内容。FPS 受后台构建、杀软、磁盘缓存等因素影响。如实记录为「运行方差」，未专门复测。
+
+**Q15：怎么判断构建完成？**
+答：三个条件：日志出现 `BUILD_EXIT=0`；`Get-Process ninja,cl,link` 为空；`ps2EntryRunner.exe` 时间戳更新。只凭 exe 时间戳不够——exe 会在链接完就写出来，后面的收尾步骤（PDB 等）还要几分钟。
+
+**Q16：构建要多久？能在前台等吗？**
+答：改了 cpp 之后重编+重链（LTCG）通常 6～13 分钟；PowerShell 工具单次调用上限 300 秒，所以必须后台起（`Start-Process -WindowStyle Hidden …`），然后轮询 `_diag/r17_buildN.log`。
+
+**Q17：为什么插桩打印要用 `::ps2xSafeLog` 而不是 `fprintf(stderr)`？**
+答：运行时 `initStderrRedirection()` 把 stderr 重定向到了内部日志文件，普通 `fprintf(stderr)` 的输出去不了 `_err.log`；`ps2xSafeLog` 写的是 `s_realStderrFile`，才能出现在日志里（第六章）。
+
+**Q18：`PS2X_PROBE_VU3D=1` 有什么坑？**
+答：它会把 `s_vuAnyProbe` 置真，进而 `s_vu1FuncCfgOk=false`——快引擎被整个关掉。所以想看快引擎现场时不能用它（那次实跑卡在 vsyncTick 542 且不产 vfbdump 就是这个原因）。要用独立开关 `PS2X_VIF1_TRACE_RING`。
+
+**Q19：vitrace 的 ring 为什么从 128 扩到 512？最后 512 条够用吗？**
+答：128 槽时最关键的尾部事件（507–511）被截掉，所以扩到 512。最终 `r17_vtrace4` 显示 `ring total=10701 showing last 512`——最后 512 条已足够看清「0–324 正常、325 起错位、492/507/508/511 的完整链条」。
+
+**Q20：`[vitrace]` 里的 `UNPACK-RB` 是什么？**
+答：是「快速解包路径」写完后的回读校验（readback），打印 `eff`（实际生效的 dest）、`first_written_qw`/`last_qw`。它直接证明了 q28/q29 被写进了 `303031C0 26282C27 221F2620 1C1C1F22` / `303031EB 26282C3E 221F2623 1C1C1F2F`——和 vfbdump 里读到的 q28/q29 完全一致。
+
+**Q21：vfbdump 的 8 条样本说明了什么？**
+答：说明快引擎收到的「第一条指令」已经是垃圾（h=0E00 不在 36 个 handler 里）；#1 的 1C48 guard 因 q1018 全 0（n==0）而失败；#2 起 params 出现 7F7FFFFE 等饱和浮点，说明像素值被当成浮点参与运算。它就是「VU1 数据区被污染」的直接现场。
+
+**Q22：为什么只删 R16-D 就能修好？其它 R16 改动有没有风险？**
+答：因为 NO_R16D 消融证明「只有这一处」是黑屏的因；其它 R16 改动（STC、gs CLUT、dispatchGuestBranch）在修复后的多次实跑里没有异常表现。若要更放心，可以对 dispatchGuestBranch 做一次 A/B 对照。
+
+**Q23：修复最终改了哪些源码文件？**
+答：三个文件：`ps2_vif1_interpreter.cpp`（删 R16-D 块、删全部 R17-DBG 插桩、还原 EP ring=128）、`vu1_func.inc`（删 fbDump 系列与外置声明）、`ps2_runtime.cpp`（SMODE2 偏移 0x40→0x20 加注释）。
+
+**Q24：怎么确认「没有残留」？**
+答：对相关源码 grep 这些符号：`g_epRingAlways|g_r16dOff|ps2x_epDumpToStderr|fbDump|t_fbRing|t_fbVi|s_fbDumpCount|PS2X_VIF1_TRACE_RING|PS2X_VU1_FBDUMP|PS2X_VIF1_NO_R16D`——全部无匹配。
+
+**Q25：现在怎么正常启动游戏？**
+答：用工程根目录的 `启动游戏_DX11.bat`（就是默认环境那套变量），或者跑 `_diag/r11_capture_game_r11.ps1` 做「跑 60 秒 + 截图 + 统计」的验证。
+
+**Q26：如果以后又黑了，第一步看什么？**
+答：看 `[fps]` 的 `vsyncTick` 是否还在涨、`[vfunc]` 的 `taken/fallback`。如果是「vsyncTick 停 + taken 不动 + fallback 涨」的老三样，就可能又是「上游数据被解析错」——直接上 `PS2X_VIF1_TRACE_RING` 看指令流。
+
+**Q27：为什么要保留 R16-D 的「NOTE 注释」？**
+答：留下删除原因与证据出处（报告章节/日志 tag），避免未来有人「好心」把它加回来。注释里写明了「R16-D 的前提不成立、R15 语义已被验证」。
+
+**Q28：这份报告里的数字都是真实的吗？**
+答：是。所有数字都来自本轮真实工具输出（`_diag/` 下的日志与 `_run.json`），没有编造。个别实验（如 `r16_verify` 系列）只留下了定性结论，报告里如实标注了「未留下可用日志」。
+
+**Q29：`PS2X_VU_IMM=1`、`PS2X_VU1_FAST=1` 这些变量起什么作用？**
+答：它们是「切换 VU 解释策略」的开关，排查早期试过（想验证「是不是立即数/快模式导致」），结果都仍黑屏，排除。它们不是修复的一部分。
+
+**Q30：下一步最值得做的一件事是什么？**
+答：写一个 60 秒冒烟脚本：默认环境跑完后自动检查 vsyncTick、fallback、taken、截图颜色数，四象限全绿才算过。这样任何回归都能第一时间被拦住。
+===== END FILE =====
+===== FILE: q22.md | Size=5196 | Hash=85CF555C743B =====
+## 第二十二章　从零复现本次排查的完整教程
+
+这一章假设读者拿到的是「R16 修复前」的源码树，想亲手把这次排查走一遍。步骤按时间顺序排列，每一步都给出「要做什么、看什么、怎么判断」。
+
+### 22.1 准备工作
+
+1. 确认工程根：`C:\Users\nb\Desktop\zhz3`；确认可执行文件存在：`ApeEscape3_Recomp\build-r11\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`；
+2. 确认 ISO 与引导 ELF 路径：`C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso`、`ApeEscape3_Recomp\SCAJ_201.44`（脚本的默认环境已经带）；
+3. 确认运行脚本 `_diag\r11_capture_game_r11.ps1` 与构建脚本 `_diag\r17_build.bat` 在；
+4. 清点一下 `_diag\` 下旧的 tag 产物，避免混淆（可用新的 tag 前缀）。
+
+### 22.2 第一步：复现故障
+
+```
+& "C:\Users\nb\Desktop\zhz3\_diag\r11_capture_game_r11.ps1" -Root "C:\Users\nb\Desktop\zhz3" -Tag r17_repro -Seconds 60 -NoRunPrefix -IntervalSeconds 30 *> "_diag\r17_repro_run.json"
+```
+
+跑完检查：
+
+- `_diag\r17_repro_err.log` 的 `[fps]` 行：`FPS` 是否掉到 0、`vsyncTick` 是否停住；
+- `[vfunc]` 行：`taken` 是否停在几百、`fallback` 是否持续上涨；
+- `shot_r17_repro_60s.png`：是否大面积黑。
+
+三项都中 → 故障复现成功。
+
+### 22.3 第二步：排除「快引擎本身」
+
+在 `-ExtraEnv` 里加 `PS2X_VU1_FUNC='0'`，同样的 tag 前缀，跑 60 秒：
+
+```
+-ExtraEnv @{PS2X_VU1_FUNC='0'}
+```
+
+看 `_err.log`：若 `vsyncTick` 仍然停住（例如 534）、截图仍黑，就说明「快引擎不是罪魁」。这一步的意义是**把嫌疑范围缩小到「快引擎之前」**。
+
+### 22.4 第三步：装 VU1 现场取证（vfbdump）
+
+1. 在 `vu1_func.inc` 里加 fbDump 插桩（或直接用本轮验证过的 build3 版本）；
+2. 重编：`_diag\r17_build.bat` 后台起，等 `BUILD_EXIT=0`；
+3. 跑 `-ExtraEnv @{PS2X_VU1_FBDUMP='1'}`；
+4. 看 `_err.log` 的 `[vfbdump]` 8 条：`#0 fbPc=0E00`、`#1 fbPc=1C48`（guard n==0）、q28/q29 带像素值、params 带饱和浮点。
+
+**注意坑**：不要用 `PS2X_PROBE_VU3D=1` 来做这件事（它会把快引擎关掉，不产 vfbdump）。
+
+### 22.5 第四步：装上 VIF1 指令追踪（vitrace）
+
+1. 在 `processVIF1Data` 里给各指令分支加 `vitrace` 记录（`PS2X_VIF1_TRACE_RING` 开关，ring 512 槽）；
+2. 重编、跑 `-ExtraEnv @{PS2X_VIF1_TRACE_RING='1'}`；
+3. 看 `_err.log` 尾部的 512 条：找到「最后一段正常」与「第一段错位」的分界（本例 324→325），确认错位样式（FLUSH 0x11、UNPACK cmd=0x7A、MSCALF pc=0x9898、STROW 30303030…、UNPACK cmd=0x6C dest=28、UNPACK-RB q28/q29、MSCAL top=28）。
+
+### 22.6 第五步：装 R16-D 命中日志 + 消融开关
+
+1. 在主循环顶部 R16-D 块加 `PS2X_VIF1_NO_R16D` 开关（条件变 `!g_r16dOff && …`）与 `[r16d]` 日志（上限 80 条）；
+2. 重编；
+3. 默认跑：看 `[r16d] hit#1 pos=2584 pending=128 peek=00000000 consume-as-image`、`hit#2 pos=4752 pending=4`；
+4. 加 `-ExtraEnv @{PS2X_VIF1_NO_R16D='1'}` 跑：看 `FPS 9–11`、`vsyncTick 911`、`taken=1576320 fallback=0`、截图标题画面正常。**到这里，因果已经钉死。**
+
+### 22.7 第六步：删除 R16-D 并清理插桩
+
+1. 删除 R16-D 整块，原址写 `// NOTE (R17 fix): …`；
+2. 删除 `[r16d]`、`vitrace`、`vfbdump` 等全部 R17-DBG 插桩，恢复 EP ring=128；
+3. 用 grep 检查是否还有残留符号（见 Q24）；
+4. 重编（build7），等 BUILD_EXIT=0、进程清空、exe 时间戳更新。
+
+### 22.8 第七步：验证
+
+跑默认环境 60 秒（tag `r17_fix1`），看：
+
+- `[fps]` 恢复（9–10）、`vsyncTick 912`；
+- `taken=1567488 fallback=0`；
+- `[dx11] presents=630 gpuPrims=8975280 cpuPrims=0`；
+- 截图：标题画面正常。
+
+### 22.9 第八步（可选）：SMODE2 修复
+
+1. `ps2_runtime.cpp` 里把 `0x12000000u + 0x0040u` 改为 `+ 0x0020u`，加注释；
+2. 重编（build8）等完成；
+3. 跑 `r17_fix2`：看 `[probe] bq display … h=448`（原来是 896）；
+4. 其余指标正常即可。
+
+### 22.10 每一步的「验收标准」汇总
+
+| 步骤 | 验收标准 |
+|---|---|
+| 复现 | FPS 0 / vsyncTick 停 / 截图黑 |
+| 关快引擎 | 仍然卡死（vsyncTick 534） |
+| vfbdump | 8 条样本，fbPc 各异，q28/q29 带像素值 |
+| vitrace | 512 条，324→325 分界，507/508/511 关键行在 |
+| r16d 消融 | NO_R16D 下 FPS 9–11、fallback 0 |
+| 删除+重编 | BUILD_EXIT=0、exe 更新 |
+| fix1 | 指标全部恢复、截图正常 |
+| fix2 | `h=448` |
+
+### 22.11 常见「卡住」的处理
+
+- **构建等了 20 分钟还没 BUILD_EXIT**：看日志最后一行是编译哪个文件；LTCG 链接阶段 `link.exe` 会静默很久，属正常；确认 `cl/link` 进程还在跑就继续等。
+- **`_run.json` 里 `Shots` 为空**：可能窗口没起来或截图时间未到；看 `WindowFound` 与 `FirstWindowAtSec` 字段。
+- **日志里只有 `[fps]` 没别的**：检查 `EffectiveEnv` 是否真的把开关传进去了（-ExtraEnv 写法）。
+- **改了源码但行为没变**：先核对 exe 时间戳是否晚于修改时间（很可能编到旧 exe 上跑）。
+===== END FILE =====
+===== FILE: q23.md | Size=5058 | Hash=28EF7DD18E65 =====
+## 第二十三章　代码评审要点与变更规范
+
+这次事故的教训之一，是「一段看起来很合理的防御性代码」把整个模拟器拖进了黑屏。为了让同类事故不再发生，这一章给出一份「改 VIF1/VU1 代码时的评审清单」。
+
+### 23.1 改动 VIF1 解析器时最需要警惕的模式
+
+1. **在主循环顶部「看下一个 opcode」做分支**：VIF1 的解析完全依赖「`pos` 精确推进」，任何在读取 opcode 之前做的「预判」「劫持」「先吞一段」都可能把字节流切错。评审时看到 `peek`、`data + pos` 的字样就要警觉。
+2. **引入新的「欠账/未完成」状态**：如果必须有跨指令的状态，要像 R15 的 `m_vif1PendingPath2ImageQwc` 那样明确「谁记、谁清、只在哪个分支内流转」，并在注释里写清楚。
+3. **「合成包」**：把数据切块、重新拼 GIFtag 发出去，一定要在真实日志里验证「切出来的块长与 GIF 侧的期望一致」；不能只在纸面上推。
+4. **吞字节的边界计算**：`sizeBytes - pos`、`availQw`、`pending`、`chunkQw` 这些量之间的不等式，一定要逐条推。R16-D 的 `(sizeBytes/4u - 1u - pending)` 这种写法，在 `pending` 很大时还会下溢。
+5. **「如果拿不准就跳过」**：任何 `if (...) { pos += N*16; continue; }` 的写法都要问一句「如果这里其实不是数据，跳过 N 个 qword 会把什么跳过？」
+
+### 23.2 改动 VU1 快引擎时的评审清单
+
+- 新增 handler 时，`switch(h)` 的 case 必须是「指令地址（字节）」而不是「指令序号」；
+- handler 内的 `ilw(vu, idx, comp)` 的 idx/compo 是否与微指令格式一致；
+- 失败路径是否设置 `s_fbPc`（便于诊断）；
+- 是否依赖 `UndoLog` 回滚才能保持正确——是否所有写操作都走了会记日志的写入口；
+- `imageSelect` 的 mask 位有没有对应的 `HSig` 签名；
+- 新加任何「快速路径判定」都要问「如果镜像变了会怎样」。
+
+### 23.3 插桩与调试开关的规范
+
+1. 统一前缀：`PS2X_DBG_` 或功能前缀（`PS2X_VIF1_TRACE_RING` 这类已有的可以保留）；
+2. 默认关闭：未设环境变量时分支预测器就把整个块跳过（`g_x != 0` 的布尔读一次缓存到 static）；
+3. 每条日志带上下文（至少带 `pos`、`size`、`pending`、命令字）；
+4. 必须有上限或环形缓冲，禁止无界刷屏；
+5. **提交前 grep 清理**：调试代码不得进入「修复提交」；
+6. 如果日志需要脱离 `PS2X_PROBE_VU3D` 独立工作，就不要复用 `s_vuAnyProbe` 这类「全局总闸」。
+
+### 23.4 修复提交的模板
+
+本次修复的提交说明可以写成这样（示例）：
+
+```
+fix(vif1): remove R16-D pending-IMAGE continuation that corrupts VIF1 instruction stream
+
+R16 added a block at the top of processVIF1Data() that treats up to
+m_vif1PendingPath2ImageQwc qwords after a DIRECT payload as continuation
+image data whenever the next opcode is not DIRECT/DIRECTHL. In practice
+the bytes after DIRECT are normal VIF1 instructions (NOP etc.), so the
+block swallows 128/4 qwords per 7520-byte chunk and desyncs the whole
+stream (fake FLUSH/STROW/UNPACK, MSCALF pc=0x9898, VU1 data corruption).
+
+Ablation: PS2X_VIF1_NO_R16D=1 restores FPS 9-11 / fallback 0; after
+deleting the block, default 60s run gives FPS 9-10, vsyncTick 912,
+taken=1567488, fallback=0.
+
+Also: fix SMODE2 offset in UploadFrame (0x40 -> 0x20, SYNCH1 -> SMODE2);
+probe height 896 -> 448.
+
+Refs: reports/R17 (this document), _diag/r17_fbdump_err.log,
+_diag/r17_vtrace4_err.log, _diag/r17_r16dtrace_err.log,
+_diag/r17_nor16d_err.log, _diag/r17_fix1_err.log, _diag/r17_fix2_err.log
+```
+
+要点：**改了什么、为什么改、证据在哪** 三件事齐全；一条提交只讲一件事（R16-D 与 SMODE2 虽然同轮修，但可以分成两条提交或在一段里分点写）。
+
+### 23.5 评审时的「三问」
+
+- **这行代码在假设什么？**（R16-D 假设「DIRECT 后紧接的是图像数据」——错了）
+- **假设错了会怎样？**（这里错了会吞掉正常指令、错位——后果严重）
+- **有没有办法在假设不成立时退回旧行为？**（有：R15 语义；消融开关；fallback）
+
+### 23.6 关于「顺手改」
+
+本轮里 SMODE2 偏移是「顺手发现」的独立 bug，单独作为一次修改、单独构建（build8）、单独实跑（fix2）验证，并在报告里单独成章。这个做法值得保持：**顺手发现的问题要单独记录、单独验证，不要混进主修复的改动里**——否则主修复的验证结果里就分不清是谁的功劳。
+
+### 23.7 测试与回归
+
+建议把「60 秒默认跑」做成一条命令、一份基线数值表。回归时跑一遍，快速对照：
+
+- 若 vsyncTick 掉到 0 增长、fallback 上涨 → 退回「看 VIF1 追踪」流程；
+- 若 `[probe] bq display` 的 h 又变回 896 → SMODE2 的修复被回退了；
+- 若 FPS 掉到 2–3 → 先看机器负载（后台构建等），再怀疑代码。
+===== END FILE =====
+===== FILE: q24.md | Size=5606 | Hash=332EAF6226D0 =====
+## 第二十四章　完整时间线复盘
+
+这一章按先后顺序把整件事串一遍，方便理解每一步之间的因果关系。
+
+**起点**：R16 改动合入之后，实跑出现「黑屏」。上一版 R15 是好的——这是最重要的先验信息，它把「嫌疑范围」直接限定在 R15 与 R16 之间。
+
+**第 1 步：确认「坏的」与「好的」各自的量化面貌。**
+先用默认环境跑 R16（`r16_hwrt_probe_90s`）：黑屏、FPS 0。再跑 R15 基线（`r15_default_hwrt2`）：正常，`taken=83392、fallback=0`，截图是正常的开场过场。两份日志放在一起，最刺眼的是 `[vfunc]` 行：R16 的 `taken=321`，`fallback` 从 191 一路涨到 1535；`vsyncTick` 停住不再增长。
+
+**第 2 步：第一次假设——「是不是快引擎坏了」。**
+用 `PS2X_VU1_FUNC=0` 关掉快引擎、改走慢解释器。结果同样卡死：`vsyncTick=534`，`eePc=0x27BC60`，stall 停在 `0x3b2c00/0x3b2ef8/0x3b2ce8/0x3ac9d8/0x3b14f0`，截图全黑（avg 0.13）。结论：**快引擎不是根因**——关掉它也没好。
+
+**第 3 步：第二次假设——「是不是 VU1 微程序镜像换了，快引擎认不出」。**
+核对镜像：`[vfunc]` 的 `img: d6b2281a:…/…/…/8` 一直是同一个 hash、offbits=8，`logs\vucode_u1_d6b2281aa7efd05a.bin` 只有一份，没有新镜像。同时试了 `PS2X_VU_IMM=1`、`IMMF=1`、`PS2X_VU1_FAST=1` 等组合，全部仍黑屏。**该假设排除。**
+
+**第 4 步：给 VU1 装「黑匣子」——vfbdump。**
+在 `vu1_func.inc` 的 fallback 路径上加插桩（打印入口 pc/top、fbPc、vi13/vi2/vi1、序列、q26–q32、params 等）。这中间踩了三个坑、编了 build1/2/3：
+
+- `C2598`：想在头文件里挂外置函数声明、放错位置→改到 `ps2_vif1_interpreter.cpp`；`C1075`：`vu1_func.inc` 尾部多了一个 `}`；
+- 发现 `fprintf(stderr)` 的插桩打不出来→因为 stderr 被 `initStderrRedirection()` 接管了，改用 `::ps2xSafeLog`；
+- 发现开着 `PS2X_PROBE_VU3D=1` 时不产 vfbdump（`s_vuAnyProbe` 会关掉快引擎）→ 改用独立的 `PS2X_VIF1_TRACE_RING`。
+
+装好后跑 `r17_fbdump`，拿到 8 条 `[vfbdump]`：
+
+- `#0 pc=0008 top=001C fbPc=0E00`：入口合法，但第一个 handler 地址 0x0E00 不在 36 个支持列表里；
+- `#1 pc=0040 top=0303 fbPc=1C48`：1C48 认识，但 guard 的 `n==0`（q1018 全 0）失败；
+- `#2～#7`：fbPc 33E8 / 29F0 / 2FC8 / 1F20 / 1FF8 / 0430，params 里出现 7F7FFFFE 等饱和浮点；
+- 最关键的：q28 = `303031C0 26282C27 221F2620 1C1C1F22`，q29 = `303031EB 26282C3E 221F2623 1C1C1F2F`——**这是像素值**。
+
+**第 5 步：看 VIF1 的指令流。**
+在 `processVIF1Data` 各分支加 `vitrace`（环 512）。
+
+- 第一次只有 128 槽：最关键的尾部事件被截。
+- 扩到 512 后（`r17_vtrace4`，`ring total=10701 showing last 512`）：0–324 段是健康的双缓冲节奏（top 在 0 与 514 间交替，UNPACK dest=517/537/557/514/516，MSCAL pc=0x008）；**325 起开始错位**（FLUSH 0x11、UNPACK cmd=0x7A dest=252 num=250 w0=FAFAFAFA、MSCALF pc=0x9898、STROW 30303030…）。
+- 决定性的三条：**507** `UNPACK cmd=0x6C dest=28 num=2 mode=2 row=30303030…`；**508** `UNPACK-RB eff=28 first_written_qw=303031C0 26282C27 221F2620 1C1C1F22 last_qw=303031EB 26282C3E 221F2623 1C1C1F2F`；**511** `MSCAL pc=0x008 top=28 itop=4 tops=771`。
+- 把 508 的 first_written_qw / last_qw 与 vfbdump 的 q28/q29 一对比：**完全一致**。链条闭合：VIF1 的错位 UNPACK 写脏了 q28/q29 → VU1 快引擎读到这些当指令/参数 → fallback。
+
+**第 6 步：对照 R16 的改动清单找「谁把 pos 弄错位了」。**
+R16 在 `processVIF1Data` 主循环顶部加了一段「R16-D pending IMAGE 续传」：当 `m_vif1PendingPath2ImageQwc != 0` 且下一个 opcode 不是 DIRECT/DIRECTHL 时，把 `chunkQw` 个 qword 当图像数据吞掉并合成 PATH2 IMAGE 包发出。
+
+**第 7 步：给 R16-D 加「命中日志 + 消融开关」。**
+build5 加 `[r16d]` 与 `PS2X_VIF1_NO_R16D`：
+
+- `r17_r16dtrace`：`hit#1 pos=2584 size=7520 availQw=308 pending=128 peek=00000000 consume-as-image`、`hit#2 pos=4752 pending=4 peek=00000000`，每帧重复，共 80 条（上限）；
+- `r17_nor16d`（`PS2X_VIF1_NO_R16D=1`）：FPS 9–11、vsyncTick 911、taken=1576320、fallback=0，截图标题画面正常。
+- **因果确认。**
+
+**第 8 步：修复——删除 R16-D，清理所有 R17-DBG 插桩。**
+build6 清理过程中有一次未完成的构建（exe 时间戳有更新但 BUILD_EXIT 还没出来、不能跑）；build7 完成（BUILD_EXIT=0，exe 15:41:45）。
+
+**第 9 步：验证修复。**
+`r17_fix1`：FPS 9–10、vsyncTick 912、taken=1567488、fallback=0、`[dx11] presents=630 gpuPrims=8975280 gpuDraws=307672 avgBatch=29.172 cpuPrims=0`、截图标题画面正常。
+
+**第 10 步：顺手看到 `[probe] bq display … h=896` 不对劲。**
+对照 `gsRegPtr` 的映射（0x20=smode2、0x40=synch1），发现 `UploadFrame` 读的是 0x40（SYNCH1）。修正为 0x20，build8，跑 `r17_fix2`：`h=448`，FPS 7、vsyncTick 743、taken=838976、fallback=0、截图正常。
+
+**第 11 步：写报告（本文）。** 把上面的过程、证据、教训整理成这份文档。
+
+**一句话串起来**：R16 的一段「好心」的续传逻辑 → 吞掉正确的 VIF1 指令 → 指令流错位 → 像素值被当指令解包进 q28/q29 → VU1 微程序跑飞、快引擎疯狂 fallback → EE 卡死 → 黑屏。删掉那一段 → 一切恢复；顺带纠正了 SMODE2 偏移的小 bug。
+===== END FILE =====
+===== FILE: q25.md | Size=4793 | Hash=5D160D96BF27 =====
+## 第二十五章　自测题（附答案）
+
+以下 20 题覆盖报告的主要内容。可以先自己答，再对照后面的答案。
+
+**题目**
+
+1. 「黑屏」在日志上通常表现为什么三个量化特征？
+2. `[vfunc]` 行里的 `taken` 与 `fallback` 分别是什么？
+3. 为什么说「fallback 暴涨是症状不是根因」？用什么实验证明？
+4. `PS2X_VU1_FUNC=0` 是做什么的？那一次实跑卡在哪个 vsyncTick？
+5. vfbdump 的 8 条样本里，`fbPc=0E00` 和 `fbPc=1C48` 分别代表什么类型的失败？
+6. vitrace 里 `0–324` 与 `325 起` 的区别是什么？
+7. 「507/508/511」三条时线记录分别说了什么？它们如何与 vfbdump 对应？
+8. R16-D 的触发条件是什么？它「吞」了多少 qword？
+9. `[r16d]` 日志里 `pos=2584` 与 `pos=4752` 是怎么来的？
+10. R15 的 pending 状态机与 R16-D 的本质区别是什么？
+11. NO_R16D 消融的实跑结果（FPS、vsyncTick、taken、fallback）是什么？
+12. 为什么删除 R16-D 而不是「收紧条件保留」？
+13. 为什么 `fprintf(stderr)` 的插桩看不到？（用哪条通道？）
+14. 为什么不能用 `PS2X_PROBE_VU3D=1` 来观察快引擎现场？
+15. vitrace 的 ring 为什么要从 128 扩到 512？
+16. SMODE2 的寄存器偏移是多少？0x40 是什么？修复前后 `[probe] bq display` 的高度分别多少？
+17. SMODE2 的 bug 与黑屏有没有因果关系？
+18. 8 条 `IMAGE packet truncated` 警告为什么判定为已知噪音？
+19. 修复后 fix1 的 `[dx11]` 行的 presents / gpuPrims / cpuPrims 是多少？
+20. 如果以后再次黑屏，第一步该看什么？
+
+**答案**
+
+1. FPS 掉到 0、vsyncTick 不再增长、截图大片黑（平均色接近 0、UniqueColors 极少）。
+2. `taken` 是快引擎接住并成功执行完的 kick 次数；`fallback` 是快引擎接不住、退回通用解释器的次数。
+3. 因为把快引擎整个关掉（`PS2X_VU1_FUNC=0`）后依然卡死——快引擎只是「最先叫」的受害者；根因在更上游的 VIF1 数据流。
+4. 关闭 VU1 快引擎、改走慢解释器；那一次卡在 `vsyncTick=534`（eePc=0x27BC60，截图 avg 0.13）。
+5. `0E00` 属于「switch default：h 不在 36 个 handler 里」；`1C48` 属于「handler 存在但内部 guard 失败」（q1018 全 0 → n==0）。
+6. 0–324 是正常的双缓冲节奏（top 0/514 交替，UNPACK + MSCAL pc=0x008）；325 起出现位错（假 FLUSH、带像素值的 UNPACK/STROW、MSCALF pc=0x9898 等）。
+7. 507：`UNPACK cmd=0x6C dest=28 num=2 mode=2 row=30303030…`（一条掩码 UNPACK 往 q28 写）；508：UNPACK-RB 回读 q28/q29 的值为 `303031C0 26282C27 221F2620 1C1C1F22` / `303031EB 26282C3E 221F2623 1C1C1F2F`；511：`MSCAL pc=0x008 top=28 itop=4 tops=771`。它们与 vfbdump 的 q28/q29 完全对应。
+8. `m_vif1PendingPath2ImageQwc != 0` 且下一个 opcode 不是 DIRECT/DIRECTHL 时触发；每帧 7520 字节块里吞 128 qword（2048 字节）与 4 qword（64 字节）。
+9. 位置由「块尾的 DIRECT 载荷中最后一段 IMAGE 包按 NLOOP 算出还差多少 qword」决定：每帧同构的数据，所以在同样位置重复出现 128 与 4。
+10. R15 的 pending 只在 DIRECT 分支内部流转（DIRECT 末尾记账、下一个 DIRECT 开头兑现），不干扰中间的指令；R16-D 则在主循环顶部把「非 DIRECT 指令的位置」当作图像数据吞掉。
+11. FPS 9–11、vsyncTick 911、taken=1576320、fallback=0，截图标题画面正常。
+12. R16-D 的前提假设是错的；在错误前提上加条件只是缩小错误范围，不是修复。R15 语义已被基线与消融双重验证，回退最稳妥。
+13. 因为运行时 `initStderrRedirection()` 接管了 stderr；插桩要走 `::ps2xSafeLog`（写 `s_realStderrFile`）。
+14. 它会把 `s_vuAnyProbe` 置真、进而关掉快引擎（`s_vu1FuncCfgOk=false`），于是拿不到快引擎的 vfbdump；要用独立开关 `PS2X_VIF1_TRACE_RING`。
+15. 128 槽会把最关键的尾部事件（507–511）截掉；扩到 512 后 `ring total=10701 showing last 512` 才能完整看到。
+16. SMODE2 在 `0x12000000 + 0x0020`；0x40 是 SYNCH1。修复前 h=896，修复后 h=448。
+17. 没有因果关系。它是独立 bug，只影响显示裁剪高度；修复它之后黑屏修复状态不变（fix1 已经正常）。
+18. R15 基线（正常版）也有同样的 8 条，且修复后照旧出现而画面正常——属于早期过场中的已知现象。
+19. presents=630、gpuPrims=8975280、gpuDraws=307672、avgBatch=29.172、cpuPrims=0。
+20. 看 `[fps]` 的 vsyncTick 是否还在涨、`[vfunc]` 的 taken/fallback；若是「vsyncTick 停 + taken 不动 + fallback 涨」，直接上 VIF1 指令追踪（`PS2X_VIF1_TRACE_RING`）看指令流有没有错位。
+===== END FILE =====
+===== FILE: q26.md | Size=1838 | Hash=96517EC27643 =====
+## 第二十六章　结语
+
+这次排查的结论只有一句话：**R16 在 VIF1 主循环顶部新增的「pending IMAGE 续传」（R16-D）把正常的 VIF1 指令当成了图像数据吞掉，导致指令流错位、VU1 数据区被垃圾污染，最终表现为黑屏。删掉这一段，问题解决；顺带修了 SMODE2 的偏移笔误。**
+
+但如果只记住这一句，下次遇到别的问题还是无从下手。真正值得带走的是这几条：
+
+1. **先量化，再讨论。** 「黑屏」要变成 FPS、vsyncTick、taken/fallback、截图统计这些数字，才能对照、才能比较、才能证明「好了」。
+2. **症状出现的地方，不一定是原因所在。** fallback 在 VU1 快引擎里爆炸，但关掉快引擎照样死——原因在更上游的 VIF1。沿着数据流往上游找，永远是对的。
+3. **消融实验是判定因果的黄金标准。** 一个环境变量开关、一份对照日志，比一百句「我觉得应该是」都有力。
+4. **插桩要有开关、有上限、走对通道、随时可摘。** 调试代码是「临时脚手架」，楼盖好了就得拆干净。
+5. **修复要回到「已知-good 的行为」。** 对一个没被证明需要的「增强」，删掉比「收紧条件保留」更安全。
+6. **顺手发现的问题单独记录、单独验证。** SMODE2 就是典型：独立 bug、独立修复、独立实跑。
+7. **把过程写下来。** 这份报告本身就是产物的一部分——它让「以后」的人（包括几个月后的自己）能在半小时内看懂这次到底发生了什么。
+
+最后，附录里放了文件清单、日志摘录、环境变量速查表和术语表，方便查阅。如果只能记住一个数字，就记住这个：**修复前 `taken=321、fallback=1535`，修复后 `taken=1567488、fallback=0`。**
+===== END FILE =====

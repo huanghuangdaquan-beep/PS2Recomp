@@ -1,0 +1,496 @@
+﻿===== FILE: cutscene-audio-2026-10-26.md | Size=6068 | Hash=3874F62684D5 =====
+# PT-BR cutscene audio: reproduced channel-block misalignment
+
+## Scope and result
+
+The player confirmed that their two saves load normally; the title menu question was resolved without changing
+the memory card. Investigation then focused on the sailor/arrow scene, `A01MP02`, in the PT-BR disc.
+The player's `Documents/test2` card and last log were backed up before testing. All test runs use private card
+copies. The original card SHA-256 is `0c79fd0e12b6235781f6084cf91f194bcb72c7190527f967944a1b4f79b90a62`.
+
+**Reproduced:** PCM channel-block corruption is already present in the engine's pre-output mix on the translated
+disc. In the corresponding original-disc run, the mix matches the source to normal fixed-point rounding accuracy.
+This is a separate defect from patch 24's multi-voice integer overflow. No runtime correction is claimed here.
+
+## Controlled evidence
+
+- Same installed runner: `C:/gow-build-c634ceb1-clang/ps2xRuntime/ps2EntryRunner.exe`, same copied card, OpenGL,
+  JIT enabled, muted but paced output (`GOW_AUDIO=0` plus `GOW_AUDIO_PCM`). Patch 24 is present in its sources.
+- Original and translated `A01MP01` through `A01MP05` PSW files were extracted locally using each disc's own TOC
+  offsets. Their video/PES packing differs; their reconstructed audio payloads are byte-identical. Both declare
+  PCM16, 48 kHz, stereo, 512-byte channel blocks. Extracted source tracks have zero saturated int16 samples.
+- `A01MP02` reconstructed audio payload SHA-256 starts with `6c1aed6063a0803b` in both discs. No game asset is checked in.
+- Forcing A01MP02 from the title menu failed before playback (`missing-target`, source `0x161c68`, target zero).
+  This diagnostic route is not valid evidence about its audio. The reproducible route is new game followed by
+  `GOW_WARP=ATHN01D`; the level script loads `a01MP02`. The 180-second PT-BR run exits 0 without a forced stop or
+  guest branch errors. The original-disc comparison uses the same route.
+
+Source-relative second 4, after sample alignment:
+
+| Measurement | PT-BR run | Original run |
+|---|---:|---:|
+| Gain fitted against original stereo source | 0.741515 | 0.999764 |
+| Residual RMS after fitting gain (int16 units) | 2244.99 | 1.17 |
+| Distinct-channel samples compared | 46822 | 46822 |
+| Left output matches source left within 10 units | 30009 | 46822 |
+| Left output matches source right within 10 units | 16813 | 0 |
+| Saturated samples in that second | 0 | 0 |
+
+The PT-BR left output changes source channel at source-sample phase 164 within each 256-sample period. For phases
+164-255 the right output instead matches the left source **256 samples ahead**: all 17,204 tested samples in that
+one-second window match within 10 units. This is the pattern of a misaligned serialized L/R block stream, not merely
+excess gain. At 48 kHz the period is 187.5 Hz, consistent with a buzz. Later local alignment also jumps by 4,096
+stereo frames (one 16 KB stream ring), so a single global lag is insufficient for judging the entire clip.
+
+This identifies the defect at or before the SPU2 input mix. It does not yet identify the exact write that loses
+alignment, prove that every original-disc session is immune, or establish that every other cutscene has this defect.
+The stored raw mix makes a device/driver-only explanation insufficient for this reproduced case.
+
+## Reproduction and analysis tools
+
+`tools/test/movie-smoke.ps1` takes explicit Runner, Elf, Card and OutputDirectory paths. It creates a private card,
+records pre-output `mixed.s16le` and post-output `output.s16le`, enables MPEG/output diagnostics and closes through
+WM_CLOSE. Use `-Movies A01MP02 -Warp ATHN01D -Seconds 180`. It rejects guest branch errors and requires the requested
+movie to reach picture 30; merely playing the intro is not a successful reproduction.
+
+`tools/test/movie-audio-compare.py` requires numpy. It demultiplexes the source PSW's PCM packets, validates the
+format, finds a sample lag within a supplied recording interval and reports per-second residuals and channel
+matches. For these local runs use `--start 85 --end 135` (PT-BR) or `--start 80 --end 135` (USA). This is diagnostic,
+not a universal pass/fail threshold: movies such as A01MP05 intentionally retain background music.
+
+Local evidence: `data/gow1/logs/movie-sailor-warp-{ptbr,usa}/` (logs, raw/output PCM, analysis.json, summary.json).
+Source extraction is under `data/gow1/logs/movie-source/`, also ignored by Git.
+
+## Next correction: trace where alignment is lost
+
+1. At the MPEG demux/callback boundary, record accepted/refused payload byte counts and a rolling hash. Compare the
+   concatenation accepted into the EE ring with the extracted PCM; preserve first-packet header consumption and
+   callback ownership when retrying. Inspect `MPEG.cpp` dispatchGuestStreamCallback/deliverPendingAudio.
+2. At EE-to-IOP transfer, record source/destination positions and lengths, ring wraps and the first PCM byte offset
+   modulo 1024. Inspect the game's `0x188688`/`0x1884B0`/`0x188610` transfer chain and LIBSD BlockTransStatus's
+   reported position. Its current per-sample position and DMA granularity require validation, not a blind mask.
+3. At SPU2 stream start/consumption, compare ring bytes with the accepted stream. Correct the first boundary that
+   diverges; do not compensate by swapping channels, shifting every movie, lowering volume, or suppressing samples.
+4. Validate both discs, first and subsequent cutscenes, natural play as well as warp, ring pressure/refused packets,
+   and a deterministic distinct-channel fixture that crosses packet and ring boundaries. Require source-aligned
+   residual near fixed-point rounding for A01MP02, with no new underruns or repeated rings.
+
+The upstream `engine/runtime/docs/waffle/fmv.md` Open section independently describes an earlier intermittent
+A01MP02 channel/interleave failure. The measurements above are new local evidence, not a claim that its suspected
+refused-packet cause has been proven.
+
+===== END FILE =====
+===== FILE: detail.md | Size=3169 | Hash=3D55E0D8BDEA =====
+# Status detail
+
+Generated from `data.toml` by `tools/status_map.py`; do not edit by hand.
+
+## Sony SDK libraries (100.0%, 647 functions)
+
+| Library | Functions | State | Note |
+|---|---:|---|---|
+| libmpeg | 103 | ✅ ok | Movies play at real speed with sound (native libmpeg2 decoder, native sound engine); audio trails picture ~0.1 s, constant |
+| libipu | 5 | ✅ ok | Served by the native decoder |
+| libgraph | 7 | ✅ ok | Display setup is a native override (GS display state, no GS register access) |
+| libdma | 8 | ✅ ok | sceDmaSend feeds VIF/GIF directly; no DMA controller model |
+| libcdvd | 10 | ✅ ok | CD reads served from the extracted game files (disc-usa/); the ISO only with GOW_ISO |
+| libdbc | 11 | ✅ ok | dbcman RPC answered by native pad services |
+| libpad2 | 13 | ✅ ok | Native pad read on the EE (keyboard / gamepad) |
+| libvib | 2 | ✅ ok | DualShock 2 actuators -> host gamepad rumble (Windows: XInput pads, DualShock 4 / DualSense over USB through HID, Bluetooth opt-in; raylib elsewhere); verified by the user on a real DualShock 4 over USB (2026-10-13) |
+| libmc2 | 90 | ✅ ok | Native memory-card service; load and save verified (savetest) |
+| libscf | 14 | ✅ ok |  |
+| libgcc | 32 | ✅ ok |  |
+| C++ EH | 34 | ✅ ok |  |
+| libm | 14 | ✅ ok |  |
+| libc | 150 | ✅ ok |  |
+| libkernel | 101 | ✅ ok | Runs natively; DelayThread on the scheduler, no timer register access |
+| sif | 24 | ✅ ok | RPC as direct native calls |
+| fileio | 15 | ✅ ok |  |
+| loadfile | 14 | ✅ ok |  |
+
+## PS2 hardware (100.0%)
+
+| Group | Component | Weight | State |
+|---|---|---:|---|
+| EE | R5900 CPU: game code statically recompiled to C++ (6.4k functions) | 5 | ✅ ok |
+| EE | Kernel: threads, semaphores, alarms, syscalls (native HLE) | 3 | ✅ ok |
+| EE | FPU (COP1) and MMI instructions | 2 | ✅ ok |
+| EE | INTC: not accessed by game code in gameplay | 2 | ✅ ok |
+| EE | DMA controller: no model, packets go straight to VIF/GIF | 2 | ✅ ok |
+| EE | Timers: native EE clock (game code calls it, counts computed from guest cycles); T2 users (DelayThread) on the scheduler | 1 | ✅ ok |
+| GS / VU | GS: native OpenGL render-target renderer, 2x internal, 16:9; display registers native | 3 | ✅ ok |
+| GS / VU | VIF1 decoded directly; VU1 microprograms compiled ahead of time to C++ | 3 | ✅ ok |
+| GS / VU | Textures and CLUT: native texture store; palettes from render targets read on the GPU | 2 | ✅ ok |
+| GS / VU | GIF (PATH1-3): the game's GIF tags fed to the renderer | 2 | ✅ ok |
+| GS / VU | IPU: replaced by the native MPEG-2 decoder (libmpeg2); movies play at real speed with sound | 2 | ✅ ok |
+| IOP | R3000A CPU: no interpreter on the hot path | 3 | ✅ ok |
+| IOP | SPU2: native sound engine driven by LIBSD's exports | 3 | ✅ ok |
+| IOP | The game's 8 IRX modules compiled ahead of time to C++ | 2 | ✅ ok |
+| IOP | SIF: RPC and DMA as direct native calls | 2 | ✅ ok |
+| IOP | CDVD: the game's reads served from the extracted files (no drive model) | 2 | ✅ ok |
+| IOP | Pad: native service (SIO2 chip model deleted) | 2 | ✅ ok |
+| IOP | Memory card: native service, load/save verified | 2 | ✅ ok |
+
+===== END FILE =====
+===== FILE: detalle.en.md | Size=4412 | Hash=DA274F0D6311 =====
+# Port status: details
+
+![Status](mapa.en.svg)
+
+Generated by `tools/estado/generar.py` from `docs/estado/datos.toml` and `config/funcmap.csv`. Do not edit by hand.
+
+## Sony SDK libraries*: 65.4% (423/647)
+
+| Library | Functions | Status | Note |
+|---|---:|---|---|
+| `libmpeg` | 103 | 🔧 Partial | The FMV intro plays to the end (picture, ADMA sound and sceMpegIsEnd) and hands over to the game; other videos remain unverified |
+| `libipu` | 5 | 🔧 Partial | sceIpuInit fixed; the software MPEG path works, but full IPU operation coverage is unverified |
+| `libgraph` | 7 | ✅ Working |  |
+| `libdma` | 8 | ✅ Working |  |
+| `libcdvd` | 10 | ✅ Working | Reads the original ISO |
+| `libdbc` | 11 | 🔧 Partial | dbcman RPC and SIO2 verified for card loading and saving; SIO2 controllers still read as disconnected |
+| `libpad2` | 13 | 🔧 Partial | HLE for the first port (keyboard or gamepad); pressures 0/255 |
+| `libvib` | 2 | ⏳ Pending | No rumble: the HLE reports no actuators |
+| `libmc2` | 90 | 🔧 Partial | Listing, loading, saving and reloading verified with a copied 8 MB PCSX2 card with ECC; formatting and reopening in PCSX2 remain unverified |
+| `libscf` | 14 | ✅ Working |  |
+| `libgcc` | 32 | ✅ Working |  |
+| `C++ EH` | 34 | ✅ Working |  |
+| `libm` | 14 | ✅ Working |  |
+| `libc` | 150 | ✅ Working |  |
+| `libkernel` | 101 | ✅ Working |  |
+| `sif` | 24 | ✅ Working | SIF commands and RPC |
+| `fileio` | 15 | ✅ Working |  |
+| `loadfile` | 14 | ✅ Working | IOP heap and module loading |
+
+## PS2 hardware: 60.5%
+
+| Group | Component | Weight | Status | Note |
+|---|---|---:|---|---|
+| EE | R5900 CPU (recompiled to C++) | 5 | ✅ Working |  |
+| EE | Kernel: threads, semaphores and alarms | 3 | ✅ Working |  |
+| EE | FPU (COP1) and MMI instructions | 2 | ✅ Working |  |
+| EE | INTC: VSync and GS interrupt | 2 | ✅ Working |  |
+| EE | DMA controller | 2 | ✅ Working | fromSPR/toSPR chains now copy the bone palette; Kratos and enemy shapes verified in gameplay |
+| EE | Timers | 1 | ✅ Working |  |
+| GS / VU | GS: primitives and framebuffer | 3 | 🔧 Partial | CPU/OpenGL retained; ship, Kratos, enemies and HUD visible. Color/Z ordering and width/wrap aliases validated. Unstable feedback narrowed to 33 submissions; optional snapshot stable over 64 passes, still different from CPU. Read-only depth optimization withheld; per-variant GPU profiling and query boundary verified; coverage remains incomplete |
+| GS / VU | VIF1 and VU1 | 3 | 🔧 Partial | Compiled blocks, persistent flags, four-lane SSE and optional local microcode linking integrated; FTZ/DAZ regression preserves underflow. Models and HUD visible after MMI/EFU/SPR fixes; coverage and sustained performance remain unverified |
+| GS / VU | GS: textures, CLUT and fonts | 2 | 🔧 Partial | HUD visible; CPU/OpenGL bilinear and nearest STQ verified, including signed 16.16 boundaries, against procedural PCSX2 software patterns; GPU feedback stable in an experimental mode; regional texture batches optimized and verified across all 13 PSMs; real GS cache and full font/CLUT coverage remain unverified |
+| GS / VU | GIF (PATH1-3) | 2 | ✅ Working |  |
+| GS / VU | IPU: FMV video | 2 | 🔧 Partial | The FMV intro works through software MPEG decoding; this does not establish complete IPU hardware emulation |
+| IOP | R3000A CPU (interpreter) | 3 | ✅ Working | Opus idle scheduler integrated and validated with GS/VU1: caches the next wake-up; its profile reduces IOP from ~1300–1500 to ~570–650 ms per 5 s; an FPS comparison without concurrent builds remains pending |
+| IOP | SPU2: audio output | 3 | 🔧 Partial | Bank loading and continuous sound in emulated time verified; at ~2 fps playback stutters; ADMA (video sound) emulated; reverb is missing |
+| IOP | Original IRX modules | 2 | ✅ Working |  |
+| IOP | SIF: EE ↔ IOP RPC and DMA | 2 | ✅ Working |  |
+| IOP | CDVD: reading the original ISO | 2 | ✅ Working |  |
+| IOP | DualShock 2 controller | 2 | 🔧 Partial | libpad2 via HLE (first port); controllers read as disconnected on the emulated SIO2 |
+| IOP | SIO2: memory card | 2 | 🔧 Partial | SIO2 and 8 MB card with ECC: loading, saving and reloading verified in-game on a PCSX2 copy; formatting and reopening in PCSX2 remain unverified |
+
+* Functions of the static Sony libraries linked into SCUS_973.99 (config/funcmap.csv). Hardware: weighted per component.
+
+===== END FILE =====
+===== FILE: detalle.es.md | Size=4538 | Hash=3403793ED6A5 =====
+# Estado del port: detalle
+
+![Estado](mapa.es.svg)
+
+Generado por `tools/estado/generar.py` a partir de `docs/estado/datos.toml` y `config/funcmap.csv`. No lo edites a mano.
+
+## Librerías del SDK de Sony*: 65.4% (423/647)
+
+| Librería | Funciones | Estado | Nota |
+|---|---:|---|---|
+| `libmpeg` | 103 | 🔧 Parcial | La intro FMV se reproduce entera (imagen, sonido por ADMA y fin con sceMpegIsEnd) y pasa al juego; falta verificar el resto de vídeos |
+| `libipu` | 5 | 🔧 Parcial | sceIpuInit corregido; la ruta MPEG por software funciona, sin verificar todas las operaciones de la IPU |
+| `libgraph` | 7 | ✅ Funciona |  |
+| `libdma` | 8 | ✅ Funciona |  |
+| `libcdvd` | 10 | ✅ Funciona | Lee la ISO original |
+| `libdbc` | 11 | 🔧 Parcial | RPC de dbcman y SIO2 verificados al cargar y guardar en tarjeta; los mandos SIO2 aún se ven desconectados |
+| `libpad2` | 13 | 🔧 Parcial | HLE del primer puerto (teclado o gamepad); presiones 0/255 |
+| `libvib` | 2 | ⏳ Pendiente | Sin vibración: el HLE no anuncia actuadores |
+| `libmc2` | 90 | 🔧 Parcial | Listar, cargar, guardar y recargar verificados con una copia de tarjeta PCSX2 de 8 MB con ECC; faltan formateo y reapertura en PCSX2 |
+| `libscf` | 14 | ✅ Funciona |  |
+| `libgcc` | 32 | ✅ Funciona |  |
+| `C++ EH` | 34 | ✅ Funciona |  |
+| `libm` | 14 | ✅ Funciona |  |
+| `libc` | 150 | ✅ Funciona |  |
+| `libkernel` | 101 | ✅ Funciona |  |
+| `sif` | 24 | ✅ Funciona | Comandos y RPC del SIF |
+| `fileio` | 15 | ✅ Funciona |  |
+| `loadfile` | 14 | ✅ Funciona | Heap del IOP y carga de módulos |
+
+## Hardware de la PS2: 60.5%
+
+| Grupo | Componente | Peso | Estado | Nota |
+|---|---|---:|---|---|
+| EE | CPU R5900 (recompilada a C++) | 5 | ✅ Funciona |  |
+| EE | Kernel: hilos, semáforos y alarmas | 3 | ✅ Funciona |  |
+| EE | FPU (COP1) e instrucciones MMI | 2 | ✅ Funciona |  |
+| EE | INTC: VSync e interrupción del GS | 2 | ✅ Funciona |  |
+| EE | Controlador DMA | 2 | ✅ Funciona | Las cadenas fromSPR/toSPR ya copian la paleta de huesos; formas de Kratos y enemigos verificadas en partida |
+| EE | Temporizadores | 1 | ✅ Funciona |  |
+| GS / VU | GS: primitivas y framebuffer | 3 | 🔧 Parcial | CPU/OpenGL conservados; barco, Kratos, enemigos y HUD visibles. Orden color/Z y alias por ancho/vuelta validados. Feedback inestable acotado a 33 envíos; snapshot opcional estable en 64 pasadas, aún distinto de CPU. Z de solo lectura retenido; profiler GPU por variante y frontera de consultas verificado; falta cobertura completa |
+| GS / VU | VIF1 y VU1 | 3 | 🔧 Parcial | Bloques compilados, flags persistentes, SSE de cuatro carriles y enlace opcional del microcódigo local integrados; regresión FTZ/DAZ conserva underflow. Modelos y HUD visibles tras MMI/EFU/SPR; falta certificar cobertura y rendimiento sostenido |
+| GS / VU | GS: texturas, CLUT y fuentes | 2 | 🔧 Parcial | HUD visible; bilineal y nearest STQ CPU/OpenGL verificados, incluidos límites 16.16 con signo, con patrones procedurales de PCSX2 software; feedback GPU estable en modo experimental; lotes de texturas regionales optimizados y verificados en los 13 PSM; quedan pendientes la caché GS real y la cobertura de fuentes/CLUT |
+| GS / VU | GIF (PATH1-3) | 2 | ✅ Funciona |  |
+| GS / VU | IPU: vídeo FMV | 2 | 🔧 Parcial | La intro FMV funciona por decodificación MPEG por software; no demuestra emulación completa del hardware IPU |
+| IOP | CPU R3000A (intérprete) | 3 | ✅ Funciona | Planificador ocioso de Opus integrado y validado con GS/VU1: recuerda el próximo despertar; su perfil reduce IOP de ~1300–1500 a ~570–650 ms cada 5 s; falta una comparación de FPS sin compilaciones concurrentes |
+| IOP | SPU2: salida de audio | 3 | 🔧 Parcial | Bancos cargados y sonido continuo en tiempo emulado verificados; a ~2 fps se oye entrecortado; ADMA (sonido de los vídeos) emulado; falta reverb |
+| IOP | Módulos IRX originales | 2 | ✅ Funciona |  |
+| IOP | SIF: RPC y DMA EE ↔ IOP | 2 | ✅ Funciona |  |
+| IOP | CDVD: lectura de la ISO original | 2 | ✅ Funciona |  |
+| IOP | Mando DualShock 2 | 2 | 🔧 Parcial | libpad2 por HLE (primer puerto); en el SIO2 emulado los mandos se ven desconectados |
+| IOP | SIO2: memory card | 2 | 🔧 Parcial | SIO2 y tarjeta de 8 MB con ECC: cargar, guardar y recargar verificados en el juego sobre una copia PCSX2; faltan formateo y reapertura en PCSX2 |
+
+* Funciones de las librerías estáticas de Sony enlazadas en SCUS_973.99 (config/funcmap.csv). Hardware: ponderado por componente.
+
+===== END FILE =====
+===== FILE: detalle.pt-BR.md | Size=4561 | Hash=8BE1950A2B3C =====
+# Status do port: detalhes
+
+![Status](mapa.pt-BR.svg)
+
+Gerado por `tools/estado/generar.py` a partir de `docs/estado/datos.toml` e `config/funcmap.csv`. Não edite à mão.
+
+## Bibliotecas do SDK da Sony*: 65.4% (423/647)
+
+| Biblioteca | Funções | Status | Nota |
+|---|---:|---|---|
+| `libmpeg` | 103 | 🔧 Parcial | A intro FMV é reproduzida até o fim (imagem, som via ADMA e sceMpegIsEnd) e passa ao jogo; os demais vídeos ainda precisam ser verificados |
+| `libipu` | 5 | 🔧 Parcial | sceIpuInit corrigido; a rota MPEG por software funciona, mas a cobertura completa das operações da IPU não foi verificada |
+| `libgraph` | 7 | ✅ Funciona |  |
+| `libdma` | 8 | ✅ Funciona |  |
+| `libcdvd` | 10 | ✅ Funciona | Lê a ISO original |
+| `libdbc` | 11 | 🔧 Parcial | RPC de dbcman e SIO2 verificados ao carregar e salvar no cartão; os controles SIO2 ainda aparecem desconectados |
+| `libpad2` | 13 | 🔧 Parcial | HLE da primeira porta (teclado ou gamepad); pressões 0/255 |
+| `libvib` | 2 | ⏳ Pendente | Sem vibração: o HLE não anuncia atuadores |
+| `libmc2` | 90 | 🔧 Parcial | Listar, carregar, salvar e recarregar verificados com uma cópia de cartão PCSX2 de 8 MB com ECC; faltam formatação e reabertura no PCSX2 |
+| `libscf` | 14 | ✅ Funciona |  |
+| `libgcc` | 32 | ✅ Funciona |  |
+| `C++ EH` | 34 | ✅ Funciona |  |
+| `libm` | 14 | ✅ Funciona |  |
+| `libc` | 150 | ✅ Funciona |  |
+| `libkernel` | 101 | ✅ Funciona |  |
+| `sif` | 24 | ✅ Funciona | Comandos e RPC do SIF |
+| `fileio` | 15 | ✅ Funciona |  |
+| `loadfile` | 14 | ✅ Funciona | Heap do IOP e carga de módulos |
+
+## Hardware do PS2: 60.5%
+
+| Grupo | Componente | Peso | Status | Nota |
+|---|---|---:|---|---|
+| EE | CPU R5900 (recompilada para C++) | 5 | ✅ Funciona |  |
+| EE | Kernel: threads, semáforos e alarmes | 3 | ✅ Funciona |  |
+| EE | FPU (COP1) e instruções MMI | 2 | ✅ Funciona |  |
+| EE | INTC: VSync e interrupção do GS | 2 | ✅ Funciona |  |
+| EE | Controlador DMA | 2 | ✅ Funciona | As cadeias fromSPR/toSPR já copiam a paleta de ossos; formas de Kratos e inimigos verificadas na partida |
+| EE | Temporizadores | 1 | ✅ Funciona |  |
+| GS / VU | GS: primitivas e framebuffer | 3 | 🔧 Parcial | CPU/OpenGL mantidos; barco, Kratos, inimigos e HUD visíveis. Ordem cor/Z e aliases por largura/volta validados. Feedback instável limitado a 33 envios; snapshot opcional estável em 64 passagens, ainda diferente da CPU. Z de somente leitura retido; profiler GPU por variante e limite de consultas verificado; falta cobertura completa |
+| GS / VU | VIF1 e VU1 | 3 | 🔧 Parcial | Blocos compilados, flags persistentes, SSE de quatro vias e vínculo opcional do microcódigo local integrados; regressão FTZ/DAZ preserva underflow. Modelos e HUD visíveis após MMI/EFU/SPR; falta verificar cobertura e rendimento sustentado |
+| GS / VU | GS: texturas, CLUT e fontes | 2 | 🔧 Parcial | HUD visível; bilinear e nearest STQ CPU/OpenGL verificados, incluindo limites 16.16 com sinal, com padrões procedurais de PCSX2 software; feedback GPU estável em modo experimental; lotes de texturas regionais otimizados e verificados nos 13 PSMs; cache GS real e cobertura de fontes/CLUT ainda não verificadas |
+| GS / VU | GIF (PATH1-3) | 2 | ✅ Funciona |  |
+| GS / VU | IPU: vídeo FMV | 2 | 🔧 Parcial | A intro FMV funciona por decodificação MPEG por software; isso não comprova emulação completa do hardware IPU |
+| IOP | CPU R3000A (interpretador) | 3 | ✅ Funciona | Escalonador ocioso de Opus integrado e validado com GS/VU1: guarda o próximo despertar; seu perfil reduz IOP de ~1300–1500 para ~570–650 ms a cada 5 s; falta comparar FPS sem compilações simultâneas |
+| IOP | SPU2: saída de áudio | 3 | 🔧 Parcial | Carregamento de bancos e som contínuo em tempo emulado verificados; a ~2 fps o áudio tem cortes; ADMA (som dos vídeos) emulado; falta reverb |
+| IOP | Módulos IRX originais | 2 | ✅ Funciona |  |
+| IOP | SIF: RPC e DMA EE ↔ IOP | 2 | ✅ Funciona |  |
+| IOP | CDVD: leitura da ISO original | 2 | ✅ Funciona |  |
+| IOP | Controle DualShock 2 | 2 | 🔧 Parcial | libpad2 por HLE (primeira porta); no SIO2 emulado os controles aparecem desconectados |
+| IOP | SIO2: memory card | 2 | 🔧 Parcial | SIO2 e cartão de 8 MB com ECC: carregar, salvar e recarregar verificados no jogo em uma cópia PCSX2; faltam formatação e reabertura no PCSX2 |
+
+* Funções das bibliotecas estáticas da Sony ligadas em SCUS_973.99 (config/funcmap.csv). Hardware: ponderado por componente.
+
+===== END FILE =====
+===== FILE: diagnostics.md | Size=18446 | Hash=B8ABA8A9C0E3 =====
+# Diagnostics
+
+All are opt-in environment variables (added by us; implementations noted).
+
+| Variable | Output | Where implemented |
+|---|---|---|
+| `PS2X_HEARTBEAT=<s>` | every s seconds: debug PC/RA, EE cycle, **live** context PC + regs (v0 v1 a0-a3 s0-s3 ra), EE threads (status/wait), IOP cycles/modules/threads/RPC servers/services/diagnostics | ps2xRuntime/src/main.cpp — no longer in the runtime (2026-10-13) |
+| `PS2X_HEARTBEAT_PEEK=[iop:]addr:len,…` | hex dump of EE RAM (or IOP RAM with `iop:`) each heartbeat | main.cpp — no longer in the runtime (2026-10-13) |
+| `PS2X_TRACE_CALLS=hex,…` | wraps listed EE functions: `[call] addr(a0..a3) ra=` / `[ret ] addr -> v0=` | main.cpp (replaceFunction; original found via ctx->pc) — no longer in the runtime (2026-10-13) |
+| `PS2X_TRACE_RPC=1` | each RPC served by an IRX: sid, fn, mode, 11 send words, 4 reply words; plus `[sifdma]` IOP→EE DMA (src, dst, size, 4 words) | ps2xIOP iop_rpc.cpp |
+| `PS2X_TRACE_IOP_IMPORTS=1` | every IOP import call `lib:ordinal a0 a1 a2 ra` (very verbose, ~400k lines/30 s) | ps2xIOP iop_emulator.cpp dispatchImport |
+| `PS2X_TRACE_CDVD=1` | IOP cdvdman calls (`ord=6` = sceCdRead lsn/count/dst) | ps2xIOP iop_cdvd.cpp |
+| `PS2X_TRACE_FILEIO=1` | EE fioOpen/fioRead (failed opens always logged) | ps2xRuntime Syscalls/FileIO.cpp |
+| `PS2X_TRACE_SIO2=1` | per SEND3 entry: CTRL, FIFO-out fill, port, len, connected, command, fifo/dma, reply, RECV1; DMA ch11/12 setups | ps2xIOP iop_sio2.cpp |
+| `PS2X_TRACE_EVF=1` | IOP event flags: set/clear/wait(now/block)/wake with bits and thread id ("thread -1" = no current thread) | ps2xIOP iop_kernel.cpp |
+| `PS2X_IOP_WATCH=hex[,hex]` | every IOP guest store to those words: pc, opcode, address, value, ra | ps2xIOP iop_cpu.cpp |
+| `GOW_IO_HIST=<s>` / `GOW_IOP_IO_HIST=<s>` | hardware register accesses still made by game code, EE `[io-hist] op addr pc ra n` (slow-path loads/stores, incl. scratchpad) and IOP `[iop-io-hist] op addr n`, counted for `<s>` seconds after the first access and printed once (only if accesses continue past the window); the IOP one also prints `[iop-io-first] op addr` when a register is first touched. Keep `<s>` shorter than the run (zones.py runs ~200 s: use 170). Inventory: docs/native-port.md | ps2xRuntime ps2_runtime.cpp (ioHist), ps2xIOP iop_memory.cpp (iopIoHist) |
+| `GOW_GS_HW_DUMPMAX=<n>`, `GOW_GS_HW_FAILTINT=1`, `GOW_GS_HW_SKIPTBP=<hex>` | GS renderer bisecting: raise the batch-dump cap (with GOW_GS_HW_DUMPAT/DUMPALL; each batch also prints a `[gs-hw-dump-bb]` line: screen bbox, TEXA, TFX/TCC, IIP, max vertex colour/alpha, prim type, vertex Z range in buffer units `z=lo-hi`); paint alpha-test-failing RGB_ONLY fragments of textured main-target draws magenta; skip every draw textured from one block address | ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp |
+| `GOW_GS_HW_PALDUMP=<tbp hex>` | prints the 256-entry palette (`[gs-hw-pal]`, rgba hex) and the index histogram (`[gs-hw-idx]`) of the first paletted draws textured from that block | ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp |
+| PCSX2 single-frame GS dump | ref/pcsx2/inis/PCSX2.ini binds `GSDumpSingleFrame` to Shift+F8 (uncompressed .gs in ref/pcsx2/snaps); `tools/pcsx2_key.ps1 pcsx2-qt 119 66 -shift` triggers it, PINE `struct.pack('<IBB', 6, 10, slot)` loads a save state first (states 07-09 are Desert spots). `tools/gsdump_stats.py` / `gsdump_objects.py` / `gsdump_draws.py` (per-draw state, colour and Z ranges) parse the dump | tools/ |
+| `GOW_GS_TEXCHECK=1` | every direct-colour texture decode is re-done per texel with GSSwizzle and compared with the row reader; prints mismatches and a count every 200 textures | ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp (decodeDirect) |
+| `GOW_DELTA_DIAG=1` (+ `GOW_PERF_FRAME_PC=0x001837B8`) | game-speed meter: once per wall second `[gow-speed] frames= wall= game= speed= delta_min= delta_max=`; `game` = sum of the game's own frame step (float at 0x29C64C) over the frames (entries to vid::Flip), `speed` = game s / wall s (1.00 = real time, >1 game time runs fast, <1 slow motion). Read it before trusting any fps above 30. Idea taken from KIexster's patches/ps2recomp-game-speed.patch. tools/zones.py turns it on and reports a game-speed column | ps2xRuntime/include/runtime/ps2_perf.h (gameSpeedFrame, from guestEntry) |
+| `GOW_MPEG_DIAG=1` | movies: pictures handed to the game, stream-callback registrations and call counts, the game's movie audio state per picture (989snd stream globals 0x304CEC.., audio ring read/fill/full) and audio packets queued/taken/refused; `[MPEG:sync]` every 30 pictures (PTS, wall time, audio device position, decoder stub time) and the first audio packet PTS (A/V check, docs/fmv.md) | ps2xRuntime Kernel/Stubs/MPEG.cpp |
+| `GOW_MOVIE_OVERRIDE=<name>[,<name>...]` | debug: each movie load takes the next name instead of the game's (the first replaces the intro or the first menu request); with more than one name the title menu starts the next movie each time the player is idle again (tools/movies.py, docs/fmv.md) | runner gow_overrides.cpp (port/overrides-usa) |
+| `GOW_SND_DIAG=1` | LIBSD: every `sceSdBlockTrans` (core input stream) and every MMIX/MVOL/EVOL/AVOL/BVOL write; the stream start also prints the audio device position | ps2xIOP src/native/iop_native_overrides.cpp |
+| `GOW_AUDIO_STATS=1`, `GOW_IOP_DRIFT=1`, `GOW_SND_REGLOG=1` | sound output: requested/missing/dropped frames, highest resample rate and buffer level every ~5 s; IOP cycles granted by the EE vs advanced (with wall time) and the top IOP calls made outside `runCycles`; core volume/mix register writes. Details: docs/sound.md | ps2xIOP sound_engine.cpp, iop_emulator.cpp |
+| `GOW_AUDIO=0` + `GOW_AUDIO_PCM=<file>`, `GOW_AUDIO_RAW=<file>` | muted recording: the output stream runs at volume 0 (paced and drained as when heard) and the PCM is written; the raw file holds the mix as the sound engine produces it, before the output's rate adaptation (sample-exact comparison with a source, tools/movies.py) | ps2xRuntime ps2_runtime.cpp; ps2xIOP sound_engine.cpp |
+| `GOW_SND_VOICEDUMP=1` | while a movie stream plays (first 10 s, once per second) every voice still sounding (pitch, volumes, envelope, SSA/LSA/NAX) and, when a stream starts, 989snd's sound handles (type, group, flags; stream voices) - which sounds a movie's group pause leaves playing | ps2xIOP sound_engine.cpp; ps2xIOP src/native/iop_native_overrides.cpp (sdBlockTrans) |
+| `GOW_SND_CALLLOG=1` | voice volume / pitch writes that change a value and KON/KOFF masks (`[snd-call]`), the game's sound-group pause/continue `0x175148(pause, mask)` (`[gow-snd-groups]`) and every direct 989snd command after the first 300 except the status poll 0x40 | ps2xIOP sound_engine.cpp; runner gow_overrides.cpp |
+| `GOW_MPEG_DIAG=1` (additions) | `[MPEG:wait]` once per second while no picture is ready (end flags, demuxed bytes, CD EOF); `[gow-fmv] load <name>` for every movie the game loads; `[gow-fmv-read]` the movie's stream reads near the end of the file (0x17AFE0: asked, size, position, returned); `[gow-fmv-poll]` the movie struct words that changed, once per second while the player polls; `[MPEG:skip]` bytes skipped to resync the PSS demuxer, `[MPEG:hold]` pictures held more than 2 s for their presentation tick; `GOW_MPEG_DIAG=2` logs every stream read of a file over 1 MB | Kernel/Stubs/MPEG.cpp; runner gow_overrides.cpp |
+| `GOW_GS_HW_PALDUMPMAX=<n>` | with `GOW_GS_HW_PALDUMP`: number of index-texture decodes of that block written as PGM (default 4); the palette is dumped even when it comes from the cache | ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp |
+| `GOW_GS_HW_DISPLOG=1` | the display registers (PMODE, SMODE2, DISPFB1/2, DISPLAY1/2) each time they change, with the present number | gs_hw_backend.cpp (Present) |
+| `GOW_GS_HW_DISPDUMP=<n>` | the n-th present after the displayed size changed (e.g. a movie starts) writes the whole displayed render target to `gs_hw_disp_<fbp>_<w>x<h>.ppm` | gs_hw_backend.cpp (Present) |
+| `GOW_GS_HW_RTDUMPFBP=<n>` | with `GOW_GS_HW_RTDUMP`/`RTDUMPAT`: dump that render target instead of fbp 0 / 208 | gs_hw_backend.cpp |
+| `GOW_MPEG_PICDUMP=<n>` | decoded picture n of each movie to `mpeg_pic_<n>.ppm` (decoder output, before the GS) | ps2xRuntime Kernel/Stubs/MPEG.cpp |
+| `GOW_GS_HW_RTLOG=1` | each render target created or grown (`[gs-hw-rt] new/grow fbp fbw`) | gs_hw_backend.cpp |
+| `GOW_GS_HW_XFERWATCH=<hex block>`, `GOW_GS_HW_XFERRANGE=<lo>-<hi>` | log the image transfers whose block range holds that block / whose destination lies in [lo, hi), with the first bytes of the next upload | gs_hw_backend.cpp |
+| `GOW_GS_HW_EDGELOG=1` | every 300 presents: the displayed buffer's first host rows and columns before composition (edge-line artefacts) | gs_hw_backend.cpp (present) |
+| `PS2X_GS_TRACE_TBP=<tbp0>` (`-2`, `-3`) | vertices drawn with that texture active; `-2` untextured triangle fans, `-3` textured fans, with the vertex colour | ps2xRuntime/src/lib/gs/gs_frontend.cpp |
+| `GOW_BONUS_MOVIE=<NN>` | plays BONUS movie NN through the Treasures-menu path (docs/fmv.md) | runner gow_overrides.cpp |
+| `GOW_VIB_LOG=1`, `GOW_PAD_BT_RUMBLE=1` | every rumble command of the game (`[gow-vib] small= large=`); rumble also for DualShock 4 / DualSense pads connected by Bluetooth (off by default: the first output report switches the pad to its extended input report, which DirectInput may not read) | runner gow_overrides.cpp; ps2xRuntime/src/lib/ps2_pad_rumble_win.cpp |
+| `GOW_WARP=<zone>[;<zone>...]`, `GOW_WARP_DELAY=<s>` (default 0.5), `GOW_WARP_STAY=<s>` (default 60) | debug level warp: `GOW_WARP_DELAY` seconds after gameplay starts, the game's own script builtins LoadForWarp(zone) + Warp() load the zone and move Kratos to its warp point; after `GOW_WARP_STAY` seconds the next zone. Logs `[gow-warp] request/arrived/timeout/done` and writes two captures per zone (`gow_warp_<n>_<zone>_<k>.ppm`, 5 s after arrival and half way). Zone names = WAD names of GODOFWAR.TOC without ".WAD" (e.g. `PAND04G`). One warp per boot is reliable; chained warps can crash or hang (docs/game-internals.md) | runner gow_overrides.cpp (gowWarpPoll, called after the pad read) |
+| `GOW_FLASHQ_WATCH=<hex block>` | Flash UI action-queue trace: every queue append, every drain whose queue holds that block (with the node list), and new/delete of that block. For the heap guard's "second delete ... at=0x1461ac" | runner gow_overrides.cpp |
+| `GOW_THREAD_WATCH=<s>` | every <s> seconds a host thread prints the EE threads (status, wait reason, pc, ra) and the movie player struct words `*0x304F20` +0xE8..+0x15C (video/audio rings, flags). Works when the guest is blocked for good (no frames, no pad polls, where `GOW_THREAD_DUMP` never fires). Wait reasons: 1 sleep, 2 semaphore, 3 event flag, 4 VSync, 5 external, 6 MPEG | runner gow_overrides.cpp (applyGowOverrides) |
+| `GOW_CD_TRACE=1` | every IOP `sceCdRead`: lsn, sectors, IOP destination, result (`[cd-read]`) | ps2xIOP src/emulator/imports/iop_cdvd.cpp |
+| `GOW_MPEG_DIAG=1` (addition) | `[MPEG:refused] callback type len`: a stream callback refused a packet (its ring is full; the demux stops there) | ps2xRuntime Kernel/Stubs/MPEG.cpp |
+| `GOW_PLAYER_TRACE=1`, `GOW_GOD_MODE=1` | once per second Kratos's position, game state and movie state (steering scripted runs); test runs only: Kratos's health refilled every poll | runner gow_overrides.cpp |
+
+Always-on: `[gow-heapguard] <what> object= at= freed-by=` (runner gow_overrides.cpp heap_guard): a double delete or a deleted child of the UI timeline player was dropped instead of crashing; the first three also dump the last guest branches. `freed-by` names the early delete (docs/game-internals.md).
+
+`GOW_PLAYER_TRACE=1` now also prints `zone=<current zone name>`.
+`tools/levels.py`: level check. For each zone, one runner boot: new game (as zones.py slot 0), warp
+0.5 s after gameplay starts, stay `--stay` seconds (default 30) moving and attacking with GOW_GOD_MODE, then judge:
+arrived or timed out, load time, fps and game speed while there, `[guest-branch:missing-target]`,
+`[gow-heapguard]`, the zones.py error patterns, two captures. `--zones all` = the 108 zone WADs of the TOC
+(~1 min each); `--batch N` chains N warps per boot (faster, but see the limits). `--exe-dir` selects the runner.
+
+Always-on logs we added: `[SIF module] load-failed/load-unhandled` (RPC.cpp), `fioOpen failed:`.
+
+## Notes
+- `m_debugPc` (heartbeat "pc=") only updates at dispatch points and can be stale; the `live pc=` line samples the
+  running context (generated code writes ctx->pc per instruction) and is reliable. Sample several times.
+- IOP `[import]` lines go through the host log (stdout) while EE `[call]` lines go to stderr; their relative
+  order in the log file is not reliable. `[rpc]` lines are printed **after** the server function returns, so the
+  imports printed just before belong to that request.
+- IOP printf now formats arguments (before: raw "%d"). Old logs (before 2026-10-09) show raw formats.
+
+## Methods that worked
+- **Find a hang**: heartbeat live pc → `tools/dis.py` → identify loop → find who sets the awaited flag
+  (`grep -l -- '-0xNNNN(' port/output/*.cpp` on the gp/lui-relative offset).
+- **Backtrace**: peek the stack (`PS2X_HEARTBEAT_PEEK=1FFFD00:300`), keep words in .text whose word−8 is a `jal`
+  (return addresses).
+- **Global value**: peek it; initial value: read the ELF at vaddr − 0xFF000.
+- **IOP module internals**: `tools/irxdis.py`, import tables (magic 0x41E00000, name at +12, stubs `jr ra; ordinal`),
+  call-site arguments in the import trace.
+- **Wrong data?** compare peeked EE buffers against the extracted PAK bytes (TOC gives sector offsets).
+
+## PCSX2 as reference (2026-10-09)
+- `ref/pcsx2/` portable (portable.txt, inis/PCSX2.ini: BIOS SCPH-70004 v12 PAL, PINE on slot 28011, file log in
+  logs/emulog.txt). Boot: `ref/pcsx2/pcsx2-qt.exe -portable -batch -- "<iso>"`. Retail game runs at full speed.
+- `tools/pine.py ADDR LEN …` reads EE memory live (`--status`). PINE cannot read IOP RAM.
+- IOP RAM / registers / GS state: save a state (PINE opcode 9, slot 1 → `ref/pcsx2/sstates/*.p2s`, a zip with
+  iopMemory.bin, eeMemory.bin, GS.bin, …) and extract with 7-Zip. `tools/irxfind.py iopMemory.bin X.IRX` finds where
+  PCSX2 loaded each module, so module-relative offsets can be compared with ours.
+- Method that found the controller bug: compare the same EE buffer (PINE) and the same IRX-relative IOP structures
+  (save state) between PCSX2 and our port, then watchpoint (`PS2X_IOP_WATCH`) the field that differs.
+
+## Graphics diagnostics (2026-10-09)
+- `PS2X_GS_RECORD=<out.gs> PS2X_GS_RECORD_TEMPLATE=port/pcsx2state/GS.bin PS2X_GS_RECORD_START=<vsync>
+  PS2X_GS_RECORD_FRAMES=<n>` → PCSX2 dump; open with `ref/pcsx2/pcsx2-qt.exe -portable -batch -- <out.gs>`.
+  The template is GS.bin from a PCSX2 save state (VRAM at offset 428 is replaced by ours). VSync rate here is
+  ~4.5/s at boot; the title is around vsync 190 (~80 s). Colours in the replay are off (CLUT state), geometry is
+  faithful.
+- `PS2X_FRAME_DUMP=<file.ppm>` (+ `python -I tools/ppm2png.py in.ppm out.png`): the runtime's own frame; use this
+  instead of window screenshots when the display may be asleep.
+- `PS2X_VU1_DUMP`, `PS2X_GS_DUMP` + `tools/vramdiff.py` for VRAM page maps against PCSX2's GS.bin.
+- `PS2X_EE_WATCH=<hex addr>[:<hex len>]` (Windows): logs `[eewatch] write ee <addr> pc=<guest pc> ra=<ra>` for every
+  store into that EE RAM range (page guard + single step; ee_watch.cpp). Found the bone-matrix writer this way.
+- `PS2X_EE_DUMP=<file>`: 32 MB EE RAM at every heartbeat; compare with eeMemory.bin from a PCSX2 save state
+  (PINE opcode 9 saves to a slot) — same ELF, so static/heap addresses usually line up.
+- `PS2X_GS_PLAY=<pcsx2 dump.gs>` (+ `PS2X_GS_PLAY_OUT`, `PS2X_GS_PLAY_VRAM`): replay a real-game PCSX2 GS dump
+  through our GS; `tools/gsfb.py VRAM FBP FBW W H out.png` decodes a framebuffer from VRAM;
+  `tools/gsdump_objects.py a.gs b.gs` compares per-texture vertex extents of two dumps.
+- `PS2X_VU1_TRACE_BAD=<file>`: VU1 state at the start of the first microprogram whose kicked packet has saturated
+  (0 / 0xFFFx) drawn vertices.
+
+## EE differential tester (2026-10-09) — the most useful tool so far
+- PCSX2's R5900 interpreter (R5900OpcodeImpl.cpp, MMI.cpp, FPU.cpp, R5900OpcodeTables.cpp, branch code from
+  Interpreter.cpp; GPL-3.0+) lives in ps2xRuntime/src/lib/ee_ref with shims; VU0 macro ops use the embedded PCSX2
+  VUops (vu_pcsx2/pcsx2_vu0_cop2.cpp). Syscalls, COP0 and I/O stop a reference run ("not comparable").
+- `PS2X_EE_DIFF=<hex>[,...]` (first PS2X_EE_DIFF_MAX calls, default 3) or `PS2X_EE_DIFF=all` (every function's
+  first call; only mismatches + a tally are printed). Each call: snapshot CPU + 32 MB RAM + scratchpad, run our
+  recompiled function, re-run from the snapshot on the interpreter until it returns to $ra with the entry $sp,
+  compare GPRs (128-bit), FPRs, VF regs and every word the reference wrote. `PS2X_EE_DIFF_STEPS` limits steps.
+- Expected mismatches: functions replaced by runtime stubs (gow.toml `stubs`: rand, printf/fs/sif/mpeg …) and
+  their callers; upper 64 bits of GPRs in a few places. Anything else is a recompiler bug.
+
+## PCSX2 driven automatically (2026-10-10) — ground truth for the USA build
+- ref/pcsx2/inis/PCSX2.ini now has `[MemoryCards]` (slot 1 = memcards/Mcd001.ps2 = copy of ref/saves/Mcd002.ps2;
+  old card kept as Mcd001.ps2.bak; ini backup PCSX2.ini.bak) and `[Pad1]` keyboard bindings: Cross=K, Circle=L,
+  Square=J, Triangle=I, Start=Return, Select=Backspace, left stick W/A/S/D, D-pad = arrows (arrows do NOT work with
+  posted messages — extended keys; use the stick keys in menus).
+- Boot from PowerShell (bash paths fail): `Start-Process ref\pcsx2\pcsx2-qt.exe -ArgumentList '-portable','-batch',
+  '--','"<...>\iso-usa\God of War (USA).iso"'`. Drive it with `tools/key.ps1 pcsx2-qt 0 <holdMs> <vk> <scan>`
+  (K = 75 37, I = 73 23, S = 83 31, Return = 13 28), screenshots with `tools/shot.ps1 pcsx2-qt <png>`, game state via
+  `tools/pine.py 29E560 4` (11 = gameplay). Load desert save: Return, I (back if New Game), S, K, then K until state 11.
+- Save state via PINE: send `struct.pack('<IBB', 6, 9, <slot>)` to 127.0.0.1:28011 → ref/pcsx2/sstates/
+  SCUS-97399 (D6385328).0<slot>.p2s; extract with `7z e -o<dir> <p2s> eeMemory.bin Scratchpad.bin`.
+
+===== END FILE =====
+===== FILE: disc.md | Size=4240 | Hash=D534AA6765B0 =====
+# Disc
+
+## The disc
+- User's redump: `iso/God of War (Europe, Australia) (En,Fr,De,Es,It).iso`, 8,018,624,512 bytes, PAL, SCES-53133.
+  `SYSTEM.CNF`: `BOOT2 = cdrom0:\SCES_531.33;1`, `VER = 1.00`, `VMODE = PAL`.
+- Dual-layer DVD, **UDF bridge** (ISO9660 + UDF). Sector 16 PVD (volume "GODOFWAR", publisher SCEE),
+  17 terminator, 18 `BEA01`, 19 `NSR02`, 20 `TEA01`, UDF anchor area further on. Root directory LBA 261.
+- Layer 0 volume size 1,902,128 sectors. Layer 1 has its own PVD at sector 1,902,128; its extents are relative to
+  **1,902,112** (= layer0 size − 16). The drive exposes both layers as one linear LSN range.
+
+| LSN | Size (bytes) | File |
+|---|---|---|
+| 281 | 56 | SYSTEM.CNF |
+| 282 | 1,919,260 | SCES_531.33 (main ELF) |
+| 1220 | 278,305 | IOPRP300.IMG (IOP reboot image) |
+| 1356–1507 | | SIO2MAN, DBCMAN, SIO2D, MC2_S1, DS1O_S1, MC2_D, DS2U_D, LIBSD, 989NOMID, SMPD_IOP .IRX |
+| 1532 | 51,900 | GODOFWAR.TOC |
+| 1558 | 3,892,353,024 | PART1.PAK (layer 0) |
+| 1,902,379 | 4,122,523,648 | PART2.PAK (layer 1, its directory only) |
+
+## GODOFWAR.TOC
+Entries of 24 bytes: name[12] (e.g. `R_PERMF.WAD`), u32 part/flags, u32 size, u32 sector offset inside the PAK
+(e.g. `R_PERMG.WAD` sector 0x707, `R_PERMU.WAD` size 0x37F280 sector 0x1C19). Some entries pack other info in the
+part word (e.g. BONUS*.PSS) — **not decoded**. Language variants by last letter: F G I S U (U = English).
+
+## Extraction (user requirement: no ISO reads at runtime)
+`python -I tools/iso_extract.py <iso> disc --layout` extracts all 16 files (both layers) and writes:
+- `disc/.disc_layout` — text: `sectors 3915344`, `layer1 1902112`, then `file <lsn> <size> <name>` per file.
+- `disc/.disc_meta` — 88 records of (u32 LSN + 2048 bytes): every non-zero sector not belonging to a file
+  (volume descriptors, UDF structures, directories, path tables), 176 KB.
+Extraction verified byte-exact by sampling PAK offsets against the ISO.
+
+## Why the exact layout matters
+The game's streaming IRX **SMPD_IOP reads raw sectors** (cdvdman sceCdRead, no sceCdSearchFile): PVD (16),
+root directory (261), GODOFWAR.TOC (1532…), then PAK data by absolute LSN. PS2Recomp's original loose-file mode
+synthesizes a different virtual ISO, so nothing loaded. The extracted layout reproduces the disc sector for sector.
+
+## DiscSource (ps2xIOP, our component)
+`ps2xIOP/include/ps2x/iop/disc_source.h`, `src/disc_source.cpp`:
+- `DiscSource::openImage(iso)` and `DiscSource::openExtracted(dir)` (needs `dir/.disc_layout`).
+- `readSectors(lsn, count, dst)` (extracted: meta sector → file at original LSN → zeros),
+  `findFile("cdrom0:\\NAME;1")` (case-insensitive, `;1` ignored), `layer1Start()`.
+- Used by IOP cdvdman (search + reads, image if `IoPaths::cdImage` set, else extracted CD root, else the old virtual
+  ISO) and by EE `sceCdReadDvdDualInfo`.
+
+## USA build (no-emulation step 6, 2026-10-12)
+- The USA runtime (ext/PS2Recomp-kl) uses the same `DiscSource` (ps2xIOP `disc_source.{h,cpp}`) in its HLE cdvdman
+  (`iop_cdvd.cpp`): `sceCdRead` and `sceCdSearchFile` go to the configured image if `GOW_ISO` is set, otherwise to
+  the files extracted next to the ELF (`disc-usa/`, cdRoot = ELF directory). A CD read is a host file read at the
+  file's offset; there is no drive model. The virtual ISO (PS2Recomp's synthesized layout) is only the fallback for a
+  folder without `.disc_layout`.
+- `configureGowCdImage` (gow_overrides.cpp) no longer looks for an .iso next to the ELF: only an explicit `GOW_ISO`
+  selects the image (comparisons); `play.cmd`, `tools/zones.py` and `tools/savetest.py` run from the extracted files
+  (`--iso` in the tools for the image).
+- `disc-usa/` holds the full extraction of the USA disc (`iso_extract.py --layout`: 16 files, `.disc_layout` with
+  4,161,520 sectors and layer 1 at 2,080,544, `.disc_meta` 88 sectors). Verified 2026-10-12 against the ISO: 100 file
+  samples (head, tail, random offsets incl. both PAKs) and all 88 metadata sectors byte-identical.
+- The EE side never reads raw sectors in gameplay (no `sceCdRead unresolved` in the zone runs); `cdrom0:` file opens
+  are served from the same folder.
+- The EE `cdrom0:` VFS (sceOpen/sceRead) still serves loose files from `disc/` (cdRoot = ELF directory).
+
+===== END FILE =====

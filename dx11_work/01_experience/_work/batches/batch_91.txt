@@ -1,0 +1,783 @@
+﻿===== FILE: q27.md | Size=3721 | Hash=CDF9D925394A =====
+## 附录 A　文件与路径清单
+
+### A.1 工程根与关键可执行文件
+
+| 项 | 路径 |
+|---|---|
+| 工程根 | `C:\Users\nb\Desktop\zhz3` |
+| 可执行文件（当前） | `ApeEscape3_Recomp\build-r11\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`（约 173 MB） |
+| 引导 ELF | `ApeEscape3_Recomp\SCAJ_201.44` |
+| ISO | `C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso` |
+| 日常启动 | `启动游戏_DX11.bat` |
+
+### A.2 源码（本次涉及的文件）
+
+| 文件 | 本次角色 |
+|---|---|
+| `ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\ps2_vif1_interpreter.cpp` | 删除 R16-D 块；清理 R17-DBG 插桩；还原 EP ring=128 |
+| `…\src\lib\vu\vu1_func.inc` | 删除 fbDump 系列插桩与外置声明 |
+| `…\src\lib\ps2_runtime.cpp` | `UploadFrame` 的 SMODE2 偏移 0x40→0x20 |
+| `…\src\lib\ps2_memory.cpp` | 只读参考：`gsRegPtr` 映射表（0x20=smode2、0x40=synch1） |
+| `…\src\lib\vu\ps2_vu1_core.cpp` | 只读参考：`imageSelect`、`kHandlerSigs`、`kImageHash` |
+| `…\src\lib\Kernel\EeScheduler.cpp` | 只读参考：调度器、`dispatchGuestBranch` |
+
+### A.3 构建相关
+
+| 文件 | 说明 |
+|---|---|
+| `_diag\r17_build.bat` | 构建脚本（vcvars64 → cmake --build build-r11 --target ps2EntryRunner -- -j 1 → 打印 BUILD_EXIT） |
+| `_diag\r17_build1..8.log` | 各次构建日志（7、8 为 `BUILD_EXIT=0`） |
+| `ApeEscape3_Recomp\build-r11\` | 当前构建目录 |
+
+### A.4 实跑脚本与产物
+
+| 文件 | 说明 |
+|---|---|
+| `_diag\r11_capture_game_r11.ps1` | 实跑+截图+统计脚本 |
+| `_diag\<tag>_out.log` | 进程 stdout |
+| `_diag\<tag>_err.log` | 进程 stderr（`ps2xSafeLog` 输出） |
+| `_diag\<tag>_run.json` | 运行摘要（环境、截图统计等） |
+| `_diag\shot_<tag>_<秒>s.png` | 截图 |
+| `_diag\r17_fbdump_err.log` | vfbdump 取样（674–699 行） |
+| `_diag\r17_vtrace4_err.log` | vitrace 最后 512 条（718 行起） |
+| `_diag\r17_r16dtrace_err.log` | `[r16d]` 命中日志（80 条） |
+| `_diag\r17_nor16d_err.log` | NO_R16D 消融成功日志 |
+| `_diag\r17_fix1_err.log` | 修复后（build7）验证日志 |
+| `_diag\r17_fix2_err.log` | SMODE2 修复后（build8）验证日志 |
+| `_diag\r15_default_hwrt2_err.log` | R15 基线日志 |
+| `_diag\r17_func0_*` | 关快引擎实验（`PS2X_VU1_FUNC=0`） |
+| `_diag\r17_vtrace_*` / `r17_vtrace2_*` / `r17_vtrace3_*` | 早期 vitrace 版本 |
+| `_diag\shot_r17_fix1_60s.png` | 修复后标题画面截图 |
+| `_diag\shot_r17_fix2_60s.png` | SMODE2 修复后截图 |
+| `_diag\shot_r17_nor16d_60s.png` | 消融实验截图 |
+| `_diag\shot_r16_hwrt_probe_90s.png` | R16 故障现场截图（大面积黑） |
+| `_diag\shot_r15_default_hwrt2_60s.png` | R15 基线截图 |
+| `ApeEscape3_Recomp\frames\frame_publogo.png` | 512x448 全黑帧（最大像素≈5） |
+
+### A.5 备份与其它
+
+| 路径 | 说明 |
+|---|---|
+| `_diag\r16_backup\` | R15 源码副本（缺 `ps2_vu1_core.cpp`） |
+| `_diag\r15_backup\` | 更早的备份 |
+| `_diag\r14_phase1_backup\` | 更早的备份 |
+| `_diag\r17_diff_memory.txt`、`_diag\r17_diff_runtime.txt` | 相关 diff 存档 |
+| `_diag\r16_critic_report.md`、`_diag\r16_builder_{a,b,c,d}_report.md` | 上一轮的评审/构建报告 |
+| `_diag\r17_report\q01.md..q37.md` | 本报告分篇草稿 |
+| `ApeEscape3_Recomp\logs\vucode_u1_d6b2281aa7efd05a.bin` | VU1 微程序镜像（只有一份，非新镜像） |
+
+### A.6 一句话核对
+
+如果只带一份文件走：`_diag\r17_fix1_err.log`（证明修复成功）＋ `_diag\r17_vtrace4_err.log`（证明错位现场）＋ `_diag\r17_fbdump_err.log`（证明 VU1 数据区被污染）＋ `_diag\r17_r16dtrace_err.log`（证明 R16-D 的触发点）。四份凑齐，证据链完整。
+===== END FILE =====
+===== FILE: q28.md | Size=4495 | Hash=CDBE463F521E =====
+## 附录 B　关键日志摘录
+
+以下摘录均来自 `_diag/` 下的日志文件，文字以原报告记录为准（个别行的空白与分隔符经过排版整理）。
+
+### B.1 vfbdump（`_diag/r17_fbdump_err.log` 674–699 行）
+
+```
+[vfbdump] #0 pc=0008 top=001C fbPc=0E00 vi13=001D vi2=2C27 vi1=31C0 n=1 seq: 0E00
+[vfbdump] #0 near: q28=303031C0,26282C27,221F2620,1C1C1F22  q29=303031EB,26282C3E,221F2623,1C1C1F2F
+                    q30=303031F9,26282E08,619F2623,5B5C1F2F  q26=80000000,80000000,80000000,3F400000
+                    q27=0  q31=0  q32=80000000,80000000,0,0
+           params: q1008=0,0,0,3FC80000  q1010=C1590DF0,C3A00000,C08D10D0,45875C8D
+                   q1013=43000000×4  q1014=3F800000×4  q1017 含 BF800000  q1018=全0  q1023.x=FF7FFFFF
+[vfbdump] #1 pc=0040 top=0303 fbPc=1C48   （q1018 全 0 → n==0 guard 失败）
+[vfbdump] #2 … fbPc=33E8
+[vfbdump] #3 … fbPc=29F0
+[vfbdump] #4 … fbPc=2FC8
+[vfbdump] #5 … fbPc=1F20
+[vfbdump] #6 … fbPc=1FF8
+[vfbdump] #7 … fbPc=0430
+（#2 起 params/near 中出现 7F7FFFFE / 7F7FFFFF / FF7FFFFE 的饱和浮点）
+```
+
+观察点：`#0` 的 `fbPc=0E00` 不在 36 个受支持 handler（0000 0050 0060 0070 0088 0C80 0AF0 0B40 15E0 1900 1C48 1EE0 1EF0 3160 00A8 0840 0CC0 1090 02E0 0628 0640 1720 1A68 0198 01C8 0B38 1910 1CD8 32A0 0560 0AE0 0C38 1CC0 1E50 2E20 2E88）之中；`q28/q29` 的十六进制值 `303031C0 26282C27 221F2620 1C1C1F22`（可辨认为「0x30 0x31 0x20…」的像素样字节）。
+
+### B.2 vitrace（`_diag/r17_vtrace4_err.log`，718 行起）
+
+```
+[vitrace] ring total=10701 showing last 512
+…（0–324：正常双缓冲节奏，top 0/514 交替；UNPACK dest=517/537/557/514/516 + MSCAL pc=0x008）
+325: FLUSH op=0x11
+326: FLUSH op=0x11
+327: UNPACK cmd=0x7A dest=252 num=250 … w0=FAFAFAFA …
+328: UNPACK cmd=0x66 dest=888 …
+331: UNPACK cmd=0x77 dest=887 … w0=77777777 …
+377: MSCALF pc=0x9898
+419: MSCALF pc=0x12928
+457: STROW 1F232830 …
+492: STROW 30303030 2628282C 221F2226 1C1C1F22
+493: MSCAL pc=0xD0E0
+505: MSCAL pc=0xB958
+507: UNPACK cmd=0x6C dest=28 num=2 mode=2 row=30303030 2628282C 221F2226 1C1C1F22
+508: UNPACK-RB eff=28 first_written_qw=303031C0 26282C27 221F2620 1C1C1F22 last_qw=303031EB 26282C3E 221F2623 1C1C1F2F
+509: UNPACK cmd=0x64 dest=30 …
+510: UNPACK-RB eff=30 first_written_qw=303031F9 26282E08 A21F2623 5C301F2F
+511: MSCAL pc=0x008 top=28 itop=4 tops=771
+```
+
+### B.3 `[r16d]` 命中日志（`_diag/r17_r16dtrace_err.log`）
+
+```
+[r16d] hit#1 pos=2584 size=7520 availQw=308 pending=128 peek=00000000 consume-as-image
+[r16d] hit#2 pos=4752 size=7520 availQw=173 pending=4 peek=00000000 consume-as-image
+…（#1–#24 相同）
+[r16d] hit#25 pos=2584 size=305656 pending=128 …
+[r16d] hit#27 pos=6976 pending=16384 …
+[r16d] hit#28 pos=269240 pending=64 …
+（共 80 条，达到上限）
+```
+
+### B.4 修复后（`_diag/r17_fix1_err.log`）关键行
+
+```
+[probe] bq display DISPFB=0x0000000000001070 DISPLAY=0x0037F9FF0203328C -> w=512 h=896 fbw=8 psm=0
+[dx11p] first frame: tex=640x512 crop=640x448 valid=640x448 swap=1600x900 …
+[fps] FPS: 9 (observed new frames/sec), kicks=…, vsyncTick=…, …
+[vfunc] taken=1567488 fallback=0 … img: d6b2281a:1567488/1567488/0/8
+[dx11] presents=630 gpuPrims=8975280 gpuDraws=307672 avgBatch=29.172 cpuPrims=0 …
+```
+
+### B.5 NO_R16D 消融（`_diag/r17_nor16d_err.log`）关键行
+
+```
+FPS 9–11
+vsyncTick 911
+[vfunc] taken=1576320 fallback=0
+```
+
+### B.6 fix2（`_diag/r17_fix2_err.log`）关键行
+
+```
+[probe] bq display … -> w=512 h=448 fbw=8 psm=0
+FPS 7
+vsyncTick 743
+[vfunc] taken=838976 fallback=0
+```
+
+### B.7 三份日志共有的一行（已知噪音）
+
+```
+[gs:warn] IMAGE packet truncated #1: avail=0 expected=2048
+…（共 8 条；R15 基线 r15_default_hwrt2_err.log 同样存在）
+```
+
+### B.8 `PS2X_VU1_FUNC=0` 实验（`_diag/r17_func0_*`）
+
+```
+卡在 vsyncTick=534，eePc=0x27BC60
+stall: fns 0x3b2c00 0x3b2ef8 0x3b2ce8 0x3ac9d8 0x3b14f0
+截图全黑，avg 0.13
+```
+
+### B.9 `PS2X_PROBE_VU3D=1` 实验
+
+```
+卡在 vsyncTick=542，且不产生 vfbdump（s_vuAnyProbe 导致 s_vu1FuncCfgOk=false）
+```
+
+### B.10 修复前后对照（摘要）
+
+| 指标 | 修复前（R16/R17） | 修复后（fix1） |
+|---|---|---|
+| taken | 321 | 1567488 |
+| fallback | 191→639→1087→1535 | 0 |
+| FPS | 0 | 9–10 |
+| vsyncTick | 停 | 912 |
+| 截图 | 大面积黑 | 标题画面正常 |
+| `[dx11] presents` | 不涨 | 630 |
+| `[probe] bq display` 高 | — | 896（fix2 后 448） |
+===== END FILE =====
+===== FILE: q29.md | Size=6798 | Hash=EFEBC2431F5E =====
+## 附录 C　环境变量速查表
+
+### C.1 基线环境（每次实跑都带）
+
+| 变量 | 值 | 说明 |
+|---|---|---|
+| `PS2X_FRONTEND` | `sdl` | 前端用 SDL |
+| `PS2X_GS_DX11` | `1` | GS 走 DX11 后端 |
+| `PS2X_DX11` | `1` | DX11 呈现 |
+| `PS2X_GS_ASYNC` | `1` | GS 异步 |
+| `PS2X_VIF1_ASYNC` | `1` | VIF1 异步 worker |
+| `PS2X_EEDC` | `1` | EE 动态编译 |
+| `PS2X_SDL_RD` | `0` | SDL 读回关闭 |
+| `PS2X_ISO` | `C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso` | 游戏镜像 |
+| `PS2X_DEFAULT_BOOT_ELF` | `…\ApeEscape3_Recomp\SCAJ_201.44` | 引导 ELF |
+| `VK_ICD_FILENAMES` | `C:\Tools\mesa\x64\lvp_icd.x86_64.json` | Vulkan ICD（本 run 不走 Vulkan，但保留） |
+
+### C.2 排查期使用的实验开关
+
+| 变量 | 值 | 作用 | 现状 |
+|---|---|---|---|
+| `PS2X_VU1_FUNC` | `0` | 关 VU1 快引擎、走慢解释器 | 保留（产品开关） |
+| `PS2X_PROBE_VU3D` | `1` | VU3D 探针（会关快引擎——互斥坑） | 保留（但别与快引擎现场同用） |
+| `PS2X_VIF1_TRACE_RING` | `1` | VIF1 指令环追踪 | **已删除**（R17-DBG 插桩，修复时清理） |
+| `PS2X_VU1_FBDUMP` | `1` | VU1 快引擎 fallback 现场 dump | **已删除** |
+| `PS2X_VIF1_NO_R16D` | `1` | R16-D 消融开关 | **已删除** |
+| `PS2X_VU_IMM` / `PS2X_VU_IMMF` | `1` | VU 立即数路径开关（早期假设验证） | 无效，非修复内容 |
+| `PS2X_VU1_FAST` | `1` | VU1 快模式开关（早期假设验证） | 无效，非修复内容 |
+| `PS2X_CROP_PRESENT` | `0` | 关闭显示裁剪时使用（默认开启） | 保留 |
+
+### C.3 判定用到的关键日志字段
+
+| 字段 | 位置 | 健康值（60 秒默认跑） | 故障值 |
+|---|---|---|---|
+| `FPS` | `[fps]` | 7–11 | 0 |
+| `vsyncTick` | `[fps]` | 700–950 | 不增长 |
+| `taken` | `[vfunc]` | 80 万–160 万 | 321 |
+| `fallback` | `[vfunc]` | 0 | 持续上涨（1535+） |
+| `presents` | `[dx11]` | 数百（630） | 不涨 |
+| `gpuPrims` | `[dx11]` | 数百万（8975280） | 0 |
+| `cpuPrims` | `[dx11]` | 0 | — |
+| `h`（`[probe] bq display`） | `[probe]` | 448 | 896（SMODE2 未修） |
+| `UniqueColorsSampled` | `_run.json` | 数百+ | 个位数 |
+
+### C.4 变量命名约定（建议）
+
+- 产品级开关：`PS2X_<模块>_<功能>`（如 `PS2X_VIF1_ASYNC`）；
+- 调试/诊断开关：`PS2X_DBG_<模块>_<功能>`（新增时统一用这个前缀，便于提交前 grep `PS2X_DBG_` 清理）；
+- 消融开关：临时用，修复后必须删除并在提交说明里写明。
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="Write">
+<｜DSML｜ parameter name="content" string="true">## 附录 D　术语表
+
+| 术语 | 解释 |
+|---|---|
+| **EE（Emotion Engine）** | PS2 的主 CPU，MIPS R5900 核心。本工程里「EE 侧」泛指跑在重编译 MIPS 代码上的部分。 |
+| **VU0 / VU1** | PS2 的两个矢量运算单元。VU1 有 4KB 指令内存 + 16KB 数据内存，靠 VIF1 喂数据。 |
+| **VIF1** | VU1 的接口/解释器，解析「VIF 指令包」：把顶点数据解包进 VU1 数据区、启动微程序、把 DIRECT 数据转发给 GIF。 |
+| **VIF 指令** | 4 字节命令字 + 载荷。opcode 在最高 7 位（高位是 IRQ 标志）。 |
+| **qword** | 16 字节，VIF/VU 的计量单位（= 4 个 32-bit 字）。 |
+| **UNPACK** | VIF1 的「解包」指令（opcode 0x60–0x7F）：把数据按格式写到 VU1 数据区（`dest` 起、`num` 个 qword）。 |
+| **DIRECT / DIRECTHL** | VIF1 指令：把 `imm` 个 qword 载荷直接转发给 GIF（path1）。HL=「high level」。 |
+| **MSCAL / MSCALF / MSCNT** | VIF1 指令：启动 VU1 微程序（MSCALF 带中止）、从中断处继续（MSCNT）。 |
+| **tops / base / ofst** | VU1 数据区的「写指针 / 基址 / 偏移」，构成环形缓冲；tops 在 base 与 base+ofst 间交替（双缓冲）。 |
+| **DBF** | VIF1 状态里的「双缓冲翻转」位，MSCAL 时翻转决定 tops。 |
+| **GIF** | Graphics Interface，图形接口；有 path1（VIF1 直通）、path2（VU1 XGKICK）、path3（EE GIF 通道）。 |
+| **GIFtag** | GIF 包的 16 字节包头（NLOOP/EOP/PRE/PRIM/FLG/NREG 等）。 |
+| **PACKED / REGLIST / IMAGE** | GIFtag 的三种数据格式：打包（按寄存器写数据）、寄存器列表（逐个写地址）、图像（直接传像素数据）。 |
+| **XGKICK** | VU1 指令：把数据区的一段数据「踢」给 GIF（path2）。 |
+| **GS** | Graphics Synthesizer，图形合成器：光栅化 + 帧缓冲 + 显示输出。 |
+| **DISPFB / DISPLAY** | GS 显示寄存器：帧缓冲地址/行宽/像素格式（DISPFB）；显示区域位置/尺寸/放大（DISPLAY）。 |
+| **SMODE1 / SMODE2** | GS 显示模式寄存器（0x10 / 0x20）；SMODE2 的最低位与隔行有关。 |
+| **SYNCH1** | GS 同步寄存器，偏移 0x40（**不是** SMODE2——本次 bug 就出在这里）。 |
+| **ps2xSafeLog** | 本工程的日志函数，写 `s_realStderrFile`；运行时 stderr 被 `initStderrRedirection()` 重定向，插桩必须用它。 |
+| **快引擎（vu1FuncRun / vu1_func.inc）** | VU1 的「模式匹配式加速执行器」：按 `h=(vi1<<3)&0x3FFF` 的 36 个 handler 直接执行等价 C++；不懂就 fallback。 |
+| **fallback** | 快引擎接不住时退回通用解释器（回滚 UndoLog 后重跑）。 |
+| **taken** | 快引擎成功接住的 kick 次数。 |
+| **UndoLog** | 快引擎的撤销日志：写操作记旧值，fallback 时回滚。 |
+| **imageSelect / 镜像签名** | 对 16KB VU1 代码镜像做哈希，与 36 组 HSig 比对生成 mask，决定哪些 handler 可用。 |
+| **kImageHash** | 镜像哈希常量 `0x86503d3905e35276`（报告里的 `d6b2281a` 是它的高位展示）。 |
+| **`h`（handler 地址）** | 微程序里的指令字节地址（= 指令序号 ×8）。 |
+| **`m_vif1PendingPath2ImageQwc`** | VIF1 的「待续传 IMAGE 数据」计数（qword）——R15 语义下只在 DIRECT 分支内部流转。 |
+| **`pendingGifImageQwc`** | 扫描 GIF 包、判断一条 IMAGE 包还差多少数据才到 NLOOP 的函数（匿名命名空间内）。 |
+| **R16-D** | 本报告对「R16 新增的 pending IMAGE 续传块」的简称（根因）。 |
+| **消融实验** | 用开关/变量把某个改动关掉、对照观察结果，以确认因果的实验方法。 |
+| **三连症状** | 对照健康基线即可判断好坏的一组信号：vsyncTick 停、taken 不动、fallback 涨。 |
+| **vsyncTick** | `[fps]` 里的垂直同步节拍计数；卡死时不再增长。 |
+| **eePc / stall:fns** | 卡死时 EE 的 PC 与卡住的函数列表（`0x27BC60`、`0x3b2c00` 等）。 |
+| **LTCG** | Link-Time Code Generation，链接期代码生成（本工程启用了，导致构建慢）。 |
+| **BUILD_EXIT=0** | 构建脚本打印的成功标记；判定构建完成的依据之一。 |
+===== END FILE =====
+===== FILE: q30.md | Size=4138 | Hash=69F99776903F =====
+## 附录 D　术语表
+
+| 术语 | 解释 |
+|---|---|
+| **EE（Emotion Engine）** | PS2 的主 CPU，MIPS R5900 核心。本工程里「EE 侧」泛指跑在重编译 MIPS 代码上的部分。 |
+| **VU0 / VU1** | PS2 的两个矢量运算单元。VU1 有 4KB 指令内存 + 16KB 数据内存，靠 VIF1 喂数据。 |
+| **VIF1** | VU1 的接口/解释器，解析「VIF 指令包」：把顶点数据解包进 VU1 数据区、启动微程序、把 DIRECT 数据转发给 GIF。 |
+| **VIF 指令** | 4 字节命令字 + 载荷。opcode 在最高 7 位（高位是 IRQ 标志）。 |
+| **qword** | 16 字节，VIF/VU 的计量单位（= 4 个 32-bit 字）。 |
+| **UNPACK** | VIF1 的「解包」指令（opcode 0x60–0x7F）：把数据按格式写到 VU1 数据区（`dest` 起、`num` 个 qword）。 |
+| **DIRECT / DIRECTHL** | VIF1 指令：把 `imm` 个 qword 载荷直接转发给 GIF（path1）。HL 即「high level」。 |
+| **MSCAL / MSCALF / MSCNT** | VIF1 指令：启动 VU1 微程序（MSCALF 带中止）、从中断处继续（MSCNT）。 |
+| **tops / base / ofst** | VU1 数据区的「写指针 / 基址 / 偏移」，构成环形缓冲；tops 在 base 与 base+ofst 间交替（双缓冲）。 |
+| **DBF** | VIF1 状态里的「双缓冲翻转」位，MSCAL 时翻转决定 tops。 |
+| **GIF** | Graphics Interface，图形接口；有 path1（VIF1 直通）、path2（VU1 XGKICK）、path3（EE GIF 通道）。 |
+| **GIFtag** | GIF 包的 16 字节包头（NLOOP/EOP/PRE/PRIM/FLG/NREG 等）。 |
+| **PACKED / REGLIST / IMAGE** | GIFtag 的三种数据格式：打包、寄存器列表、图像（直接传像素数据）。 |
+| **XGKICK** | VU1 指令：把数据区的一段数据「踢」给 GIF（path2）。 |
+| **GS** | Graphics Synthesizer，图形合成器：光栅化 + 帧缓冲 + 显示输出。 |
+| **DISPFB / DISPLAY** | GS 显示寄存器：帧缓冲地址/行宽/像素格式（DISPFB）；显示区域位置/尺寸/放大（DISPLAY）。 |
+| **SMODE1 / SMODE2** | GS 显示模式寄存器（0x10 / 0x20）；SMODE2 的最低位与隔行有关。 |
+| **SYNCH1** | GS 同步寄存器，偏移 0x40（**不是** SMODE2——本次 bug 就出在这里）。 |
+| **ps2xSafeLog** | 本工程的日志函数，写 `s_realStderrFile`；运行时 stderr 被 `initStderrRedirection()` 重定向，插桩必须用它。 |
+| **快引擎（vu1FuncRun / vu1_func.inc）** | VU1 的「模式匹配式加速执行器」：按 `h=(vi1<<3)&0x3FFF` 的 36 个 handler 直接执行等价 C++；不懂就 fallback。 |
+| **fallback** | 快引擎接不住时退回通用解释器（回滚 UndoLog 后重跑）。 |
+| **taken** | 快引擎成功接住的 kick 次数。 |
+| **UndoLog** | 快引擎的撤销日志：写操作记旧值，fallback 时回滚。 |
+| **imageSelect / 镜像签名** | 对 16KB VU1 代码镜像做哈希，与 36 组 HSig 比对生成 mask，决定哪些 handler 可用。 |
+| **kImageHash** | 镜像哈希常量 `0x86503d3905e35276`（报告里展示为 `d6b2281a`）。 |
+| **`h`（handler 地址）** | 微程序里的指令字节地址（= 指令序号 ×8）。 |
+| **`m_vif1PendingPath2ImageQwc`** | VIF1 的「待续传 IMAGE 数据」计数（qword）——R15 语义下只在 DIRECT 分支内部流转。 |
+| **`pendingGifImageQwc`** | 扫描 GIF 包、判断一条 IMAGE 包还差多少数据才到 NLOOP 的函数（匿名命名空间内）。 |
+| **R16-D** | 本报告对「R16 新增的 pending IMAGE 续传块」的简称（根因）。 |
+| **消融实验** | 用开关/变量把某个改动关掉、对照观察结果，以确认因果的实验方法。 |
+| **三连症状** | 对照健康基线即可判断好坏的一组信号：vsyncTick 停、taken 不动、fallback 涨。 |
+| **vsyncTick** | `[fps]` 里的垂直同步节拍计数；卡死时不再增长。 |
+| **eePc / stall:fns** | 卡死时 EE 的 PC 与卡住的函数列表（`0x27BC60`、`0x3b2c00` 等）。 |
+| **LTCG** | Link-Time Code Generation，链接期代码生成（本工程启用了，导致构建慢）。 |
+| **BUILD_EXIT=0** | 构建脚本打印的成功标记；判定构建完成的依据之一。 |
+===== END FILE =====
+===== FILE: q31.md | Size=2284 | Hash=5FA9163C5487 =====
+## 附录 E　版本记录与证据索引
+
+### E.1 版本记录
+
+| 版本 | 内容 |
+|---|---|
+| R15 | 基线（好版本）：taken=83392、fallback=0，正常 |
+| R16 | 引入 R16-D 等改动后出现黑屏 |
+| R17 build6/7 | 删除 R16-D、清理 R17-DBG 插桩；fix1 验证正常 |
+| R17 build8 | SMODE2 偏移修正；fix2 验证 h=448 |
+| 本报告 | 第 1 版（按 q01–q37 分篇撰写后合并） |
+
+### E.2 证据索引：每个结论对应哪份文件
+
+| 结论 | 证据 |
+|---|---|
+| 修复前黑屏、FPS 0 | `_diag/shot_r16_hwrt_probe_90s.png`、`ApeEscape3_Recomp/frames/frame_publogo.png`（最大像素≈5） |
+| 修复前 fallback 暴涨/taken 卡 321 | R16 故障期 `_err.log` 的 `[vfunc]` 行 |
+| 快引擎不是根因 | `_diag/r17_func0_*`（vsyncTick=534、eePc=0x27BC60） |
+| VU1 数据区被污染（q28/q29 像素值、q1018 全 0） | `_diag/r17_fbdump_err.log` 674–699 行 |
+| VIF1 指令流 325 起错位、507/508/511 闭合 | `_diag/r17_vtrace4_err.log`（718 行起） |
+| R16-D 触发（pos=2584 pending=128 / pos=4752 pending=4） | `_diag/r17_r16dtrace_err.log` |
+| 消融后恢复（9–11 / 911 / 1576320 / 0） | `_diag/r17_nor16d_err.log`、`shot_r17_nor16d_60s.png` |
+| 修复后（9–10 / 912 / 1567488 / 0 / presents 630） | `_diag/r17_fix1_err.log`、`shot_r17_fix1_60s.png` |
+| SMODE2 修复（h 896→448，FPS 7 / 743 / 838976 / 0） | `_diag/r17_fix2_err.log`、`shot_r17_fix2_60s.png` |
+| 无残留 | grep 全无匹配（见 10.x） |
+| 构建成功 | `_diag/r17_build7.log`、`_diag/r17_build8.log`（`BUILD_EXIT=0`） |
+
+### E.3 阅读约定
+
+- 文中「修复前」指 R16/R17 故障期（build6 之前）；
+- 「fix1」指 build7（删 R16-D）后的那次实跑（`r17_fix1`）；
+- 「fix2」指 build8（再加 SMODE2 修正）后的那次实跑（`r17_fix2`）；
+- 「NO_R16D」指带 `PS2X_VIF1_NO_R16D=1` 的消融实跑（`r17_nor16d`）；
+- 所有数值以对应日志为准；正文中的「≈」表示取整或观测值的大致范围。
+
+### E.4 文档信息
+
+- 主题：《捉猴啦3》PS2Recomp 版 R16 黑屏故障——排查、根因定位与修复全记录
+- 结构：正文二十六章 + 附录 A–K
+- 用途：项目内部技术报告 / 排查复盘 / 新人上手材料
+- 完成日期：2026-12-20
+===== END FILE =====
+===== FILE: q32.md | Size=4844 | Hash=D8BBDC69D1DE =====
+## 附录 F　排错演练：三道假设性故障推演题
+
+这一部分给出三个「假如」场景。它们不是本次实际发生的事，而是用来练习「拿到症状怎么一步步缩小范围」的推演题。建议读者先自己想，再看题后的「推演」。
+
+### F.1 题目一：`fallback` 从 0 变成 50 左右就不再涨，FPS 从 10 掉到 3
+
+**描述**：某次改动后，实跑 60 秒：`[vfunc]` 的 `taken` 仍在增长但明显变慢；`fallback` 涨到几十之后保持不动；`vsyncTick` 还在涨（约 300）；截图有画面但动得慢；`[dx11]` 的 `gpuPrims` 有值但比基线少很多。
+
+**推演**：先看「是不是死了」——vsyncTick 还在涨，说明没卡死，只是慢。再看 fallback 固定不变、taken 仍在涨，说明「降级学习」在起作用：memo 机制（连续 4 次 fallback 的键会被跳过，每 64 次再试）把这些「看不懂的键」跳过去了，所以 fallback 稳定。也就是说：**某一个入口/某一小段代码的签名没命中**，快引擎对这部分一直走慢解释器——慢但没死。
+
+**下一步怎么查**：看 `[vfunc]` 的 `fb_pcs` 分布（是不是某个 `0x4000|h` 型 fbPc 集中出现）、看 `img:` 的 offbits 有没有变大（签名没命中数是否比基线多）。如果 offbits 变大 → 说明镜像哈希变了、handler mask 缺位 → 查「这个微程序是不是新加载的」或者「HSig 的代码范围是不是过时了」。
+
+**结论方向**：多半是「镜像/签名不匹配」导致某些 handler 被禁用。修法不是「改快引擎」，而是更新签名或核对镜像。
+
+### F.2 题目二：画面在动，但每隔几秒出现一次「闪黑」
+
+**描述**：FPS 正常（9–10），fallback=0，`[dx11]` 的 presents、gpuPrims 都正常；但截图抽查发现每隔几秒有一帧几乎全黑，然后又恢复。
+
+**推演**：快引擎与 VIF1 看起来都没问题（fallback=0 是强信号），问题更可能在「呈现/显示」侧：比如 `[probe] bq display` 的裁剪高度在某一时刻跳变、DISPFB 翻页时序不对、或者呈现时读错了 buffer。
+
+**下一步怎么查**：把 `[dx11]` 与 `[sdl-frame]` 行的时间戳对起来，看闪黑那一瞬的 `presents`/`upload #` 有没有异常；看 `[probe] bq display` 是不是只在启动时打一次（是的话，就得在裁剪代码里加「每次变化才打」的日志）；看截图里黑帧的 `UniqueColorsSampled`（如果个位数，就是真的没内容）。
+
+**结论方向**：问题在「显示/呈现」而不是「数据生成」。不要因为看到「黑」就回头去查 VIF1——这次的教训是「症状要分层」。
+
+### F.3 题目三：改动 `dispatchGuestBranch` 后，游戏在某一关随机死循环
+
+**描述**：为了让「函数调用嵌套」更稳，把调度器里「目标函数存在就嵌套调用」改成「设置 ctx->pc，return false 交还调度器」。改完大部分时间正常，但某一关随机死循环，`vsyncTick` 停，`fallback` 正常、`taken` 正常。
+
+**推演**：fallback=0 说明 VIF1/VU1 没问题。死循环 + `vsyncTick` 停 + EE 卡：说明「EE 侧的派发逻辑」出问题了。`return false` 的语义是「当前函数提前返回，让调度器下一轮按 ctx->pc 派发」。如果某个重编译函数里有「先压栈、最后弹栈并继续执行」的逻辑依赖函数体「跑完」，那么提前 return 可能跳过某些收尾；或者 `ctx->pc` 被后续语句覆盖。
+
+**下一步怎么查**：看卡死时的 `eePc`（卡在哪个函数）；看该函数里有没有对 `ctx->pc` 的二次赋值；对比「改回嵌套调用」的同场景跑法是否还死循环（做 A/B）。
+
+**结论方向**：这类「语义保持」的改动如果有栈帧/收尾逻辑牵涉，不能只看「逻辑上等价」——要看「控制流的完整路径」。本次报告把它列为「未发现异常、可做 A/B 对照」的候选，就是这个原因。
+
+### F.4 推演题的小结
+
+三道题的共同套路：
+
+1. 先分层：**死没死**（vsyncTick）→ **快引擎好不好**（fallback/taken）→ **画面有没有**（presents/gpuPrims/截图）；
+2. 再分界：健康指标与异常指标出现在哪一侧（数据生成侧 vs 呈现侧 vs 调度侧）；
+3. 最后找「变化点」：最近改了什么、有没有开关可以做消融；
+4. 用同一套指标做 A/B。
+
+### F.5 附加练习
+
+- 如果你只有一份 `_err.log`、没有题面，你能从哪些行判断出「这次是黑屏」？（提示：看 `[fps]` 尾、`[vfunc]` 尾、`[dx11]`、`[prof]` 里的 `prims`、`[ft]` 的 `p50`。）
+- 如果 `[vfunc]` 的 `fb_pcs` 全为空但 `fallback` 在涨，你会先怀疑什么？（提示：fb_pcs 只在某类失败里记录——查 `s_fbPc` 的赋值路径。）
+===== END FILE =====
+===== FILE: q33.md | Size=3506 | Hash=3D5B9CEA902B =====
+## 附录 G　命令速查卡
+
+### G.1 后台构建并轮询
+
+```powershell
+# 启动后台构建（隐藏窗口），日志写 _diag\r17_buildN.log
+Start-Process -FilePath cmd.exe -WindowStyle Hidden -ArgumentList "/c","_diag\r17_build.bat > _diag\r17_build7.log 2>&1"
+
+# 轮询：看最后几行 + BUILD_EXIT
+Get-Content _diag\r17_build7.log -Tail 5
+Select-String -Path _diag\r17_build7.log -Pattern 'BUILD_EXIT'
+
+# 确认编译/链接进程已退出
+Get-Process ninja,cl,link -ErrorAction SilentlyContinue
+
+# 确认 exe 时间戳
+(Get-Item ApeEscape3_Recomp\build-r11\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe).LastWriteTime
+```
+
+### G.2 实跑 60 秒并截图
+
+```powershell
+& "C:\Users\nb\Desktop\zhz3\_diag\r11_capture_game_r11.ps1" `
+  -Root "C:\Users\nb\Desktop\zhz3" -Tag r17_fix1 -Seconds 60 -NoRunPrefix -IntervalSeconds 30 `
+  *> "_diag\r17_fix1_run.json"
+
+# 带实验开关
+& "C:\Users\nb\Desktop\zhz3\_diag\r11_capture_game_r11.ps1" `
+  -Root "C:\Users\nb\Desktop\zhz3" -Tag r17_nor16d -Seconds 60 -NoRunPrefix -IntervalSeconds 30 `
+  -ExtraEnv @{PS2X_VIF1_NO_R16D='1'} *> "_diag\r17_nor16d_run.json"
+```
+
+### G.3 从日志里抓关键行
+
+```powershell
+# 最后几行 [fps] / [vfunc]
+Select-String -Path _diag\r17_fix1_err.log -Pattern '^\[fps\]' | Select-Object -Last 3
+Select-String -Path _diag\r17_fix1_err.log -Pattern '^\[vfunc\]' | Select-Object -Last 2
+
+# [dx11] 的汇总行
+Select-String -Path _diag\r17_fix1_err.log -Pattern '^\[dx11\]' | Select-Object -Last 2
+
+# [probe] bq display
+Select-String -Path _diag\r17_fix1_err.log -Pattern 'bq display'
+
+# vfbdump / vitrace / r16d
+Select-String -Path _diag\r17_fbdump_err.log -Pattern '^\[vfbdump\]'
+Select-String -Path _diag\r17_vtrace4_err.log -Pattern '^\[vitrace\]'
+Select-String -Path _diag\r17_r16dtrace_err.log -Pattern '^\[r16d\]'
+```
+
+### G.4 确认「插桩无残留」
+
+```powershell
+$pat = 'g_epRingAlways|g_r16dOff|ps2x_epDumpToStderr|fbDump|t_fbRing|t_fbVi|s_fbDumpCount|PS2X_VIF1_TRACE_RING|PS2X_VU1_FBDUMP|PS2X_VIF1_NO_R16D'
+Get-ChildItem ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src -Recurse -Include *.cpp,*.h,*.inc |
+  Select-String -Pattern $pat
+# 期望：无输出
+```
+
+### G.5 统计报告字符数（本报告用过的口径）
+
+```powershell
+$dir='C:\Users\nb\Desktop\zhz3\_diag\r17_report'
+$files=Get-ChildItem $dir -Filter 'p*.md' | Sort-Object Name
+$tot=0; $cjk=0; $words=0
+foreach($f in $files){
+  $t=[IO.File]::ReadAllText($f.FullName)
+  $tot += $t.Length
+  $cjk += [regex]::Matches($t,'[\u4e00-\u9fff]').Count
+  $words += [regex]::Matches($t,'[A-Za-z0-9_]+').Count
+}
+"files=$($files.Count) total=$tot cjk=$cjk words=$words word_like=$($cjk+$words)"
+```
+
+### G.6 合并分篇为最终文档
+
+```powershell
+$dir='C:\Users\nb\Desktop\zhz3\_diag\r17_report'
+$out='C:\Users\nb\Desktop\zhz3\ApeEscape3_R16黑屏排查与修复报告.md'
+$parts = Get-ChildItem $dir -Filter 'p*.md' | Sort-Object Name
+$sb = [System.Text.StringBuilder]::new()
+foreach($p in $parts){ [void]$sb.Append([IO.File]::ReadAllText($p.FullName)); [void]$sb.Append("`n`n") }
+[IO.File]::WriteAllText($out, $sb.ToString(), [System.Text.UTF8Encoding]::new($false))
+```
+
+### G.7 快速判断一次运行是不是好的
+
+```powershell
+# 一行检查：取 _err.log 结尾的 fps 行 + vfunc 行
+$e = "_diag\r17_fix1_err.log"
+Select-String -Path $e -Pattern '^\[fps\]' | Select-Object -Last 1
+Select-String -Path $e -Pattern '^\[vfunc\]' | Select-Object -Last 1
+```
+
+对照附录 C.3 的表：`vsyncTick` 在涨、`fallback=0` → 好；否则坏。
+===== END FILE =====
+===== FILE: q34.md | Size=4907 | Hash=C695AE580D13 =====
+## 附录 H　延伸阅读：PS2 硬件与「重编译」小史
+
+### H.1 PS2 的硬件规格（公开资料）
+
+PlayStation 2 于 1999 年 3 月在东京「PlayStation Meeting」上首次公开，2000 年 3 月 4 日在日本发售。它的核心硬件大致是：
+
+- **Emotion Engine（EE）**：主 CPU，约 294.9 MHz。128 位 MIPS R5900 核心，带有两条向量流水线（VU0 + VU1 的一部分）、图像处理单元（IPU）、10 通道 DMA 控制器等；
+- **Graphics Synthesizer（GS）**：图形合成器，约 147.5 MHz，4MB 嵌入式 DRAM（eDRAM），负责光栅化与显示输出；
+- **32MB Direct RDRAM** 主内存；
+- **VU0 / VU1**：两条矢量单元。VU0 有 4KB 指令内存 + 4KB 数据内存（常与 CPU 协作，做物理/几何），VU1 有 4KB 指令内存 + 16KB 数据内存（专管顶点处理，由 VIF1 喂数据）；
+- **VIF0 / VIF1**：两条「VU 接口」；VIF1 对应 VU1，就是本报告的主角；
+- **GIF**：Graphics Interface，连接 GS 的数据通道；
+- **SPU2**：声音处理器。
+
+这套设计的特点是「没有现代意义上的 GPU 顶点着色器」：顶点变换、光照、蒙皮全靠游戏自己写 VU 微程序在 VU0/VU1 上跑。所以每个游戏的 VU 微程序都像「独家的小语言」——模拟器/重编译要跑的正是这些东西。
+
+### H.2 模拟器的两条路：解释 vs 重编译
+
+对 PS2 软件的「重跑」，大致有两条技术路线：
+
+1. **解释执行（interpreter）**：逐条读懂 MIPS / VU 指令，在宿主 CPU 上做等价运算。实现简单，但速度慢——尤其是 VU 这种「一秒钟要跑几百次」的单元。
+2. **重编译（recompilation）**：
+   - **动态重编译（JIT）**：运行时把 guest 指令块翻译成宿主机器码，缓存后执行。像 PCSX2 这类模拟器走的就是这条路；
+   - **静态重编译（static recompilation）**：在「构建期」就把整个游戏的可执行代码改写成 C/C++ 源码，再和运行时库一起编译成「原生 exe」。本工程（ApeEscape3_Recomp）就是这条路：`recomp_source/` 里的 `sub_XXXX_0xXXXX.cpp` 就是重编译出来的函数。
+
+静态重编译的好处是「不需要运行时翻译，启动即原生」；难点在于「硬件行为得靠运行时库模拟」，而 VU、VIF、GIF、GS 这些硬件细节，一个都不省心。
+
+### H.3 「快引擎」这种设计的来龙去脉
+
+在静态重编译工程里，EE 的 MIPS 代码已经变成了原生 C++（跑得快），但 VU 微程序是**运行时由游戏写进 4KB 指令内存的**（游戏可以在运行时加载、修改微程序），没法在构建期静态翻译——所以只能运行时处理。
+
+处理方式有三种常见做法：
+
+- 纯解释：逐条解码 64 位微指令，慢；
+- JIT：运行时把微程序块编译成宿主码，快但实现复杂、要管理代码缓存；
+- **模式匹配式快引擎**（本工程的选择）：游戏实际用到的微程序只有有限的若干套「套路」，为这些套路手写 36 个 handler（按指令地址 h 匹配），命中就走快路，不命中就 fallback 回解释器——实现简单、性能可观，但要求「镜像签名」必须对得上。
+
+快引擎的代价就是：**只要喂进来的数据（指令流、数据区）是错的，它就会「认不出」而疯狂 fallback**。这就是本次故障里它「最先报警」的原因。
+
+### H.4 关于《捉猴啦3》（Ape Escape 3）
+
+本作是索尼第一方「捉猴啦」系列的第三作（PS2 平台），游戏用 VU1 做大量角色与场景的顶点处理。本工程里 VU1 微程序的镜像哈希是 `d6b2281a`（`kImageHash = 0x86503d3905e35276`），`logs\vucode_u1_d6b2281aa7efd05a.bin` 是它落到磁盘上的转储。这些「镜像 → 签名 → handler」的对应关系，是快引擎能一路跑下去的前提。
+
+### H.5 为什么这份报告里反复强调「数据流」
+
+把 PS2 比作一个「流水线工厂」：EE 是调度室，VIF1 是传送带，VU1 是加工车间，GIF 是包装线，GS 是成品仓库，显示器是展示柜。流水线上任何一环的「货物」摆错了位置（字节错位），最终的展示柜里就是「黑屏」。查故障时，从展示柜往回走——这就是所谓「顺着数据流往上游找」。
+
+### H.6 延伸阅读建议
+
+- 想了解 VIF/VU 指令细节：可以对照本报告第十三、十八、十九章，再配合 PS2 硬件手册（「EE Core User's Manual」「VU User's Manual」等公开资料）；
+- 想了解 GIF/GS 寄存器：可以对照第十四章 14.6 与 `ps2_memory.cpp` 的 `gsRegPtr` 映射表；
+- 想了解重编译工程结构：可以读 `main.cpp` → `ps2_runtime.cpp` 的 `run()`，再顺着 `EeScheduler` 看派发流程；
+- 想练习排错方法：可以重做附录 F 的三道推演题，再拿本报告的「第十六章 调试方法论」当总结。
+===== END FILE =====
+===== FILE: q35.md | Size=2728 | Hash=24137DF7DFA4 =====
+## 附录 I　文档合并与校验记录
+
+### I.1 分篇结构
+
+本报告先分篇撰写（`_diag\r17_report\q01.md`～`q37.md`），再按文件名顺序拼接为最终文件。各分篇与章节的对应关系：
+
+| 分篇 | 内容 |
+|---|---|
+| q01 | 封面、摘要、目录、第一章（故障现象与环境）、第二章（日志机制）、第三章（构建） |
+| q02–q11 | 第二章至第十一章（图形链路背景、R15→R16 差异、vfbdump、排除快引擎、EP ring 插桩、vitrace、R16-D 与消融、根因机理、修复方案与验证、SMODE2 修复） |
+| q12–q26 | 第十二章至第二十六章（工程环境、源码导读上/下、实验记录、方法论、遗留建议、背景知识……自测题、结语） |
+| q27–q31 | 附录 A（文件清单）、B（日志摘录）、C（环境变量）、D（术语表）、E（版本记录与证据索引） |
+| q32–q37 | 附录 F（排错演练）、G（命令速查卡）、H（延伸阅读）、I（文档合并与校验记录）、J（关键词索引）、K（一页纸速览卡） |
+
+> 注：上表为合并时的结构索引，具体章节标题以正文标题为准。
+
+### I.2 校验口径
+
+- **字符总数**：用 PowerShell 读全文 `.Length` 得到「总字符数」（含代码、英文、标点、空白）；
+- **中文字符数**：`[regex]::Matches($t,'[\u4e00-\u9fff]').Count`；
+- **英文/数字词数**：`[regex]::Matches($t,'[A-Za-z0-9_]+').Count`；
+- **word_like** = 中文字符数 + 英文/数字词数（近似 Word/WPS 的「字数」口径）。
+
+### I.3 校验收尾
+
+- 合并时保持 UTF-8（无 BOM）编码；
+- 每个分篇之间用一个空行分隔；
+- 合并后校对：目录中的章节标题与正文标题一致、附录编号连续（A–K）、无重复标题、无残留草稿标记；
+- 最终文件路径：`C:\Users\nb\Desktop\zhz3\ApeEscape3_R16黑屏排查与修复报告.md`；
+- 合并后统计：全文约 15.4 万字符（含代码、日志摘录与英文），其中中文字符约 3.5 万、英文/数字词约 1.5 万，按 Word/WPS「字数」口径合计约 5.0 万字；分篇草稿共 37 个文件，合并后 40 个二级标题（摘要、阅读指南、目录、正文二十六章、附录 A–K）。
+
+### I.4 写作说明
+
+- 本报告所有实验数据、日志摘录、代码片段均来自本轮真实工具输出与本轮对源码的实际阅读；没有虚构的数值；
+- 个别只留下定性结论的实验（如 `r16_verify` 系列）已如实在文中标注；
+- 涉及「推测」或「建议」的文字都会显式写明「建议」「可」「若……则……」等措辞，与「已证实」的结论区分开；
+- 报告写于 2026 年 12 月 20 日。
+===== END FILE =====
+===== FILE: q36.md | Size=1673 | Hash=12A1E7EE875A =====
+## 附录 J　关键词索引（按拼音/字母）
+
+| 关键词 | 出现章节 |
+|---|---|
+| `BUILD_EXIT=0` | 1.3、12.2、15.1、22.7 |
+| `dispatchGuestBranch` | 3.x、14.5、17.2、F.3 |
+| DISPFB / DISPLAY | 11.2、14.6、18.7 |
+| `[dx11]` 行 | 12.4、15.3、20.3 |
+| `fallback` | 4.x、14.4、16.2、19.4、20.1 |
+| GIF / GIFtag | 18.6、19.7 |
+| `gsRegPtr` | 11.2、14.7 |
+| `h`（handler 地址） | 14.2、19.3 |
+| `IMAGE packet truncated` | 9.x、17.1、20.4 |
+| `imageSelect` / 镜像签名 | 14.3、19.6 |
+| `kImageHash` / `d6b2281a` | 14.3、19.6 |
+| `m_vif1PendingPath2ImageQwc` | 8.x、9.x、13.4 |
+| MSCAL / MSCALF / MSCNT | 13.2、18.4 |
+| `pendingGifImageQwc` | 9.x、13.4 |
+| `PS2X_PROBE_VU3D` | 5.x、6.x、12.5、21 Q18 |
+| `PS2X_VIF1_NO_R16D` | 8.x、15.2、21 Q6 |
+| `PS2X_VIF1_TRACE_RING` | 6.x、7.x、12.5 |
+| `PS2X_VU1_FBDUMP` | 4.x、6.x、12.5 |
+| `PS2X_VU1_FUNC=0` | 5.1、15.2、16.2 |
+| R15 基线 | 1.1、15.2、20.2 |
+| R16-D | 8.x、9.x、13.4、24 |
+| SMODE2 偏移 | 11.x、14.6、14.7、17.2 |
+| `taken` | 14.2、15.3、19.4 |
+| UNPACK / UNPACK-RB | 7.x、13.3、18.5 |
+| UndoLog | 14.4、19.7 |
+| `vitrace` | 7.x、20.x |
+| `vsyncTick` | 12.4、15.3、20.7 |
+| vfbdump | 4.x、14.2、20.x |
+| XGKICK | 18.1、19.2 |
+| 三连症状 | 20.6、附录 D |
+| 快引擎 | 2.x、14.2、19.3 |
+| 消融实验 | 8.x、16.4、24 |
+| 指令流错位 | 7.x、9.x、18.2 |
+| 双缓冲（tops 交替） | 13.1、18.3 |
+
+**使用建议**：先按章节号跳转阅读；若按术语查，可配合附录 D 术语表的解释一并看。索引中标记「x」的章节号为该主题集中出现的段落所在章，小节细分以正文标题为准。
+===== END FILE =====
+===== FILE: q37.md | Size=3278 | Hash=BB185A739458 =====
+## 附录 K　一页纸速览卡
+
+> 打印/贴墙版：把这份报告压缩到一页。
+
+**一句话结论**：R16 在 `processVIF1Data` 主循环顶部新增的「R16-D pending IMAGE 续传」块，在 `m_vif1PendingPath2ImageQwc != 0` 且下一个 opcode 不是 DIRECT/DIRECTHL 时，把后续字节当图像数据吞掉（每帧 7520 字节块里吞 128+4 个 qword），导致 VIF1 指令流错位 → 像素值被当指令解包进 VU1 的 q28/q29 → VU1 微程序跑飞、快引擎 fallback 暴涨 → EE 卡死 → 黑屏。**修复：删掉 R16-D 块，恢复 R15 语义。**另修 SMODE2 偏移（0x40→0x20）。
+
+**三个关键数字**
+
+| 指标 | 修复前 | 修复后 |
+|---|---|---|
+| taken | 321 | 1567488 |
+| fallback | 191→1535（涨） | 0 |
+| FPS / vsyncTick | 0 / 停 | 9–10 / 912 |
+
+**证据四件套**：`r17_vtrace4_err.log`（325 起错位、507/508/511）、`r17_fbdump_err.log`（q28/q29 像素值）、`r17_r16dtrace_err.log`（pos=2584 pending=128）、`r17_nor16d_err.log`（消融后正常）。
+
+**复现三步**：跑 `r11_capture_game_r11.ps1`（tag `r17_repro`，60 秒）→ 看 `[fps]` 的 vsyncTick 停与 `[vfunc]` 的 fallback 涨 → 加 `-ExtraEnv @{PS2X_VIF1_NO_R16D='1'}` 应恢复正常（该开关已在修复后删除）。
+
+**改动三文件**：`ps2_vif1_interpreter.cpp`（删 R16-D + 清插桩 + ring=128）、`vu1_func.inc`（删 fbDump）、`ps2_runtime.cpp`（SMODE2 0x20）。
+
+**防回归**：默认环境跑 60 秒 → 检查 vsyncTick≥500、fallback=0、taken>100000、截图色彩数>100；`[probe] bq display` 高度应为 448。
+
+### K.1 三十秒版
+
+R16 改了 VIF1 解析器：在循环顶部加了一段「给上一包 IMAGE 续数据」的代码，结果把本来正常的 VIF1 指令当成了图像数据吞掉，指令流错位、VU1 数据区被污染、快引擎疯狂回退、EE 卡死黑屏。消融实验（开关一开就好）证明就是它。删掉它，重编，实跑 60 秒 FPS 9–10、fallback=0、标题画面正常。顺带修了 SMODE2 读错偏移（0x40 是 SYNCH1，应该是 0x20）。
+
+### K.2 三分钟版
+
+1. 症状：FPS 归零，vsyncTick 停，taken 卡 321，fallback 从 191 一路涨到 1535，截图黑；
+2. 排除：关掉快引擎（`PS2X_VU1_FUNC=0`）照样死；`PS2X_VU_IMM=1`、`PS2X_VU1_FAST=1` 无效；镜像哈希没变；
+3. 取证一：vfbdump 8 条——q28/q29 是像素值、q1018 全 0 导致 1C48 guard 失败、fbPc 0E00 不在 36 个 handler 内；
+4. 取证二：vitrace 512 条——0–324 正常，325 起错位（假 FLUSH、UNPACK 带 30303030、MSCALF pc=0x9898），507/508 的 UNPACK-RB 回读 q28/q29 与 vfbdump 完全一致，511 `MSCAL pc=0x008 top=28`；
+5. 定位：R16 在 `processVIF1Data` 顶部加的 R16-D 块，在 `pos=2584 pending=128` 与 `pos=4752 pending=4` 处吞字节（`peek=00000000` 其实是 NOP）；
+6. 消融：`PS2X_VIF1_NO_R16D=1` 下 FPS 9–11、vsyncTick 911、taken=1576320、fallback=0；
+7. 修复：删 R16-D（留 NOTE 注释）、清全部插桩（grep 无残留）、build7 实跑 fix1：FPS 9–10、vsyncTick 912、taken=1567488、fallback=0、presents=630、gpuPrims=8975280；
+8. 附带：SMODE2 偏移 0x40→0x20，build8 实跑 fix2：h=448、FPS 7、vsyncTick 743、taken=838976、fallback=0。
+===== END FILE =====
+===== FILE: r10_b1_g1-s1_report.md | Size=10108 | Hash=83CEA0B61AE8 =====
+# B1 · G1 Step 1 报告（通道连通/身份自检 + 范围登记）
+
+- 代理：B1（DX11 GS 后端）；阶段 G1；步骤 G1-S1；时间：2026-12-18（UTC+8）
+- 最终判定：**双通道均通过，放行进入 Step 2（只读 G1 分析与设计）**。
+
+## 1. 基线命令与实测结果（退出码 0；本人当场亲自执行，未照抄快照）
+
+仓库根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（`zhz3` 根目录不是 git 仓库）。
+
+| 命令 | 实测结果 |
+|---|---|
+| `git log -1 --format="%H %ci %s"` | `cb0e586a498bfeb043decec257b64b5f9102ff4c 2026-12-07 18:57:15 -0300 Merge pull request #28 from Yuukii-i/recomp/scenery-shadows` |
+| `git status --porcelain` | **17 行**（6 个 `M` + 11 个 `??`；17 为 porcelain 输出行数，不等于 17 个实际脏文件：`PS2Recomp` 可能反映子模块状态，`_diag/` 等目录项可能含多个文件） |
+| `Get-Item` + `Get-FileHash -Algorithm SHA256`（`build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`） | 173,209,600 B；mtime 2026-12-18 00:04:58；SHA256 `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61` |
+| `ctest -N`（工作目录 `build`） | 末行 `Total Tests: 0`（CTest 零注册；G1 不改 CMake/测试源，注册方案属 B5） |
+
+6 个 `M`：`CMakeLists.txt`、`PS2Recomp`、`config.toml`、`tools/clang_recomp/CMakeLists.txt`、`tools/fix_hidden_entries.py`、`tools/split_returns.txt`。
+11 个 `??`：`SCAJ_201.44`、`_diag/`、`asia_config_raw.toml`、`build-recomp/`、`build_clang/`、`config_us.toml.bak`、`renderer_failure.txt`、`tools/fix_delay_slots_asia.py`、`tools/hidden_entries_asia.txt`、`tools/opt_recomp_codegen.py`、`vc140.pdb`。
+
+## 2. 本人文件范围与写权分级（本机实测大小/mtime/SHA256）
+
+| 绝对路径 | 字节 | mtime | SHA256 | 写权分级 |
+|---|---:|---|---|---|
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp` | 272023 | 2026-12-17 23:46:11 | `4E68912DA082EA6CFDF2364FA93645875D678DE2477F849316C7EBD0855D667C` | B1 主实现文件（G1 只读；G2 获批后写） |
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\include\runtime\gs\gs_backend.h` | 1963 | 2026-12-16 09:25:06 | `B38E6153D48116A11558C239DF5F440C0DE26C26844DD211ED58C63DF17FA088` | 后端头，任务书 §6 归 B1；G1 只读，改前须标注跨区影响 |
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\include\runtime\gs\gs_cpu_backend.h` | 3770 | 2026-12-16 09:25:06 | `F39226EC713B14277F7BAD8D63A50A72A371EA988E65009DA1EA16CBC054DCEC` | 只读；写权归属待确认，跨区修改须呈报双通道由所有者实施 |
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\include\runtime\gs\gs_types.h` | 6203 | 2026-12-16 09:25:06 | `9F1C87FE3A5EE7B756EE3E18ADB733324D90D57F8D4196E870BCE9A5B03043AD` | 只读；写权归属待确认，跨区修改须呈报双通道由所有者实施 |
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\include\runtime\gs\ps2_gs_common.h` | 1178 | 2026-12-16 09:25:06 | `6C214BBAE93C3931CDE3572044C9BA804EBA99810E2CE7DBD63D7116A155004A` | 只读；写权归属待确认，跨区修改须呈报双通道由所有者实施 |
+
+排外（不属本人战区，仅登记，路径已核实存在）：
+- `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp`（B2）
+- `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_gif_arbiter.cpp`（B2）
+- `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\ps2_vif1_interpreter.cpp`（B3）
+- `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_gs_memory.cpp`（其他后端）
+- `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\gs_cpu_backend.cpp`（其他后端）
+- `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_vk_backend.cpp`（其他后端）
+- `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_vk_gs_backend.cpp`（其他后端）
+
+本人负责台账项：06、07、08、09、RING、M2 rev2（本步仅登记归属，源码状态均标「待核验」，Step 2 以当前源码复核）。
+
+## 3. 双通道回执（绝对路径 + 身份字段原文 + 裁决原文）
+
+### 3.1 通道 A · Gemini 4 Neon
+- 回执：`C:\Users\nb\Desktop\zhz3\_diag\r10_b1_g1-s1_reply_gemini.md`
+- 封装脚本记录：`gemini=True (ok conv=c_5e53509176125afc attempt=1)`（wrapper 仅在 `$LASTEXITCODE=0` 且字段匹配时置 ok，即退出码 0 已由封装校验通过）。
+- 身份字段原文：
+  - 第 1 行：`生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY`
+  - 第 3 行：`执行阶段: ROUTED -> STREAMING -> COMPLETED`
+  - 第 4 行：`实际响应模型: 4 Neon`
+  - 第 5 行：`会话坐标: conversationId=c_5e53509176125afc requestId=r_a967b8c8d91e1409 responseId=rc_aee08350332b3817`
+  - 第 10 行：`模型输出:`（其后正文非空，3698 字节）
+- 裁决原句（第 19 行）：`**Gemini 通道裁定：【通过】，放行子代理 #B1 进入 Step 2（只读 G1 分析与设计）**（须同时满足同批次 GPT-6.1 Terra 通道有效回执与放行裁决）。`
+- 证据复述：任务书版本「G0修订2版」；HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；17 行（6 M + 11 ??）；exe SHA 前缀 `F4844031E6BF`；`Total Tests: 0`；cpp SHA 前缀 `4E68912DA082`。
+
+### 3.2 通道 B · GPT-6.1 Terra
+- 回执：`C:\Users\nb\Desktop\zhz3\_diag\r10_b1_g1-s1_reply_gpt.md`；原始 JSON：`C:\Users\nb\Desktop\zhz3\_diag\r10_b1_g1-s1_reply_gpt.json`
+- 封装脚本记录：`gpt=True (ok attempt=1 chars=1346 meta=GPT-6.1 Terra | 6.1 Terra 极高)`。
+- 身份字段原文（JSON）：`"model": "GPT-6.1 Terra"`；`"answerTier": "6.1 Terra 极高"`；`"conversationId": "6b24eb1f-505c-83e8-a970-d1907c6e7667"`；`response` 1346 字符（>100）；JSON 可解析。
+- 裁决原句（md 第 8 行）：`本通道对本步提交内容裁决：【对／通过】；同意放行进入 Step 2 的只读 G1 分析与设计。`
+- 证据复述：G0修订2版；HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；17 行（6 M + 11 ??）；`F4844031E6BF`；`Total Tests: 0`；`4E68912DA082`。
+
+### 3.3 身份核验与判定
+- Gemini：`$LASTEXITCODE=0`（wrapper ok 记录）、`实际响应模型: 4 Neon`、`COMPLETED`、`模型输出:` 非空、`conversationId=c_5e53509176125afc` —— 全部满足。
+- GPT：JSON 可解析、`model` 含 `GPT-6.1 Terra`、`answerTier` 含 `6.1 Terra 极高`、`response` 1346 字符 —— 全部满足。
+- 两通道均明确「通过/放行」，按 §7.4 判定：**Step 1 通过**。
+
+## 4. 总指挥附加条件 / 纠偏项（逐条落实到 Step 2）
+
+1. **路径补全（GPT 指出）**：排外清单 `ps2_gs_memory.cpp`、`gs_cpu_backend.cpp`、`ps2_vk_backend.cpp`、`ps2_vk_gs_backend.cpp` 在本步 prompt 中仅写文件名；本报告 §2 已补全为完整绝对路径并核实存在；Step 2 证据报告沿用完整路径，不得猜测。
+2. **三层证据分离（Gemini/GPT 共同要求）**：Step 2 所有源码定位必须基于当前 `4E68912DA082` 实测行号与符号重新锚定；严格区分「当前源码实证」「历史日志复核（如 `r9_g2_ring_analyze.out.txt`）」「待核验/未验证」三类；不沿用旧行号/旧结论，不把「报告记录已修」写成「已验证」。
+3. **RING 安全论证（Gemini 条件 3）**：须正面论证回绕、对齐、GPU 未完成读取时覆盖、`WRITE_NO_OVERWRITE` 安全性、设备丢失/失败路径。
+4. **M2 rev2 红线（Gemini 条件 3）**：未证安全状态（含 `ZMSK=0`）一律保序回退 UAV；禁 `DepthEnable=TRUE` 时用常数 `z=0` 冒充深度测试；禁把边际百分比相乘当联合覆盖率；给出可供 B5/G2 检验的观测与验收规格。
+5. **身份/退出码核验（GPT 条件）**：Step 2 每步仍由本人亲自 Read 两份回执，按 §7.3 核验 Gemini 退出码=0/4 Neon/COMPLETED/非空正文/会话号，GPT JSON model/answerTier/response 长度；wrapper 退出码 0 不等于通过。
+6. **独立复测边界（GPT 说明）**：GPT 未直接访问 Windows 工程；git 状态、哈希、CTest 输出、未修改声明为 B1 本机实测记录，非通道独立复跑。
+7. **Step 2 范围**：仅只读分析与设计；测试规格交 B5；不申请默认关纯观测代码例外；不改业务源码/CMake/测试/配置，不翻默认，不编译，不实跑 `ps2EntryRunner.exe`。
+
+## 5. 重提历史（不拼接；旧回执已备份留痕）
+
+| 提交 | 时间 | Gemini | GPT | 处置 |
+|---|---|---|---|---|
+| 第 1 次 | 14:43:05 | 通过（conv `c_5e53509176125afc`） | 暂不放行（打回#1，conv `6b24d5c9-498c-83ee-8b4c-4f4907efcdc0`，1414 字符） | 备份 `r10_b1_g1-s1_reply_attempt1_gemini.md` / `_attempt1_gpt.md` / `_attempt1_gpt.json`；按意见返工 |
+| 第 2 次 | 15:42:03 | 无效：3 次 `curl (35) schannel SSL handshake failed`，身份字段缺失（`gemini=False attempt=3 exit=1 len=98`） | 暂不放行（打回#2，conv `6b24e392-f9d0-83ee-8e07-898705c017ef`，1734 字符；指出计数/共享头/退出码校验/路径缩写/待核验标注待补） | 备份 `r10_b1_g1-s1_reply_attempt2_gemini.md` / `_attempt2_gpt.md` / `_attempt2_gpt.json`；按意见返工；基础设施加固后重提 |
+| 第 3 次 | 16:13:57 | **通过**（conv `c_5e53509176125afc`，attempt=1，ok） | **【对／通过】同意放行**（conv `6b24eb1f-505c-83e8-a970-d1907c6e7667`，1346 字符，ok） | **Step 1 通过** |
+
+- 中间失败的脱附启动日志：`r10_b1_g1-s1_wrapper.out`、`r10_b1_g1-s1_wrapper.err`（第 3 次 wrapper 记录见 §3）。
+- 证据文件：`C:\Users\nb\Desktop\zhz3\_diag\r10_b1_g1-s1_scope.md`；提示词：`C:\Users\nb\Desktop\zhz3\_diag\r10_b1_g1-s1_prompt.md`。
+- 未验证/阻塞：无（本步双通道均通过；通道曾遇 TLS 握手抖动，经封装自动重试与基础设施加固后恢复）。
+
+===== END FILE =====

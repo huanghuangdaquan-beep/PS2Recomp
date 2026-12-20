@@ -1,0 +1,566 @@
+﻿===== FILE: LATEST.md | Size=7235 | Hash=CC40AC5CC041 =====
+# 最近一份任务书
+
+- session: `session-306fa110-98ce-419f-b0ba-f4835c2890fa`
+- 生成时间: 2026-10-28T16:01:39.947Z
+- 产物目录: `C:\Users\nb\Desktop\gow-work2\.dsh\brief\session-306fa110-98ce-419f-b0ba-f4835c2890fa`
+
+---
+# 详细方案书
+
+- 生成时间: 2026-10-28T16:01:39.947Z
+- session: `session-306fa110-98ce-419f-b0ba-f4835c2890fa`
+- 思考投入: 8 分钟
+
+> 这份文档的目标读者是对当前对话一无所知的人。
+> 读完之后应当能直接开工，不需要回看聊天记录。
+
+## 0. 一句话目标
+
+在10分钟内，只读4个指定文件，审出MIPS→C++转译阶段的优化点，产出docs/research/recompiler-speed-review-2026-10-28.md（英文），含8+条带file:line证据的结论、Top 3详述、验证方法。
+
+## 1. 需求解读与裁决（摘自：我对提示词的理解）
+
+### 阶段 2 · 我对提示词的理解
+
+#### 关键原话与翻译
+
+> "审看重编译器**转译速度**这条线，找出能缩短'MIPS→C++ 转译时间'的优化点"
+→ 只优化recomp阶段（MIPS→C++），不优化后面的C++编译。但第5问明确问"生成代码体积直接影响后面的C++编译时间"，所以输出优化也纳入。
+
+> "只读这4个文件（不要读别的，不要全仓库扫）"
+→ 硬约束。vu1分析缓存(engine/patches/22)可以提，但不能去读它。
+
+> "每条结论必须带 file:line 证据"
+→ 所有断言必须有精确行号。不能泛泛而谈。
+
+> "优先给'改动小、收益大'的"
+→ 排序标准：实施成本 vs 时间收益。
+
+> "若时间不够，先写表格 + 最重要的3条详述并提交"
+→ 明确fallback策略。
+
+#### 歧义与裁决
+
+1. **"转译速度"是否包含I/O时间？**
+   - 用户第5问单独问输出怎么写，说明I/O是独立关注点。recomp阶段时间=分析+生成+I/O，都覆盖。
+
+2. **"vu1分析缓存是不是可以照搬的范式"**
+   - 不能读patch 22，只能基于AGENTS.md的描述推断："VU1 analysis cache...invalidated by generator contents, entry heads and image hashes"。回答时需注明"基于文档推断，未读patch"。
+
+3. **并行会踩什么坑**
+   - 需要确认ps2_recompiler.cpp是否有全局状态（如函数表、字符串池）。若没读完整文件可能漏掉。计划：grep "static\|global\|shared"快速定位。
+
+#### 理解反了会怎样
+若把"转译"误解为整个build pipeline，会建议sccache/Unity build等，偏离4个文件。最早发现点：第1问"重复计算"在4个文件内找不到证据时，应立即收窄回MIPS→C++本身。
+
+## 2. 方案对比与选定理由（摘自：想法与思路）
+
+### 阶段 1 · 想法与思路
+
+#### 候选方案
+
+1. **全量代码审查 → 完整报告**：读4个文件，逐函数分析，产出8+条优化建议+Top 3详述。最稳妥，但10分钟预算紧。
+2. **聚焦热路径 → 抓大放小**：先扫main.cpp的recomp调用链，再深入ps2_recompiler.cpp的函数循环，控制流/函数发射器按需深入。**选中**：10分钟内完成8条有line证据的结论，优先算法复杂度和并行性（收益最大）。
+3. **只做并行+缓存**：仅分析第2、3问，输出3条建议。太窄，不满足"至少8条"要求。
+
+#### 选择理由
+用户明确要求"至少8条"+"Top 3"+"10分钟内完成"。方案2在约束内最可能达标：主入口→核心循环→关键函数，不深究每个emit细节，但保证每条有file:line。
+
+#### 退路
+若时间耗尽，先交表格+Top 3详述（用户允许）。
+
+#### 未考虑的路子
+- 用perf/sampler实际采样：用户说"只读4个文件"，不运行。
+- 改recompiler算法（如换成table-driven dispatch）：超出只读审查范围。
+
+#### 最可能推翻因素
+现有代码可能已部分优化（如已有线程池），导致"并行"建议无效。需现场确认。
+
+## 3. 风险清单与预案（摘自：会遇到的错误与坑）
+
+### 阶段 3 · 会遇到的错误与坑
+
+#### 风险清单
+
+1. **行号证据不准**
+   - 猜测：某处是O(n²)查找，实际不是。症状：结论被推翻，报告可信度下降。
+   - 变事实：用grep定位容器类型（vector/map/unordered_map），再read确认查找模式。
+   - 踩过：曾把"线性遍历"误判为"重复计算"，实际是有序依赖。第一反应是重读上下文。
+
+2. **并行性判断错误**
+   - 猜测：函数间独立，实际共享全局函数表。症状：建议并行后出data race。
+   - 变事实：grep "static\|thread_local\|mutex\|lock"在4个文件中扫全局状态。
+
+3. **时间耗尽，8条凑不齐**
+   - 猜测：4个文件比预期贫瘠。症状：只产出5-6条。
+   - 预案：fallback到"表格+Top 3详述"，用户已允许。
+
+4. **日志/统计热路径误判**
+   - 猜测：recompiler_reporter在每指令都调用。症状：建议去掉日志但实际已缓冲。
+   - 变事实：grep "reporter\|report"调用频率，确认是否在循环内。
+
+5. **输出I/O模式猜错**
+   - 猜测：逐函数写文件。症状：建议合并I/O但实际已批量。
+   - 变事实：read main.cpp看文件打开/关闭模式。
+
+## 4. 执行计划与验收（本阶段任务书）
+
+### 阶段 4 · 任务书
+
+#### 0. 目标
+在10分钟内，只读4个指定文件，审出MIPS→C++转译阶段的优化点，产出docs/research/recompiler-speed-review-2026-10-28.md（英文），含8+条带file:line证据的结论、Top 3详述、验证方法。
+
+#### 步骤1：快速定位热路径与全局状态（3分钟）
+- **做法**：
+  1. read main.cpp，找到recomp入口和函数循环
+  2. grep "static\|thread_local\|mutex\|lock\|reporter\|report" in 4 files
+  3. grep "for\|while\|find\|count\|map\|vector" in ps2_recompiler.cpp
+- **验收**：明确(1)函数处理顺序 (2)是否有全局可变状态 (3)循环嵌套深度和容器类型
+- **超时触发**：read卡住>30s → 换ops_read_files并行读多文件
+
+#### 步骤2：逐文件提取证据，填表格（5分钟）
+- **做法**：
+  1. ps2_recompiler.cpp：函数表构建、控制流分析、符号解析的重复/缓存点
+  2. control_flow_emitter.cpp & function_emitter.cpp：算法复杂度、输出模式
+  3. main.cpp：I/O模式、并行边界
+- **验收**：每条结论有精确file:line，覆盖6个问题中的至少8条
+- **跑偏触发**：陷入某函数实现细节 → 记录当前发现，退回表格填写
+
+#### 步骤3：写报告并提交（2分钟）
+- **做法**：
+  1. write docs/research/recompiler-speed-review-2026-10-28.md
+  2. git add + commit to feat/phase1-build-quality
+- **验收**：文件存在、git log有commit、≤10行汇报Top 3+hash
+- **fallback**：时间不够时，先写表格+Top 3详述，其余标为"需进一步确认"
+
+#### DoD
+- [ ] 8+条结论，每条含：编号|结论|证据file:line|机制|预期收益|风险|建议做法
+- [ ] "三条最值得先做的"章节
+- [ ] "每条怎么验证"章节
+- [ ] 提交到feat/phase1-build-quality，汇报Top 3与commit hash
+
+---
+
+## 附：四阶段产物索引
+
+- `01-ideas.md` — 想法与思路（已完成）
+- `02-interpretation.md` — 我对提示词的理解（已完成）
+- `03-risks.md` — 会遇到的错误与坑（已完成）
+- `04-brief.md` — 任务书（已完成）
+
+===== END FILE =====
+===== FILE: LEEME.md | Size=544 | Hash=C816464D26D7 =====
+# Fuentes
+
+- `Cinzel.ttf`: [Cinzel](https://github.com/NDISCOVER/Cinzel) (Natanael Gama, The Cinzel Project Authors), con la
+  licencia SIL Open Font License 1.1 (`Cinzel-OFL.txt`). Copiada de `google/fonts`, `ofl/cinzel/Cinzel[wght].ttf`.
+- El runtime la incrusta al compilar (`PS2Recomp/ps2xRuntime/CMakeLists.txt`, `gow_fuente_iconos.cpp` generado).
+  Se usa para los rótulos de los iconos de botones del teclado y del mando Xbox (`gow_iconos.cpp`). Es una romana
+  de inscripción de la misma familia que la letra de los menús del juego.
+
+===== END FILE =====
+===== FILE: levels-STATE.md | Size=1847 | Hash=AACB5503392A =====
+# agent/levels state (stopped on user STANDBY, 2026-10-13 ~21:40)
+
+Build: worktree ext/PS2Recomp-kl-levels (branch agent/levels = gow-usa-kl, no code changes), build dir
+out/build-levels (configured like build-kl: verbose logs off, VU1 dirs set, FFmpeg on).
+
+## ATHN01E (crashed once while loading)
+- 4 single-warp boots: 4 of 4 ok, load 1.5 s, fps 51-59, speed 1.01-1.02, no missing-target, no heap guard
+  (port/levels/athn01e/20261013_210735).
+- The old crash (port/warp/ship1, JALR 0x130cac -> 1 in the render-list dispatcher 0x1309c0) was in a chained-warp batch:
+  the known test-tool limit (docs/game-internals.md), not a game bug. The other "failure" (port/warp/single) was the
+  window closed from outside before the zone. Nothing to fix.
+
+## Low-fps rechecks
+- ATHN01D (ship deck, save altar): alone 37.6 / 40.4 fps min/mean, speed 1.00 (port/levels/athn01d_alone/20261013_213119).
+  Real: VU1 ~3.08 s and GS ~2.3 s per 5 s window; the VIF1/VU1 worker is saturated (guest_wait ~3.1 s). Normal scene
+  (rain, deck, altar). Not fixed: needs a profile (tools/sample_prof.py, /MAP) of VU1 there; the flag-latency model
+  (agent/shadows3, +23 % VU1 time) is a suspect for part of it.
+- ATHN03A 42.6 / 47.8, PAND04G 44.6 / 59.3 (with another fork's runner active; port/levels/lowfps/20261013_211250);
+  not rechecked alone yet.
+
+## Movies (BONUS skipped)
+- Not run yet: SEMO08 alone (A/V drift 4.4 s in a shared run), and P06MP01, SATINTRO, SEMO01-04. The run was waiting
+  for an idle machine when stopped. Command:
+  python -I tools/movies.py --only SEMO08 --exe ext/PS2Recomp-kl-levels/out/build-levels/ps2xRuntime/Release/ps2EntryRunner.exe
+  then --only P06MP01,SATINTRO,SEMO01,SEMO02,SEMO03,SEMO04 --batch 6 with the same --exe.
+
+## Left
+1. Movie rechecks above.
+2. ATHN03A alone; ATHN01D VU1 profile and fix (performance, not a crash).
+
+===== END FILE =====
+===== FILE: MEMORY_CARD.md | Size=3514 | Hash=3862B8E6E490 =====
+# Memory card (2026-10-07)
+
+## Estado
+
+Con una copia de una tarjeta de PCSX2 (`Mcd001.ps2`, 8 MB con ECC) que tiene una partida de God of War:
+
+- el menú **Cargar** lista las partidas con su miniatura, zona, fecha, dificultad y tiempo;
+- **cargar** la partida termina en "Load Complete" y el juego aparece en el punto de guardado de los
+  muelles de Atenas;
+- **guardar** en el altar ("Zeus has given you the opportunity…", sobrescribir) termina en "Save
+  Complete"; el sistema de archivos de la tarjeta sigue siendo válido y el port vuelve a cargar la
+  partida guardada (con el tiempo de juego nuevo).
+
+La tarjeta se elige con `GOW_MC0=<ruta>` (por defecto `Mcd001.ps2` junto al ELF). Para probar sin
+riesgo conviene usar una copia: el juego escribe en el archivo.
+
+## Fallos corregidos (`patches/ps2recomp-memcard.patch`)
+
+God of War usa `MC2_D.IRX` sobre `DBCMAN.IRX`/`SIO2D.IRX`: libmc2 del EE manda cada orden con
+`sceDbcSendData3` (RPC al servidor `0x8000131c` de dbcman), mc2_d la ejecuta con transferencias del
+SIO2 y contesta con DMA al EE. Antes el juego decía "No MEMORY CARD found in MEMORY CARD Slot 1". Había
+cuatro fallos en el emulador del IOP:
+
+1. **`sceSifSetDmaIntr` (sifman 32) no hacía nada.** dbcman contesta al EE con esa función y espera su
+   callback de fin de DMA (que libera un semáforo) antes de enviar la siguiente respuesta. Ahora copia
+   igual que `sceSifSetDma` y programa `func(data)` como un callback de interrupción. smpd también la
+   usa: sus callbacks ahora se ejecutan (el sonido y los vídeos siguen funcionando).
+2. **`WaitEventFlag` sin hilo actual fallaba en el acto** (`KE_EVF_COND`). mc2_d hace las transferencias
+   del SIO2 desde el servidor RPC de dbcman, y sio2man espera el fin de cada una con `WaitEventFlag`:
+   leía la respuesta antes de que llegara (`GetSpecs` fallaba). Ahora, como `WaitSema`
+   (`ps2recomp-iop-sound.patch`), corren los demás hilos del IOP hasta que se cumple la condición.
+3. **LWL/LWR seguidas sobre el mismo registro.** En el R3000 la segunda combina con el valor que aún
+   está en el hueco de retardo de carga de la primera; el intérprete usaba el valor anterior. mc2_d
+   copia así las especificaciones de la tarjeta (tamaño de página, de bloque y de tarjeta), que llegaban
+   al EE como basura.
+4. **`sceCdReadClock` del IOP (cdvdman 24) no existía.** mc2_d la usa para la fecha de las partidas
+   ("??? 95, 2000 12:00:00"). Ahora devuelve la hora en BCD y, como el reloj de la PS2, en hora de
+   Japón (UTC+9): el juego le resta 9 horas y suma la zona horaria de la configuración del sistema, que
+   el runtime toma del host, así que la partida muestra la hora local. (El `sceCdReadClock` del EE del
+   runtime devuelve la hora local; God of War no lo usa para las partidas.)
+
+Pruebas de regresión nuevas en `ps2xTest/src/ps2_iop_tests.cpp` (una por fallo); la suite pasa
+**555/555**.
+
+## Cómo se probó
+
+`GOW_PAD_GUION` (ver `docs/CONTROLES.md`) guía el menú sin mando. Con `GOW_SKIP_FMV=1`, cargar y guardar
+en la misma ejecución:
+
+```powershell
+$env:GOW_MC0 = 'C:\ruta\copia_de_Mcd001.ps2'
+$env:GOW_PAD_GUION = '5:start,13:abajo,20:x,62:x,75:x,90:x,230:r2,250:x,270:x,295:arriba,310:x'
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\probar_menu.ps1 -Segundos 420
+```
+
+Los tiempos dependen de la velocidad de la emulación (la partida va a ~2–3 cuadros por segundo). Falta
+comprobar que PCSX2 abre la tarjeta escrita por el port y crear una partida en una tarjeta vacía
+(formateo).
+
+===== END FILE =====
+===== FILE: memory-card.md | Size=5376 | Hash=F20AB8421545 =====
+# PS2 memory card: format facts for the native memory-card service
+
+Goal (docs/native-port.md, standing order step 1): replace the hardware path EE libmc2 -> DBCMAN RPC -> MC2_D.IRX ->
+SIO2MAN -> SIO2 chip model -> raw card image with a native service that implements the card file system directly on
+the same image file (`GOW_MC0`, PCSX2 `.ps2` format).
+
+## How the game reaches the card today
+- MC2_D.IRX registers **no RPC server** (no `sifcmd` import). Imports: sysmem, sysclib, thbase, thsemap, vblank, sio2man,
+  secrman, cdvdman, dbcman, sio2d. It is a driver under DBCMAN, like the pad driver DS2U_D: the EE talks to both pad and
+  card through DBCMAN's RPC (`0x80001300` family).
+- So pad + card become native together (the EE pad calls are already native: gow_overrides.cpp scePad2*).
+
+## Card image (`.ps2`), verified in ref/pcsx2-src/pcsx2/SIO/Memcard/MemoryCardFolder.h / MemoryCardFile.cpp
+- Page = 512 data bytes + 16 spare (ECC) bytes = 528 raw bytes; cluster = 2 pages (1024 data bytes); erase block =
+  16 pages (8 clusters). 8 MB card: 16384 pages, file size 8,650,752 bytes (0x840000). Raw offset of data byte b of
+  page p: p * 528 + b.
+- ECC: 12 bytes per page (3 per 128-byte quarter, Hamming; `CalculateECC` in MemoryCardFile.cpp / MemoryCardFolder.cpp),
+  rest of the spare area padding. Readers may ignore it; writers must keep it valid for the real hardware path and
+  for PCSX2 (compute it like `CalculateECC`).
+- Superblock (page 0): magic "Sony PS2 Memory Card Format " (0x00, 28), version (0x1C, 12), page_len u16 (0x28),
+  pages_per_cluster u16 (0x2A), pages_per_block u16 (0x2C), clusters_per_card u32 (0x30), alloc_offset u32 (0x34),
+  alloc_end u32 (0x38), rootdir_cluster u32 (0x3C, relative to alloc_offset), backup_block1/2 u32 (0x40/0x44),
+  ifc_list[32] u32 (0x50), bad_block_list[32] u32 (0xD0), card_type u8 (0x150, 2 = PS2), card_flags u8 (0x151).
+- FAT: superblock ifc_list -> indirect FAT clusters (256 u32 each) -> FAT clusters (256 u32 entries, one per allocatable
+  cluster). Entry: bit 31 = in use, bits 0-30 = next cluster (relative to alloc_offset); 0x7FFFFFFF = end of chain
+  (stored 0xFFFFFFFF). Free cluster: bit 31 clear. Data cluster c is physical cluster alloc_offset + c.
+- Directory entry, 512 bytes (2 per cluster): mode u32 (0x00; 0x10 file, 0x20 dir, 0x8000 exists, 0x0400 PS2 save,
+  rwx bits 0x1/0x2/0x4; defaults dir 0x8427, file 0x8497), length u32 (0x04; bytes for a file, entry count incl. "." and
+  ".." for a directory), created time (0x08, 8 bytes: unused, sec, min, hour, day, month, year u16), cluster u32 (0x10;
+  first cluster, 0xFFFFFFFF for an empty file), dirEntry u32 (0x14; in a subdir's "." = its index in the parent),
+  modified time (0x18), attr u32 (0x20), name[32] (0x40). Entry 0 = ".", entry 1 = "..".
+
+## The game's card protocol (captured 2026-10-11, PS2X_TRACE_RPC=800013, boot + save load, port/rpc2)
+- **The card file system runs on the EE** (libmc2); the IOP side (DBCMAN + MC2_D) only moves raw pages. A native service
+  therefore only has to answer raw page commands from the card image; the game keeps doing its own file system.
+- DBCMAN main server 0x80001300 (0x90-byte buffers, synchronous): fn 0x80001363 version check; fn 0x80001304
+  (words 0x310, 0x30CF40 = an EE buffer); fn 0x80001301 twice = socket creation, buffer `3 2 {2|3} 0 0 "MC2SOCKET"`
+  (memory-card sockets on ports 2 and 3).
+- MC2 socket server **0x8000131C** (fn 0x8000131C, mode 1 = asynchronous, send/receive 0x2090 bytes, ~270 calls/s).
+  Send words: `0, cmd, 0x2080, page, count, 0x200 (page size), 0x10 (spare size), 0x4000`. Counts seen:
+  cmd 1 x31354 (read `count` pages from `page`; pages advance by 2 = one cluster), cmd 4 x975 (about once per frame:
+  status poll), cmd 6 x8 and cmd 0xC x8 (around the save load), cmd 0xD x1, cmd 3 x1 (all other words 0: probe/identify).
+- Still to find: the reply layout of each command (receive buffer after completion: data + spare, status words) and the
+  meaning of cmds 3/4/6/0xC/0xD (MC2_D dispatch), plus the write/erase commands (only seen when saving).
+
+## Native card I/O (2026-10-11, ext 6ef7583)
+- MC2_D (cmd dispatch 0x1f74; status block 0x4418 / status word 0x4420 / data buffer 0x4498, sent to the EE by DBCMAN
+  signal-data) stays the game's own compiled code. Its six routines that talked to the card over SIO2 are replaced by
+  native C++ on the card image (ps2xIOP/src/native/iop_native_overrides.cpp, tools/iop/native_overrides.txt):
+  read_page 0x0c8c (port, slot, page, size, stack+0x10 = IOP dst) -> 1/0; write_page 0x0fdc (port, slot, page, IOP src,
+  stack+0x10 = size); erase_block 0x0a98 (port, slot, first page); get_specs 0x13a8 (port, slot, u32 out[2] =
+  0x00100200, 0x4000); init_card 0x0650 and probe 0x164c (port, slot) -> 1 when a card is present (a real card echoes
+  the 0x55 terminator the driver sets, which gives 1). Ports 2/3 = card slots 1/2.
+- Verified with tools/savetest.py (load slot 1, R2 at the save point, Yes / slot / overwrite Yes): "Save Complete",
+  129 pages written, root directory intact, the saved card loads into gameplay (port/savetest3, port/saveload1).
+
+## Still to find (next)
+- Done: SIO2D's probes are native too (pad probe 0x0978 -> none, card probe 0x0a1c -> card image present on port 2/3),
+  MC2_D's F3 check 0x08d8 native; no SIO2 transfer exists, the SIO2 model is deleted (ext 2026-10-11).
+
+===== END FILE =====
+===== FILE: menuclock-STATE.md | Size=2370 | Hash=0A99977FD173 =====
+# agent/menuclock — state (2026-10-13, stopped on the user's standby order)
+
+## Measured
+- Title, main menu, pause menu, gameplay: game speed 1.000, VBlank 59.99-60.00 Hz, IOP clock 1.000 +- 0.0004, audio
+  rate <= 1.002 (zones.py and play.cmd environments; before_title, before_play, before_pause). The 3.7 % of 10-12 is gone.
+- Load Game (memory card) menu: game speed 1.08 (frame intervals alternating 0.8 / 1.1 fields).
+- Captain movie a01MP02 (new game, GOW_WARP=ATHN01D, standing still), before and after: 990 pictures, wall 33.07 s =
+  audio produced 33.07 s = PTS 33.03 s, 0 missing, 0 dropped, resample rate <= 1.009, buffer 3600-5700 frames, IOP
+  clock 1.006-1.008. No chopping or pitch shift from the clock: the coordinator's fast-clock hypothesis for the broken
+  movie audio is not supported (movie_before2, movie_after).
+
+## Cause found (Load Game menu)
+- Every second frame the menu sends 3 memory-card commands before the frame-clock read (0x17D778); each cost a fixed
+  520 T0 ticks: libmc2's send (0x27B568) byte-copies 0x2080 bytes in an 8-instruction loop and every back-edge charged a
+  flat 32 EE cycles (GOW_FRAMECLOCK_TRACE, trace_load2/3).
+- Fix: recompiler charges each back-edge its loop body (<= 32). Commit 027ce16 on agent/menuclock (worktree
+  ext/PS2Recomp-kl-clock, build out/build-clock). Load Game menu 1.08 -> 1.019-1.020; other states unchanged.
+- Gate passed: port/menuclock/gate/20261013_222345 (zones 0-4 60 fps, speed 1.00-1.01), savetest ok (port/menuclock/savetest).
+
+## To merge (main)
+- Merge agent/menuclock; build ps2_recomp; regenerate with port/usa/recomp-clock.toml (= recomp-movies2.toml, own output
+  dir) or copy port/output-usa-clock/* (1689 files differ only in eeCheckpointDue(N), + ps2_recompiled_stubs.h without
+  the old rand stub) into ps2xRuntime/src/runner/; full rebuild (~40 min).
+- git apply port/menuclock/gow_overrides.patch (GOW_FRAMECLOCK_TRACE hooks; port/overrides-usa) and copy to the runner.
+- Docs: port/menuclock/docs/{performance,runtime-changes,diagnostics,sound}.md (edited copies of master's files).
+
+## Left
+- Remaining +2 % in the Load Game menu is the game's own frame-clock design (any read jitter only adds time); expected on
+  console/PCSX2 too, not measured there.
+- Load Game menu IOP clock 1.002 and movie IOP clock 1.006-1.008 (small, absorbed by the output); not investigated.
+
+===== END FILE =====
+===== FILE: native-port.md | Size=21438 | Hash=8EF38E638BEA =====
+# Native port plan: replacing every emulated layer
+
+Goal (user, 2026-10-10): no emulation. 1920x1080 internal, 60 fps minimum, in every zone.
+End target (user, 2026-10-11): the same native port running on the Nintendo Switch: every native layer must stay portable
+(AArch64, switch-mesa GL, Tegra X1 CPU ~5-8x slower than the dev PC; see README.md and switch.md).
+This file is the inventory and the order of work. Status per layer is measured, not hoped.
+
+## What is "emulated" today
+
+| Layer | Today | Size | Native replacement | Status |
+|---|---|---|---|---|
+| EE CPU (MIPS R5900 game code) | **static recompilation** to x86 (6.4k functions) — already native code, no interpreter | generated | keep; optimise codegen (drop per-insn `ctx->pc`, fast memory paths) | native |
+| Kernel/syscalls/threads | HLE in the runtime (Kernel/, ~23k lines) | HLE | keep | native (HLE) |
+| VU0 macro mode | recompiled inline COP2 ops | inline | keep | native |
+| VU1 microcode | native per-instruction-pair code generated ahead of time (tools/vu1/vu1n_gen.py), A/B verified | generated | later: lower to GPU compute | native |
+| VIF1 / GIF / DMA plumbing | no DMA controller: sceDmaSend hands the game's packets (its DMA tag lists walked in place) to the VIF decoder (UNPACK into VU memory) and the GIF paths | ~1k lines | becomes a thinner loader once VU1 outputs vertices directly | native (step 2) |
+| GS (graphics synthesizer) | **native render-target renderer** `GSHwBackend`, the only renderer: real render targets and textures at `PS2X_GS_HW_SCALE` (default 2), paletted textures as index + palette textures, reinterpretation passes (channel shuffles, aliased Z, CRTC merge, the shadow passes' Z-buffer inversion) done natively; triangles, sprites and lines | ~2.3k lines | done: textures and CLUTs come from a small native texture/CLUT store (`GSTextureStore`, step 5); no CPU rasteriser left | native |
+| IOP (I/O CPU + IRX modules: CDVD, SIO2, 989snd) | the game's 8 IRX modules (sio2man, dbcman, sio2d, mc2_d, ds2u_d, libsd, 989nomid, smpd_iop; 52k instructions) **compiled ahead of time** to C++ (tools/iop/iopn_gen.py -> ps2xIOP/src/native); HLE kernel imports; the R3000 interpreter only runs code without a compiled form | generated | replace the hardware models below (SPU2, SIO2, CDVD) with native services | native code, in progress |
+| SPU2 | native SoundEngine driven by LIBSD's exports (docs/sound.md) | in IOP | done | native (step 3) |
+
+## Standing order (user, 2026-10-11): convert everything to native, nothing emulated
+Native now: EE game code (recompiled), VU0 macro, VU1 microprograms and the IOP IRX modules (compiled ahead of time), GS
+rendering (native renderer, the only one), kernel (HLE). Remaining hardware models, converted in this order, each step
+verified on the 4 zones (images, fps, audio) before the next:
+1. pad / memory card: SIO2 chip model + sio2man/dbcman/sio2d/ds2u_d/mc2_d -> native pad and memory-card services;
+   - DONE (2026-10-11): MC2_D's card I/O routines and SIO2D's port probes are native C++ overrides (docs/memory-card.md);
+     the SIO2 chip model and the DualShock model are deleted; the pad is read natively on the EE (gow_overrides.cpp).
+     Mechanism for all such cuts: IRX function overrides (IopNativeOverride, tools/iop/native_overrides.txt);
+2. VIF1 / GIF / DMA data path -> VU1 and GS fed directly from the game's packets;
+   - DONE (2026-10-11): no DMA controller model. sceDmaSend hands the game's packets (flat or its DMA tag list, walked in
+     place) straight to the VIF decoder / GIF paths (`PS2Memory::sendDma`, `sendDmaChain`) and runs the DMA-end handlers
+     at once; the few CHCR stores in game code (boot VIF0 chain 0x1838D0, scratchpad copies) are served the same way.
+     Packets are still the game's own formats (VIFcodes, GIF tags): decoding them is reading the game's data;
+3. SPU2 register-level voice mixer -> native mixer;
+   - DONE (2026-10-11): LIBSD exports are native, driving SoundEngine; SPU2 model and SPU DMA removed (docs/sound.md);
+4. SIF (EE <-> IOP RPC/DMA) -> direct native calls;
+   - ALREADY NATIVE (checked 2026-10-11): the EE sceSif* functions are runtime functions (Kernel/Stubs/SIF.cpp) and the
+     IOP's sifman/sifcmd imports are native (ps2xIOP services/iop_rpc.cpp): an RPC is a direct call of the IOP server
+     function with copies in and out, SIF DMA is a copy. No SIF register or SIF DMA channel is accessed (inventory below);
+5. GS register / 4 MB memory image -> native texture and CLUT store;
+   - Measured (2026-10-11, `GOW_GS_TEXSRC=1`, Olympus + Cliffs, texture decodes per run): PSMT8 textures are read
+     almost only from data the game uploaded as CT32 (Olympus 27k of 27k, Cliffs 35k + 3.8k from CT16S uploads), CT24
+     textures from CT32 uploads (~4.4k), CT16S from same-format uploads (exact or a part); no texture comes from a local
+     copy or a render-target readback. So the store keeps upload words at their GS block addresses (the game's
+     "upload as 32 bit, read as 8 bit" packing needs the address math), but needs no rasteriser, framebuffer or
+     transfer-readback model;
+   - DONE (2026-10-11, branch agent/texstore): `GSTextureStore` (ps2xRuntime/src/lib/gs/gpu/gs_texture_store.*,
+     ~370 lines) owned by `GSHwBackend` replaces the 2.2k-line `GSCpuBackend` (CPU rasteriser, VRAM-as-framebuffer,
+     transfers, readback, presentation), which is deleted with its unit tests (ps2xTest/gs_cache) and its rasteriser
+     rule headers. The store receives the game's HOST->LOCAL uploads (CT24 pixels split across IMAGE packets kept, as
+     before) and LOCAL->LOCAL copies (none measured; a plain copy), writing the words at their GS block addresses with
+     the swizzle tables (ps2_gs_memory) because the game reads its uploads in another format; it loads the CLUT by the
+     TEX0.CLD rules (CSM1/CSM2, CSA, CBP0/1 compare) and serves BuildPalette / ClutHash / a generic point-sampled
+     DecodeTextureRgba (for formats without a direct layout; none seen). LOCAL->HOST is not modelled (the game never
+     reads GS memory back): ConsumeLocalToHostBytes returns 0. The one-page texture-cache model (stale reads until
+     TEXFLUSH) is gone: CLUT loads read the current bytes, like the renderer's own texture decode always did.
+     Nothing but the game's uploads writes the memory image (2026-10-12, branch agent/clutrt): a CLUT load whose
+     source memory a render target was drawn into (TEX0.CBP inside a live target, not overwritten by a later
+     upload) reads its source words from that target on the GPU - the store computes the CSM1/CSM2 source pixels,
+     the renderer's CLUT fetch pass reads them through the reinterpreting fetch (CPSM view of the target, same
+     address math as textures read from targets) into a 256x1 target and returns the 1 KB of raw words, cached per
+     target version. The former whole-target readback into the memory image (`syncTargetToVram`) is deleted.
+     Measured with `GOW_GS_TEXSRC=1` (key `clut-from-rt`): no CLUT of zones 1-4 comes from a render target (the
+     2.8k of the 2026-10-10 inventory were span-heuristic false positives), so the pass is a safety path for
+     other scenes. The backend interface's ReadVram/WriteVram/SnapshotVram (debug panel, GS recorder) still
+     reach the store;
+     `GS::setRasterBackend(nullptr)` (host shutdown) now installs a no-op backend instead of the CPU rasteriser;
+   - GS privileged registers DONE (2026-10-11, branch agent/gsregs): the game no longer touches them. The three
+     functions that did are native overrides (gow_overrides.cpp) on a small native service, `runtime/gs/gs_display.h`
+     (`ps2_gs_display::setDisplay/display/finishPending/ackFinish`, src/lib/gs/gs_display.cpp):
+     - 0x183360 (per-frame display setup, called by 0x1837B8) computes a typed `GSDisplayState` (PMODE, SMODE2,
+       DISPFB1/2, DISPLAY1/2, BGCOLOR in register bit layout) from the game's video globals (width/height 0x2FDD50/54,
+       buffer FBP/PSM 0x331074/70, PAL flag 0x331078, interlace bit 0x32F1B4, field mode 0x334F5C) and hands it to
+       `setDisplay`, which stores it in the GS state block that `GS::buildPresentationRequestUnlocked` copies into
+       every `GSHwBackend::Present` request (same GS-worker barrier as the register stores had). Same output: without
+       field mode both circuits are on, ALP 0x80, circuit 1 one line lower (DBY 1, DH-1) = the menu "Soften" merge;
+       with field mode circuit 1 is off. `GOW_GSREGS_CHECK=1` also runs the original function and prints
+       `[gsregs-check]` comparisons (defined register fields only; the original leaves stack garbage in unused bits);
+     - 0x182DD8 (GS interrupt handler, INTC 0): FINISH test/ack via `finishPending/ackFinish` on the native GS status
+       (set by the FINISH register in the game's GIF packets, delivered by `EeScheduler::pollGsInterrupt`); sets the
+       game's "GS done" flag 0x29C7D0 = 2 and its GPU-time statistic (that part still reads timer 0);
+     - 0x182E88 (installs that handler): same kernel calls (AddIntcHandler, EnableIntc, GsGetIMR/GsPutIMR unmasking
+       FINISH); its CSR store is the native ack.
+     The MMIO decode of 0x12000000-0x12001FFF in PS2Memory stays only as an unused fallback (`GOW_IO_HIST` shows any
+     access);
+EE timers (no-emulation order, after step 5):
+   - Timer 2 DONE (2026-10-12, branch agent/timers): libkernel's timer system (InitTimer/StartTimerSystemTime from
+     _InitSys 0x2994A0, SetTimerAlarm, the timer-2 interrupt handler cbTimerHandler 0x299D08) served only DelayThread
+     (0x294A30; ~9 calls per 150 s in Olympus). DelayThread is native (`gowDelayThread`: `EeScheduler::delayCurrent`,
+     a guest-time wake-up event, same return values) and InitTimer/StartTimerSystemTime return success without
+     programming timer 2 or installing its handler, so no game code touches timer 2 (`GOW_IO_HIST`: 0 accesses, before
+     ~60 incl. the uncached 0xB0001000/10/20 stores). An unexpected user of the timer system would show up there;
+   - Timers 0/1 DONE (2026-10-12, branch agent/t01clock): the game's clock idiom (T0 count + wrap word 0x303628 +
+     last value 0x2C7908, T1 the same with 0x303630/0x2C790C) is inlined in 0x179F00 (T0 twice, T1), 0x17A0E0,
+     0x17A2A0, 0x17D778 (frame step, twice), 0x14A290, 0x1452F8 and the FINISH handler; most of these call guest
+     functions that can block, so C++ overrides could not replace them. Instead the recompiler emits every 32-bit
+     access the analysis resolves to a timer register as a call of the native EE clock
+     (`PS2Memory::eeTimerLoad/eeTimerStore`, docs/runtime-changes.md): 27 call sites in 13 functions, including the
+     boot code 0x138978 that sets T0 = BUSCLK/256 (mode 0x82) and T1 = H-BLNK (0x83). Neither mode raises events, so
+     the count is computed when read: count at epoch + guest EE cycles since the epoch x clock / 294.912 MHz (the
+     same floor as the former stepping model; timers with compare/overflow events keep that model). The FINISH
+     override reads the same clock. `GOW_IO_HIST=150`, slot 1: 0 timer register accesses (before: T0 51051 reads,
+     T1 7293, 2 mode writes); game speed 1.00. Regenerating the USA code changes exactly these 13 files;
+6. CDVD -> extracted game files (last).
+   - DONE (2026-10-12): the game reads `disc-usa/` (files extracted with their original LSNs, docs/disc.md); the
+     ISO is only opened when `GOW_ISO` is set explicitly. smpd's raw sector reads are host file reads (DiscSource).
+
+## Hardware access inventory (2026-10-12, `GOW_IO_HIST=170 GOW_IOP_IO_HIST=170`, boot + each of the 4 zones)
+Measured on agent/residual (main + disc files + native clock + native DMA requests), port/residual_ver/20261012_063312:
+- **EE game code: one access left per boot.** 0x13F6B8 (after sceDmaReset/sceDmaGetChan) sets VIF1's tag-transfer
+  bit with `lw/sw 0($a0)` on CHCR 0x10009000: the address arrives in a register, so it goes through the generic
+  path, which dispatches to the same native DMA request service. Nothing else in 170 s of any zone.
+- **DMA registers: no hardware path since agent/residual.** Before: in 170 s per zone ~35k D_STAT clears and
+  ~13-18k register stores per scratchpad channel (8 fromSPR at 0x1590F0/0x159C58, 9 toSPR at 0x101888/0x117D10/
+  0x1188F0, QWC/MADR/SADR/CHCR each), plus the boot VIF0 chain (0x1838D0) and D_PCR. The recompiler now emits every
+  32-bit access to 0x10008000-0x1000EFFF as a call of `PS2Memory::eeDmaStore/eeDmaLoad` (87 stores, 16 loads in 27
+  functions, most of them libdma/libipu); a CHCR store with STR runs the copy or VIF/GIF transfer at once. No DMA
+  controller state exists (registers are latched values).
+- **IOP (compiled IRX code): 0 hardware accesses.** The 9 configuration stores at module start (sio2man SIO2_CTRL
+  0x1F808268; libsd's SSBUS/SPU delay registers 0x1F801014/1404/140C/1414 and DPCR/DPCR2 0x1F8010F0/0x1F801570) are
+  native overrides (tools/iop/native_overrides.txt: sio2man_irx 0000/0014 keep the control value, libsd_irx 1560
+  bus setup is a no-op); `GOW_IOP_IO_HIST=170` logs no `iop-io` line.
+- **Scratchpad memory** (not hardware): ~40 M accesses per 170 s (Desert ~37 M, slot 4 ~156 M) used to go through
+  `runtime->Load/Store`; since ext agent/scratchpad the access macros read and write it directly (aligned
+  accesses), see docs/performance.md "Scratchpad fast path".
+
+Earlier state (2026-10-11, `GOW_IO_HIST=150`, boot + Olympus) and what was converted since. What the game's own code
+read or wrote as hardware registers (the generated code also marks every constant-address access with `// MMIO:`;
+`tools/dis.py ADDR` disassembles the USA build):
+- GS privileged registers: none since agent/gsregs (step 5 above). Before: CSR read+write per FINISH interrupt
+  (handler 0x182DD8, ~2 per frame) plus one write at install (0x182E88), and SMODE2/PMODE/DISPFB1/DISPLAY1/
+  DISPFB2/DISPLAY2/BGCOLOR stored once per frame by 0x183360.
+- EE timers: none since agent/t01clock (game code calls the native EE clock; before: T0 count ~51k reads in 150 s at
+  0x179F18/54, 0x17A168, 0x17A2C8, 0x17D780/7BC and in the FINISH handler, T1 count once per frame at 0x179F94, T0/T1
+  mode once at boot at 0x138984/94). T2: none since agent/timers (before: libkernel's timer system 0x2998xx-0x299Fxx,
+  ~60 accesses).
+- Scratchpad DMA (channels 8/9) in 0x117D10, 0x1188F0, 0x1590F0, 0x159C58, 0x101888 and D_STAT clears: served as copies;
+  since agent/residual direct calls of the native DMA request service (above).
+- Movies: none since agent/movies2. The player's display/DMA layer (0x26CB90..0x26EDE0) and open/close code
+  (0x189BD0, 0x18A170) stored per picture SMODE2/DISPLAY1/DISPLAY2 (+ PMODE, DISPFB1/2, a CSR read) and kicked VIF1/GIF
+  sends with D_STAT clears, plus D_ENABLEW and the IPU channels at open/close, through the generic path. The
+  recompiler now emits them as calls of the native display service (`gsDisplayStore/gsStatusLoad`) and the native DMA
+  request service (D_ENABLE never suspends; IPU starts have nothing to move: the libmpeg2 decoder reads the demuxed
+  PSS). `GOW_IO_HIST` during a 148 s bonus movie: 0 accesses (docs/fmv.md, docs/runtime-changes.md).
+- INTC mask (libkernel 0x2940B0/0x294140), once per DI/EI (not seen in the slot-1 runs of 2026-10-11 evening).
+- Not accessed: VIF/GIF registers, SIF registers, SIF DMA, VIF1/GIF channel registers (except the boot TTE setting).
+
+## What a no-emulation port really requires
+
+The EE side is done the way static recompilation ports are done. The remaining emulation is *hardware*, and the only way to
+remove hardware emulation is to replace the hardware interface with native code that produces the same result from the
+game's own data. For each layer:
+
+1. **VU1 -> GPU vertex processing.** The ~500 microprograms (skinning, transform, lighting, particles) are compiled
+   mechanically, not hand-written: lower the compiled VU1 programs (already analysed per instruction pair by
+   `generar_vu1`) to GLSL compute, one invocation per draw batch (MSCAL), input = the batch's 16 KB data memory snapshot,
+   output = vertex records. This removes the VU1 bucket (the largest cost: 14-33 ms/frame) from the CPU entirely.
+2. **GS -> native renderer.** Consume the vertex records and the game's render state (alpha, Z, fog, texture, CLUT,
+   render-target switches) and draw with real GPU textures/targets at 1920x1080. The hard part is the game's framebuffer
+   feedback passes (channel-shuffle fog, bloom, depth tricks): each must be recognised and replaced by an equivalent pass.
+   This is the PCSX2 "hardware renderer" problem, solved per game instead of per console.
+3. **IOP -> native services.** CDVD: map the game's file requests to the extracted disc files. Pad: already native.
+   989snd: replace the IOP module with a native sound engine (SMPD/SDBK formats are documented in game-internals.md).
+4. **Plumbing last.** Once VU1 and GS are native, DMA/VIF/GIF become a loader that hands buffers to those two.
+
+## Order and what unblocks what
+
+1. VU1 interpreter fallback -> 0 (coverage). *Prerequisite for everything below; in progress.*
+2. VU1 -> GPU compute (frees ~60 % of the frame time; gets 60 fps in the heavy zones).
+3. Native renderer at 1080p (replaces GS; the biggest piece of work).
+4. Native sound + CDVD (removes the IOP interpreter; ~19 ms/frame of CPU in Olympus today).
+5. EE codegen optimisation (24 ms/frame in Olympus; needs ~2x for 60 fps with margin).
+
+## Honest scale
+
+Steps 2-4 are each a project of weeks, not a session. Nothing here is hypothetical: every layer has a measured cost
+and a defined native replacement; none can be skipped to reach "no emulation".
+
+## GS inventory (2026-10-10, `GOW_GS_INVENTORY=1`, Olympus walk, per 5 s)
+~1.5 M draws/5 s (≈ 5 k/frame, almost all triangle strips with ABE+ATEST+ZTE), 98 % sample plain uploaded textures (PSMT8/PSMT4 with CLUT);
+~860 host→local uploads (8.4 M px); **zero** CPU VRAM reads/writes/snapshots, zero local→host / local→local transfers, no uploads into render
+targets, no fog/DATE/dither/PABE/SCANMSK/depth-as-texture. Special cases are rare: RT used as texture (same format) ≈ 6.9 k, feedback
+(FBP==TBP) ≈ 4.6 k, CLUT loaded from an RT ≈ 2.8 k of 8.9 k loads, FBMSK≠0 ≈ 18 k, RT reinterpretation (CT16/CT32 → CT24) ≈ 2.3 k (may
+include false positives of the span heuristic). => A render-target renderer is feasible with: scaled RT + depth per (FBP,FBW,PSM), texture
+cache decoded from a shadow VRAM, CLUT-aware palettised textures, shader alpha test + blend, FBMSK via write mask, and a conservative
+downscale-readback for the rare RT-as-CLUT/reinterpret cases.
+Plan (seam = new `GSRasterBackend`, old backend stays default/oracle): (a) scale-1 RT renderer vs old backend frames, (b) RT-as-texture,
+(c) conservative readback, (d) raise scale to window size (non-uniform 3.75 x 2.41 per axis is fine: vertex scale only), then drop the
+bicubic upscale.
+
+## IOP: ahead-of-time compiled IRX modules (2026-10-10)
+- Same idea as the EE: the game's own IOP code runs as native code, not interpreted.
+- `core/iop_cpu_exec.h`: the R3000A instruction semantics (`iopExecute`), shared by the interpreter and the generated code.
+  The generated code calls it with the instruction word and address as constants, so the compiler removes the decoding and the
+  behaviour (load and branch delay slots, exceptions) is identical to the interpreter's.
+- Capture: `PS2X_IOP_DUMP_MODULES=<dir>` writes each module's relocated code (`<name>.bin`) and `modules.txt` (name, base,
+  text size, FNV-1a hash). The 8 modules load at stable addresses (sio2man 0x10000 ... smpd_iop 0x4C900).
+- `tools/iop/iopn_gen.py <dump> ps2xIOP/src/native`: one function per module with a label per instruction; straight-line code
+  falls through, after a delay slot it jumps to the static target / fall-through, dynamic jumps go through a switch. It returns
+  to the IOP dispatcher at import stubs (`jr ra; addiu $0,$0,n`, served by the HLE kernel), on exceptions, outside the module
+  and when the budget (scheduler slice, <= 256 instructions) is used. Threads, interrupts and DMA keep working at those points.
+- Runtime (`iop_emulator.cpp`): a module loaded at the generated base with the same hash runs natively, before its start();
+  otherwise the log says "no native code for ..." (`PS2X_IOP_NATIVE=0` disables for A/B comparison).
+- Generated files are not in git (compiled from the game): regenerate after a module or loader change with
+  `PS2X_IOP_DUMP_MODULES=port/iop_mods` + one run to the menu, then `python -I tools/iop/iopn_gen.py port/iop_mods
+  ext/PS2Recomp-kl/ps2xIOP/src/native` and a CMake re-configure. Without them the empty registry is linked.
+- Specialised C++ per instruction, 512 instructions per function (one function per module, or force-inlining the generic
+  semantics, takes MSVC > 30 min and > 12 GB); full build of the 8 modules ~4 min.
+- Measured (Olympus, `PS2X_IOP_NATIVE_STATS=1`): 100 % of IOP instructions native, 0 interpreted; the IRX code itself costs
+  ~30-70 ms per 5 s.
+- The IOP's real cost was the EE calling `runEeCycles` ~3.4 M times/s for ~10 IOP cycles each (full SPU2/timer/scheduler
+  service per call): now batched (512 IOP cycles). IOP total 2.8 s -> ~0.2 s per 5 s; boot to Olympus gameplay 95 s -> 20 s.
+- Next: SPU2 / SIO2 / CDVD hardware models -> native services (audio output, pad, file reads); then GS default (Cliffs 10 fps).
+
+===== END FILE =====

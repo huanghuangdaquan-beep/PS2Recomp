@@ -1,0 +1,593 @@
+﻿===== FILE: q12.md | Size=9501 | Hash=8DDEF39F6C0D =====
+## 第十二章　工程与运行环境全解
+
+这一章把本次排查涉及的工程结构、构建链路、运行脚本、日志字段做一次系统整理。一方面是给本报告做「可复现」的兜底，另一方面也是给后续接手的人一份说明书。
+
+### 12.1 工程目录结构
+
+顶层目录 `C:\Users\nb\Desktop\zhz3` 下，与本任务相关的结构大致如下（只列与本次排查有关的）：
+
+```
+zhz3/
+├─ ApeEscape3_Recomp/                    # 游戏重编译工程
+│  ├─ PS2Recomp/                         # 子模块：PS2 重编译运行时
+│  │  └─ ps2xRuntime/
+│  │     └─ src/
+│  │        ├─ main.cpp                  # 入口：创建 PS2Runtime、加载 ELF、run()
+│  │        └─ lib/
+│  │           ├─ ps2_runtime.cpp        # 主运行时：调度、UploadFrame、dispatchGuestBranch、日志
+│  │           ├─ ps2_memory.cpp         # 内存访问、IO 寄存器、GS 特权寄存器映射
+│  │           ├─ ps2_vif1_interpreter.cpp  # VIF1 指令解释器（同步 + worker 路径）
+│  │           ├─ ps2_gif_arbiter.cpp    # GIF 仲裁器 / GS 异步 worker
+│  │           ├─ gs/
+│  │           │  ├─ gs_frontend.cpp     # GS 前端：latchHostPresentationFrame 等
+│  │           │  ├─ gs_cpu_backend.cpp  # CPU 软件后端：decodeDisplaySize、CLUT 等
+│  │           │  └─ ps2_vk_gs_backend.cpp  # Vulkan 后端：planGpuPresent 等
+│  │           ├─ vu/
+│  │           │  ├─ ps2_vu1_core.cpp    # VU1 解释器核心 + #include "vu1_func.inc"
+│  │           │  ├─ vu1_func.inc        # VU1 快引擎（vu1FuncRun/vu1FuncRunInner/36 handler）
+│  │           │  ├─ vu0_func.inc        # VU0 相关
+│  │           │  └─ vu0_fast.inc
+│  │           └─ Kernel/EeScheduler.cpp # EE 调度器：run 循环、reset、missing-function 策略
+│  ├─ recomp_source/                     # 重编译产出的 C++ 代码（sub_XXXX_0xXXXX.cpp）
+│  ├─ build-r11/                         # 当前使用的构建目录
+│  │  └─ PS2Recomp/ps2xRuntime/
+│  │     ├─ ps2EntryRunner.exe           # 约 173 MB（LTCG 链接产物）
+│  │     └─ ps2_runtime.lib 等
+│  ├─ logs/                              # 运行时日志/转储：vucode_u1_*.bin、vuusage_*.txt …
+│  ├─ frames/                            # 截图/帧转储（如 frame_publogo.png）
+│  └─ SCAJ_201.44                        # 默认引导 ELF
+├─ _diag/                                # 诊断产物（构建日志、运行日志、备份、报告）
+│  ├─ r17_build.bat                      # 构建脚本（vcvars64 + cmake）
+│  ├─ r11_capture_game_r11.ps1           # 实跑+截图脚本
+│  ├─ r16_backup/  r15_backup/  r14_phase1_backup/   # 历史源码副本
+│  ├─ r17_build1..8.log                  # 各次构建日志
+│  ├─ r17_*_err.log / *_out.log / *_run.json / shot_*.png
+│  ├─ r16_critic_report.md / r16_builder_{a,b,c,d}_report.md
+│  └─ r17_diff_memory.txt / r17_diff_runtime.txt 等 diff 存档
+└─ 启动游戏_DX11.bat                     # 日常启动用批处理
+```
+
+### 12.2 构建系统
+
+本工程用 CMake + Ninja（MSVC 工具链）构建。`_diag/r17_build.bat` 做的事情可以概括成三步：
+
+1. 调用 `vcvars64.bat` 进入 x64 原生工具环境；
+2. 设置 `CMAKE_BUILD_PARALLEL_LEVEL=1`（避免并发占用内存/磁盘过大）；
+3. `cmake --build build-r11 --target ps2EntryRunner -- -j 1`，并把退出码打印成 `BUILD_EXIT=<n>`。
+
+几条实践经验：
+
+- **单次构建很慢**：最终链接开了 LTCG（Link-Time Code Generation，编译选项 `/GL` 加链接选项 `/LTCG`），`ps2EntryRunner.exe` 约 173 MB。只改一个 cpp 后「重编 + 重链」通常要 6～13 分钟；如果改了 `vu1_func.inc`（被 `ps2_vu1_core.cpp` include），还要额外等这个大 TU 编译。
+- **不要在前台等**：PowerShell 工具单次调用上限 300 秒。正确姿势是用 `Start-Process -WindowStyle Hidden -FilePath cmd.exe -ArgumentList "/c","_diag\r17_build.bat > _diag\r17_buildN.log 2>&1"` 在后台起，然后每隔几分钟轮询日志尾部。
+- **判断完成的三个依据**：日志出现 `BUILD_EXIT=0`；`Get-Process ninja,cl,link` 为空；`ps2EntryRunner.exe` 的 `LastWriteTime` 更新。
+- **注意 exe 时间戳的更新早于 BUILD_EXIT**：在 build6/build8 上都能看到「exe 时间戳 15:27:27 / 15:52:54」而「BUILD_EXIT=0 出现在 15:31 / 15:56」——因为链接器先写出 exe，之后还有若干收尾步骤（PDB、清理等）要走。判断「能否拿来跑」要看 BUILD_EXIT 与进程清空，不要只看 exe 时间戳。
+- 另外有两个旧构建目录 `build/`（12-18 的 173 MB exe）与 `build-test/`（12-19 的 17 MB exe），与本轮无关，仅作对照。
+
+### 12.3 实跑与截图脚本
+
+`_diag/r11_capture_game_r11.ps1` 的参数（本次用到的）：
+
+| 参数 | 含义 |
+|---|---|
+| `-Root` | 工程根（`C:\Users\nb\Desktop\zhz3`） |
+| `-Tag` | 本次运行标签：产物都以此命名（`_diag/<tag>_out.log`、`_diag/<tag>_err.log`、`_diag/shot_<tag>_<秒>s.png`、`_diag/<tag>_run.json`） |
+| `-Seconds` | 实跑时长（秒），本次用 45/60 |
+| `-NoRunPrefix` | 不改 tag 前缀 |
+| `-IntervalSeconds` | 截图间隔（秒），本次用 25/30/45 |
+| `-ExtraEnv @{K='V'}` | 额外环境变量（最高优先级，会在运行结束后恢复） |
+
+脚本的产物 `*_run.json` 里值得关注的字段：
+
+- `EffectiveEnv`：实际传给进程的环境（核对 `PS2X_GS_DX11`/`PS2X_DX11` 等是否生效）；
+- `NonDefaultEnv`：本次非默认的变量（如 `PS2X_VU1_FBDUMP=1`）；
+- `Shots[]`：每次截图的 `TimeSec`、`Title`（含窗口标题里的 FPS）、`AverageR/G/B`、`NonBlank`、`Screenshot` 路径；
+- `LastImageFullStats`：末次截图的平均色、`UniqueColorsSampled`、`TopColors`（判断「是否黑屏」的量化依据）；
+- `PreRunResidual/PostRunResidual`：运行前/后残留进程清理情况（保证每次都是干净启动）。
+
+### 12.4 日志字段速查
+
+运行期 stderr 日志（`_diag/<tag>_err.log`）里各类行的含义：
+
+| 行首 | 例子 | 说明 |
+|---|---|---|
+| `[fps]` | `FPS: 9 (observed new frames/sec), kicks=603, vsyncTick=892 new_fps=9.990 present_attempts=10 window_ms=1001` | 每秒的帧率快照：`FPS` 是显示值，`kicks` 是 VU1 的 kick 次数累计，`vsyncTick` 是垂直同步节拍累计；**卡死时 `vsyncTick` 不再增长、`FPS`→0** |
+| `[vfunc]` | `taken=1567488 fallback=0 fb_pcs: … start_pcs: … 1ee0_why: … img: d6b2281a:1567488/1567488/0/8` | 快引擎的周期统计：taken/fallback、失败分布 `fb_pcs`、入口分布 `start_pcs`、镜像统计 `img: hash:runs/taken/fb/offbits` |
+| `[dx11]` | `presents=630 empty=10 gpuPrims=8975280 gpuDraws=307672 avgBatch=29.172 cpuPrims=0 …` | DX11 后端的出帧统计（`gpuPrims` 是 GPU 图元计数，`cpuPrims=0` 说明未走 CPU 软件路径） |
+| `[dx11p]` | `first frame: tex=640x512 crop=640x448 valid=640x448 swap=1600x900 …` | DX11 呈现器首帧的纹理/裁剪信息 |
+| `[probe] bq display …` | `DISPFB=0x0000000000001070 DISPLAY=0x0037F9FF0203328C -> w=512 h=448 fbw=8 psm=0` | `UploadFrame` 里解析出的显示区域（w/h 就是按 DISPLAY/SMODE2 算出来的裁剪尺寸） |
+| `[gs:warn]` | `IMAGE packet truncated #1: avail=0 expected=2048` | GS 后端对 GIF 包的告警（见第九章，属于已知噪音） |
+| `[ee:irq]` | `dmac cause=8 delivered with no registered handler (unmatched=2)` | EE 中断分发情况 |
+| `[cid1lat]` / `[dvd]` | `vbl=513 delivered=1 pending=0` / `op=b lsn=110961 bytes=45154 cost=56.7ms due=+4 vbl` | 光驱/文件读取相关的周期日志 |
+| `[gc]` | `worker=240 spr_init=0 spr_scan=0` | 某后台 worker 统计 |
+| `[prof]` | `fps=1 ee_ms=885.45 gs_ms=0.00 xfer_ms=0.02 present_ms=9.18 prims=0 pixels=0` | 每帧耗时分解 |
+| `[ft]` | `n=1 p50=11652.3 p95=… max=11652.3 ms` | 帧时分布 |
+| `[sdl-frame]` | `upload #2 640x512 stride=2560 bytes=1310720 …` | SDL 前端的帧上传 |
+| `[frame:upload]` / `[probe] ep ev` / `[vitrace]` / `[vfbdump]` / `[r16d]` | 见前文 | 本轮的诊断类日志（部分为 R17-DBG 插桩，修复后已移除） |
+| `[missing-target]` / `[renderer-recovered]` | 见前文 | 缺失函数策略 / 渲染器恢复提示 |
+
+### 12.5 常见坑清单
+
+1. **构建没结束就跑**：`link.exe` 还在跑时 exe 不可用；要等 `BUILD_EXIT=0`。
+2. **改了源文件忘了重编**：每次实验前先确认 exe 时间戳晚于最后一次源码修改；本次全程用「buildN 日志 + exe 时间戳」双重确认。
+3. **诊断打印写进 `fprintf(stderr)`**：运行时 stderr 已重定向，必须走 `ps2xSafeLog`（第六章）。
+4. **探针开关互相打架**：`PS2X_PROBE_VU3D=1` 会把 `s_vuAnyProbe` 置真、导致快引擎整条关闭（`s_vu1FuncCfgOk=false`）；想「快引擎开着又看事件」必须用独立开关 `PS2X_VIF1_TRACE_RING`（第六章）。
+5. **PowerShell 单次调用超时**：前台跑长构建会被杀（甚至可能把正在跑的 link 一起带走），长任务必须用后台进程。
+6. **环境变量优先级**：脚本的 BaselineEnv 会覆盖调用方环境，`ExtraEnv` 优先级最高；每次对照实验最好用 `_run.json` 里的 `EffectiveEnv` 核对一遍。
+===== END FILE =====
+===== FILE: q13.md | Size=10111 | Hash=5606D2504687 =====
+## 第十三章　关键源码导读（上）——VIF1 解释器
+
+本章把 `ps2_vif1_interpreter.cpp` 里与本故障相关的结构按阅读顺序讲一遍。可以当作这份代码的「带读」。
+
+### 13.1 入口与主循环骨架
+
+VIF1 数据的主要入口是 `PS2Memory::processVIF1Data(...)`（同步/worker 两条路径最终都会走到它）。它的大结构是：
+
+```cpp
+void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+{
+    …（性能统计、探针初始化、VP 事件队列准备等）
+    uint32_t pos = 0;
+    while (pos + 4 <= sizeBytes)
+    {
+        if (axStallNext) { … return; }
+        if (g_vif1PendingStc.load(…) && g_vif1PendingStc.exchange(false, …))
+            vif1_regs.stat &= ~((1u << 8) | … | (1u << 13));
+
+        /* R16-D 块原来就在这个位置（已删除） */
+
+        uint32_t cmd;
+        memcpy(&cmd, data + pos, 4);
+        pos += 4;
+        uint8_t opcode = (cmd >> 24) & 0x7F;
+        uint16_t imm   = cmd & 0xFFFF;
+        uint8_t num    = (cmd >> 16) & 0xFF;
+        const bool irq = (cmd & 0x80000000u) != 0u;
+
+        if (opcode == VIF_NOP) { … continue; }
+        else if (opcode == VIF_STCYCL) { … }
+        …
+        else if (opcode == VIF_DIRECT || opcode == VIF_DIRECTHL) { … }
+        else if ((opcode & 0x60) == 0x60) { … UNPACK … }
+        …（MPG、FLUSH、MSCAL/MSCALF/MSCNT、STMASK/STROW/STCOL…）
+    }
+}
+```
+
+关键点：
+
+- `pos` 是 4 字节对齐的字节游标；每条指令读完 4 字节命令字之后，各分支自己去消费载荷（例如 DIRECT 消费 `qwCount*16` 字节、UNPACK 按 `num` 与格式消费、STROW/STCOL 消费 3 个 32-bit 字、MPG 消费 `(num+1)*8` 字节）。
+- **任何「把 `pos` 推到别处」的逻辑，都在改变后续字节的解析方式**——R16-D 就是这个类型的问题。
+- `recordEpEvent(...)` 的调用点散布在各分支里，用于给 VU3D 探针/事件环提供「发生过什么」的记录（默认关闭）。
+
+### 13.2 指令分支逐个说
+
+- **NOP（0x00）**：什么都不做，`pos` 已经 +4。这也是为什么 R16-D 的 `peek=00000000` 很可能是一条正常 NOP：在 R15 的解析里，`0x00000000` 会被当成 NOP 跳过。
+- **STCYCL（0x01）**：设置 UNPACK 的「填充循环」参数（`cl`、`wl`），即一行补多少分量、写多少分量。
+- **OFFSET（0x02）**：设置 `ofst`（偏移），并把 `tops` 设为 `base`（`vif1_regs.stat` 的缓冲位清零）。vitrace 里的 `OFFSET val=0x202 tops=0`、`OFFSET val=0x101 tops=4` 就是它。
+- **BASE（0x03）**：设置 `base`（VU1 数据区的基址，单位 qword，&0x3FF）。vitrace 里 `BASE val=0x303` 是它。
+- **ITOP（0x04）**：设置 `itops`。
+- **STMOD（0x05）**：设置 UNPACK 的掩码模式（mode 0/1/2/3；`mode=2` 表示按 row/col 掩码处理）。
+- **FLUSHE/FLUSH/FLUSHA（0x10/0x11/0x13）**：刷新。`recordEpEvent("FLUSH op=0x%02X")` 里 op 就是这三个值。
+- **MSCAL（0x14）/MSCALF（0x15）**：从 `imm` 指定的 VU1 微程序地址启动 VU1。`runTop = vif1_regs.tops & 0x3FF`；`dbf = (stat>>7)&1; tops = dbf ? base : base+ofst; stat ^= 1<<7`（双缓冲翻转）。事件文案为 `%s pc=0x%03X top=%u itop=%u tops=%u`——**注意这里 `pc` 是微程序入口（imm），`top` 是当前 `tops`（作业表地址）**，两者容易混。
+- **MSCNT（0x17）**：从当前 PC 继续执行（事件文案 `MSCNT top=%u itop=%u tops=%u`）。
+- **STMASK（0x20）**：设置掩码（4 个 32-bit 行值）。vitrace 里的 `STMASK mask=0xA0A0A0A0` 等。
+- **STROW（0x30）/STCOL（0x31）**：写入掩码的行/列（各 3 个 32-bit 数据字，紧跟指令之后）。在正常区里 `STMASK` 之后常跟 `STROW`（如 `STROW row=3F800000 3F800000 3F800000 00000000`）；在错位区里它们的载荷变成了 `30303030 2628282C …` 这种像素值。
+- **MPG（0x4A）**：把 `num` 条微指令拷进 VU1 指令内存（会调用 `markVU1CodeModified()` 并让快引擎的镜像缓存重新计算）。
+- **DIRECT（0x50）/DIRECTHL（0x51）**：把 `imm` 个 qword 原样转发给 GIF（GIF 包）。`qwCount==0` 表示 65536 个。载荷被截断时（`qwCount > availableQw`）会记 `truncated` 并以 `pos = sizeBytes` 结束本块。
+- **UNPACK（0x60～0x7F）**：最复杂的一个，见 13.3。
+
+### 13.3 UNPACK 的解包细节
+
+opcode 的位结构：`0b011m vvvl`——`vn=(opcode>>2)&3`（分量数 1～4），`vl=opcode&3`（位宽），`m=(opcode&0x10)!=0`（是否启用掩码）。位宽与 `vl` 的对应：
+
+| vl | 位宽 | 备注 |
+|---|---|---|
+| 0 | 32 位 | 直接是浮点/整数 |
+| 1 | 16 位 | 半个字 |
+| 2 | 8 位 | 一字节 |
+| 3 | 4 位（当 vn==3 时）/16 位 | V4-4/V4-16 特例 |
+
+事件行里的字段含义：
+
+- `dest`：目标 VU1 qword 编号（已含 `tops` 偏移，&0x3FF）；
+- `num`：UNPACK 的 `num` 字段（要写多少个 qword）；
+- `cl`、`wl`：来自 STCYCL 的填充循环（`cl`=循环长度、`wl`=写入长度，通常都是 1）；
+- `flg`：UNPACK 的 flg 位（是否带额外标志）；
+- `tops`：当时的 `tops` 值；
+- `src`：数据来源地址（很多行显示 0xFFFFFFFF，表示「块内直接读」/无独立来源指针）；
+- `w0…w3`：源数据的前 4 个 32-bit 字（**这是判断「解的是什么数据」最直接的窗口**）；
+- `mask`：当时生效的掩码；
+- `mode`：掩码模式；
+- `row`、`col`：当时生效的掩码行/列。
+
+`UNPACK-RB` 是「快速解包路径」写完之后的回读校验（readback）：`eff`=实际生效的目标起始 qword，`first_written_qw`/`last_qw` 是首尾被写入的 qword 的回读值。第七章里最能说明问题的证据就是：
+
+```
+507: UNPACK cmd=0x6C dest=28 num=2 … mask=A0A0A0A0 mode=2 row=30303030 2628282C 221F2226 1C1C1F22 col=…
+508: UNPACK-RB eff=28 first_written_qw=303031C0 26282C27 221F2620 1C1C1F22 last_qw=303031EB 26282C3E 221F2623 1C1C1F2F
+```
+
+即「一条带掩码的 UNPACK 把 row/col 里的像素样数据写进了 q28/q29」，回读值就是 vfbdump 里看到的 `q28/q29`。
+
+### 13.4 DIRECT 分支与 pending-image 状态机
+
+DIRECT 分支（R15 原有、保留至今）的骨架：
+
+```cpp
+else if (opcode == VIF_DIRECT || opcode == VIF_DIRECTHL)
+{
+    uint32_t qwCount = imm;
+    if (qwCount == 0) qwCount = 65536;
+    const uint32_t availableQw = (sizeBytes - pos) / 16u;
+    const bool truncated = qwCount > availableQw;
+    if (qwCount > availableQw) qwCount = availableQw;
+
+    if (qwCount > 0)
+    {
+        const bool directHl = (opcode == VIF_DIRECTHL);
+        if (m_vif1PendingPath2ImageQwc != 0u)
+        {
+            // 上一段 IMAGE 还欠数据：把本 DIRECT 载荷的前 chunkQw 当图像数据
+            const uint32_t chunkQw = std::min<uint32_t>(m_vif1PendingPath2ImageQwc, qwCount);
+            …拼 tag（NLOOP=chunkQw，补齐时置 EOP，FLG=IMAGE）…
+            …提交 Path2 包（vpPushEvent(VP_GIF2) 或 submitGifPacket）…
+            m_vif1PendingPath2ImageQwc -= chunkQw;
+            if (m_vif1PendingPath2ImageQwc == 0u) m_vif1PendingPath2DirectHl = false;
+        }
+        else
+        {
+            …把整段载荷作为 DIRECT 数据提交（VP_GIF2 / submitGifPacket）…
+            const uint32_t pendingImageQw = pendingGifImageQwc(data + pos, qwCount * 16u);
+            if (pendingImageQw != 0u)
+            {
+                m_vif1PendingPath2ImageQwc = pendingImageQw;   // 记欠账
+                m_vif1PendingPath2DirectHl = directHl;
+            }
+        }
+    }
+    pos += qwCount * 16;
+    if (truncated) { pos = sizeBytes; break; }
+    continue;
+}
+```
+
+这个状态机值得再强调三点：
+
+1. **`pending` 的「欠账」只在 DIRECT 分支内部流转**：欠账记在 DIRECT 分支末尾，兑现也在 DIRECT 分支开头。中间穿插多少条别的 VIF 指令都不影响它（那些指令照常执行）。
+2. **兑现时是在 DIRECT 载荷内部切块**：`chunkQw = min(pending, qwCount)`。假如一条 DIRECT 载荷里既有「欠的图像数据」又有别的 GIFtag，理论上是按 qword 数机械切分的——这是因为 DIRECT 载荷本身就是 GIF 字节流，GIF 侧只认字节不认 VIF 边界。
+3. **截断处理**：`truncated` 时 `pos = sizeBytes; break;`——这块数据到这里结束，下一块 `processVIF1Data` 调用从新数据继续（pending 跨块保留）。
+
+### 13.5 EP 事件环的原始设计
+
+第一章/第六章已经说过 `ps2x_probeEvent` / `ps2x_probeDump` / `recordEpEvent` 的结构（`s_epRing[128][256]`、`s_epTotalEvents`）。它们服务于 `PS2X_PROBE_VU3D=1` 这套「VU3D 探针」：除了事件环，还有 `[probe] …` 系列日志、`ps2x_probeDump()` 的 stdout 输出等。本次排查只是临时扩充了环的容量、加了一个独立开关与一个 stderr 出口（修复时已全部还原）。
+
+### 13.6 提交侧：`submitGifPacket` 与 VP 事件队列
+
+- 非 VP 模式：DIRECT 载荷或合成包直接 `submitGifPacket(GifPathId::Path2, ptr, size, true, directHl)`，进入 GIF 仲裁器（`ps2_gif_arbiter.cpp`）的队列，由 GS 异步 worker 消费。
+- VP 模式（`vpOn`）：把包数据 `push_back` 到 `s_vpKeep`（保持存活），构造 `VpEvent{kind=VP_GIF2, hl, p, n, t}` 入队（`vpPushEvent`），在合适的时机按序发出；`dualOn` 时还要给事件打时间戳 `s_vpTurnT++`。
+- 这两条路径在 R16-D 里都被复制了一份（`if (vpOn) … else submitGifPacket(...)`），所以 R16-D 吞掉的字节不会「丢掉」——它们被当作图像数据「发给了 GS」，只是 VIF1 这边的指令流被破坏了。
+
+### 13.7 本章小结
+
+- VIF1 解释器的核心是 `pos` 游标 + 各指令分支的载荷消费；任何改变 `pos` 推进方式的逻辑都会改变后续所有字节的解释。
+- DIRECT 分支里已经有一套完整的 pending-IMAGE 状态机（R15 原有），它只在 DIRECT 分支内部流转，不干扰中间的 VIF 指令。
+- R16-D 在循环顶部插入的那段「跳过 chunkQw 个 qword」的逻辑，正是从根上破坏了 `pos` 游标的共识。
+===== END FILE =====
+===== FILE: q14.md | Size=8027 | Hash=367AAF66C3F0 =====
+## 第十四章　关键源码导读（下）——VU1 快引擎与其它模块
+
+### 14.1 `vu1FuncRun` 入口
+
+`vu1FuncRun(vu, startPC, top, itop, kicks, gif, vxA)` 是快引擎的总入口。按顺序做这些事：
+
+1. `kicks.clear(); gif.clear(); s_fbPc = 0;`；
+2. 记录 `pc = startPC & 0xFFFF`；
+3. **fx-program 特例**：若 `pc` 是 `0x0000 / 0x04A0 / 0x0A18` 且当前镜像的 mask bit63 置位，则调用对应的 `fxProgram0000/04A0/0A18`；失败则回滚并 `return false`；
+4. **入口白名单**：`oneShot = (pc == 0x40)`；若 `pc != 0x08 && !oneShot` → `s_fbPc = 0xF001; ++s_startPcs[pc]; return false;`；
+5. **学习型跳过（memo）**：256 项直接映射表，键是 `ilw(vu, top, 0)`（即 `q[top].x` 的低 16 位，也就是 `vi1`）；连续 4 次以上 fallback 的键会被「跳过」（每 64 次还试一次），跳过时 `s_fbPc = 0xF040`。这就是 `[vfunc]` 行里 `taken` 卡死而 `fallback` 只缓慢增长的一部分来源；
+6. 清空 `UndoLog`（`undoLog().clear()`）；
+7. 调 `vu1FuncRunInner(...)`；
+   - 成功 → 返回 true；
+   - 失败 → 回滚 UndoLog（把被改写的 qword 恢复原值）、清 `kicks/gif`、`m->streak++`、返回 false。
+
+### 14.2 `vu1FuncRunInner` 与 36 个 handler
+
+主循环（第一章 2.4 节引过）的核心三行：
+
+```cpp
+vi13 = static_cast<uint16_t>(vi13 + 1u);
+const uint16_t vi2 = ilw(vu, static_cast<uint32_t>(vi13) - 1u, 1);
+const uint32_t h = (static_cast<uint32_t>(vi1) << 3) & 0x3FFFu;
+```
+
+`switch(h)` 的 36 个 case，本次排查直接引用/看到过的几个：
+
+| h | 语义（按源码注释） |
+|---|---|
+| `0x0000` | 程序结束（E bit）→ `return true` |
+| `0x0050` | `XGKICK 1023`：`kick(vu, 1023, kicks, gif)` |
+| `0x0060` | `JR vi15 only`（直接跳转） |
+| `0x0070` | `vi2 -= vi12; vi13 = vi2 + vi12`（流式跳转） |
+| `0x0088` | `XGKICK vi13; vi13 += vi2` |
+| `0x0C80` | 拷贝循环：读表头 z 分量当起点 `vi3`，`do { vf1 = LQI(vi13++); SQ vf1 -> (vi3++) } while (vi3 != vi2)`；次数越界（0 或 >1024）则 `s_fbPc = 0xF020; return false` |
+| `0x0AF0` | 调 `handler0AF0(R, vu, vi13)` |
+| `0x1C48` | 入口检查：`vi1_0 = ilw(vu,1018,0); n = ilw(vu,1018,3); if (n==0 || n>1024) return false; base = vi1_0 + R.vi[12]; if (((vi13 - base) & 0x3FF) < n) return false;`——**这就是 vfbdump #1 失败的原因（q1018 全 0 → n==0）** |
+| `0x1EE0` / `0x1EF0` | 与 1ee0_why 统计相关的两个 handler（hprof 里还有 `ilw(vu,1011,1) < 0` 时改记 0x2440 的特例） |
+
+其余 handler 的语义在本次排查中不需要逐一展开；关键是它们都以 `h`（字节地址）来区分、且都假设 `vi1=ilw(vu,top,0)` 给出的是这些地址之一。
+
+`[vfunc]` 报告中的 `fb_pcs` 分布（例如修复前 `fb_pcs: 17E0:4 3E78:3 01F0:3 1370:3 1DE0:3 0888:3 2C30:3 24C0:3`）说明**在错位数据上，落到各种「不在 36 个 handler 里」的 h 是普遍现象**（17E0、3E78、01F0、1370、1DE0、0888、2C30、24C0 全不在受支持列表里）。
+
+### 14.3 `imageSelect` 与镜像缓存
+
+- `kImageHash = 0x86503d3905e35276ull`（16 KB VU1 代码镜像的 FNV-1a 哈希）。
+- `HSig` 结构：`{uint16_t pc; uint8_t n; uint16_t r[9][2]; uint64_t h;}`——每个 handler 的「起始地址 + 若干代码范围 + 该范围的哈希」。
+- `imageSelect(hash, code)`：遍历 `s_imgCache[8]` 找命中槽；找不到就在空槽里新建，计算 36 位 mask（某段的哈希匹配则置位）、置 bit63（fx 哈希匹配时）、填 `hash>>32` 供报告。
+- 判定「这个镜像能不能走快引擎」的条件是 `(mask & 0x8000000000000001ull) != 0`（第 0 号或 fx 位命中）。本作两个版本都是 `d6b2281a:…/…/…/8`（offbits=8，即 36 位里 8 位没中——正常现象，因为 36 个 handler 签名里有些本来就是可选的）。
+
+### 14.4 `UndoLog` 与 `s_fbPc` 错误码
+
+- **UndoLog**：快引擎每改一个 qword（store 到 VU1 数据内存）都会先记下原值；fallback 时全部恢复。这是为什么「快引擎失败不会污染 VU1 数据」——所以第四章 vfbdump 里看到的脏数据不是快引擎自己留下的。
+- **`s_fbPc` 错误码**（本次见到的）：
+  - `0xF001`：startPC 不在白名单（既非 0x08 也非 0x40）；
+  - `0xF020`：0x0C80 handler 的拷贝次数越界；
+  - `0xF040`：memo 跳过（连续 fallback 学习机制）；
+  - `0x4000 | h`：镜像 mask 没命中（`row != 0xFF && ((imgMask >> row) & 1) == 0`）；
+  - `h` 本身：switch default（未知 handler）或 handler 内部 `return false` 前的赋值（如 `s_fbPc = 0x0AF0` 等）。
+- 修复前 vfbdump 里大量 `fbPc=0E00/33E8/29F0/2FC8/1F20/1FF8/0430` 属于「switch default（未知 handler）」类；`fbPc=1C48` 属于「handler 内部 guard 失败」类。
+
+### 14.5 `EeScheduler::run` 与 `dispatchGuestBranch`
+
+- EE 侧被重编译的代码以「函数指针表 + 上下文」形式组织，中央调度器按 `ctx.pc` 逐函数派发。
+- `dispatchGuestBranch` 处理「guest 分支」——包括直接跳转（DirectJump）与间接跳转（IndirectJump）。R16 把「目标函数存在时嵌套调用 `targetFn(...)`」改成了「设置 `ctx->pc = targetPc; return false;` 交还中央调度器」。
+- 该改动理论上保持语义：`return false` 让当前函数体提前结束，中央循环下一轮按 `ctx.pc` 派发目标函数。本次排查没有发现它与黑屏有关的证据（而且 R16-D 消融后一切正常），暂列「已观察、未发现异常」。后续如果要彻底确认，可以在 R16-D 已修复的基础上单独做「跳转语义」的 A/B 对照（把该分支改回嵌套调用，跑同一段 60 秒对比）。
+
+### 14.6 `UploadFrame` 的显示裁剪流程
+
+`UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight, uint64_t renderTick, bool skipLatch)` 里与显示区域相关的段落（顺序）：
+
+1. 读 DISPFB/DISPLAY：先读 `0x70`（DISPFB1）与 `0x80`（DISPLAY1）；若两者都为 0 再读 `0x90`/`0xA0`（第二组）；
+2. 拆字段：
+   - `dw_bq = (display64 >> 32) & 0x0FFF`；
+   - `dh_bq = (display64 >> 44) & 0x07FF`；
+   - `magh_bq = (display64 >> 23) & 0x0F`；
+   - `dispW_bq = (dw_bq + 1) / (magh_bq + 1)`；
+   - `dispH_bq = dh_bq + 1`；
+3. **隔行折半门控**（R16 新增，R17 修正偏移）：
+   - `smode2_bq = read64(0x12000000 + 0x0020)`（原为 `0x0040`，错误）；
+   - `if ((smode2_bq & 1) && dispH_bq > 448 && dispH_bq <= 896) dispH_bq = (dispH_bq + 1) / 2;`
+4. 兜底：`if (dispW_bq < 64 || dispH_bq < 64) { dispW_bq = 640; dispH_bq = 448; }`；
+5. 拆 DISPFB：`fbw_bq = (dispfb64 >> 9) & 0x3F; psm_bq = (dispfb64 >> 15) & 0x1F;`；
+6. 打一次 `[probe] bq display DISPFB=0x… DISPLAY=0x… -> w=%u h=%u fbw=%u psm=%u`（`s_bqDisplayLogged` 只打一次）；
+7. 裁剪（环境变量 `PS2X_CROP_PRESENT` 未设或不为 `0` 时）：
+   - `if (height > dispH_bq) height = dispH_bq;`
+   - 把 `s_scratch` 里 `validBytes = FB_WIDTH * dispH_bq * 4` 之后的尾部清零；
+8. 逐行把 `s_scratch` 拷进 `s_uploadBuffer`（行宽 `FB_WIDTH*4`），再 `ps2xSdlUploadFrame(...)`。
+
+本次两次实跑的相关日志：修复前 `[probe] bq display … -> w=512 h=896 fbw=8 psm=0`；修复后 `… -> w=512 h=448 fbw=8 psm=0`。
+
+### 14.7 `gsRegPtr` 与 GS 特权寄存器
+
+`ps2_memory.cpp` 的 `gsRegPtr` 是「IO 地址 → 寄存器字段」的映射表（详见第十一章）。要点：
+
+- 基址 `PS2_GS_PRIV_REG_BASE = 0x12000000`；`off = (phys - 基址) & ~0x7`；
+- `0x0020 → gs.smode2`、`0x0040 → gs.synch1`；
+- CSR 在 `0x1000` 处，因为它是 `std::atomic<uint64_t>`，单独走 `writeCsrHalf/Full/gs.csr.load()`，不在 `gsRegPtr` 里；
+- `0x1010 → imr`、`0x1040 → busdir`、`0x1080 → siglblid`。
+
+结论：无论从 `gsRegPtr` 的映射还是从 PS2 的寄存器手册看，**SMODE2 在 `0x0020`，`0x0040` 是 SYNCH1**。`UploadFrame` 的那行 `read64(0x12000000 + 0x0040)` 是确凿的偏移笔误。
+===== END FILE =====
+===== FILE: q15.md | Size=7391 | Hash=B98951466B8C =====
+## 第十五章　实验记录全表
+
+这一章把本轮排查做过的所有实跑/构建按时间顺序整理成表，方便逐条回溯。凡是有具体数字的都以对应 `_diag/<tag>_err.log` / `_run.json` 为准；个别实验只留下了定性结论，则如实标注。
+
+### 15.1 构建记录
+
+| 构建 | 对应改动 | 结果 |
+|---|---|---|
+| build1 | 初版插桩（VU3D 探针外置 stderr 出口 `ps2x_epDumpToStderr`） | 未过编译：`C2598`（链接规范需在 .cpp 中，不能放头文件）+ `C1075`（`vu1_func.inc` 尾部多一个 `}`） |
+| build2 | 修正 `C2598`/`C1075`（声明改到 `ps2_vif1_interpreter.cpp`，`vu1_func.inc` 尾部删多余 `}`） | 编译通过；实跑发现「探针互斥」：开了 `PS2X_PROBE_VU3D=1` 后不产 vfbdump；改用 `PS2X_VIF1_TRACE_RING` 独立开关 |
+| build3 | EP ring 扩到 512、加 `PS2X_PROBE_VU3D` 外的 stderr dump、vfbdump 插桩 | BUILD_EXIT=0；实跑 `r17_fbdump` 成功拿到 8 条 `[vfbdump]` |
+| build4 | 加 `[vitrace]` R16-D-free 追踪（ring 512）与 `PS2X_VIF1_TRACE_RING` | BUILD_EXIT=0；`r17_vtrace4` 拿到 `ring total=10701 showing last 512` |
+| build5 | 加 R16-D 消融开关 `PS2X_VIF1_NO_R16D=1` 与 `[r16d]` 命中日志 | BUILD_EXIT=0；`r17_r16dtrace` 拿到 80 条 `[r16d]`；`r17_nor16d` 证明消融后正常 |
+| build6 | 删 R16-D 块 + 清理全部 R17-DBG 插桩（还原 ring=128、删除 `ps2x_epDumpToStderr`、还原 vu3dProbe） | 第一次清理后编译通过但 exe 时间戳显示 15:27:27 时 BUILD_EXIT 未出现（构建未完成，不可用） |
+| build7 | 清理收尾（删 fbDump 系列与 `vu1_func.inc` 声明、删 `t_fbRing/t_fbVi/s_fbDumpCount` 等） | BUILD_EXIT=0（exe 15:41:45），即「修复版」 |
+| build8 | `ps2_runtime.cpp` SMODE2 偏移 0x40→0x20 | BUILD_EXIT=0（exe 15:52:54），即「fix2」 |
+
+判断标准始终是三条：`BUILD_EXIT=0`、`ninja/cl/link` 进程清空、exe 时间戳更新。
+
+### 15.2 实跑记录
+
+| tag | 目的 | 关键设置 | 结果 |
+|---|---|---|---|
+| `r15_default_hwrt2` | R15 基线 | 默认（HW_RT DX11） | 正常：taken=83392、fallback=0；截图：开场过场正常（草地/角色） |
+| `r16_hwrt_probe_90s` | R16 故障现场 | 默认 | 黑屏：FPS→0；截图：大面积黑，左侧露出蓝色冻结场景；`frame_publogo.png` 512x448 全黑（最大像素≈5） |
+| `r16_verify` / `r16_verify_imm` 等 | 验证「新镜像/立即数路径」假说 | 含 `PS2X_VU_IMM=1`、`IMMF=1`、`PS2X_VU1_FAST=1` 等组合 | 均**无效**，仍黑屏（该组实验未留下可用日志，仅记录结论） |
+| `r17_func0` | 排除快引擎解释器问题 | `PS2X_VU1_FUNC=0` | 卡在 `vsyncTick=534`、`eePc=0x27BC60`、stall:fns 0x3b2c00/0x3b2ef8/0x3b2ce8/0x3ac9d8/0x3b14f0；截图全黑 avg 0.13。**结论：慢解释器同样卡死 → 问题不在快引擎** |
+| `r17_fbdump` | VU1 快引擎 fallback 现场取证 | `PS2X_VU1_FBDUMP=1` | 拿到 vfbdump #0–#7（`_diag/r17_fbdump_err.log` 674–699 行）：#0 pc=0008 top=001C n=1 seq 0E00；q28–q32/params 全部带像素值/NaN；#1 pc=0040 top=0303 因 q1018 全 0 的 n==0 guard 失败；#2–#7 fbPc 各异（33E8/29F0/2FC8/1F20/1FF8/0430），params 出现 7F7FFFFE 等饱和值 |
+| `r17_vtrace` / `r17_vtrace2` / `r17_vtrace3` | 迭代 vitrace 追踪（早期版本被 ring 128 截断或互相干扰） | `PS2X_VIF1_TRACE_RING=1` | 早期结果用于定位「需要把环扩到 512」；最终版见下一行 |
+| `r17_vtrace4` | 最终版 VIF1 指令追踪 | `PS2X_VIF1_TRACE_RING=1`（+ 512 环） | `ring total=10701 showing last 512`：0–324 正常（UNPACK dest=517/537/557/514/516 + MSCAL pc=0x008，top 0/514 交替）；325 起错位（FLUSH 0x11、UNPACK cmd=0x7A dest=252 num=250 w0=FAFAFAFA…）；377 MSCALF pc=0x9898；492 STROW 30303030…；507 UNPACK cmd=0x6C dest=28 num=2 mode=2 row=30303030…；508 UNPACK-RB 回读 q28=303031C0 26282C27 221F2620 1C1C1F22 / q29=303031EB 26282C3E 221F2623 1C1C1F2F；511 MSCAL pc=0x008 top=28 itop=4 tops=771 |
+| `r17_r16dtrace` | R16-D 命中追踪 | 默认 + `[r16d]` 日志 | hit#1 pos=2584 size=7520 availQw=308 pending=128 peek=00000000 consume-as-image；hit#2 pos=4752 pending=4 peek=00000000；#1–#24 相同；#25 size=305656 pos=2584 pending=128；#27 pos=6976 pending=16384；#28 pos=269240 pending=64；共 80 条（上限） |
+| `r17_nor16d` | R16-D 消融实验 | `PS2X_VIF1_NO_R16D=1` | **正常**：FPS 9–11、vsyncTick 911、taken=1576320、fallback=0；截图：标题画面（月亮/角色群像/文字） |
+| `r17_fix1` | build7（删 R16-D）验证 | 默认 | **正常**：FPS 9–10、vsyncTick 912、taken=1567488、fallback=0；`[dx11] presents=630 gpuPrims=8975280 gpuDraws=307672 avgBatch=29.172 cpuPrims=0`；`[probe] bq display … w=512 h=896 fbw=8 psm=0`；截图：标题画面正常渲染 |
+| `r17_fix2` | build8（SMODE2 修复）验证 | 默认 | **正常**：`[probe] bq display … w=512 h=448`；FPS 7、vsyncTick 743、taken=838976、fallback=0；截图：标题动画帧 |
+
+### 15.3 三态对照表
+
+| 指标 | R15 基线 | R16/R17 故障（修复前） | 修复后（fix1） | NO_R16D 消融 | fix2 |
+|---|---|---|---|---|---|
+| FPS | 正常 | 0（卡死） | 9–10 | 9–11 | 7 |
+| vsyncTick（60 秒末） | 正常推进 | 停滞 | 912 | 911 | 743 |
+| taken | 83392 | 321 | 1567488 | 1576320 | 838976 |
+| fallback | 0 | 191→639→1087→1535（持续上涨） | 0 | 0 | 0 |
+| 截图 | 开场过场正常 | 大面积黑（avg 0.13） | 标题画面 | 标题画面 | 标题动画帧 |
+| `[probe] bq display` 高度 | — | — | 896 | — | 448 |
+
+注：表中「—」表示该次运行未留下对应日志行。fix2 的 FPS 7 / vsyncTick 743 低于 fix1 的 9–10 / 912，按运行方差如实记录（两次均为 60 秒、同一默认环境、同一台机器，差异可能来自后台构建/杀软扫描等干扰；未专门复测）。
+
+### 15.4 假设—验证矩阵
+
+| 假设 | 验证手段 | 结果 | 结论 |
+|---|---|---|---|
+| 快引擎（vu1FuncRun）自身有 bug | `PS2X_VU1_FUNC=0` 走慢解释器 | 同样卡死（vsyncTick 534） | 排除：问题在快引擎之前的输入层 |
+| 是「新镜像/立即数」导致快引擎认不出 | `PS2X_VU_IMM=1`、`IMMF=1`、`PS2X_VU1_FAST=1` | 均仍黑屏 | 排除 |
+| VU3D 探针本身干扰了运行 | `PS2X_PROBE_VU3D=1` 单开 | 卡在 542 且不产 vfbdump（`s_vuAnyProbe` 关闭快引擎） | 排除（属探针互斥坑） |
+| VIF1 指令流被破坏 | vitrace 512 环 | 325 起明显错位、出现 16-bit 像素值当指令 | **成立** |
+| 错位来自 R16 的 R16-D | `PS2X_VIF1_NO_R16D=1` 消融 | 完全恢复正常 | **成立** |
+| SMODE2 偏移用错 | 对照 `gsRegPtr` 映射 + fix2 实跑 | `h=896 → h=448` | 成立（独立 bug，与黑屏无因果） |
+| 是 GS/Vulkan 后端问题 | 本 run 走 DX11，Vulkan 无关 | — | 排除 |
+| dispatchGuestBranch 跳转语义有锅 | R16-D 消融后一切正常 | — | 未发现关联 |
+
+### 15.5 一次「有效实验」应当留下什么
+
+从上面的记录可以看出，每个能作为证据的实验都具备三要素：**唯一 tag**（文件名可追溯）、**可复现的环境快照**（`_run.json` 的 `EffectiveEnv`/`ExtraEnv`）、**量化的对照指标**（FPS/vsyncTick/taken/fallback/截图统计）。缺任何一项，实验就只能算「试了一下」，不能写进结论。
+===== END FILE =====
+===== FILE: q16.md | Size=8849 | Hash=AF24D1B29AF0 =====
+## 第十六章　调试方法论与经验教训
+
+这次排查从「黑屏」到「定位到一段 15 行的代码」前后经历了多轮实验。回过头看，真正起作用的不是某个神奇的工具，而是一些很朴素的习惯。这一章把这些习惯整理出来，既是复盘，也希望能成为以后遇到类似问题时的检查清单。
+
+### 16.1 先定义「坏」是什么样子
+
+排查的第一步不是猜原因，而是把「黑屏」这个模糊的说法变成可量化的指标。本次用到的指标有：
+
+- **FPS 走势**：正常情况下每秒都有 `[fps]` 行输出且 `FPS` 是个位数到两位数；故障时 `FPS` 掉到 0 并且 `kicks`、`vsyncTick` 停止增长；
+- **截图统计**：`_run.json` 里的 `AverageR/G/B`、`UniqueColorsSampled`、`TopColors`，以及 `frame_publogo.png` 的「最大像素值≈5」——用数字说明「这就是黑屏」；
+- **`[vfunc]` 行**：`taken` 与 `fallback` 两个数字就能区分「快引擎在干活」还是「快引擎在不停回退」；
+- **`[dx11]` 行**：`presents`、`gpuPrims` 说明画面到底有没有被提交到 GPU。
+
+没有这一组指标，后面所有「好了 / 没好」都只是感觉。比如有人可能会说「标题动了就算好」——但我们看到 `r17_fix2` 的截图中标题动画在动，而 `r17_fix1` 是静止的标题画面，两者的量化指标都正常（vsyncTick 912 / 743、fallback 0），只是帧率不同。
+
+### 16.2 症状不是原因：fallback 是「症」不是「因」
+
+`fallback` 暴涨是这次故障最显眼的症状：`fallback 191→639→1087→1535` 一路往上，而 `taken` 停在 321。直觉上会想「那就去看快引擎为什么回退」。但我们已经用 `PS2X_VU1_FUNC=0` 证明「把快引擎整个关掉也一样卡死」——**快引擎不是罪魁，它只是「最先叫出来」的那个**。
+
+这条经验很通用：当一个子系统报错最多时，先问一句「把它关掉/换掉会不会仍然坏？」如果仍然坏，那它就不是根因，只是一个受害者。本次真正的根因（VIF1 解析错位）在更上游——VIF1 的字节流被 R16-D 吃错，导致 VU1 收到一堆垃圾指令，快引擎不认识这些「h」值，于是 fallback。
+
+### 16.3 控制变量的「三件套」：默认环境、单变量、同指标
+
+每次实验都遵循：
+
+1. **默认环境**：`PS2X_FRONTEND=sdl`、`PS2X_GS_DX11=1`、`PS2X_DX11=1`、`PS2X_GS_ASYNC=1`、`PS2X_VIF1_ASYNC=1`、`PS2X_EEDC=1`、`PS2X_SDL_RD=0`，加 ISO 与引导 ELF 的默认路径——基线环境固定，只通过 `-ExtraEnv` 加一个开关；
+2. **单变量**：一次实验只验证一个假设。`r17_nor16d` 只多了一个 `PS2X_VIF1_NO_R16D=1`；`r17_fix1` 什么开关都不加（直接验证代码改动）；`r17_fix2` 只多了一行偏移修正；
+3. **同指标**：60 秒、同一个截图间隔、看同一组字段（FPS、vsyncTick、taken、fallback、截图）。
+
+对照实验的价值在于「差异只有那一处」。如果一次实验同时改了三处，结果变好你也不知道是哪一处起作用，结果没变你也不知道是哪一处的错。
+
+### 16.4 消融实验：给嫌疑代码装一个「可以关掉的开关」
+
+这是本次最漂亮的一招：在真正删掉 R16-D 之前，先加一个环境变量开关 `PS2X_VIF1_NO_R16D`（在条件里写 `!g_r16dOff &&`），并给这段代码加 `[r16d]` 命中日志。然后：
+
+- 开着开关跑：正常（FPS 9–11、fallback 0）→ 直接证明「就是它」；
+- 关着开关跑（默认）：黑屏 + `[r16d]` 80 条命中 → 证明「它确实在频繁触发」；
+- 同时从日志里看到它「吞」的位置（pos=2584 pending=128、pos=4752 pending=4，每帧 7520 字节块内重复）→ 把「谁在触发、触发了多少、吞了多少」都说清楚了。
+
+**消融优先级高于直接改**：直接删掉也能验证，但如果删错了（比如删了之后正常其实是别的原因），你无法区分「删除修好了」和「这次运行恰好没触发」。带着开关 + 日志的版本能给你「因果」而不是「相关」。
+
+### 16.5 插桩的纪律
+
+本次插桩踩过也反复强调了这些点，后来都写进了清理清单：
+
+1. **默认关闭**：所有诊断逻辑都要有开关（`PS2X_VIF1_TRACE_RING`、`PS2X_VU1_FBDUMP`），不设时零开销、零输出；
+2. **用对通道**：运行时 stderr 被重定向，插桩必须用 `::ps2xSafeLog`，不能用 `fprintf(stderr)`（第六章）；
+3. **限流**：`[r16d]` 上限 80 条、`[vitrace]` 用 512 槽位环形缓冲；不限流的日志会把日志文件撑爆且淹没信息；
+4. **环要够大**：一开始 ring 只有 128 槽，结果最关键的 507–511 号事件被截掉，折腾了 `vtrace`、`vtrace2`、`vtrace3` 三轮才扩到 512 并拿到完整尾部证据（第七章）；
+5. **开关不要互相打架**：`PS2X_PROBE_VU3D=1` 会关掉快引擎（`s_vuAnyProbe`），所以看快引擎的现场时不能用它；要另起独立开关（`PS2X_VIF1_TRACE_RING`）；
+6. **清理要彻底**：修复提交前 `grep` 确认 `g_epRingAlways|g_r16dOff|ps2x_epDumpToStderr|fbDump|t_fbRing|t_fbVi|s_fbDumpCount|PS2X_VIF1_TRACE_RING|PS2X_VU1_FBDUMP|PS2X_VIF1_NO_R16D` 全无匹配——不留「反正关着」的死代码。
+
+### 16.6 一次只构建一次、一次只跑一个变量
+
+- 每次改源码 → buildN → 记录 BUILD_EXIT 与 exe 时间戳 → 跑一次 → 读日志 → 写记录。中途不叠加改动。
+- **不要在前一次构建没结束时改源码**：编译到一半的文件内容会不一致（build6 之间曾有一次「改了没编完」的混乱，最后的判断方式就变成「看 exe 时间戳 + BUILD_EXIT + 进程清空」三重确认）。
+- **长构建放后台**：前台等会被工具超时打断，连带影响正在运行的链接进程。
+
+### 16.7 常见认知陷阱
+
+- **「新镜像假说」**：看到 `img: d6b2281a` 跟以前不一样，就怀疑「是不是新镜像导致 handler 认不出」。后来确认：`d6b2281a` 这个 hash、`offbits=8`、以及 `logs\vucode_u1_d6b2281aa7efd05a.bin` 只有一份——镜像没变过。**在假设「数据变了」之前，先验证数据到底变没变。**
+- **「NaN 是原因」**：vfbdump #2 起的 `7F7FFFFE/7F7FFFFF/FF7FFFFE` 是饱和浮点，看上去很吓人。但它们是「垃圾指令把像素值当浮点运算」的**后果**，不是原因；起因是更早的指令流错位。
+- **「warning 一定要修」**：8 条 `[gs:warn] IMAGE packet truncated` 在 R15 基线、NO_R16D、fix1、fix2 里都有，和黑屏没有因果关系。修 bug 时把「本来就有的噪音」当成「新问题」会引入新的风险（见第十七章）。
+- **「FPS 高就是好，FPS 低就是坏」**：fix1 的 9–10 与 fix2 的 7 都在正常范围内（标题画面 60 秒跑 743～912 个 vsync tick，取决于负载），**只要 fallback=0、vsyncTick 在增长、画面在动，就是好的**。不要拿不同次运行的 FPS 精确比较。
+- **「把一切都归因于最近的改动」**：R16 的改动不少（STC、gs CLUT、dispatchGuestBranch、SMODE2 等），最后确认只有 R16-D 这一处是锅。一个一个排除，比「反正都是 R16 改的」靠谱。
+
+### 16.8 给后来者的检查清单
+
+遇到「黑屏/卡死」类问题，可以照着走：
+
+1. 用截图与日志把它量化（Average、UniqueColors、FPS、vsyncTick）；
+2. 看 `[fps]` 是否停、`vsyncTick` 是否不再增长、`[vfunc]` 的 taken/fallback 是什么形态；
+3. 试着把「出问题的子系统」关掉（`PS2X_VU1_FUNC=0`、换后端）——如果仍然坏，就往上找；
+4. 在更上游的数据入口加「指令追踪」（vitrace 之类的环）；
+5. 对照上一个好版本（R15 备份）做 diff，找出所有候选改动；
+6. 给每个候选做消融开关 + 命中日志；
+7. 逐个开关验证，找出唯一成立的；
+8. 删掉问题代码、清理插桩、重编、实跑验证；
+9. 写报告，把「排除过的」也写下来。
+
+### 16.9 关于「修得对」与「修得好」
+
+- **修得对**：删除 R16-D 后，功能回退到 R15 语义。有人会问「那 R16-D 原本想解决的问题怎么办？」——R16-D 是为了「DIRECT 后面紧跟的图像数据当独立包」这类场景写的；删除后，这类场景退回 R15 的行为（直接按 DIRECT 原样转发）。从实跑看，R15 行为下游戏标题、过场、动画全部正常，说明这个「增强」在本作里不是必需的。**修复的第一原则是恢复已知-good 的行为，而不是保留一个没被证明需要的「增强」。**
+- **修得好**：改动要小（只删一段 + 留 NOTE 注释）、清理干净（无残留死代码）、有验证（fix1 实跑）、记录在案（本报告）。
+===== END FILE =====
+===== FILE: q17.md | Size=4980 | Hash=4E2D59419D54 =====
+## 第十七章　遗留问题与后续建议
+
+### 17.1 关于那 8 条 `IMAGE packet truncated` 警告
+
+现象：在 R15 基线、NO_R16D、fix1、fix2 四份日志中，都出现了 8 条 `[gs:warn] IMAGE packet truncated #N: avail=0 expected=2048`（或 `expected=64`），时间点大体在 vbl≈236 附近。它们的含义是：GS 后端在解析 GIF 包时，看到一条声称要 `expected` 个字节的 IMAGE 包，但实际可用字节只有 0（已到包尾）。
+
+**为什么先判定它是「已知噪音」**：
+
+- 它在 R15 基线（没有黑屏、一切正常的那一版）里也有，所以它跟本次黑屏没有因果关系；
+- 它在修复后的两次实跑里照旧出现，但画面完全正常；
+- 它出现的时机在 vbl≈236 附近——大约是启动后「公布 logo / 早期过场」阶段，属于游戏自身的 GIF 拆包边界情况（例如一个 tag-only chunk，NLOOP 承诺了数据但本块已经结束，数据由后续块延续）。
+
+**如果将来要修，应该怎么做**（仅作建议，未实施）：
+
+1. 先在 `ps2_gif_arbiter.cpp` 里给这个警告补上下文：打印包起始地址、包总长、警告发生时已消费的字节数、这条 tag 的 NLOOP 与 FLG；
+2. 区分「确实截断（数据丢失）」与「tag-only chunk（数据在下一块）」——前者要修，后者应当静默延续；
+3. 对于「包尾出现 IMAGE tag 且 avail=0」的情况，应检查它是否属于「上一包承诺的 IMAGE 数据尚未填满，跨包续传」的合法情形；如果合法，不应该报 warn，而应记入 pending 状态；
+4. **绝对不要**在没有证据的情况下「为了让警告消失」而改 GS 解包逻辑——这正是 R16-D 犯的错：它假设「DIRECT 之后一定跟图像数据」，结果把正常的 VIF1 指令当成了数据吞掉。
+
+**特别提醒**：R16-D 的设计者很可能就是被这类「IMAGE 包看起来数据不够」的警告启发，想「在别处把数据补上」。修复过程中的一个教训是：**对警告动手之前，先弄清楚发出警告的那一方是不是真心觉得自己缺数据**——在本例里，GS 后端在 R15 语义下本来就能正常处理。
+
+### 17.2 R16 其它改动的回顾
+
+| R16 改动 | 是否与本次故障有关 | 后续建议 |
+|---|---|---|
+| R16-D「pending IMAGE 续传」 | **是（根因）** | 已删除 |
+| `UploadFrame` 的 SMODE2 隔行折半 | 否（独立 bug） | 已修（0x40→0x20），实跑确认 h=896→448 |
+| `dispatchGuestBranch` 改「回调度器」 | 未发现关联 | 可保留；若要更放心，可做一次「改回嵌套调用」的 A/B 对照（修复后跑 60 秒看指标是否一致） |
+| STC 清除时机调整 | 未发现关联 | 保留 |
+| GS CLUT 相关改动 | 未发现关联（本 run 走 DX11 后端） | 保留；如果以后跑 Vulkan 后端可顺带复测 |
+
+### 17.3 建议建立的回归检查
+
+1. **冒烟脚本**：以默认环境跑 60 秒，自动检查 `vsyncTick ≥ 500`、`fallback == 0`、`taken > 100000`、截图 `UniqueColorsSampled > 100`——任何一条不满足就标红。这能把「下次谁再改 VIF1 把黑屏改回来」第一时间拦住。
+2. **冒烟脚本的对照基线**：把 `r17_fix1` 的指标（FPS 9–10、vsyncTick 912、taken 1567488、fallback 0、presents 630、gpuPrims 8975280）记为「参考值」，用于快速比较。注意 FPS 有±2 左右的波动，不要当硬指标。
+3. **`[r16d]` 类调试开关的规范**：未来的临时消融开关统一前缀（如 `PS2X_DBG_`），并在提交前 grep 清理。
+4. **构建日志规范**：每次构建的 `BUILD_EXIT` 与 exe 时间戳写进一张 `builds.csv`，方便复现。
+
+### 17.4 关于清理与保留
+
+- `_diag/r16_backup/`：R15 源码副本（缺 `ps2_vu1_core.cpp`），建议保留到下一轮主线确认稳定后再清；
+- `_diag/r15_backup/`、`_diag/r14_phase1_backup/`：历史备份，建议保留；
+- `_diag/` 下大量 `r17_*` 日志与 `shot_*.png`：是这份报告的原始证据，建议连同报告一起归档；
+- `_diag/r17_report/q01.md～q37.md`：报告分篇草稿，合并成最终 md 后可删除或归档。
+
+### 17.5 待办清单
+
+| 优先级 | 事项 | 说明 |
+|---|---|---|
+| 中 | 8 条 IMAGE truncated 警告的上下文补全 | 先加日志再说，不动解包逻辑 |
+| 中 | dispatchGuestBranch 的 A/B 对照 | 在已修复版本上再做一次，确认无回归 |
+| 低 | 冒烟脚本 `smoke_check.ps1` | 把 17.3 的检查自动化 |
+| 低 | 补写 `_diag/README.md` | 记录各日志用途、各 tag 对应实验 |
+| 低 | 复测 fix2 的 FPS | 看看 7 与 9–10 的差异是否可复现（是否与后台负载有关） |
+
+### 17.6 一句话总结
+
+黑屏的根因已经修掉（删 R16-D），顺带修了 SMODE2 偏移；剩下的都是「不影响正确性、但值得跟进」的软事项。如果只做一件事，建议做 17.3 的冒烟脚本——它能在未来给出第一时间的警报。
+===== END FILE =====

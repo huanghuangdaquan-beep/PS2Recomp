@@ -1,0 +1,265 @@
+﻿===== FILE: 第7轮蜂群优化任务书.md | Size=35691 | Hash=E937A400619E =====
+# 第 7 轮蜂群性能优化 · 总控任务书（Autonomous Orchestrator）
+
+- 总控：MainAgent（本文件作者）
+- 执行集群：OrganizerAgent 下辖 6 个子代理（5 Builder + 1 Critic）
+- 日期：2026-12-17
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（子模块 `PS2Recomp`）
+- 参考圣经：`C:\Users\nb\Desktop\战神原生PC移植-技术详解.md`（下称《战神 MD》）
+- agx 技术助理咨询纪要：`_diag\agx_reply_round7.md`、`_diag\agx_reply_round7b.md`
+- 最新实跑基线：`_diag\run_opt_diag2_err.log`；上一轮统计基线：`_diag\run_opt_after2_err.log`
+- 机器：Intel Core i3-4170（2 核 4 线程 Haswell 3.7GHz）+ 12GB DDR3 + Intel HD Graphics 4400（DX11.1，无 Vulkan）+ Windows 10
+
+> 用户已明确选择“完全访问”模式；所有编译/改码/跑测直接在本机执行，无需再向用户请求确认。
+> 本任务书是全员广播的唯一总纲：任何子代理开始工作前必须先读本文件、用户原始协议、以及自己战区对应的文档/日志。
+
+---
+
+## 0. 总目标（一句话）
+
+把《奥特曼格斗进化3》亚洲版（`SCAJ_201.44`，ApeEscape3_Recomp）在 i3-4170 + HD4400 上从当前 **3–4 FPS 幻灯片** 拉出 DX11 提交墙，同时修复导致逻辑停摆的隐藏入口解释器回退，让游戏恢复推进并尽可能向可玩帧率靠近；所有改动必须带实测证据与回退开关。
+
+### 0.1 硬指标（验收口径，全部要实测日志）
+
+1. **DX11 提交墙**：`[gsq2] submit_ms` 从约 `24,095 ms / 18,554 ms 窗口`（55.6µs/prim）压到 **≤ 4,000ms/18s 窗口**；`[dx11] presents` 中 `gpuPrims/gpuDraws` 平均批大小由 **1.045** 提升（有命中式合批时）或每图元提交成本下降 ≥5×；`[wait] vif1_fence` 占窗口比例从 99% 降到 <50%。
+2. **隐藏入口回退**：复跑相同流程时 `[guest-fallback-interp]` 对 `0x0049711c/24/2c/2f?/34/38/44/48/50` 等地址 **归零**，`COP1 UNIMPLEMENTED` 计数 **归零**；`[stall:diag]` 不再长期 `cur=0`，`kicks` 能持续增长。
+3. **FPS**：同配置 `capture_game.ps1 -Seconds 90` 下 `[prof] fps` 明显高于 3–4（目标先到 ≥15，理想 ≥25–30）；即使受 VU1 墙限制也必须如实报出新的墙与数字，禁止夸大。
+4. **正确性**：所有改动可回退；不得出现新崩溃/花屏/静音回归；有开关的改动默认值必须安全；如动到像素路径，必须用 `PS2X_GS_COMPARE=1` 或截图对照给出结论（做不了就标“未验证”）。`[vfunc] fallback=0` 必须保持。
+5. **代码质量**：零省略、零 TODO、零假数据、零未实测“已修复”宣称；单 TU 编译 exit 0；整树由总控统一构建并实跑。
+
+---
+
+## 1. 已证实根因与证据（总控初版分析）
+
+### 1.1 R1（第一优先级 · 实锤）：DX11 GS 后端逐图元提交墙，合批形同虚设
+
+实测日志证据（`_diag\run_opt_after2_err.log` 的 `[dx11] presents` 行，已逐字核对）：
+
+```
+[dx11] presents=120 empty=10 gpuPrims=1054321 gpuDraws=1008395 cpuPrims=2840
+fb1=0 fb2=0 fb3=0 fb4=0 fb5=0 fb6=0 fb8=0 fb9=2840
+ovl=983914 full=0 ext=24481 stDiff=23830
+```
+
+- 平均批大小 = `gpuPrims / gpuDraws` = **1.045**；`ovl=983,914`（93.3% 图元因“与批内已有 bbox 相交”被当场 flush），`full=0`（从未凑满 256）。
+- 最新日志（`run_opt_diag2_err.log`）：`[wait] window_ms=17854 EE ms: vif1_fence=24169 (n=24) ... gs_backpressure=23987 | vif1_worker_busy=24411`；`[gsq2] draws=432980 build_ms=0 submit_ms=24095` → **55.6µs/prim**；`[prof] fps=3-4`；`[vfunc] taken=114624 fallback=0`（VU1 功能引擎默认 ON，100% 命中，所以不是 VU1 解释器慢）。
+- `submit_ms` 计时点在 `gs_frontend.cpp:7152-7155`：`m_backend->SubmitRun(m_runState, m_runPrims.data(), m_runPrims.size())`；`g_gqDraws` 计的是送入后端的**图元数**，不是 GPU draw call 数。
+- 原因链：`GSDx11Backend::gpuDraw()` 每个图元做 `runBegin`→`fillPrimFields`→`bboxOverlapsBatch`（闭区间 `bx0<=ox1 && ox0<=bx1 ...`）→ 相邻三角形共享边/象限 bbox 必相交（四边形的两个三角形 bbox 完全相同）→ 每条图元单独 `flushPending()`：`pushGpu()` + `UpdateSubresource(primsBuf)` + `bindGpuState()` + `DrawInstanced(4,1)`。像素着色器用 UAV `InterlockedAnd/Or` 手动 RMW VRAM（`readPsm/writePsm`），所以重叠图元在同一个 Draw 里会竞争，**不能简单去掉不相交约束**。
+- 隐藏放大器：`fb9=2840`（`fillPrimFields` 返回 false 的退化/全裁剪图元）会走 `cpuDraw()`→`pullGpu()`，每次触发 `CopyResource(4MB vramBuf→vramStaging)+Map READ+memcpy` 全量回读；对“零像素”的退化/全越界图元这是纯浪费，且是真实逻辑 bug 候选。
+- `[dx11]` 统计里 `cyc{push,upd,bind,draw}` 段在当前日志中缺失/被截断，`presents` 打印每 120 present 才一次（4fps 时约 30s 才一行），观测不足。
+
+### 1.2 R2（并列第一优先级 · 实锤）：隐藏入口未注册 → MIPS 解释器回退 → COP1 指令全部 UNIMPLEMENTED（逻辑错 + 性能税）
+
+最新日志 `run_opt_diag2_err.log` 中反复出现：
+
+```
+[guest-fallback-interp] entry targetPc=0x0049711c from sourcePc=0x0016d8c4 ...
+[guest-fallback-interp] entry targetPc=0x00497124 from sourcePc=0x00166618 ...
+[guest-fallback-interp] entry targetPc=0x00497138 from sourcePc=0x0016bed0 ...
+[guest-fallback-interp] UNIMPLEMENTED pc=0x00497120 inst=0x46006006 op=0x11 funct=0x06 ...
+[guest-fallback-interp] UNIMPLEMENTED pc=0x00497128 inst=0x460c6002 op=0x11 funct=0x02 ...
+... funct 0x18/0x1d/0x01/0x02，以及 pc=0x00497148 inst=0xc5e10000 op=0x31 (lwc1)
+```
+
+- `recomp_source\sub_00497100_0x497100.cpp` 里包含 0x49711c/24/2c/34/38/44/48/50 这些小函数（`jr ra; mov.s/mul.s/...`），但 `recomp_source\register_functions.cpp` 只注册了 `g_ps2RecompiledFunctionTable[941120] = sub_00497100_0x497100; // 0x497100`（索引用 `(pc - 0x100000) / 4`）。函数指针表间接调用 0x49711c 等地址 → 函数表没有槽 → 进 `guest-fallback-interp` 解释器 → 解释器 COP1 分支未实现 → **直接跳过浮点运算，返回值是垃圾**；同时每条指令都走慢速解释并刷日志。
+- 这与 `[stall:diag] Same scene for 90s: cur=0x0 ... Last 5 distinct fns: 0x3b2c00...`、`kicks` 长时间只涨 5 的现象高度吻合（逻辑计算被破坏→场景/计时/音频状态机停摆）。必须双线修：注册全部缺失隐藏入口 + 给解释器补齐 COP1 指令语义（防止未来再踩）。
+- 已有工具：`tools\fix_hidden_entries.py`（幂等；`--addrs <file>` 来自 `tools\hidden_entries_asia.txt`；`--dry` 预览）；`tools\hidden_entries_asia.txt` 需要补地址。脚本会加 `label_<pc>:` + `case 0x<pc>u: goto label_<pc>;` + `g_ps2RecompiledFunctionTable[...]`。**注意别破坏既有 C334 标记与已注册映射。**
+
+### 1.3 R3（第三优先级）：VU1 功能引擎已 ON 且 fallback=0，但 i3-4170 单核弱，GS 墙拆除后它会成为下一堵墙
+
+- `[vfunc] taken=114624 fallback=0 ... img: d6b2281a:114624/114624/0/8`；`PS2X_VU1_FUNC` 默认 ON（`vu1_func.inc:6281-6282` 只有 `=0` 才关）。热点 handler 依次是 1EE0（蒙皮）、2440（刚体）、2900（裁剪）、00A8 等（见 `docs/VU1_MAP.md`）。
+- 《战神 MD》§7 的 19ms 墙、§13.9 的“VU1 与 GS 大部分串行”在本机同样成立：`vif1_worker_busy` 的计时含 `SubmitRun` 阻塞；一旦 R1 修好，`[wait] gs_backpressure` 降下来后需立即复测 VU1 真实成本。
+- 待审：`vu1_func.inc` / `ps2_vu1_core.cpp` / `ps2_vif1_interpreter.cpp` 的热路径是否每帧 getenv、重复日志、原子 RMW、冗余快照；`PS2X_VU1_FUNC_NEW` 默认 ON；AVX2/SSE 代码是否实际编进 Release；热点 handler 是否有零成本可拿的重复计算/分支；`vfunc` 每次调用固定开销（文档称 Ryzen 上 ~1.1µs × ~2600 calls/frame）。
+- 禁止在本轮大改 VU1 语义（风险高）；只做**有开关、可验证的局部热路径优化**，并在 R1 修完后量收益，避免“改了但被 GS 墙掩盖”。
+
+### 1.4 R4（第四优先级）：2C4T 线程/同步/诊断税/呈现
+
+- i3-4170 只有 2 物理核：EE 主线程、VIF1 worker、GS worker（若异步）、SPU2、SDL 呈现、Vulkan/lavapipe 线程。`VK_ICD_FILENAMES` 指向 lavapipe 仅为兼容初始化；DX11 present 活跃时 Vulkan 初始化属白吃内存/线程（需确认能否惰性化）。
+- `[wait]` 数据异常：`vif1_fence=24169(n=24) + vif1_worker_busy=24411 + vif1_worker_idle=15797` 相加超过 `window_ms=17854` 两倍，说明计数器跨窗口/双线程/重复累计隐患，需查清口径。
+- 诊断/探针默认值、每帧/每图元 `ps2xSafeLog`、`std::atomic`、`getenv` 热路径都要审计（《战神 MD》§14.3：诊断可收 15–20% 性能税）。
+- 呈现：`[prof] present_ms` 偶发 29.64ms；检查 DX11 present 是否 VSync 阻塞/空转 Present/重复整帧拷贝（`ps2_dx11_present.cpp`）。
+
+### 1.5 R5（红队/正确性）：全部项目代码的 bug 扫描
+
+`[stall:diag]` 场景停在 `cur=0`、`[stall:lib]`/`[stall:gs]`/`[stall:intc]`、`[sg2lle] rpc=467 pkts=110 libsd=0 keyOns=0`、`[CID1:Open]` 电影流等须在 R2 修复后复测是否恢复；全仓扫描内存越界、未初始化、未处理失败、死循环/自旋、句柄泄漏、数据竞争等确定性 bug（各 Builder 在自身战区先做审计，B5 做跨模块静态扫描）。
+
+---
+
+## 2. 《战神 MD》可借鉴结论（禁止重复造轮子）
+
+| MD 章节 | 核心结论 | 本项目落点 |
+|---|---|---|
+| §8.4 “为什么不能重排” | GS 混合/alpha test/DATE/Z 别名依赖提交顺序；只能合并相邻同状态图元 | DX11 后端 UAV 手动 RMW 同样依赖顺序；不得用“同状态全合并”破坏顺序；需要顺序安全方案或降低每图元固定成本 |
+| §8.5 顶点环 | Intel 驱动上每次 `BufferData` 重新分配+同步很贵；32MB 环 + 映射写 + 属性绑定把 0.71→0.55s/5s | DX11 `primsBuf` 每次 `UpdateSubresource` 也是驱动同步源；改 dynamic ring + `Map(WRITE_DISCARD/NO_OVERWRITE)`，用大 ring 承接整 run 的槽位；保留回退开关 |
+| §8.7 primitive run / 状态 prelude | run 级提交 + 固定 prelude 去重有效；比“全量状态缓存”靠谱 | GS 前端 `m_runPrims`（≤512/run）应做成一次上传+run 内多次 draw，或 run 内分桶；DX11 状态绑定已外提但每次 flush 仍走 `pushGpu()/bindGpuState()`，确认无 dirty 页时不解绑 |
+| §8.9 双墙模型 | 提交成本与像素数无关；批次/状态/GL 调用数决定；降分辨率对提交墙无效 | 当前是提交墙（`gs_ms` 很小是假象，时间在 `submit_ms`）；先砍提交成本，不要先调分辨率/着色器 |
+| §8.10 被证伪七件事 | 全量状态缓存/UBO 替换 uniform 在 Intel 上负收益；状态 prelude 去重有效 | 不搞“大而全状态缓存”；先量成本分解再改 |
+| §8.13 成本中心 | `[gs-cost]` 分解显示纹理解码 42–47% 才是真正成本中心 | 本轮 DX11 成本中心在 `flushPending` 的每图元驱动开销；必须先补 `cyc{push,upd,bind,draw}` 分解，不靠猜 |
+| §13.5/13.6 A/B 纪律 | 同机同场景同配置 A/B；不跨机搬运结论；无测量不宣称收益 | 统一用 `_diag\capture_game.ps1 -Root C:\Users\nb\Desktop\zhz3 -Seconds 90 -Tag r7_xxx`，对比 `[wait] \| [gsq2] \| [dx11] presents \| [prof] \| [vfunc] \| [stall:diag]` |
+| §13.10/13.11 ROI | 先削当前主导项；1×→0.5× 实测收益最大；最后削不动的是 VU1 | 当前主导项=R1 DX11 提交墙；削完后立刻复测新主导项；不要同时大改 VU1 语义 |
+| §14.3 诊断税 | 诊断默认关闭；未设置只留静态分支 | 检查新增计数器开销；不要在逐图元热路径做字符串格式化/文件 I/O |
+
+agx 助理补充（详见 `_diag\agx_reply_round7b.md`）：确认第一优先级是 DX11 提交墙；`B≈1-2`；警告 UAV 手动 RMW 下同 draw 重叠像素无顺序保证，HD4400 无 ROV；建议先补 `batches/avgBatch/pushGpu/update/draw/flush reason` 统计，再动态缓冲/Map 替代 `UpdateSubresource`，严禁在未确认顺序安全前默认去掉 bbox 约束；同时补齐隐藏入口与 COP1 解释器指令。
+
+---
+
+## 3. 工具、MCP、Skill 清单（要装什么？结论：本轮零新增安装）
+
+| 类别 | 现状 | 本轮决定 |
+|---|---|---|
+| MCP | 本机无额外需授权 MCP；`agx` 为本地 CLI 助理（`C:\Users\nb\Desktop\agx`，已用它完成两轮咨询） | **不新装 MCP**。6 个子代理用内置 Read/Write/Edit/Grep/Glob/PowerShell 即可；agx 只由总控在需要时调用，子代理不重复骚扰 |
+| 代码检索 | `rg`（sandbox_runtime 内置，已 FOUND）；无 clangd/ctags | 用 Grep 工具 / `rg`；不装 clangd |
+| 性能采样 | `wpr` FOUND；无 WPA/xperf/Tracy | 可选：总控在需要时用 `wpr` 抓 30s CPU 采样作旁证；主证据用项目内 `[wait]/[gsq2]/[dx11] presents/[prof]` 内置计数器（更低成本、可重复） |
+| 抓帧 | 无 RenderDoc/PIX | 不装（离线装包不可控）；用 `PS2X_GS_COMPARE=1` 逐帧 CPU 参考比对 + 自带截图脚本做正确性证据 |
+| 反汇编 | 无 objdump；工程自带 `tools/vudis.py`、VU1 工具链、MSVC `dumpbin`（vcvars64 下） | 用自带工具；不装 Ghidra |
+| Skill | 已安装技能与 PS2 重编译无关；工程自身 `docs/` 即是 Skill 级知识 | **无需安装新 Skill**；所有子代理必读本任务书 + 对应战区文档（`docs\PERFORMANCE.md`、`docs\VU1_MAP.md`、`docs\RUN6_ROUND6_HANDOFF.md` 等） |
+
+> 结论写明：本轮“要装什么 MCP 和 Skill”= **不装新的**；现有 CLI/内置工具足够，避免“装一堆不用的监控”消耗 2C4T 算力。
+
+---
+
+## 4. 六子代理编制与互斥文件边界（蜂群防冲突锁）
+
+总并发上限：**同时活跃 ≤5**（2C4T 防崩机）：先并发启动 B1、B2、B4、B5（4 个重负载），B3 在 B2/B1 第一轮完成或总控放行后启动；Critic 在第一批产出后介入（最多与 2 个 Builder 并行，保证总活跃 ≤5）。若系统卡顿/超时自动降为小批次队列。
+
+| 代号 | 角色 | 战区 / 唯一可写范围（严禁越界） | 必读 |
+|---|---|---|---|
+| **B1** | Builder-1 DX11 提交墙 | `PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp`；报告写 `_diag\r7_b1_report.md`、日志 `_diag\r7_b1_*.log` | `_diag\opt_dx11_report.md`、`_diag\opt_critic_report.md` §1、agx_reply_round7b |
+| **B2** | Builder-2 隐藏入口/解释器 | `tools\hidden_entries_asia.txt`、`tools\fix_hidden_entries.py`（仅必要修正）、由脚本改动的 `recomp_source\register_functions.cpp` + `recomp_source\sub_*.cpp`、`PS2Recomp\ps2xRuntime\src\lib\ps2_runtime.cpp`（仅 guest-fallback-interp 解释器段）；报告 `_diag\r7_b2_report.md` | `docs\` 中 hidden-entry/C334 相关、`_diag\run_opt_diag2_err.log`、`tools\fix_hidden_entries.py` |
+| **B3** | Builder-3 VU1/VIF1 热路径 | `PS2Recomp\ps2xRuntime\src\lib\vu\vu1_func.inc`、`vu\ps2_vu1_core.cpp`、`vu\ps2_vu1_upper.cpp`、`lib\ps2_vif1_interpreter.cpp`；报告 `_diag\r7_b3_report.md` | `docs\VU1_MAP.md`、《战神 MD》§7/§13、`_diag\opt_vu_report.md` |
+| **B4** | Builder-4 GS 前端/同步/队列 | `PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp`、`lib\ps2_memory.cpp`（仅 VIF1/GS 等待、profiler 统计段）；报告 `_diag\r7_b4_report.md` | `docs\PERFORMANCE.md`、`_diag\run_opt_diag2_err.log` `[wait]` 异常、`_diag\opt_extra_report.md` |
+| **B5** | Builder-5 全仓静态审计/平台/呈现/基线 | `PS2Recomp\ps2xRuntime\src\main.cpp`、`src\lib\platform\ps2_sdl_platform.cpp`、`src\lib\platform\ps2_dx11_present.cpp`、`PS2Recomp\ps2xIOP\src\spu2\*.cpp`（只读审计优先；确定 bug 才改）、`_diag\r7_b5_report.md`、`_diag\r7_ab_*.ps1` | `_diag\capture_game.ps1`、`_diag\opt_extra_report.md`、《战神 MD》§14.3、agx_reply_round7 |
+| **C1** | Critic 红队（只读，唯一 KPI 找茬） | 只写 `_diag\r7_critic_report.md`、`_diag\r7_critic_*.log`；**禁止改任何源码** | 全部 6 份报告 + 本任务书 + 用户高压协议 |
+
+共享/只读文件规则：
+- 任何 Builder 不得修改上表之外的文件；需要跨边界改动（如 `CMakeLists.txt`、`gs_backend.h`、`ps2_dx11_present.cpp`）必须先向 Organizer/总控报告，由总控串行批准写入者。
+- `PS2Recomp\ps2xRuntime\src\lib\ps2_memory.cpp` 仅 B4 可写；B3 需要其数据只能读。
+- `recomp_source\*` 仅 B2 可写（通过脚本）；`recomp_source\register_functions.cpp` 改动后需 `git diff` 检查只增不减。
+- 禁止 `git checkout/reset/clean`、禁止还原既有未提交改动（当前工作区带有前几轮大量未提交改动，已核对：19 个修改文件 + 新增 dx11 后端等）。
+- 运行游戏时互斥：同一时刻只允许 1 个实跑 `ps2EntryRunner.exe`（由总控统一调度，跑前确认无残留进程），避免 CPU 抢占导致数据污染。
+- 构建：各 Builder 可先用 `build\compile_commands.json` 的单 TU `cl /c` 做语法/编译校验（输出到 `_diag`，可参考 `_diag\opt_dx11_build_gs.bat` 写法）；**整树 `cmake --build build --target ps2EntryRunner` 只由总控/集成人串行执行**，禁止并行 ninja 冲突。
+
+---
+
+## 5. 各战区任务明细（每项都要交付：改了什么/文件行号/编译证明/实跑指标/A-B 对比/回退开关）
+
+### B1 · DX11 GS 提交墙（负责人：唯一写 `ps2_dx11_gs_backend.cpp`）
+
+1. **补观测（先做，15 分钟内）**
+   - 把 `[dx11] presents` 统计改成小周期输出（例如每 10 present 或退出时强制打印，保持单行 <2KB 避免被日志截断）；确保 `cyc{push,upd,bind,draw}` 四段真实输出且单位换算成 ms/s；新增 `avgBatch = gpuPrims/gpuDraws`、`flush reason`（ovl/full/ext）与每次 fallback reason 计数。核实 `cyc` 段为何在 `_diag\run_opt_after2_err.log` 截断（日志行长度上限/format 参数）。
+   - 先不动行为跑一次（或复用已有跑测）确认 `gpuDraws/gpuPrims=1.045`、`ovl` 占比，并拿到 `push/upd/bind/draw` 成本拆分；把拆分数字写进报告。
+2. **修 `fb9` 退化/全裁剪图元误走 CPU 全量回读**（高置信根因级 bug）
+   - `fillPrimFields` 返回 false 的图元（退化三角形 `denom<0.001f`、sprite 完全在 scissor 外、bbox 空）在 GPU 路径本就不会产生任何像素；当前却 `gpuDraw` 返回 9 → `Submit` 调 `cpuDraw()` → `flushPending()+pullGpu()`（4MB CopyResource+Map+memcpy）。改为直接跳过（或至少合并为每 run 一次同步），并用 `PS2X_GS_COMPARE=1` 验证与 CPU 参考逐帧一致。**这是“为什么卡顿”的 bug 级发现，必须实测前后 `fb9/cpuPrims` 与 `submit_ms`。**
+3. **降低每图元提交成本（按风险从低到高，保留 `PS2X_DX11_BATCH=0` 旧路径与新增回退开关）**
+   - 方案 1：run 级批量上传 + run 内逐图元提交。当前 `SubmitRun(st, prims, N)` 收到同一状态 run 的第 1 个图元时，可一次把 N 个槽（≤512×kPrimStride×4B ≈ 160KB）上传（Map WRITE_DISCARD 动态 buffer 或一次 UpdateSubresource 范围），之后第 i 个图元只切 slot 偏移并 `DrawInstanced(4,1,0,slot)`/`Draw`，消除每图元 `UpdateSubresource`；`pushGpu()` 每 run 确认一次（无 dirty 页早退，不要无条件 unbind/rebind）。
+   - 方案 2：把 `primsBuf` 改为 dynamic ring（`D3D11_USAGE_DYNAMIC` + `D3D11_BIND_SHADER_RESOURCE` + CPU_ACCESS_WRITE + `Map(WRITE_DISCARD/NO_OVERWRITE)`），或大固定 buffer + 分段 `UpdateSubresource` 仅在 run 级执行；对比 `cyc.upd` 是否下降。
+   - 方案 3：真正的合批。注意像素着色器是 UAV 原子 RMW，**同 Draw 内重叠像素无顺序保证（HD4400 无 ROV）**，默认禁止去掉 bbox 不相交约束。若要做，只允许：① 仅对同一 run 且用精确几何覆盖判定（非 bbox）确认无像素重叠的图元合批；② 或经 `PS2X_GS_COMPARE=1` 证明等价且用开关默认关闭的实验性开关。不要交“没验证的并行合批”。
+   - 方案 4（备选）：评估 `flushPending` 每批只做一次 `pushGpu()`；若 `hostNewer_` 空，避免 `unbind/rebind` 状态；检查 `bindGpuState` 是否每次 flush 真的被调用（打印 `dBinds_` 变化）。
+4. **验证**
+   - 单 TU 编译 exit 0（记录日志）；整树构建后实跑 `_diag\capture_game.ps1 -Root C:\Users\nb\Desktop\zhz3 -Seconds 90 -Tag r7_b1_<variant>`；对比：`[gsq2] submit_ms/us-per-prim`、`[dx11] presents`（若 90s 内不足 120 present，临时把打印周期降到每 10 或用新周期日志验证）、`[wait] vif1_fence/gs_backpressure/vif1_worker_busy`、`[prof] fps`、`[stall:diag]`。
+   - 正确性：`PS2X_GS_COMPARE=1` 跑 45–90s（若可行），确认无 `[dx11cmp]` mismatch/崩溃；至少截图 1 帧对比（不花屏）。
+   - 回退：新增环境变量如 `PS2X_DX11_RUNBATCH=0` 回旧路径；默认开启需以实测正确性为前提。
+
+### B2 · 隐藏入口 + 解释器 COP1（唯一写 recomp_source 与 tools\hidden_entries_asia.txt）
+
+1. **收集全部缺失入口**
+   - 从 `_diag\run_opt_diag2_err.log`、`_diag\run_opt_after2_err.log` 及更早 `_diag\*.log` 里提取所有 `[guest-fallback-interp] entry targetPc=0x...`；尤其 0x0049711c、0x00497124、0x0049712c、0x00497134、0x00497138、0x00497144、0x00497148、0x00497150（以日志实际为准）；核对 ELF（`SCAJ_201.44`）指令确认每条是合法函数入口（`jr ra` + delay slot、前一条 `j`/`jr` 或 `addiu sp` 序言），排除 false positive。
+   - 追加到 `tools\hidden_entries_asia.txt`（保持一行一个十六进制地址；先看现有格式），先 `python tools\fix_hidden_entries.py --dry --addrs tools\hidden_entries_asia.txt` 看差异，再正式执行（必要时加 `--split-returns` 判定）；检查 `recomp_source\sub_00497100_0x497100.cpp` 出现 `label_0049711c:` 与入口 `switch` case，`recomp_source\register_functions.cpp` 出现对应 `g_ps2RecompiledFunctionTable[<idx>]`（索引 `(pc-0x100000)/4`，0x49711c→941127 等），`ps2_recompiled_functions.h` 不需要改（函数已声明）。
+   - 额外：检查 `fix_hidden_entries.py` 是否会把函数表索引算错（脚本可能用 `pc>>2` 或 `(pc-base)/4`，以现有成功条目为准）；如脚本有 bug 修脚本并重跑 dry 验证 `git diff` 行数合理。
+2. **补齐 guest-fallback-interp 解释器 COP1 语义**
+   - 在 `PS2Recomp\ps2xRuntime\src\lib\ps2_runtime.cpp` 的 guest-fallback 解释器（搜索 `guest-fallback-interp` / `UNIMPLEMENTED pc=`）里，实现日志中缺失的指令：`op=0x11` COP1 单精度：funct 0x00 add.s、0x01 sub.s、0x02 mul.s、0x03 div.s、0x04 sqrt.s、0x05 abs.s、0x06 mov.s（含 fmt/rt/fs/fd 字段解码），以及日志里出现的 0x18/0x1d/0x42/0x1d 等（按实际反汇编/rabbitizer 语义核对，别瞎猜）；`op=0x31` LWC1；以及同类缺失的 SWC1/COP1 分支若日志存在。实现用 `ctx->f[...]` 与 `FPU_*` helper（参考 `recomp_source` 里 `FPU_MOV_S/FPU_MUL_S` 宏定义），保持 PS2 单精度语义（不要求 NaN payload 完全一致，但要与其它生成代码一致）。
+   - 每个未实现分支继续保留 `UNIMPLEMENTED` 日志（但实现后不应再触发）；最好加一个 `[guest-fallback-interp] summary` 计数（只在非热路径/低频输出）。
+3. **验证**
+   - 单 TU 编译：`register_functions.cpp`（注意它是超大 TU，编译可能 1–3 分钟，用 build 目录原参数，输出 `_diag\r7_b2_*.obj/log`；若太慢报告总控由整树构建验证）、`ps2_runtime.cpp`、受影响 `sub_00497100_0x497100.cpp` 编译 exit 0。
+   - 整树构建后实跑 90s：grep `[guest-fallback-interp]` 归零、`[stall:diag]` 中场景/PC/kicks 是否恢复推进、`[vfunc] fallback=0` 不变、`[prof] fps` 变化如实汇报。
+   - 如果 `guest-fallback-interp` 仍出现其它新地址：继续按同流程收尾（一次修完，不要留半截）。
+
+### B3 · VU1 / VIF1 热路径（第二堵墙预备）
+
+1. 先读 `docs\VU1_MAP.md`、`docs\PERFORMANCE.md`、`_diag\opt_vu_report.md`、`_diag\opt_ee_report.md`（不要重复上一轮已经做过的改动：VU1/VIF1 解释器热路径小优化、EE profiler 批处理等已合入）。
+2. 审计范围：`vu1_func.inc`（热点 handler 1EE0/2440/2900/00A8 的循环、每调用固定开销、日志/getenv/原子变量、快照/capture 路径是否在正常模式仍执行）、`ps2_vu1_core.cpp`、`ps2_vu1_upper.cpp`、`ps2_vif1_interpreter.cpp`。
+3. 目标：在不改变 `[vfunc] fallback=0` 与输出语义前提下，找 1–3 个确定的热路径冗余并优化（带开关、默认安全）；重点检查：
+   - 每帧/每调用是否调用 `std::getenv` 或构造 `std::string/filesystem` 对象；
+   - `vu1_func.inc` 的 `s_taken/s_fallback` 原子/日志频率；
+   - 函数内 `thread_local`/`std::mutex`/锁、重复 memcpy；
+   - 编译器是否为 AVX2/SSE 生成（看 build\compile_commands.json 的 flags 与 `[vfunc]` 相关编译单元；若 Release 编译选项缺失可报告总控，不私自改 CMake）。
+4. 因 R1 未修时 VU1 收益被 GS 墙掩盖，B3 可先完成审计+代码改动+单 TU 编译（并提供正确性自检/离线 replay 若可行），整树实跑验收放到总控 R1 修完后统一做，避免抢 CPU。
+5. 输出：改了什么/行号/为何安全/如何回退/单 TU 日志；如无可确定的低风险收益，如实报“仅审计结论+候选清单”，禁止为交差乱改。
+
+### B4 · GS 前端 / 同步 / 统计口径
+
+1. 审计 `gs_frontend.cpp` 的提交热路径：`GS::submit`（每图元 atomics、`s_rdLatchPrims`、日志/探针）、`m_runPrims` 形成与 `flushPendingDraws` 调用点、`m_runPrims.reserve(512)`、`GSRunPrim` 拷贝（`for i<vc rp.vertices[i]=m_vtxQueue[i]` 是否有冗余 memcpy 可优化）、`g_gqBuild/g_gqSubmit/g_gqDraws` 的持续原子 `fetch_add(__rdtsc delta)` 是否每图元/每 run。
+2. 解释并修复 `[wait]` 统计异常：`vif1_fence=24169 (n=24)`、`vif1_worker_busy=24411 + vif1_worker_idle=15797` 超过 `window_ms=17854`（查 `ps2_memory.cpp` 的 `g_waitTicks`/`t_onVif1Worker`/`vif1Async` 计数器是不是被两处/两个线程加；修正口径，不要改行为）。`[fsite]` 输出了吗？为何最新日志没看到 `[fsite]`/`[gsq]` 行（是否被截断）。
+3. 检查 VIF1 异步 worker 的等待/唤醒：`ps2_vif1_fence` 的 `cvIdle.wait`、worker 是否自旋烧核（`vif1_worker_idle` 很小说明在忙等/忙跑，确认是 `SubmitRun` 调用而不是自旋）；`copierQ/copierBusy` 是否造成多余 fence；`ps2xMq` 队列锁粒度。
+4. 审计是否有每图元/每 run 不必要的 `ps2xSafeLog`/探针（`g_ps2Ft2On` 等默认关闭确认）；`[prof] prims/pixels` 口径是否误导（`pixels=0`）。
+5. 约束：不得改 `ps2_dx11_gs_backend.cpp`（B1 专属）、不得改 `ps2_memory.cpp` 中 EE 主线程/内存解释器逻辑；只动等待统计与 GS 前端热路径。改后单 TU 编译 exit 0 + 报告行号；整树构建/实跑由总控统一执行并对比 `[wait]/[gsq2]`。
+
+### B5 · 全仓静态缺陷扫描 / 平台 / 呈现 / 基线脚本 / 诊断税
+
+1. **建立标准基线脚本**：写 `_diag\r7_ab_run.ps1`（或改进 `capture_game.ps1` 的 `-Root` 默认值/参数）实现：设好 DX11 环境→启动 `ps2EntryRunner.exe` 90s→自动结束→保存 out/err/summary；提供 `-Tag` 与可选 `-EnvOverride`（如 `PS2X_DX11_BATCH=0`）用于 A/B。**先不要抢跑占用游戏进程**，与总控约定时间窗；脚本写好并自检语法即可，首次实跑由总控执行。
+2. **跨模块 bug 扫描**（只读优先，确定 bug 才在边界内修）：
+   - `src\main.cpp`：启动参数/env 解析、`new`/释放、资源路径、启动时是否强制初始化 Vulkan/lavapipe（当 `PS2X_DX11=1 && PS2X_GS_DX11=1` 时能否跳过/惰性化，量化内存/线程收益）；
+   - `src\lib\platform\ps2_sdl_platform.cpp`：呈现循环、SDL 事件、线程优先级、忙等 sleep、每帧 memcpy、日志；
+   - `src\lib\platform\ps2_dx11_present.cpp`：VSync/`Present(1,0)`/`PS2X_DX11_PRESENT_INTERVAL`、frame copy 快路径、是否空转 Present；
+   - `PS2Recomp\ps2xIOP\src\spu2\*.cpp`：审计（前一轮已做 AutoDMA 批量/缓冲复用；不要重复改同一处，除非发现真 bug）；
+   - 全仓模式扫描（用 Grep/rg）：`strcpy/sprintf/memcpy` 可疑越界、未初始化成员、`new` 无 delete（长生命周期除外）、热路径 `std::mutex`/`std::string`/`getenv`/`fopen`/`ps2xSafeLog`、未检查 `HRESULT`、`GetDeviceRemovedReason` 等；把 Top 风险清单写报告，能安全修的直接修并注明。
+3. **诊断税**：核查 `[wait]/[prof]/[ft]/[stall:diag]/[guest-fallback-interp]` 等日志的频率和默认开关；确认没有每条图元/每帧同步写文件（`fflush`）；如需降频/默认关，加环境变量并保留当前调试能力，报告中说明。
+4. **线程/2C4T**：检查进程/线程优先级、自旋等待、后台线程数量；只做低风险调整（例如自旋后 `SwitchToThread`），不要新增大线程；不要盲目设亲和性（agx 建议如要试仅作为可选实验开关，默认关）。
+5. 输出：`_diag\r7_b5_report.md`（扫描覆盖了哪些目录/文件数、发现的问题分级列表、已修项与证据、未修项原因）；单 TU 编译 exit 0；脚本语法验证输出。
+
+### C1 · Critic 红队（只读代码；唯一 KPI：挑出致命漏洞/边界崩坏/偷懒痕迹/未验证假设）
+
+1. 对每份 Builder 报告逐条核对：文件是否存在、行号是否对应真实改动、`git diff` 是否只动允许范围、编译日志是否真实（exit code/obj 时间戳）、实跑日志是否是当前 exe 产生的（时间戳/行内容与代码开关一致）、数字有没有编造或偷换口径（窗口/units）。
+2. 重点审查项（先列清单后逐条给 PASS/FAIL）：
+   - B1：动态 buffer/SRV 绑定正确性（`D3D11_USAGE_DYNAMIC` 不能同时 `UpdateSubresource`？Map 的 row/pitch 语义）；`DrawInstanced StartInstanceLocation` 需 FL11_1；`pushGpu/unbindGpuState` 与 UAV 冲突；跳过 fb9 是否与 CPU 参考像素等价；回退开关生效；UB/生命周期（`batchPrims_` 与 `std::vector` 指针失效）；线程安全（`m_` 锁）；是否偷偷默认开启未验证的实验合批。
+   - B2：入口切分是否破坏原函数（例如 0x49711c 前一条指令已被 `jr ra` 覆盖）；函数表索引是否正确；COP1 编码解码（fmt/fs/ft/fd/rt 位域）是否按 MIPS 规范；改动是否可能影响正常路径；`register_functions.cpp` 是否有重复/覆盖既有条目。
+   - B3：是否改了物理语义（FPU 舍入/NaN/flag）；开关默认值；是否只是“看起来优化”而无 `fallback=0` 证据；是否与上一轮重复改动。
+   - B4：统计口径修改是否引入数据竞争/死锁；是否改了实际执行顺序；`vif1_fence` 异常解释是否成立（要拿源码算一遍）。
+   - B5：脚本是否会误杀其它进程/留僵尸进程；是否改了默认行为导致回退变慢；全仓扫描是否只列“可能”而无证据。
+3. 必须做实跑/独立复现关键验证（按总控安排，同一时刻只能一个游戏进程；Critic 可复核日志与源码，不抢跑）；对任何“已通过”结论，若无命令输出/日志/文件行号证据，直接判 **FAIL（证据不足）**。
+4. 汇报格式：`## 战区 X — Verdict: PASS/FAIL` + 阻塞项编号 + 文件:行号证据 + 必须达到的复测指标；轻微建议另列。每次打回后复审 Builder 的修复（不得覆盖历史结论，追加“复审记录”）。若同一 Builder 被打回 2 次仍 FAIL，报 Organizer 执行“斩立决”：新开干净子代理接管，旧实例终止，附“禁止重犯清单”。
+
+---
+
+## 6. 执行顺序（总控节奏）
+
+1. **0–10 分钟**：广播任务书（Organizer 向 6 个子代理分发各自 §5 摘要 + 边界）；B1、B2、B4、B5 并行启动；B3 启动审计（只读+单 TU 编译，不跑游戏）。
+2. **B1/B2 首个产出**：先提交“观测补丁/隐藏入口 dry-run 差异”给总控；总控合并后做第 1 次整树构建（`cmake --build build --target ps2EntryRunner`），确认 exe 时间戳更新；跑第 1 次 90s 基线复测（tag `r7_base`）与第 2 次修复验证（tag `r7_a1`）——确认 R2 生效（fallback 归零/kicks 推进）与 R1 指标；Critic 同步审 diff。
+3. **迭代**：B1 提交提交墙改造→总控构建→`r7_b1` 实跑→Critic 审→打回/修→最多 3 轮；B2 同；B3/B4/B5 低风险项汇总后总控批量构建一次并实跑 `r7_all`。
+4. **收尾**：总控统一跑最终验证（90s 至少 1 次；必要时 `PS2X_GS_COMPARE=1` 45s），汇总报告 `_diag\r7_final_report.md`，向用户只输出“结果结论 / 实测证据 / 需用户拍板事项（若无省略）”。
+
+### 已知运行命令（所有实跑必须用同一套环境变量）
+
+```powershell
+# 重建（只由总控/集成人执行；先确认无 ps2EntryRunner.exe 进程）
+cmake --build "C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build" --target ps2EntryRunner
+
+# 自动跑测并抓日志（-Root 指向本项目；退出码/日志落在 _diag\run_<Tag>_err.log）
+powershell -ExecutionPolicy Bypass -File "C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1" -Root "C:\Users\nb\Desktop\zhz3" -Seconds 90 -Tag r7_xxx
+```
+
+（`capture_game.ps1` 内已设：`PS2X_FRONTEND=sdl PS2X_GS_DX11=1 PS2X_DX11=1 PS2X_GS_ASYNC=1 PS2X_VIF1_ASYNC=1 PS2X_EEDC=1 PS2X_SDL_RD=0 PS2X_ISO=...Zhuo Hou La 3 (Asia).iso PS2X_DEFAULT_BOOT_ELF=...SCAJ_201.44 VK_ICD_FILENAMES=...lvp_icd.x86_64.json`。A/B 用 `-EnvOverride` 或复制脚本设置，不得改脚本默认值破坏基线。）
+
+### 数据对比基准（全部来自 `_diag\run_opt_diag2_err.log` / `run_opt_after2_err.log`，写报告必须引用原行）
+
+- 基线 FPS：3–4（`[prof] fps=3/4`；`[ft] p50=46.6 p95=105.8 p99=839.2 max=839.2ms over16.7=82 over20=82 over33.4=73`）
+- `[wait] w=17854: vif1_fence=24169(n=24) gs_backpressure=23987 | vif1_worker_busy=24411 idle=15797`
+- `[gsq2] draws=432980 submit_ms=24095`
+- `[dx11] presents=120 gpuPrims=1054321 gpuDraws=1008395 cpuPrims=2840 ovl=983914 full=0 fb9=2840` → avg batch 1.045
+- `[vfunc] taken=114624 fallback=0`
+- `[guest-fallback-interp]` 8 处 UNIMPLEMENTED（0x497120/28/2c/34/38/44/48/50）
+- `[stall:diag] Same scene for 90s: cur=0x0 FPS=4 ...`
+
+---
+
+## 7. 反偷懒 / 高压验收（写入每个子代理的硬约束）
+
+- 禁止 `...`、`// 其余逻辑类似`、`TODO`、`略`、空实现、写死假数据、静默降级。
+- 任何“已完成/已通过”的结论必须附：`文件:行号`、编译命令与 exit code、实跑日志路径与对比数字；否则按未完成处理。
+- 严禁编造日志/时间戳/数字；拿不到实测就写“未实测（卡点：xxx）”。
+- 红队打回后只允许输出：根因定位（文件:行号/日志行）+ 完整修复 + 新的真实验证结果；禁止道歉/认错/解释借口。
+- 同一子代理被打回 2 次后第 3 次仍 FAIL → 总控终止并换新子代理接管，附“禁止重犯清单”。
+- 所有 Builder 收尾时必须把“我改动了哪些文件（`git diff --name-only` 核对）+ 每个改动的回退开关与默认值 + 我没验证什么”列在报告末尾。
+
+（总控签发 · 2026-12-17）
+===== END FILE =====

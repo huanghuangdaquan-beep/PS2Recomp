@@ -1,0 +1,301 @@
+﻿===== FILE: r10_b1_g1-s2_reply_attempt1_gemini.md | Size=3589 | Hash=06D1282662CE =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=KjU8oX...tTPQ)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_5e53509176125afc requestId=r_fe9861259b617960 responseId=rc_06360738d13df18f
+Agent 状态更新:
+  - 分析 DX11 GS 后端台账项及安全边界
+  - 核验 B1 战区台账项设计合规性
+  - Gemini completed the B1 zone ledger compliance audit.
+模型输出:
+已收到并核对关键证据如下：
+- 任务书版本：**「G0修订2版」**
+- git HEAD：**`cb0e586a498bfeb043decec257b64b5f9102ff4c`**
+- 主后端 `ps2_dx11_gs_backend.cpp` SHA256 前缀：**`4E68912DA082`**
+- 常量与容量口径：**`kPrimBytes=320B`**、**`kRunMaxPrims=512`**（单 run 上限 160KB，默认 32MiB / clamp 16–64MiB 按 320B 对齐）
+- 当前 M1 状态：**`DepthWriteMask=ZERO`** 且无双源混合（无 `SRC1_ALPHA`）
+- M2 rev2 核心冲突：**rev2「ZMSK=0 禁回退」与任务书 §3.3 红线冲突，必须返工为「条件原生路径 + 强制保序回退 UAV」**
+
+**Gemini 通道裁定：【通过】，放行子代理 #B1 进入下一 Gate（Step 3 / 后续 G1 收尾）**（须同时满足同批次 GPT-6.1 Terra 通道有效回执与放行裁决）。
+
+### 分项审核结论
+1. **分析完备性与行号重锚**：完备。台账 `06`、`07`、`08`、`09`、`RING`、上传/`slotCb` 与 `M2 rev2` 均按当前 `4E68912DA082` 磁盘源码重锚了行号与符号，严格维持「当前源码实证 / 历史日志复核 / 待核验」三层分离。
+2. **口径准确性**：准确。明确锁定 `gpuDraws` 为批次数 `gpuBatches_`、`ovl` 为 `fOverlap_`、`avgBatch = gpuPrims_/gpuBatches_` 的分母关系；准确给出 D3D11 `Draw(4,0)` 语义及 R8-3 背景；客观披露 `r9_g2_ring_analyze.out.txt` 的单次未配对、present 分母未对齐、退出码 `0xC000013A` 及末窗回弹局限，未将其作为达标依据。
+3. **RING 安全论证与 M2 快核**：到位、无越界。`RING` 论证覆盖激活条件、320B 对齐、回绕 `WRITE_DISCARD`、帧内 `WRITE_NO_OVERWRITE`、legacy 回退置位 `ringDiscardPending_` 及剩余风险（缺 fence/Query 跟踪在途读、失败注入、设备丢失）；`M2 rev2` 快核完整覆盖 §3.3 红线冲突、禁止边际概率相乘、完整状态测试矩阵、双源混合 `NumViews=1` 约束、深度精度（禁常数 `z=0` 测深）及启动门控正则兼容。
+4. **范围、边界与 G1 只读纪律**：合规。Step 1 附注涉及的排外路径已全部补全为绝对路径；写入边界严格限定于 `C:\Users\nb\Desktop\zhz3\_diag\r10_b1_*`；未改源码/CMake/配置、未翻默认开关、未编译、未运行 `ps2EntryRunner.exe`、未申请「默认关纯观测代码」例外。
+
+### 进入 Step 3 的非阻断建议
+1. 确认同批次 GPT-6.1 Terra 通道回执通过 §7.3 身份核验且明确放行后，再正式启动 Step 3。
+2. 台账 09 在 G2 落地门控前，除 `grep` 确认无其他读者外，需核对 `hasPrevTmpl_` 在 `flushPending` 与设备重置时的复位时机。
+3. 移交 B5/G2 的 `RING` 验收规格建议补充高频帧内 `midFrameDiscard` 压测与 D3D11 Debug Layer 告警检查；`M2 rev3` 返工清单建议明确新 `SURVEY` 白名单的联合状态键元组定义，便于按提交顺序统计真实联合覆盖率。
+生成遥测: 出 814 tok · 解码 153.6 t/s (峰值 194) · 端到端 31.4 t/s · 首字 16.2s · 总 25.9s
+
+===== END FILE =====
+===== FILE: r10_b1_g1-s2_reply_attempt1_gpt.md | Size=4236 | Hash=59525377DC60 =====
+# GPT-6.1 Terra 回执
+
+- model/tier: GPT-6.1 Terra | 6.1 Terra 极高
+- conversationId: 6b24ee94-ae10-83ee-b3a4-7effcd3e9a96
+
+本通道裁定：【错／打回】，暂不放行 B1 进入 Step 3。 主要原因是 RING 的 WRITE_NO_OVERWRITE 使用前提和 WRITE_DISCARD 对尚未提交数据的影响尚未论证；现有材料也不足以由我独立核实所述源码与 M2 原设计。打回针对本步证据与论证的完整性，不等于认定 RING 实现已有缺陷。
+
+已读到并确认提交中的关键锚点：任务书为 G0修订2版；提交方报告 HEAD 为 cb0e586a498bfeb043decec257b64b5f9102ff4c、cpp SHA-256 前缀为 4E68912DA082；kPrimBytes=320B、kRunMaxPrims=512；M1 报告为 DepthWriteMask=ZERO 且无双源混合；M2 rev2 所述“ZMSK=0 禁回退”与 §3.3 冲突，须改为条件原生路径，未证明安全的状态保序回退 UAV。其中任务书红线可从附件直接核对；HEAD、源码状态及 rev2 原文是提交方报告，我未取得原始仓库或 M2 设计文件独立复核。
+
+本步 Gemini 附件包含 4 Neon、COMPLETED、非空正文和 conversationId=c_5e53509176125afc，并明确裁定【通过】、同意放行。但附件未展示该次调用的原始 $LASTEXITCODE，因此按 §7.3 身份字段大部分可核，完整有效性仍待核验；这不代表调用失败。本条即为我对本步的裁决，不要求预先提供本步 GPT 回执。
+
+请按以下事项纠偏后重新提交双通道：
+
+补全 RING 的 API 能力与资源类型证据。 列出环形缓冲区创建时的完整 BindFlags、资源类型、实际绑定与读取方式，以及能力检查和失败路径。若它作为动态 buffer SRV 使用，WRITE_NO_OVERWRITE 需要相应的 D3D11.1 runtime/设备支持，并应核查 D3D11_FEATURE_D3D11_OPTIONS::MapNoOverwriteOnDynamicBufferSRV；不能仅凭动态缓冲、对齐和不重叠证明 API 调用合法。当前材料未证明实际资源类型或是否已有检测，不据此断言源码缺陷。
+Microsoft Learn
++1
+
+补全 DISCARD 前后的数据生命周期。 WRITE_DISCARD 的语义是丢弃整个缓冲区的既有内容；请逐路径说明旧批次是否已提交、一个已上传 run 中是否存在尚未发出 draw 的槽位，以及帧首、回绕、legacy 交替、失败回退时如何避免丢失未提交数据。将“驱动可保留已提交 GPU 工作所需旧数据”与“未提交的数据仍可使用”区分开。
+Microsoft Learn
+ 同时列出 slotCb 更新失败或 run 部分处理后回退的顺序、重复提交与遗漏风险；未证明的继续标待核验。
+
+修正 RING 压测规格。 单 run 上限为 512 × 320 = 163,840 B = 160 KiB，小于报告中的最小环容量 16 MiB；“接近容量的高图元 run”应改为连续多个 run 累积至容量边界，覆盖恰好填满、跨界、帧内多次回绕，以及与 legacy 上传交替。保留像素比较、失败注入和 Debug Layer 检查。
+
+补足可追溯的只读证据，或明确降级为报告引用。 重新提供与所报 SHA 对应的关键源码原文、符号与行号，尤其是 flush 计数与实际 draw 计数对应关系、RING 创建和全部回退分支；提供 M2 rev2 相关原文以核对被判冲突的具体表述。ovl/gpuDraws 以及“仅用于诊断”等结论，在计数增量和全部读者核实前应保持条件化。历史 A/B 原始日志未在本次附件中，继续标为提交方历史复核。
+
+补齐门禁记录。 提供本步 Gemini 调用的原始退出码记录，并由封装流程按 §7.3 核验、保存本条 GPT 回复及其原始模型身份 JSON；不能由正文自称替代身份字段。只读纪律已在证据包中明确记录，但当前我只能确认报告如此声明，无法独立证明 Windows 工作区没有其他改动。
+
+其余分析方向基本符合任务书：Draw(4,0) 的第二参数语义、M2 联合状态与强制回退要求、未实测事项的标注均有合理依据。台账 08 的四角与图像复验目前只是测试规格；台账 07 的实际复制字节、等待时间和性能占比也仍待受控测量。此次裁决不批准 G2 编码、编译、实跑或默认开关变更；G1 总 Gate 仍需另行汇总并裁决。
+
+===== END FILE =====
+===== FILE: r10_b1_g1-s2_reply_attempt2_gemini.md | Size=3825 | Hash=B9458A75DD5D =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=LOrBkC...IgSg)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_5e53509176125afc requestId=r_08f0323ba5be66eb responseId=rc_bb94ec7d1ff32012
+Agent 状态更新:
+  - 分析 DX11 后端源码逻辑及安全边界
+  - 核对台账与设计候选
+  - 复核 RING 资源安全论证
+  - 审查 M2 快核状态配置
+  - 整理只读分析边界报告
+  - 完成子代理B1后端补证并获得通道放行。
+模型输出:
+已收到并核对关键证据如下：
+- 任务书版本：**「G0修订2版」**
+- git HEAD：**`cb0e586a498bfeb043decec257b64b5f9102ff4c`**
+- 主后端 `ps2_dx11_gs_backend.cpp` SHA256 前缀：**`4E68912DA082`**
+- 常量与容量口径：**`kPrimBytes=320B`**、**`kRunMaxPrims=512`**、单 run 上限 **160 KiB < 16 MiB**（最小环容量）
+- 当前 M1 状态：**`DepthWriteMask=ZERO`** 且无双源混合（无 `SRC1_ALPHA`）
+- `primsBuf` 与 D3D11.1 合规性：**`primsBuf` = `DYNAMIC` + `CPU_ACCESS_WRITE` + `SRV`（结构化缓冲），且全文件未查 `D3D11_FEATURE_DATA_D3D11_OPTIONS::MapNoOverwriteOnDynamicBufferSRV`**
+- M2 rev2 核心冲突：**rev2「ZMSK=0 禁回退」与任务书 §3.3 冲突，必须返工为「条件原生路径 + 强制保序回退 UAV」**
+
+**Gemini 通道裁定：【通过】，放行子代理 #B1 进入下一 Gate（Step 3 / 后续 G1 收尾）**（须同时满足同批次 GPT-6.1 Terra 通道有效回执与放行裁决）。
+
+### 本次补证分项审核结论
+1. **分析完备性与口径准确性**：到位。`06` 补齐了 `flushPending`→`Draw`/`gpuBatches_` 对应及 `probeMode_==2`/失败早期返回口径；`09` 明确区分本 TU 内读者核实与跨 TU/复位时机【待核验】，避免过度外推；历史 A/B 数据明标「提交方历史复核」且不作达标依据。
+2. **RING API / 生命周期 / 压测规格补证**：扎实、准确。
+   - 准确识别 `primsBuf` 为 `DYNAMIC + CPU_ACCESS_WRITE + SRV` 绑定，并抓住未探测 `MapNoOverwriteOnDynamicBufferSRV` 的 D3D11.1 合规缺口，不以对齐/不重叠替代规范证明。
+   - 逐路径厘清 `WRITE_DISCARD` 前后数据生命周期与 `slotCb` 失败后 `runFailFirst_` 后缀重提逻辑，同时诚实保留跨 run 未 flush 保护与重提重复/遗漏为【待核验】。
+   - 修正「近容量单 run」算术错误（160 KiB < 16 MiB），改为多 run 累积填满/跨界回绕/帧内多次回绕/legacy 交替压测规格。
+3. **M2 rev2 快核**：完备无越界。已补齐 `r9_g2_b1_m2_rev1.md` 摘要第 9 行与 B 行第 18 行冲突原文及 §3.3/§8 第 212 行改判依据，rev3 清单覆盖红线改写、联合覆盖率、状态测试矩阵、双源混合 `NumViews=1`、深度精度（禁常数 `z=0`）与启动门控正则兼容。
+4. **范围、边界与 G1 只读纪律**：合规。排外路径均完整绝对路径；写入限定 `C:\Users\nb\Desktop\zhz3\_diag\r10_b1_*`；第 1 次打回记录已隔离备份未拼接；未改码、未翻默认、未编译、未运行 `ps2EntryRunner.exe`、未申请「默认关纯观测代码」例外。
+
+### 进入 Step 3 的非阻断提示
+1. 须确认同批次 GPT-6.1 Terra 通道回执通过 §7.3 身份核验且裁决放行后，再正式进入 Step 3 收尾与 G2 移交。
+2. Step 3 汇总移交清单时，建议将 `MapNoOverwriteOnDynamicBufferSRV` 探测与回退策略、`runFailFirst_` 后缀重提的 CMP_DETAIL 验证、以及 M2 rev3 新 `SURVEY` 联合状态键元组列为 G2 启动前置项。
+生成遥测: 出 845 tok · 解码 123.8 t/s (峰值 158) · 端到端 26.9 t/s · 首字 18.2s · 总 31.4s
+
+===== END FILE =====
+===== FILE: r10_b1_g1-s2_reply_attempt2_gpt.md | Size=4753 | Hash=18312DF77A24 =====
+# GPT-6.1 Terra 回执
+
+- model/tier: GPT-6.1 Terra | 6.1 Terra 极高
+- conversationId: 6b24f030-aabc-83e8-816b-94a013b18f22
+
+本通道裁决：【错／打回】，暂不放行进入 Step 3。 第 2 次补证比第 1 次完整，但 RING 的资源创建合法性还有一项必须登记的规范冲突，容量边界压测也需要修正。按任务书 §7.4，返工后须重新提交双通道裁决；本次 Gemini 的通过意见不自动覆盖本通道的打回意见。
+
+已读到提交方要求复述的关键证据：
+
+任务书为 「G0修订2版」；提交方声明的 HEAD 为 cb0e586a498bfeb043decec257b64b5f9102ff4c，后端 cpp SHA256 前缀为 4E68912DA082。
+提交方声明 kPrimBytes=320B、kRunMaxPrims=512，单 run 最大 160 KiB < 16 MiB。
+提交方源码摘录显示 M1 为 DepthWriteMask=ZERO，且无双源混合；RING 的 primsBuf 描述为 DYNAMIC + CPU_ACCESS_WRITE + SRV + STRUCTURED，未查询 MapNoOverwriteOnDynamicBufferSRV。
+M2 rev2 的「ZMSK=0 禁回退」与任务书 §3.3 冲突，必须改为条件原生；未证明安全的状态须保序回退 UAV。
+
+上述源码、HEAD、哈希和旧 rev2 原文是提交方证据：本次附件没有仓库源码或旧设计原件，我无法独立重算或逐行验证它们。
+
+本步 Gemini 回执中可读到 实际响应模型: 4 Neon、ROUTED -> STREAMING -> COMPLETED、非空模型输出、conversationId=c_5e53509176125afc 和明确的【通过】。但本次附件未提供该次调用的 $LASTEXITCODE=0 原始记录；题述 wrapper 记录对应的是第 1 次提交，不能替代第 2 次。因此正文身份字段和裁决可核对，§7.3 的完整有效性仍须由 wrapper 原始记录核验。本回复就是本通道裁决，不要求预先提供本步 GPT 回执；本次对话也无法由我自行出具外层 wrapper 的 model/tier 原始 JSON。
+
+返工项如下：
+
+补查 RING 资源创建本身的规范冲突。 提交方列出的 Desc 同时含 D3D11_RESOURCE_MISC_BUFFER_STRUCTURED 和 D3D11_CPU_ACCESS_WRITE。微软文档对 D3D11_RESOURCE_MISC_FLAG 与 CPU access flags 的组合有不能同时使用的明确表述；这先于 WRITE_NO_OVERWRITE 能力检查，不能只把后者列为合规缺口。请按当前源码追踪 CreateBuffer 的实际 Desc、返回值和失败后的回退路径，登记该规范冲突及其影响；运行时是否成功、Debug Layer 的实际结果仍标待验证。MapNoOverwriteOnDynamicBufferSRV 能力检查也仍是独立前置条件，不能替代创建合法性分析。
+Microsoft Learn
++1
+
+使容量测试规格与实际分配粒度一致。 若实际容量恰为 16 MiB 且写指针只以 320 B 递增，容量除以 320 的余数是 256 B，因此不能仅通过完整槽位追加“恰好填满”；其他配置也须按实际容量和对齐代码计算。请先核实 ringCapacityBytes 的最终取值、对齐方式和写指针规则，再给出可达的“最大不越界”和“下一 run 触发回绕”构造。按提交的 overflow = write + bytes > capacity，应描述为整次 run 上传前触发回绕，不要暗示同一次上传被拆到环两端。仅当实际实现允许恰好填满时才保留该案例。
+
+收紧生命周期与失败路径结论。 “Present 已 flush+pull，GPU 已结束旧分配”目前来自源码注释，不能当成已证明的运行事实。请以代码顺序画出跨 run 的待提交批次、DISCARD、draw 和 legacy 交替关系，明确哪些槽位在重命名前必须先提交或重写；对 runFailFirst_ 后缀重提及 sticky slotCbBroken_ 下的后续失败处理，补齐实际调用链和是否可能重复、遗漏的静态分析，仍不能证明的保留待验证。GPU 已提交工作与尚未提交槽位的区分，以及后续 CMP_DETAIL、故障注入和 Debug Layer 计划，可以保留。微软文档确认 DISCARD 会丢弃整个缓冲的先前内容。
+Microsoft Learn
+
+补齐本次门禁记录。 提供第 2 次 Gemini 调用的退出码原始记录，并由 wrapper 按 §7.3 核验本次两通道原始回执。Step 1 放行及本步只读纪律目前是提交方声明；本次无法独立核验 Windows 工作树是否有变更，应继续如实记录，不能写成由本通道实测确认。
+
+其他部分可作为返工基础：06 的 gpuDraws、探针模式与失败早返分母区分，07 的字节和等待时间观测缺口，08 的复验规格，09 的跨 TU 保留项，以及 M2 的安全回退和联合状态覆盖要求，方向均合理。性能数字、像素等价、目标 GPU 能力和实际回退行为仍未验证；M2 清单是后续设计要求，不是 M2 已获实现或运行通过的裁决。
+
+本次审查未修改业务源码或配置，也未编译或运行 ps2EntryRunner.exe。
+
+===== END FILE =====
+===== FILE: r10_b1_g1-s2_reply_attempt3_gemini.md | Size=3637 | Hash=3929492171F9 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=tbJ46R...ToYw)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_5e53509176125afc requestId=r_dc9a273a6718a82e responseId=rc_7d8a646219da640f
+Agent 状态更新:
+  - 针对 DX11 GS 后端台账进行只读分析
+  - 复核台账 06-09 源码与 RING 安全论证
+  - 完成后端台账审计与RING安全边界论证。
+模型输出:
+已收到并核对关键证据如下：
+- 任务书版本：**「G0修订2版」**
+- git HEAD：**`cb0e586a498bfeb043decec257b64b5f9102ff4c`**
+- 主后端 `ps2_dx11_gs_backend.cpp` SHA256 前缀：**`4E68912DA082`**
+- 常量与容量口径：**`kPrimBytes=320B`**、**`kRunMaxPrims=512`**、单 run 上限 **160 KiB < 16 MiB**（16 MiB 对齐后 16,776,960 B / 52,428 槽，32 MiB 对齐后 33,554,240 B / 104,857 槽，算术核验无误）
+- 当前 M1 状态：**`DepthWriteMask=ZERO`** 且无双源混合（无 `SRC1_ALPHA`）
+- `primsBuf` 创建与合规性：**`DYNAMIC + CPU_ACCESS_WRITE + SRV + BUFFER_STRUCTURED`（stride=4），已登记 `D3D11_RESOURCE_MISC_FLAG` 与 `D3D11_CPU_ACCESS` 并用规范冲突及失败回退路径，且全文件未查 `MapNoOverwriteOnDynamicBufferSRV`**
+- M2 rev2 核心冲突：**rev2「ZMSK=0 禁回退」与任务书 §3.3 冲突，必须返工为「条件原生路径 + 强制保序回退 UAV」**
+
+**Gemini 通道裁定：【通过】，放行子代理 #B1 进入下一 Gate（Step 3 / 后续 G1 收尾）**（须同时满足同批次 GPT-6.1 Terra 通道有效回执与放行裁决）。
+
+### 第 3 次提交闭环审核结论
+1. **分析完备性与口径准确性**：闭环到位。明确区分「提交方声明」「源码实证」「历史复核」「待核验」，未越界声称远程通道已独立核验本地工作树或旧设计原件；`06`/`07`/`08`/`09` 与上传/`slotCb` 口径严谨无过度外推。
+2. **RING 创建合法性 / 生命周期 / 压测规格闭环**：扎实完整。
+   - 先于 `WRITE_NO_OVERWRITE` 检查完成了 `makeStructured` 逐字段 Desc 审计与规范冲突登记，明确 `CreateBuffer` 失败无运行时重建回退，且将实际运行返回值与 Debug Layer 校验留作【待核验】；`MapNoOverwriteOnDynamicBufferSRV` 作为独立 D3D11.1 前置条件单列清晰。
+   - 按 `m_` 串行顺序理清跨 run `WRITE_DISCARD` 生命周期与 R7 `abortAt=runFailFirst_` 后缀重提静态逻辑，同时诚实标注 `Present` 注释非运行证明、缺 fence/Query 及重提去重/遗漏待 CMP_DETAIL 验证。
+   - 容量边界压测规格与 320B 分配粒度及单次 Map 不跨环两端语义完全自洽。
+3. **M2 rev2 快核**：完整无遗漏、无越界，清晰声明 rev3 清单属后续设计要求而非 M2 已实现/通过裁决。
+4. **范围、写权与 G1 只读纪律**：记录到位，排外路径全部绝对化，前两次提交已独立备份不拼接，遵守 G1 只读纪律与 §7.3/§7.4 身份及双通道门禁口径。
+
+### 进入 Step 3 的非阻断提示
+确认同批次 GPT-6.1 Terra 通道回执通过 §7.3 身份核验且明确放行后，即可进入 Step 3 汇总 G1 最终收尾与 G2 移交清单（将 `CreateBuffer` Debug Layer 实测、`MapNoOverwriteOnDynamicBufferSRV` 探测回退、`runFailFirst_` 后缀重提 CMP_DETAIL 及 M2 rev3 新 `SURVEY` 联合状态键列为 G2 前置项）。
+生成遥测: 出 802 tok · 解码 125.9 t/s (峰值 158) · 端到端 29.0 t/s · 首字 17.0s · 总 27.6s
+
+===== END FILE =====
+===== FILE: r10_b1_g1-s2_reply_attempt3_gpt.md | Size=3351 | Hash=B616B55D82D3 =====
+# GPT-6.1 Terra 回执
+
+- model/tier: GPT-6.1 Terra | 6.1 Terra 极高
+- conversationId: 6b24f1e8-6ed8-83e8-9fc1-1622ec648056
+
+已读到本次提交的关键证据。按提交方声明：任务书为「G0修订2版」；HEAD 为 cb0e586a498bfeb043decec257b64b5f9102ff4c；主后端 cpp 的 SHA256 前缀为 4E68912DA082；kPrimBytes=320 B、kRunMaxPrims=512，单 run 上限为 160 KiB，小于最小环容量；M1 的 DepthWriteMask=ZERO，且无双源混合。
+
+提交还指出：RING 激活时 primsBuf 为 DYNAMIC + CPU_ACCESS_WRITE + SRV + STRUCTURED，已登记 MISC 与 CPU_ACCESS 的规范冲突，且源码未查询 MapNoOverwriteOnDynamicBufferSRV；M2 rev2 的「ZMSK=0 禁回退」与所引 §3.3 冲突，必须返工。
+
+**本次提交内容的单通道裁决：【对／通过】。双通道总门禁：暂不放行 Step 3，原因是本次第三次提交的 Gemini 原始回执无法核验。**这条回复是对提交内容的独立审查；运行平台的模型及 tier 身份应由调用方原始元数据核验，不能由回复正文自证。
+
+我查到了之前两次提交的 Gemini 回执：第二次回执载有 4 Neon、ROUTED -> STREAMING -> COMPLETED、非空正文、会话 c_5e53509176125afc，裁决为【通过】。但它属于第二次提交；相同 conversationId 不能证明它也是第三次提交的回执。本次环境未看到所称第三次回执附件，也无法核验其 wrapper 退出码，因此不能把旧回执拼接成第三次双通道放行。不需要预先提供本次 GPT 回执：本回复就是这次内容裁决。
+
+分项判断如下：
+
+台账 06–09 与上传口径：提交已给出符号、计数器分母、探针模式例外、回退与 slotCb 统计边界，足以作为本步只读分析和后续核验清单。跨 TU 读者、复位时机、实际性能和像素结果仍按提交所列待核验；本通道没有目标源码，不能独立确认行号或调用关系。
+RING：创建描述冲突已被明确登记，不能宣称当前资源创建合法或运行通过。Microsoft 文档确实写明 MISC 标志不能与 CPU access 标志并用；动态缓冲区 SRV 的 WRITE_NO_OVERWRITE 支持也需要单独查询相应功能位。
+Microsoft Learn
++1
+ 生命周期论证和多 run 容量边界测试规格足以移交，但属于待验证的设计论证。尤其应在源码和测试中确认每次 DISCARD 前，仍需使用旧数据的待提交批次均已发出；已提交 GPU 工作由驱动保留旧数据，不应仅因没有 fence 就断言 DISCARD 不安全。
+M2 快核：返工清单覆盖了所引红线、联合状态覆盖、深度、混合和页交接，未把 M2 写成已实现或已通过。联合覆盖率、设备能力、精度和交接闭环仍须后续验证。
+只读纪律：限制和写权边界已记录；目标 Windows 工作树不在本环境，实际是否始终未改动只能保持为提交方声明。
+
+第三次总门禁要继续，需补交第三次同批次 Gemini 原始回执及可核验退出码的 wrapper 记录，确认身份字段、完整非空正文和明确裁决；再由调用方按 §7.3 核验本回复对应的模型元数据，并按 §7.4 汇总。G2 移交时继续保留 RING 创建合法性、功能检测与回退、回绕和失败注入、后缀重提等价性，以及 M2 联合覆盖与页交接的待验证项。
+
+===== END FILE =====
+===== FILE: r10_b1_g1-s2_reply_attempt4_gemini.md | Size=3425 | Hash=0AF4BD3E324A =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=qJJ3Kp...k0sg)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_5e53509176125afc requestId=r_ccf0ac8101e583b0 responseId=rc_d06b9b56559aea09
+Agent 状态更新:
+  - 执行DX11 GS后端台账只读审计与安全评估
+  - 核验台账项源码实现与安全边界论证
+  - 闭环RING缓冲生命周期与资源规范冲突
+  - 复核M2快核改判依据与安全回退路径
+  - 汇总双通道回执并提交门禁裁决
+  - 完成DX11后端安全审计并获门禁放行裁决。
+模型输出:
+已收到并核对关键证据如下：
+- 任务书版本：**「G0修订2版」**
+- git HEAD：**`cb0e586a498bfeb043decec257b64b5f9102ff4c`**
+- 主后端 `ps2_dx11_gs_backend.cpp` SHA256 前缀：**`4E68912DA082`**
+- 常量与容量口径：**`kPrimBytes=320B`**、**`kRunMaxPrims=512`**、单 run 上限 **160 KiB < 16 MiB**（16 MiB 对齐后 16,776,960 B / 52,428 槽，32 MiB 对齐后 33,554,240 B / 104,857 槽，算术核验无误）
+- 当前 M1 状态：**`DepthWriteMask=ZERO`** 且无双源混合（无 `SRC1_ALPHA`）
+- `primsBuf` 创建与合规性：**`DYNAMIC + CPU_ACCESS_WRITE + SRV + BUFFER_STRUCTURED`（stride=4），已登记 `D3D11_RESOURCE_MISC_FLAG` 与 `D3D11_CPU_ACCESS` 并用规范冲突及失败回退路径，且全文件未查 `MapNoOverwriteOnDynamicBufferSRV`**
+- M2 rev2 核心冲突：**rev2「ZMSK=0 禁回退」与任务书 §3.3 冲突，必须返工为「条件原生路径 + 强制保序回退 UAV」**
+
+**Gemini 通道裁定：【通过】，放行子代理 #B1 进入下一 Gate（Step 3 / 后续 G1 收尾）**（须同时满足同批次 GPT-6.1 Terra 通道有效回执与放行裁决）。
+
+### 本次提交审核结论
+1. **分析完备性与口径准确性**：闭环到位。严格区分「提交方声明」「源码实证」「历史复核」「待核验」，`06`/`07`/`08`/`09` 与上传/`slotCb` 口径准确无过度外推。
+2. **RING 创建合法性 / 生命周期 / 压测规格闭环**：扎实完整。已将 `makeStructured` 逐字段 Desc 与 `MISC`/`CPU_ACCESS` 规范冲突先于 `WRITE_NO_OVERWRITE` 单列审计，`MapNoOverwriteOnDynamicBufferSRV` 作为独立 D3D11.1 前置条件单列；跨 run 生命周期、`runFailFirst_` 后缀重提与 320B 粒度容量边界压测规格均自洽且诚实保留【待核验】项。
+3. **M2 rev2 快核**：完备无遗漏、无越界，清晰声明 rev3 清单属后续设计要求而非 M2 已实现或运行通过裁决。
+4. **范围、写权、G1 只读纪律与门禁隔离**：合规。排外路径全部绝对化，前序 attempt1/2/3 回执已隔离不附入本次凭据，身份核验字段（含 `requestId`/`responseId`）与双通道门禁口径明确。
+
+### 进入 Step 3 的非阻断提示
+确认同批次 GPT-6.1 Terra 通道回执通过 §7.3 身份核验且明确放行后，即可进入 Step 3 汇总 G1 收尾报告与 G2 移交清单（将 `CreateBuffer` Debug Layer 实测、`MapNoOverwriteOnDynamicBufferSRV` 探测回退、`runFailFirst_` 后缀重提 CMP_DETAIL 及 M2 rev3 新 `SURVEY` 联合状态键列为 G2 前置项）。
+生成遥测: 出 715 tok · 解码 141.3 t/s (峰值 164) · 端到端 40.9 t/s · 首字 9.1s · 总 17.5s
+
+===== END FILE =====
+===== FILE: r10_b1_g1-s2_reply_attempt4_gpt.md | Size=3209 | Hash=365B2BAE366D =====
+# GPT-6.1 Terra 回执
+
+- model/tier: GPT-6.1 Terra | 6.1 Terra 极高
+- conversationId: 6b24f328-f528-83e8-a9f6-faa68162f276
+
+已读到本次提交中的关键证据，复述如下：
+
+执行依据为任务书 「G0修订2版」；提交方声明的 HEAD 为 cb0e586a498bfeb043decec257b64b5f9102ff4c，主后端 cpp 的 SHA256 前缀为 4E68912DA082。
+kPrimBytes=320B、kRunMaxPrims=512，单 run 最大 160 KiB < 16 MiB；M1 当前为 DepthWriteMask=ZERO，且无双源混合。
+提交方登记的 primsBuf 描述为 DYNAMIC + CPU_ACCESS_WRITE + SRV + STRUCTURED；已指出 MISC 与 CPU_ACCESS 并用的规范冲突，且未查询 MapNoOverwriteOnDynamicBufferSRV。
+M2 rev2 的「ZMSK=0 禁止回退」与提交所引 §3.3 冲突，必须在后续设计中返工：未证明安全的状态须保序回退 UAV。
+
+本通道对本次提交的只读分析内容裁决：【对／通过】。双通道总门禁暂不放行。 内容通过限于本步的分析、风险登记和后续验证规格；不代表源码已由本通道逐行核验，也不代表 RING 或 M2 已获得运行正确性证明。
+
+本次工作区没有收到可读取的 live Gemini 回执。已保存文件中找到的同名回执属于先前提交，不能代替本批次文件。因此，我无法核验本批次的模型、完成状态、requestId、responseId、正文及裁决原句，也不能据此宣布双通道通过。这不是以缺少本步 GPT 回执为由拒绝裁决：本回复就是本通道裁决。
+
+具体审查意见：
+
+台账 06–09 及上传口径：提交覆盖了请求的分析点，区分了批次计数和图元计数，并将实际性能、跨文件读者、复位时机和像素等价性保留为待核验。bbox 安全结论仍以盒覆盖真实写入范围、提交和 flush 顺序正确为前提；不能仅凭本次摘要证明所有 RMW 竞态均已排除。
+RING 创建合法性：已登记的问题成立。Microsoft 文档确有 MISC 与 CPU_ACCESS 并用限制；动态 SRV 的 WRITE_NO_OVERWRITE 支持又是独立条件，不能用后者掩盖前者。实际创建结果和 Debug Layer 表现仍未验证。
+Microsoft Learn
++1
+RING 生命周期和压测：提交给出了跨 run、DISCARD、legacy 交替、失败回退和容量边界的静态分析与测试规格，足以作为本步登记。其结论依赖“上一个 run 的相关 draw 均已提交”等代码前提；本通道未取得源码，无法独立确认该前提。回绕、失败后缀重提及逐帧等价仍须实测。
+M2 快核：rev3 清单覆盖条件原生、保序回退、联合状态、精度、混合和资源交接等关键限制；它是后续设计要求，不是 M2 实现或运行放行。
+只读纪律：范围、禁止操作及未实测事项已记录；Windows 工作树是否变化、是否执行过构建或运行，仍是提交方声明，本通道无法独立验证。
+
+下一步请补送本批次 live Gemini 回执原文及可核验的 wrapper 退出码／批次关联记录。核对其身份字段、非空正文和明确通过裁决后，方可按任务书完成双通道总门禁，并判断进入 Step 3／后续 G1 收尾。此前无需为本通道内容裁决补送“本步 GPT 回执”。
+
+===== END FILE =====
+===== FILE: r10_b1_g1-s2_reply_attempt5_gpt.md | Size=4278 | Hash=39F5D8DDCB79 =====
+# GPT-6.1 Terra 回执
+
+- model/tier: GPT-6.1 Terra | 6.1 Terra 极高
+- conversationId: 6b24f543-86d0-83e8-9e2b-b645a33a1d81
+
+已读到本次正文的关键证据：执行依据为任务书 G0修订2版；提交方声明的 HEAD 为 cb0e586a498bfeb043decec257b64b5f9102ff4c，主后端 cpp 的 SHA256 前缀为 4E68912DA082。kPrimBytes=320B、kRunMaxPrims=512，单 run 最大 160 KiB，小于最小环容量 16 MiB；M1 的 DepthWriteMask=ZERO，当前源码声明无双源混合。
+
+提交方列出的 RING primsBuf 描述为 DYNAMIC + CPU_ACCESS_WRITE + SHADER_RESOURCE + BUFFER_STRUCTURED：已登记 MISC 与 CPU_ACCESS 的规范冲突，且源码声明尚未查询 MapNoOverwriteOnDynamicBufferSRV。M2 rev2 的「ZMSK=0 禁止回退」与 §3.3 冲突，须在 rev3 撤销，未证明安全的状态必须保序回退。
+
+本通道裁决：【错／打回】；本次 Step 2 暂不放行进入 Step 3。 这是针对当前证据包能否完成所要求的只读分析和独立复核作出的裁决，不要求在本步编译、实跑或修改业务代码。本步 GPT 回执就是本回复，不以缺少预先生成的 GPT 回执作为打回理由。
+
+本次正文的方向总体正确：06—09 的计数和诊断口径、M2 红线与待验证边界均已登记；RING 已识别资源创建和映射能力是两个独立问题。Microsoft 文档确有 MISC 与 CPU_ACCESS 并用限制；动态 buffer SRV 的 WRITE_NO_OVERWRITE 也有独立的 D3D11.1 能力条件。
+Microsoft Learn
++1
+ 但以下缺口使当前证据不足以判定 Step 2 已完备：
+
+补齐 RING 历史 A/B 的独立复核证据。 任务书明确要求 G1 以源码和原始 A/B 复核；目前只有标为「提交方历史复核」的摘要，原始日志未随本次提供，本通道不能独立核对窗口、分母及数值。请提供 _diag\r9_g2_ring_analyze.out.txt 中相关原始行及定位，说明各值的计算、窗口和排除项；保留单次、未配对及末窗回弹的限制。若原始材料确实不可得，须明确登记该项 G1 未完成，由后续门禁决定如何处理，不能称独立复核完成。
+
+补足 RING 静态生命周期的可核对证据。 现有摘要给出了上传、回绕和后缀重提的方向，但「上一 run 所有待绘制槽位在下一次 DISCARD 前已发出 draw」是关键前提。请内联相应的 Phase 2 末尾 flush、正常与异常返回、锁持有范围及跨 run 入口的关键源码；同时给出 NO_OVERWRITE 写入区间、shader 实际索引区间和写指针推进之间的对应关系，覆盖首帧、跨帧、legacy 交替及失败路径。若某条链尚不能证明，直接标为未证明并列为后续阻塞项；不必为此在 G1 实跑。
+
+收紧后续验证规格及失败处置。 已列出的恰好填满、回绕、legacy 交替和失败注入应保留；请再明确每例如何控制起始写指针及 run 长度、预期映射类型和计数变化、帧/提交序号如何对齐，以及如何检测重复或遗漏。创建合法性、Debug Layer、目标设备能力、runFailFirst_ 等价性仍属后续验证；在合法资源方案和能力门控明确前，不能把当前 RING 视为安全可启用。CreateBuffer 失败后的完整外层回退行为也应保持条件化，除非补齐调用链证据。
+
+保持 M2 快核的证据边界。 rev3 清单可作为后续设计要求，不能作为 M2 已实现或已验证。联合状态覆盖、双源混合能力及数值精度、深度与 Z 页交接均须继续列为待核验；未证明安全的状态，包括 ZMSK=0，必须保序回退。
+
+双通道状态：未放行。 当前会话没有暴露所述本批次 Gemini 附件的可读副本；资料库中虽有同名的先前对话文件，但无法据此认定是本批次 live 回执，因此我不能核验其 conversationId/requestId/responseId、身份字段或裁决原句，也不将旧回执拼接使用。请在返工提交时提供本批次可读原始回执及必要的 wrapper 退出码记录；双通道仍须分别完成有效性核验和裁决。
+
+只读纪律、Step 1 放行及工作树未变化目前均是提交方声明；我无法访问所述 Windows 仓库独立确认。本通道也未修改源码、配置、脚本或测试，未编译或运行程序。
+
+===== END FILE =====

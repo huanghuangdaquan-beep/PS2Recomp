@@ -1,0 +1,398 @@
+﻿===== FILE: r16_builder_d_audit.md | Size=38119 | Hash=A8CCF63713C5 =====
+# R16 第一阶段 · Builder-D 只读审计/取证报告
+
+- 角色：Builder-D（名下文件：`ps2xRuntime/src/lib/ps2_memory.cpp`、`ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp`、`ps2xRuntime/src/lib/probe_ae.cpp`、`ps2xRuntime/src/lib/probe_prof.cpp`、`ps2xIOP/src/emulator/core/iop_memory.cpp`；`ps2_runtime.cpp` 只读，归 Builder-C）
+- 阶段：R16 第一阶段（只读审计/取证）。**未改任何产品代码，未编译/ctest/实机**；`_diag/r16_backup/` 未触碰（仅列目录核对，见附录 A.2）。
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`；recomp_source：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\recomp_source`。
+- 运行素材（引自 R15 报告 §6.3）：ISO `C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso`，ELF `SCAJ_201.44`，`build-recomp/boot_elf_from_iso.bin`。
+- 证据口径：所有结论附 `文件:行号:函数/符号`；行号以本轮 live 文件 Grep/Read 现状为准。硬件语义只引用 PS2Tek 表或 emulator 自身命名，**不猜位、不猜通道**。
+- 历史基线：R15 已 PASS，报告 `_diag/r15_report.md`、`r15_builder_d_report.md`、`r15_critic_report.md`、`r15_builder_d_batch2_report.md`。
+
+---
+
+## 1. 任务一：线程生命周期审计
+
+### 1.1 总览矩阵
+
+| # | 组件 | 文件:行号（函数） | 所有权 | 触发点 | 共享缓冲 | 现有停机点 | 能否在 PS2Runtime 停机序列安全 stop+join+排空 | 分类 |
+|---|---|---|---|---|---|---|---|---|
+| A1 | vif1Worker | `ps2_memory.cpp:1074` `static void vif1Worker()` | detached 线程；静态 `Vif1AsyncState` | 首次入队 `vif1PushJobLocked` 于 `:1199` `std::thread(vif1Worker).detach()` | 静态 `st.q` / `st.copierQ` / `st.pub*`；回调 `[this]` 绑定 PS2Memory | **无** stop 标志、无退出谓词；`~PS2Memory()` `:479-526` 不通知、不 join | 直接 join 会在 `cvWork` 等待上永久死锁；需先补 stop 谓词 + 排空谓词 + 回调解绑 | ARCH_DEFER |
+| A2 | dma1CopierWorker | `ps2_memory.cpp:1218` `static void dma1CopierWorker()` | detached 线程；同 `Vif1AsyncState` | `vif1PushCopierJobLocked` 于 `:1325` `std::thread(dma1CopierWorker).detach()` | `st.copierQ` / `st.copierBusy`；回调 `[this]` | **无** stop 标志；析构不处理 | 同 A1；`cvCopierWork` 等待上直接 join 必死锁 | ARCH_DEFER |
+| A3 | Vif1AsyncState | `ps2_memory.cpp:785-815` 结构体；`vifAsync()` `:816-822`（`static Vif1AsyncState s_state`） | 函数内静态值对象（R15 第一轮已由 static new 改为静态值对象） | 随 worker 首触发生成 | 互斥锁/条件变量/双队列/发布字段 | 进程退出时静态析构；无运行期排空 | 静态寿命本身无泄漏；风险在 worker 与 `this` 回调的 UAF（见 1.4） | ARCH_DEFER（随 A1/A2 收尾） |
+| A4 | VifBufPool | `ps2_memory.cpp:889-893` 结构体；`vifBufPool()` `:894-898`（`static VifBufPool *p = new VifBufPool()`） | 有意泄漏的堆静态池 | `takeVifBuf()` `:901` 起 / `returnVifBuf()` `:914` | 缓冲回收池 `v` | 无析构、无回收 | 进程寿命泄漏；worker 停摆前不得清空池 | ARCH_DEFER |
+| B1 | vpExecThreadFunc | `ps2_vif1_interpreter.cpp:2436` `static void vpExecThreadFunc()` | detached；`call_once` 启动 `:1564-1565` | 首次 VP 事件入队 | 静态环形队列 `vpEventHead/Tail` `:1312-1313`、`vpRecHead/Tail` `:1323-1324`、`s_vpShadow` `:1379`、atomic 计数 | **无** stop 标志；`vpPopEvent` 忙等无事件（`:2212-2233`） | 不捕获 PS2Runtime/rdram 指针，UAF 面低；但直接 join 会卡在忙等谓词上 | ARCH_DEFER |
+| B2 | vpExec2ThreadFunc | `ps2_vif1_interpreter.cpp:2591` `static void vpExec2ThreadFunc()` | detached；`call_once` 启动 `:1526-1528` | 双发模式首次事件 | 静态队列 `vpEventHead1` `:1372`、`vpRecHead1` `:1377`、`s_vpShadow` | **无** stop 标志；同忙等 | 同 B1 | ARCH_DEFER |
+| C1 | BM sampler（probe_ae） | `probe_ae.cpp:4160-4251` 匿名 lambda `std::thread([]{...}).detach()` | detached；探针采样线程 | `s_bmScheduler`/RDRAM 首见时启动（`isEnabled()` 门控） | 读 `s_cachedRdram` `:86`（静态裸指针，非 atomic）、`s_bmScheduler` `:4132`（`static const EeScheduler*`，非 atomic） | **无** stop 标志；`while(true)` `:4161`；指针从不置空 | 线程读非原子裸指针；停机后仍可能解引用已释放 RDRAM | ARCH_DEFER |
+| C2 | BU sampler（probe_ae） | `probe_ae.cpp:5659-5669` `buSamplerWorker()`；线程 `s_buSamplerThread` `:5654`；启动 `:5671-5678` | 线程对象已保存（非 detach），**但文件内无任何 `running=false` 或 `join()`** | `ensureBuSamplerStarted()` `call_once` | 热点统计 `s_buHotCounts` + 互斥锁 `s_buHotMutex` | 有 `s_buSamplerRunning` 标志 `:5653`，循环条件 `:5660`；**缺停止与汇合路径** | 具备最小改造基础：置 `running=false` 后 `joinable()` 判 `join()`；当前缺失 | ARCH_DEFER（改造成本最低的一项） |
+| D1 | cgSamplerWorker / eeSamplerWorker | `probe_prof.cpp:350`（cg `while(true)`）、`:859`（ee `while(true)`）；启动 `cgStartSamplerIfEnabled()` `:985-998`，detach `:997` | detached；`s_cgSamplerStarted` CAS 防重入 | 环境变量 `PS2X_PROF_SAMPLE`/`PS2X_PROF_EE` 命中 | 经 Windows API（ToolHelp32 等）枚举宿主进程线程；**不捕获 guest RDRAM 指针** | **无** stop 标志；`while(true)` | 不碰 guest 内存，UAF 面低；但 detach 后退出时无法汇合 | ARCH_DEFER |
+| E1 | RPC cid1 延迟采样 | `Kernel/Syscalls/RPC.cpp:2773-2779` `std::thread([rdram](){...}).detach()` | detached；5 秒延迟快照 | BP 关闭回调 `:2771` | 捕获 `[rdram]` 裸指针 | 无停机/汇合 | 边界外（非本轮名下），记录在案 | ARCH_DEFER（Builder-C/总控排期） |
+| E2 | 日志后台 flush | `ps2_runtime.cpp:1422-1428` `std::thread([]{ for(;;) sleep 100ms; ps2xFlushLog(); }).detach()` | detached；atexit 兜底 flush `:1421` | 日志流初始化 | 日志缓冲 | 无 stop；进程退出由 atexit 兜底 | 边界外（归 Builder-C），记录在案 | ARCH_DEFER |
+| E3 | AN1 观察线程 | `ps2_runtime.cpp:11390-11440` `ps2xAn1StartWatcher()`，detach `:11440` | detached；100ms 轮询 | AN1 探针启动 | `g_an1Seq` 等 atomic；读宿主按键/文件 | 无 stop；`for(;;)` `:11397` | 边界外（归 Builder-C），记录在案 | ARCH_DEFER |
+| F1 | ft3Thread（对照样例） | `ps2_runtime.cpp:9286-9304` 起；停止 `:11025` `ft3Stop=true`；汇合 `:11028-11029` `if(ft3Thread.joinable()) ft3Thread.join();` | 局部 `std::thread`，引用捕获 `&ft3Stop` | ft3 采集启动 | ring + 互斥 + 条件变量 | **有** stop 谓词 + 汇合 | 模式正确，可作为 A/B/C 改造参照 | 良好样例（不改） |
+| F2 | gameThread（对照样例） | `ps2_runtime.cpp:9236` 起；汇合 `:11035-11037` `if(gameThread.joinable()) gameThread.join();` | 局部 `std::thread` | 主循环启动 | finished flag `:9234` | 有完成标志 + 汇合 | 模式正确 | 良好样例（不改） |
+
+### 1.2 逐组件证据与分析
+
+#### A. `ps2_memory.cpp`：vif1Worker / dma1CopierWorker / Vif1AsyncState / VifBufPool
+
+**结构与缓冲**
+- `Vif1AsyncState`（`:785-815`）：`m` 互斥锁、`cvWork/cvIdle/cvSpace/cvCopierWork/copyDoneCv` 条件变量、主队列 `q`、copier 队列 `copierQ`、`busy/copierBusy/started/copierStarted`、`queuedBytes`、序列计数 `enqueuedJobs/doneJobs`、发布字段 `pubTadr/pubMadr/.../pubAsr1`、`pubSyncPending/pubDStatPending` atomic。
+- `vifAsync()`（`:816-822`）返回函数内静态值对象 `s_state`；注释 `:818` 明确 R15 已由“泄漏堆指针”改为“进程退出析构”。
+- `VifBufPool`（`:889-893`）：回收链缓冲池；`vifBufPool()`（`:894-898`）`static VifBufPool *p = new VifBufPool()` 有意泄漏；`takeVifBuf()` `:901`、归还 `:914`。
+
+**vif1Worker（`:1074-1193`）**
+- 线程名 `:1079`；`t_onVif1Worker=true` `:1076`；取静态状态 `:1092`。
+- `for(;;)` `:1094`；`st.cvWork.wait(lock, [&]{ return !st.q.empty(); })` `:1101` —— **等待谓词只看队列非空，无 stop/退出条件**。
+- 出队 `:1105-1106`，置 `busy=true` `:1108`。
+- 链模式走 `s_vif1WalkChain(...)` `:1119`；回调 `s_vif1QueueDmacCause` `:1131-1132`；完成 `copyDoneCv.notify_all()` `:1137`；空闲时 `cvIdle.notify_all()` `:1186/:1189`。
+- 启动点：`vif1PushJobLocked`（`:1194` 起），队首且未启动时 `:1199` `std::thread(vif1Worker).detach()`，随后 `cvWork.notify_one()` `:1216`。
+
+**dma1CopierWorker（`:1218-1319`）**
+- `for(;;)` `:1224`；`st.cvCopierWork.wait(lock, [&]{ return !st.copierQ.empty(); })` `:1234` —— **同样无 stop 谓词**。
+- 启动点：`vif1PushCopierJobLocked`（`:1320` 起），`:1325` `std::thread(dma1CopierWorker).detach()`，`:1338` `cvCopierWork.notify_one()`。
+
+**回调 `this` 绑定（UAF 来源）**
+- 通道 kick 时把 PS2Memory 成员函数绑到静态回调槽（`:3168-3179` 为 VIF1 链路径；另有 `:2577-2578`、`:4460-4461`）：
+  - `s_vif1DrainArbiter = [this](){ if(m_gifArbiter) m_gifArbiter->drain(); }`
+  - `s_vif1Process = [this](const uint8_t*,uint32_t){ processVIF1Data(d,n); }`
+  - `s_vif1QueueDmacCause = [this](uint32_t){ queueCompletedDmacCause(cause); }`
+  - `s_vif1WalkChain = [this](...){ ... }`
+- worker 在后台经这些槽回调 PS2Memory 成员，访问 `m_rdram/m_scratchpad/m_gifArbiter` 等。
+
+**析构（`:479-526`）**
+- 仅 `delete[] m_rdram / m_scratchpad / m_gsVRAM / m_vu1Code / m_vu1Data / m_vu0Code / m_vu0Data / iop_ram` 并置空；**不通知两个 worker、不排空队列、不 join、不解绑回调**。
+- 既有排空谓词可复用：`:1553` `cvIdle.wait(lock, [&]{ return st.q.empty() && !st.busy && st.copierQ.empty() && !st.copierBusy; })`（现有 `vif1DrainAll` 类等待逻辑）。
+
+**判断**
+- 若停机序列在 `~PS2Memory()` 前先停 EE 主线程、排空 VIF1 队列、再 join：技术上可行，但**当前代码缺 stop 谓词与回调解绑**，直接 `join()` 会阻塞在 `:1101`/`:1234` 的空队列等待上。
+- 若析构中途到达（异常路径/重复初始化）：在飞任务经 `[this]` 回调解引用已释放数组 = UAF（释放清单见 `:481-525`）。
+- `VifBufPool` 泄漏与 detached worker 互为前提：worker 停摆前不能清空池；改造顺序应是“先停 worker 并排空 → 再回收池”。
+
+#### B. `ps2_vif1_interpreter.cpp`：vpExecThreadFunc / vpExec2ThreadFunc
+
+- 静态环形缓冲：`vpEventHead/Tail` `:1312-1313`、`vpRecHead/Tail` `:1323-1324`；双发 `vpEventHead1` `:1372`、`vpRecHead1` `:1377`；共享影子缓冲 `s_vpShadow` `:1379`。
+- `vpExecThreadFunc()` `:2436`：线程名 `:2438`，`ps2_vif1_mark_worker_thread()` `:2441`，`for(;;)` `:2449`，`vpPopEvent(ev)` `:2453`。`vpPopEvent` 忙等：`:2212` `if(head != vpEventTail.load(...))` 才出队，`head == tail` 时继续循环（`:2216` 谓词）——**无退出谓词**。
+- `vpExec2ThreadFunc()` `:2591`：同构，从 `vpEventHead1/vpRecHead1` 出队。
+- 启动：`call_once(vpThreadOnce, []{ std::thread(vpExecThreadFunc).detach(); })` `:1564-1565`；`call_once(vpThread1Once, []{ std::thread(vpExec2ThreadFunc).detach(); })` `:1526-1528`。
+- **捕获面**：两个 worker 只访问静态环形缓冲/影子缓冲/atomic 计数；函数签名不接收 `PS2Runtime*`/rdram 指针（`g_vu1MscalCallbackB(ev.a,ev.b,ev.c,s_vpShadow)` `:1635/:2002`）。**UAF 面低于 A 组**；主要风险是退出时忙等无法汇合。
+
+#### C. `probe_ae.cpp`：BM sampler / BU sampler
+
+**C1 BM sampler（`:4160-4251`）**
+- `std::thread([](){ while(true){ sleep 1ms; ... } }).detach()` `:4160/:4161/:4251`。
+- 每拍先取 `const uint8_t *rdram = s_cachedRdram; if(!rdram) continue;` `:4163-4164`。`s_cachedRdram` 定义 `:86` `static const uint8_t *s_cachedRdram = nullptr;`（**裸指针、非 atomic**），guest 线程多处写入（`:91/:413/:1085/:1165/:1197/:1421/:1753/:2652/:4009/:4359`），从未在析构时置空。
+- 调度器指针 `s_bmScheduler` `:4132` `static const EeScheduler *`，`if(sched && !s_bmScheduler) s_bmScheduler = sched;` `:4134`（同样非 atomic、从不置空）；`th->activeContext()` 取 PC/RA `:4197-4201`。
+- 无任何 `running`/`stop` 标志；`while(true)` 不可退出。
+
+**C2 BU sampler（`:5653-5678`）**
+- `s_buSamplerRunning` atomic bool `:5653`；`s_buSamplerThread` 线程对象 `:5654`；`s_buHotMutex` `:5655`；`s_buHotCounts` `:5656`。
+- `buSamplerWorker()` `:5659`：`while(s_buSamplerRunning.load(relaxed))` `:5660`，1ms 睡眠 `:5661`，`probe_getNewestDistinctFn()` 采样 `:5662`，加锁累计 `:5664-5666`。
+- `ensureBuSamplerStarted()` `:5671`：`isEnabled()` 门控 `:5672`；`call_once` `:5673`；置 `running=true` `:5675`；`s_buSamplerThread = std::thread(buSamplerWorker);` `:5676`。
+- **全文件 Grep 确认**：`s_buSamplerRunning` 仅 `:5653` 定义、`:5660` 读、`:5675` 置 true；**没有任何置 false 的位置**；`s_buSamplerThread` 无 `join()` 调用。即：标志已备但停止/汇合路径缺失。
+
+#### D. `probe_prof.cpp`：cg/ee sampler
+
+- `cgStartSamplerIfEnabled()` `:985-998`：环境变量 `PS2X_PROF_EE`/`PS2X_PROF_SAMPLE` `:987-990`；未启用直接返回 `:991`；`s_cgSamplerStarted` CAS 防重入 `:993-994`；`:996` `std::thread samplerThread(eeEnabled? eeSamplerWorker : cgSamplerWorker);` `:997` `samplerThread.detach();`。
+- worker 循环：`cgSamplerWorker` `while(true)` `:350`；`eeSamplerWorker` `while(true)` `:859`。
+- 采样方式：Windows ToolHelp32 枚举宿主进程线程（`:334` `Thread32Next` 等），**不捕获 guest RDRAM 指针**；无 stop/join。
+
+#### E. 边界外记录（不改，归 Builder-C/总控排期）
+
+- `RPC.cpp:2773-2779`：BP 关闭后 `[rdram]` 捕获裸指针，5 秒内每秒读 `rdram + map(0x00771BB8)` `:2776`，detach `:2779`。
+- `ps2_runtime.cpp:1422-1428`：日志 flush 线程，`for(;;)` 100ms 刷盘；atexit `ps2xFlushLog()` `:1421` 兜底；detach `:1428`。
+- `ps2_runtime.cpp:11390-11440`：AN1 watcher，100ms 轮询按键/文件、周期 dump；`for(;;)` `:11397`；detach `:11440`。
+
+#### F. 良好样例对照（不改，作为改造模板）
+
+- `ft3Thread`：`bool ft3Stop=false;` `:9286`；局部 `std::thread ft3Thread;` `:9287`；lambda 引用 `&ft3Stop` `:9304`；等待谓词 `return ft3Stop;` `:9347`；停机 `ft3Stop=true;` `:11025`；汇合 `if(ft3Thread.joinable()) ft3Thread.join();` `:11028-11029`。
+- `gameThread`：`gameThreadFinished` `:9234`；线程 `:9236`；完成置位 `:9267`；汇合 `if(gameThread.joinable()) gameThread.join();` `:11035-11037`。
+
+### 1.3 时序图（现状：detach + 无停机点）
+
+```
+EE 主线程                          detached worker                     静态状态/回调槽
+  | kick VIF1 ch0x10009000           |                                    |
+  |---> pushJobLocked -------------->|---> cvWork.notify_one() --------->| st.q / st.copierQ
+  |     首次: thread(vif1Worker).detach()                              | 回调槽 s_vif1Process/... 绑定 [this]
+  |                                   |---> cvWork.wait(!q.empty())      |
+  |                                   |     出队 → s_vif1WalkChain(...)  |  └─ 经 [this] 回调 PS2Memory 成员
+  |                                   |---> copyDoneCv.notify_all()       |
+  | （停机/析构）                      |                                    |
+  |---> ~PS2Memory(): delete[] rdram/scratchpad/...  :481-525            |
+  |     （不通知 / 不排空 / 不 join / 不解绑）  |                          |
+  |                                   | 仍在飞: 解引用已释放数组 = UAF  ✗
+```
+
+理想停机序列（改造目标，见 1.5）：
+
+```
+PS2Runtime.stop()
+  ├─ 1. 置 stop 标志（vif1/copier/vpExec/BM/BU/prof），cv 全部 notify
+  ├─ 2. 排空已入队任务（复用 cvIdle 谓词 :1553），等待 busy/copierBusy 清零
+  ├─ 3. 解绑 s_vif1* 静态回调槽（置 nullptr），worker 退出循环后 join
+  ├─ 4. 再释放 PS2Memory 缓冲 / 回收 VifBufPool
+  └─ 5. 探针线程：置 running=false → joinable → join
+```
+
+### 1.4 死锁 / 竞态分析
+
+1. **直接 join 死锁（A/B/C/D 全组）**：worker 等待谓词只判“队列非空”或忙等空环；停机后无新任务入队，谓词永假，`join()` 永久阻塞。必须先补“stop || 有任务”的等待谓词并 notify。
+2. **回调 UAF（A 组最高风险）**：worker 后台经 `[this]` 槽回调成员函数；析构释放 `m_rdram` 等数组后，在飞任务解引用即 UAF。缓解顺序：先停 worker + 排空 + 解绑槽，再释放缓冲。
+3. **裸指针数据竞争（C1）**：`s_cachedRdram`/`s_bmScheduler` 非 atomic，写方（guest 多线程）与读方（采样线程）无同步；理论上存在撕裂/陈旧读。探针线程只读 guest 内存、不写，实际危害以“退出后读已释放 RDRAM”为主。
+4. **重复启动/重复 join**：`call_once`/CAS 已防重复启动；当前 detach 无重复 join 问题。改造为持有线程对象后，需沿用 `joinable()` 判据，避免重复 join（R15 dev_console 已按此模式修过，可参照）。
+5. **排空与新入队竞态**：停机窗口内若 EE 主线程仍在 kick，可能在排空后又入队。需在停机序列先关闭 EE 侧 kick（EE 线程先停），再排空；谓词保持 `q.empty() && !busy && copierQ.empty() && !copierBusy`（`:1553`）。
+6. **BU sampler 现状**：标志与线程对象已就位，仅缺停止/汇合；竞态面最小，是 A 组之外最易落地的一项。
+
+### 1.5 停机序列接口设计（建议，本轮不落码）
+
+> 仅为后续实现的接口建议，不在本阶段编译/落地。
+
+- `PS2Memory` 增加：`std::atomic<bool> m_vif1Stop{false};`、线程句柄 `std::thread m_vif1Thread, m_copierThread;`；新增 `void shutdownVif1Async()`：
+  1. `m_vif1Stop.store(true)`；`cvWork/cvCopierWork/cvIdle.notify_all()`；
+  2. 等待谓词 `q.empty() && !busy && copierQ.empty() && !copierBusy`（复用 `:1553`）；
+  3. 置空 `s_vif1Process/s_vif1WalkChain/s_vif1DrainArbiter/s_vif1QueueDmacCause`；
+  4. `joinable()` 判 `join()`；
+  5. 最后回收 `VifBufPool`。
+- worker 等待谓词改为 `st.stop.load() || !st.q.empty()`；循环退出条件 `st.stop.load() && st.q.empty()`；copier 同构。
+- `ps2_vif1_interpreter`：增 `s_vpStop` atomic 与 `s_vpThread/s_vp2Thread` 句柄；`vpPopEvent` 谓词纳入 stop；停机 `stop → 排空 → join`。
+- `probe_ae`：BM sampler 增 `s_bmStop` + 线程句柄；`s_cachedRdram/s_bmScheduler` 写方用 atomic 指针或停机时置空；BU 补 `running=false` + `join()`。
+- `probe_prof`：增 `s_profStop`；worker `while(!stop)`；句柄保存并在停机汇合。
+- 调用点：`PS2Runtime` 停机序列（Builder-C 侧）在释放 memory/探针资源前调用上述 shutdown；顺序参照 1.3 理想流程。
+
+### 1.6 无安全停机点的源码级证据与最小止血
+
+- **证据**：A1 `cvWork.wait` 谓词 `:1101`；A2 `cvCopierWork.wait` 谓词 `:1234`；B1/B2 `vpPopEvent` 忙等 `:2212-2233`；C1 `while(true)` `:4161`；D1/D2 `while(true)` `:350/:859`；析构 `:479-526` 无通知/join。
+- **最小止血（不引入死锁的前提下，可在后续批次评估）**：
+  1. 进程退出路径（`~PS2Memory` / 运行器收尾）先不再 `delete[]` worker 仍可能访问的缓冲，避免 UAF 直接崩溃；把释放推迟到 worker 确认退出之后。
+  2. 探针类（C1/D）在 `isEnabled()` 门控下才启动；非诊断构建不创建线程，缩小退出面。
+  3. 不做“硬停线程”（`std::thread` 无强制终止接口；强杀会留下锁/缓冲不一致）。
+- **明确不做**：不在本轮把 detach 改成裸 join 而不补 stop 谓词——那会在空队列等待上永久死锁（见 1.4-1）。
+
+### 1.7 需修改文件清单（建议排期，本轮不改）
+
+| 阶段 | 文件 | 改动 |
+|---|---|---|
+| ARCH_DEFER-1 | `ps2xRuntime/src/lib/ps2_memory.cpp` | vif1/copier 增 stop 谓词、线程句柄、shutdown/排空/解绑；VifBufPool 生命周期随 worker 收尾 |
+| ARCH_DEFER-1 | `ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp` | vpExec/vpExec2 增 stop、句柄、join；`vpPopEvent` 纳入退出谓词 |
+| ARCH_DEFER-2 | `ps2xRuntime/src/lib/probe_ae.cpp` | BM 增 stop/句柄/指针置空；BU 补停止与 join |
+| ARCH_DEFER-2 | `ps2xRuntime/src/lib/probe_prof.cpp` | cg/ee worker 增 stop 与汇合 |
+| ARCH_DEFER-3（Builder-C） | `RPC.cpp`、`ps2_runtime.cpp` | E1/E2/E3 延迟采样/flush/watch 的停止与汇合 |
+
+---
+
+## 2. 任务二：SPU DMA INTC 真实位映射取证
+
+### 2.1 emulator 现状证据（`iop_memory.cpp`）
+
+- 常量（`:12-16`）：
+  - `kDmaSpu0Chcr = 0x1F8010C8u`（SPU1 通道 CHCR）
+  - `kDmaSpu1Chcr = 0x1F801508u`（SPU2 通道 CHCR）
+  - `kDmaStart = 1u << 24u`
+  - `kDmaSpu0Irq = 0x24`（36）、`kDmaSpu1Irq = 0x28`（40）
+- 锁存路径（`:308-327`）：`dmaIrq` 按 `secondCore` 选 0x28/0x24 `:310-311`；守卫 `if(dmaIrq < 32u)` `:312`，内 `m_interruptStatus |= (1u << dmaIrq)` `:314`；else 分支为 R15 第二轮加的限流诊断 `:316-327`（注释 `:318-321` 已说明越界、真实源号待运行期取证、不改常量不猜位；限流原子 `s_oobReported` `:322`，首见 stderr `:325-326`）。
+- `m_dmaStart = DmaStart{static_cast<int>(dmaIrq), ...}` `:328-331`；`takeDmaStart()` `:334-339`。
+
+### 2.2 intrman 注册表与 dispatch 机制（`iop_intrman.cpp`）
+
+- `RegisterIntrHandler`（case 4）：`m_handlers[static_cast<int>(a0)] = {a2, a3, cpu.gpr[28]};` `:37` —— **注册表键 = guest 传入的 a0（源号）**；反注册 `m_handlers.erase(a0)` `:41`；`reset()` 清空 `:16`。
+- `dispatchInterrupt(int irq, ...)` `:95`：先查 `m_enabled.find(irq)` `:97`，再查 `m_handlers.find(irq)` `:100`；handler 缺失/函数为 0 则返回 `:101`。**dispatch 按 irq 键查表，不读 INTC 状态字（I_STAT）。**
+- `iop_emulator.cpp`：`pendingDmaInterrupts[dma->irq] = totalCycles + dma->delayCycles;` `:295`；到期后 `dispatchInterrupt(irq, *this)` `:665`；map 键即 `dma->irq`（36/40）。
+
+### 2.3 PS2Tek IOP INTC 位表（外部文档，已复核）
+
+来源：`https://israpps.github.io/ps2tek/PS2/IOP/Interrupts.html`（I_STAT `1F801070h`）：
+
+| 位 | 源 | 位 | 源 |
+|---|---|---|---|
+| 0 | VBLANK start | 14 | Timer 3 |
+| 1 | GPU (PS1 mode) | 15 | Timer 4 |
+| 2 | CDVD Drive | 16 | Timer 5 |
+| 3 | **DMA** | 17 | SIO2 |
+| 4 | Timer 0 | 18-21 | HTR0-3（unknown） |
+| 5 | Timer 1 | 22 | USB |
+| 6 | Timer 2 | 23 | EXTR? |
+| 7 | SIO0 | 24 | FWRE (FireWire) |
+| 8 | SIO1 | 25 | FDMA? (FireWire DMA) |
+| 9 | **SPU2** | 26-31 | Unused/garbage |
+| 10 | PIO | | |
+| 11 | VBLANK end | | |
+| 12 | DVD? | | |
+| 13 | PCMCIA / DEV9 | | |
+
+**交叉印证**：emulator 定时器源号 `kIrqs{4,5,6,14,15,16}`（`iop_timrman.cpp:38`）与上表 TMR0=4/TMR1=5/TMR2=6/TMR3=14/TMR4=15/TMR5=16 **完全吻合**，证明该位表与本 emulator 的源号口径一致、可采信。
+
+### 2.4 结论与缺口
+
+**结论（静态可证部分）**
+- 0x24(36)/0x28(40) **不对应任何真实 IOP INTC 位**：位表 26-31 为 unused/garbage，36/40 已超出 32 位 I_STAT；守卫 `:312` 跳过锁存，MD §4.6 的 INTC 武装对这两路未生效（R15 诊断已如实标注）。
+- 按 PS2Tek：**DMAC 通道完成中断汇聚为 IRQ3（DMA，bit3）**，逐通道完成标志在 DMAC DICR（`1F8010F4` / `1F801574`）内；**SPU2 自身中断为 IRQ9（SPU2，bit9）**。
+- dispatch 路径用 36/40 查 `m_handlers`：guest 音频驱动不可能在 36/40 注册 handler，故这两路 DMA 完成回调在现有 emulator 内**不会被派发**；INTC 锁存与 dispatch 两处用的是同一个越界键号。
+
+**取证缺口（本轮不能闭环，禁止猜位）**
+- guest 侧实际注册的 IRQ 源号，取决于音频驱动 IRX（audsrv/spu2 相关）对 `RegisterIntrHandler` 的 `a0` 实参。recomp_source 静态检索 `RegisterIntrHandler|intrman|audsrv|spu2|SIF0` **0 命中**；emulator 侧 `iop_libsd.cpp` 为 SPU2 参数/语音 stub，不调用 `RegisterIntrHandler`。
+- 该音频 IRX 打包在 ISO 内、未重编译；离线无法从 recompiled EE 代码读出实际 `a0`。**不能凭 PS2Tek 表直接把常量改成 3/9**：DMAC 完成与 SPU2 语音中断是两类源，且逐通道（ch4 SPU1 / ch7 SPU2）归属需 guest 注册行为确认。
+
+### 2.5 运行期取证方案（交总控串行实跑，本轮不落码）
+
+1. **intrman 注册表 dump 探针**：在 `iop_intrman.cpp` `RegisterIntrHandler` 入口（case 4 `:36-37`）记录 `a0`（源号）、handler 函数地址、`gpr[28]`（gp）、调用来源 PC；去重限流后落盘。跑完启动/剧情/音频场景，收集全量注册的源号集合。
+2. **INTC 状态观测**：在 IOP 主循环读 `I_STAT`/`I_MASK`（`1F801070/1F801074`），记录出现置位的位号与时刻，与注册表 handler 对应。
+3. **DMA 完成对齐**：在 `pendingDmaInterrupts` 到期派发点 `:664-665` 记录 irq 键号与通道 CHCR 地址（`0x1F8010C8`/`0x1F801508`），对照注册表中已注册源号。
+4. **闭环判据**：若注册表出现 3（DMA）/9（SPU2），且 DMA 完成事件对齐到 3、语音中断对齐到 9，再据此修订 `kDmaSpu0Irq/kDmaSpu1Irq` 与锁存位；未取证前保持 R15 现状（越界诊断，不改常量）。
+
+---
+
+## 3. 任务三：SPR 链式 DMA CALL/RET 子链栈 与 EE 侧 IPU DMA 触发取证
+
+### 3.1 SPR 链式 DMA（CALL/RET）
+
+**emulator 现状（`ps2_memory.cpp` `tryProcessScratchpadDma` `:4107` 起）**
+- 通道常量：`kSprFromChannel = 0x1000D000u`、`kSprToChannel = 0x1000D400u` `:4109-4110`；非这两个通道直接返回 `:4111-4112`。
+- tag 解析：`tagQwc = tagLo & 0xFFFF` `:4160`；`tagId = (tagLo >> 28) & 0x7u` `:4161`；探针 `:4165-4171` 限流记录 `tag/addr/id/qwc`。
+- 链模式 switch（`toSPR` 方向，`:4181-4190`）：
+  - `case 0` refe `:4183`
+  - `case 1` cnt `:4184`
+  - `case 2` next `:4185`
+  - `case 3/4` ref/refs `:4187`
+  - `case 7` end `:4188`
+  - **`default`（含 5=CALL / 6=RET）：按 CNT 处理** `:4189` `// call/ret unsupported: treat as cnt`。
+- **无返回地址栈**：代码内未维护 CALL 压栈 / RET 弹栈结构；CALL 嵌套子链与 RET 返回链当前不被识别。
+
+**guest 静态证据（recomp_source）**
+- SPR 通道 CHCR/MADR 写入出现在多个主游戏函数：
+  - `sub_003AC0C8_0x3ac0c8.cpp:498` 写 `0x1000D000`、`:537` 写 `0x1000D400`（另 `:486/:510/:522/:531` 写 D010/D410/D420/D480）
+  - `sub_00400D18_0x400d18.cpp:106` 写 `0x1000D400`
+  - `sub_00401CE0_0x401ce0.cpp:357/:475` 写 `0x1000D400/0x1000D000`，`:402/:517` 读回
+  - `sub_004068F0_0x4068f0.cpp:158` 读 `0x1000D400`
+  - `sub_00408B98_0x408b98.cpp:361` 写 `0x1000D400`
+- 即本作代码确实会 kick SPR 通道；但**链 tag 载荷在 RDRAM 运行期构造，静态反编译读不出 tagId 分布**，无法离线确认是否使用 CALL/RET（5/6）嵌套。
+
+**结论**
+- 当前实现对 CALL/RET 按 CNT 扁平搬运；若本作链中出现 CALL 嵌套，RET 回到子链断点的行为会与真机不一致。
+- 分类：**NOT_A_BUG / 待运行取证**——无本作实跑证据表明 CALL/RET 被使用；不盲扩子链栈。
+
+**运行期取证方案（交总控串行实跑）**
+1. 复用 `:4165-4171` 已有 `ft spr chain` 探针（记录 tagId），放开限流或落盘统计，按 tagId 0-7 分桶计数；重点看 5/6 是否出现。
+2. 若 5/6 计数为 0：闭环确认不触发，保持现状。
+3. 若出现 5/6：再设计返回地址栈（CALL 压 tagAddr、RET 弹栈），补 `case 5/case 6`；实现前先采集 2-3 段 CALL/RET 链的 tag 序列与地址，对照真机语义。
+
+### 3.2 EE 侧 IPU DMA 是否在本作触发
+
+**emulator 现状（`ps2_memory.cpp`）**
+- 探针计数器：`g_ipuProbeDma3`（IPU_TO/ch3）`:43`、`g_ipuProbeDma4`（IPU_FROM/ch4）`:44`，另有 `g_ipuProbeCalls/Cmds/ZeroOut/FifoIn/FifoOut` `:41-48`；探针开关 `ipuProbeOn()` `:31`。
+- DMA kick 探针块 `:3061-3111`：仅当 `channelBase == 0x1000B000u || 0x1000B400u` `:3061`；`0x1000B400` 计 `g_ipuProbeDma4` `:3072-3074`，抓源端前 32B 并判 MPEG start（`00 00 01 xx`）`:3075-3088`；`0x1000B000` 计 `g_ipuProbeDma3` `:3090-3108`，检查目的端全零。
+- **实际搬运入队集合**：`tryProcessScratchpadDma` `:3132-3135` 之后，仅 `0x1000A000`(GIF)/`0x10009000`(VIF1)/`0x10008000`(VIF0) 入队 `:3137-3156`；**IPU 0xB000/0xB400 只做探针记录，不进入搬运队列**，emulator 无 IPU/MPEG 解码路径。
+- IPU 命令寄存器探针散布：`0x10007000/0x10007010`（`:2281/:2586/:2925/:5295` 等），`0x10002000` 类探针 `:2842/:5201`。
+
+**guest 静态证据（recomp_source，15 文件 33 处命中）**
+- 引导/低址段：`sub_00100BEC_0x100bec.cpp:49` 写 `0x1000B400`；`:161/:173/:182/:191/:197/:203/:209/:215/:324/:336` 反复 `Store128(0x10007010)`；`sub_00100E64_0x100e64.cpp:43/:144` 写 `0x1000B400`。调用链 `0x100BBC → 0x100BD4 → 0x100BEC`（`sub_00100BBC` `:54`、`sub_00100BD4` `:54`）。
+- **主游戏代码段（0x40xxxx）也命中**：
+  - `sub_00400C18:235` 写 B400；`sub_00400D18:94` 写 B000、`:100` 写 B400
+  - `sub_004027A0:266` 写 B000；`sub_00402960:405` 写 B400、`:566/:1052` 写 B000
+  - `sub_00402E38:80` 读 B000、`:192/:315` 写 B000；`sub_00402F80:138/:218` 写 B400
+  - `sub_00405E60:82/:88` 写 B000/B400；`sub_00405F00:169` 写 B000
+  - `sub_00409A08:148` 写 B000；`sub_00409F60:699` 写 B400；`sub_0040AEA0/AE28/B1B8` 命中（详见检索清单附录 B）
+- 静态结论：**本作主游戏代码内含 IPU DMAC 通道 kick 与 IPU 命令寄存器写入**，不能判定为“完全不使用 IPU”。
+
+**现有运行日志证据**
+- `logs/` 目录：`probe_bh_sink.txt` 内 bh tick 记录 `movie=0`（`:2-6` 等），即 R15 采集场景未进入 movie 路径；全目录 Grep `ipu-dma|ft spr|tag=|bm dev30|bu ` **0 命中**。
+- IPU 探针由 `PS2X_IPU_LOG`（`ipuProbeOn()` `:31`）门控，R15 运行未开；现有日志不能证明 IPU 通道在场景中被 kick，只能证明“已采集场景未观测到 IPU 活动”。
+
+**结论**
+- 静态：IPU 代码路径存在（主游戏段多次写 B000/B400/7010）；动态：R15 已采集的启动/剧情停留场景 `movie=0`、无 ipu-dma 记录。
+- 分类：**NOT_A_BUG / 待运行取证**——是否触发取决于是否播放入场/过场 MPEG；在探针数据出来前，不实现 IPU 解码搬运。
+
+**运行期取证方案（交总控串行实跑）**
+1. 开 `PS2X_IPU_LOG=1`，完整跑启动片头/过场流程；汇总 `g_ipuProbeDma3/Dma4` 计数与 `[ipu-dma]` 行（`mpeg=` 标志、源端 `00 00 01` 前缀）。
+2. 若 `Dma4` 出现 MPEG start 帧：确认 IPU 解码被触发；再评估 IPU 命令/FIFO 与搬运实现（当前 emulator 无解码路径，属功能缺口，需独立批次设计）。
+3. 若全流程 Dma3/Dma4 计数为 0：闭环确认本作该场景集合不触发 IPU，保持探针-only。
+4. 辅助：在 EE 侧检索 MPEG 数据包/电影状态机字符串与 `movie` 标志翻转点，定位过场触发条件，缩小实跑覆盖范围。
+
+---
+
+## 4. 分类汇总（沿用 Critic §14-16 口径）
+
+| 分类 | 项 | 依据 |
+|---|---|---|
+| **ARCH_DEFER**（架构级停机/排空方案，后续批次） | vif1Worker、dma1CopierWorker、Vif1AsyncState、VifBufPool；vpExecThreadFunc、vpExec2ThreadFunc；probe_ae BM sampler；probe_ae BU sampler；probe_prof cg/ee sampler；RPC.cpp:2773-2779；ps2_runtime.cpp:1422-1428；ps2_runtime.cpp:11390-11440 | 见 §1.1 矩阵；detach 无 stop 谓词/无 join，部分持 `[this]`/裸指针回调；需先补 stop+排空+解绑再 join，禁止硬改引发死锁 |
+| **NOT_A_BUG / 待运行取证** | SPR 链式 DMA CALL/RET 子链栈 | emulator `default` 按 CNT 处理（`:4189`）；无本作 tagId 5/6 实跑证据；运行期 tagId 分桶探针确认后再定 |
+| **NOT_A_BUG / 待运行取证** | EE 侧 IPU DMA | 静态存在 B000/B400/7010 写入；已采集场景 movie=0、无 ipu-dma；开 `PS2X_IPU_LOG` 实跑确认 |
+| **NOT_A_BUG / 待运行取证** | SPU DMA 真实 INTC 位映射 | 0x24/0x28 越界已由 R15 诊断标注；真实源号需 guest 注册表运行期证据；离线缺口明确，禁止猜位改常量 |
+| **良好样例（不改）** | ft3Thread、gameThread | stop 谓词 + `joinable()` 判据 + `join()`，模式正确，作为改造模板 |
+
+### 4.1 明确不改 / 不做
+
+- 不改 `kDmaSpu0Irq=0x24` / `kDmaSpu1Irq=0x28` 常量；不改待取证的位映射。
+- 不在本轮把 detach 裸改 join（会死锁）；不强制终止线程；不清空 VifBufPool；不实现 IPU 解码/搬运；不补 SPR 子链栈。
+- 边界外文件（`RPC.cpp`、`ps2_runtime.cpp`、`EeScheduler.cpp`、后端 `.cpp/.hpp`、`ps2xStudio`）只记录不改动；`iop_kernel.cpp` 禁改。
+
+---
+
+## 5. 建议修改清单与验证方式
+
+### 5.1 ARCH_DEFER 改造清单（后续批次，本轮不落码）
+
+| 编号 | 文件 | 改动要点 | 验证方式 |
+|---|---|---|---|
+| D-1 | `ps2_memory.cpp` | 增 `m_vif1Stop`/线程句柄；worker 谓词 `stop || !q.empty()`；shutdown 排空复用 `:1553` 谓词；解绑 `s_vif1*` 槽；最后回收池 | 静态：`joinable()` 判据、无双 join；动态：反复启动/退出/重载运行器，无卡死、无 UAF 崩溃、无残留线程；ctest 基线不新增失败 |
+| D-2 | `ps2_vif1_interpreter.cpp` | 增 stop/句柄；`vpPopEvent` 纳入退出谓词；排空后 join | 动态：VP 双发/单发模式下退出正常；采样线程不残留 |
+| D-3 | `probe_ae.cpp` | BM 增 stop/句柄/指针置空；BU 补 `running=false` + `join()` | 动态：关探针环境不建线程；开探针退出时线程汇合；无裸指针陈旧读 |
+| D-4 | `probe_prof.cpp` | worker `while(!stop)`；句柄保存与汇合 | 动态：`PS2X_PROF_SAMPLE/EE` 开关下退出正常 |
+| D-5（Builder-C） | `RPC.cpp`、`ps2_runtime.cpp` | E1/E2/E3 停止与汇合 | 同 D-1 口径 |
+
+### 5.2 取证验证方式（交总控串行实跑）
+
+1. **SPU INTC**：注册表 dump 探针收集 `RegisterIntrHandler a0` 全集；对齐 `I_STAT` 置位位号与 DMA 派发键号；证据闭环后再改常量（§2.5）。
+2. **SPR CALL/RET**：tagId 0-7 分桶计数；5/6 为 0 则闭环；非 0 再采链序列设计子链栈（§3.1）。
+3. **IPU DMA**：`PS2X_IPU_LOG=1` 跑全片头/过场；`Dma3/Dma4` 计数与 MPEG 前缀判定；0 则闭环，非 0 另立 IPU 批次（§3.2）。
+4. 所有实跑遵循 R15 §6.3 串行约束：同一时刻仅一个游戏实例；记录 ExitCode、残留进程、截图非空等基线指标。
+
+---
+
+## 6. 未决缺口与硬约束声明
+
+1. **guest 音频 IRX 未重编译**：SPU DMA 真实源号离线不可读；注册表探针是唯一闭环路径。
+2. **tag 载荷运行期构造**：SPR CALL/RET 是否使用、IPU MPEG 是否解码，静态反编译无法定论，需运行期探针。
+3. **探针门控**：现有 `logs/` 无 IPU/SPR/BM/BU 记录，系环境变量未开，不代表代码路径未触发。
+4. 本轮**只读**：未修改产品文件、未编译、未跑 ctest、未实机；`r16_backup/` 未触碰。
+5. 硬件语义引用 PS2Tek 表（已 fetch 复核）与 emulator 自身命名；未引入任何猜测位号/通道号。
+
+---
+
+## 附录 A：环境与检索记录
+
+### A.1 工程路径
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`
+- 名下源码：`PS2Recomp\ps2xRuntime\src\lib\ps2_memory.cpp`、`ps2_vif1_interpreter.cpp`、`probe_ae.cpp`、`probe_prof.cpp`；`PS2Recomp\ps2xIOP\src\emulator\core\iop_memory.cpp`
+- 只读参照：`PS2Recomp\ps2xRuntime\src\lib\ps2_runtime.cpp`、`Kernel\Syscalls\RPC.cpp`；`ps2xIOP\src\emulator\imports\iop_intrman.cpp`、`iop_timrman.cpp`；`ps2xIOP\src\emulator\iop_emulator.cpp`
+- recomp_source：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\recomp_source`（`sub_00xxxxxx.cpp` + `ps2_recompiled_functions.h` + `register_functions.cpp`）
+- 报告目录：`C:\Users\nb\Desktop\zhz3\_diag\`；R16 备份：`C:\Users\nb\Desktop\zhz3\_diag\r16_backup\`
+
+### A.2 R16 备份核对（仅列目录，未修改）
+`r16_backup/` 内含：`CMakeLists.txt`、`启动游戏_DX11.bat`、`启动游戏.bat`、`run.ps1`、`iop_memory.cpp`、`probe_ae.cpp`、`probe_prof.cpp`、`ps2_memory.cpp`、`ps2_runtime.cpp`、`ps2_vif1_interpreter.cpp`、`dev_console.cpp`、`ps2_dx11_gs_backend.cpp`、`ps2_gif_arbiter.cpp`、`ps2_vk_backend.cpp`、`ps2_vk_gs_backend.cpp`、`EeScheduler.cpp`、`RPC.cpp`、`ps2_dx11_present.cpp`、`ps2_sdl_platform.cpp`、`rd_fsr_vk.cpp`、`rd_gfx_vk.cpp`、`StudioState.hpp`、`main.cpp`（另含子目录 CMakeLists/StudioState/main）。本轮未写入/覆盖其中任何文件。
+
+### A.3 外部文档
+- PS2Tek IOP Interrupts：`https://israpps.github.io/ps2tek/PS2/IOP/Interrupts.html`（I_STAT 位表，已 fetch 复核）
+- PS2Tek IOP DMA：`https://israpps.github.io/ps2tek/PS2/IOP/DMA.html`（通道 CHCR 地址参照）
+
+## 附录 B：IPU 通道 guest 命中清单（recomp_source，33 处）
+
+| 文件 | 行号 | 地址/动作 |
+|---|---|---|
+| sub_00100BEC_0x100bec.cpp | 49 | Store32 0x1000B400 |
+| sub_00100BEC_0x100bec.cpp | 161,173,182,191,197,203,209,215,324,336 | Store128 0x10007010（×10） |
+| sub_00100E64_0x100e64.cpp | 43,144 | Store32 0x1000B400 |
+| sub_00400C18_0x400c18.cpp | 235 | Store32 0x1000B400 |
+| sub_00400D18_0x400d18.cpp | 94,100 | Store32 0x1000B000 / 0x1000B400 |
+| sub_004027A0_0x4027a0.cpp | 266 | Store32 0x1000B000 |
+| sub_00402960_0x402960.cpp | 405,566,1052 | Store32 0x1000B400 / 0x1000B000 ×2 |
+| sub_00402E38_0x402e38.cpp | 80,192,315 | Load/Store32 0x1000B000 |
+| sub_00402F80_0x402f80.cpp | 138,218 | Store32 0x1000B400 |
+| sub_00405E60_0x405e60.cpp | 82,88 | Store32 0x1000B000 / 0x1000B400 |
+| sub_00405F00_0x405f00.cpp | 169 | Store32 0x1000B000 |
+| sub_00409A08_0x409a08.cpp | 148 | Store32 0x1000B000 |
+| sub_00409F60_0x409f60.cpp | 699 | Store32 0x1000B400 |
+| sub_0040AEA0_0x40aea0.cpp | 90 | Store32 0x1000B400 |
+| sub_0040AE28_0x40ae28.cpp | 90 | Store32 0x1000B000 |
+| sub_0040B1B8_0x40b1b8.cpp | 90 | Store32 0x1000B400 |
+
+===== END FILE =====

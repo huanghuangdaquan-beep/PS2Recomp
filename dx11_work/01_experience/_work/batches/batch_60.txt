@@ -1,0 +1,1766 @@
+﻿===== FILE: 战神原生PC移植-技术详解.md | Size=137255 | Hash=359FAE75D62D =====
+# 《战神》原生 PC 移植（gow-native-pc 0.6.1）技术详解
+
+> 对象：`C:\Users\nb\Desktop\Igow-build`（发行版安装副本，11,845 个文件 / 864,593,054 字节）
+> 版本：0.6.1（stable，2026-11-13），作者 RatOne，仓库 `Vnnc1/gow-native-pc`，GPL-3.0
+> 游戏：God of War（PS2，NTSC-U `SCUS-97399`，主执行文件 `SCUS_973.99`）
+> 体例：所有关键数字带证据标签 —— **【实测】** 仓库里记录过真机运行结果（机器与设置随数字给出）；**【文档】** 可在源码、补丁头注释、配置或 README 中逐行核对；**【推断】** 由前两者外推、本工程尚未验证。
+
+---
+
+## 目录
+
+- [0. 导读：三句话与三条纪律](#0-导读三句话与三条纪律)
+- [1. 这不是模拟器：一份被编译出来的游戏](#1-这不是模拟器一份被编译出来的游戏)
+- [2. 目录解剖：824 MB 都花在哪](#2-目录解剖824-mb-都花在哪)
+- [3. 架构：五个硬件单元的五层替身](#3-架构五个硬件单元的五层替身)
+- [4. 构建流水线：从 ISO 到 ps2EntryRunner.exe](#4-构建流水线从-iso-到-ps2entryrunnerexe)
+- [5. 补丁栈：147 个文件如何组织成一部工程史](#5-补丁栈147-个文件如何组织成一部工程史)
+- [6. EE 重编译：6,400 个函数怎么变快](#6-ee-重编译6400-个函数怎么变快)
+- [7. VU1：三档执行与那道 19 ms 的墙](#7-vu1三档执行与那道-19-ms-的墙)
+- [8. GS 渲染器：把固定管线翻译成 OpenGL](#8-gs-渲染器把固定管线翻译成-opengl)
+- [9. IOP、SPU2、电影与存档](#9-iopspu2电影与存档)
+- [10. 启动器：一个 Qt6 前端如何驱动整条流水线](#10-启动器一个-qt6-前端如何驱动整条流水线)
+- [11. 内游戏菜单、Mods 与注入边界](#11-内游戏菜单mods-与注入边界)
+- [12. 输入、QTE 与可达性](#12-输入qte-与可达性)
+- [13. 性能工程方法论：先分清哪堵墙](#13-性能工程方法论先分清哪堵墙)
+- [14. 已知限制与风险登记](#14-已知限制与风险登记)
+- [15. 质量保证：让 bug 活不过一天](#15-质量保证让-bug-活不过一天)
+- [16. 维护者手册：AGENTS.md 的硬约束](#16-维护者手册agentsmd-的硬约束)
+- [17. 三种人的上手路径](#17-三种人的上手路径)
+- [18. 附录：FAQ、术语、命令速查](#18-附录faq术语命令速查)
+
+---
+
+## 0 导读：三句话与三条纪律
+
+### 0.1 一句话结论
+
+**《战神》能被搬上 PC，不是因为有人写了一个 PS2 模拟器，而是因为有人把 PS2 的 MIPS 机器码整体翻译成了 C++，再用 PC 的编译器、PGO 和原生 GL 把这份 C++ 编译成一台"会跑 PS2 逻辑的本机程序"。** 本项目所有的工作 —— 147 个运行时补丁、Qt 启动器、纹理包、存档槽 —— 都是在"这台程序"周围做工程。
+
+### 0.2 三条支撑判断
+
+1. **它是一套"静态重编译 + 原生运行时"，不是高精度模拟器。** PS2Recomp 把 EE（游戏主 CPU）的 MIPS R5900 指令流翻译成 C++ 函数（约 **6,400 个**【文档】），VU1（向量协处理器）的微码被录下来后编译成原生代码，GS（图形合成器）被一个 OpenGL 后端"扮演"，IOP（I/O 协处理器）的 IRX 模块同样被提前编译。没有解释器逐条取指的开销，也就没有"帧内 JIT 编译"的抖动 —— 代价是**做不了即时存档**（详见 §9.6）。
+2. **性能不是单点问题，是三道互不相交的墙取最大值。** 在本工程的记录里，同一台 i3-4170 + HD 4400：内部 1.00× 时 24.3 guest fps，0.50× 时 40.4，0.35× 时 41.9【实测】。前一段在付**填充率**的账，后一段已经撞到**提交成本**的墙。另一台 Xeon E5-2666 v3 + RX 580 上，1080p 内部分辨率 2×、开 PGO，开场船约 **55 fps**，重战斗 **50–53**，30 分钟会话均值 **48**，而瓶颈是 **VU1 的约 19 ms/帧**（60 fps 只有 16.7 ms）【实测】。**换显卡救不了 VU1 的墙，降分辨率也救不了。**
+3. **这个工程的"记忆"不在文档里，在补丁头注释里。** `engine/patches` 下 147 个文件，每个开头几行写着"改了什么、为什么改、从哪来、实测多少"，`git apply` 会跳过这些行。想理解一个优化为什么存在、为什么只快 3%、为什么默认关闭，答案几乎总在那 10 行里。**读这个仓库的正确顺序是：README → architecture.md → 补丁头注释 → 设计文档，而不是反过来。**
+
+### 0.3 三条纪律（也是本文的写法）
+
+- **纪律一：区分 guest fps 与 host Hz。** 窗口跑 60 Hz 只说明"画了 60 次"，其中可能是重复帧；真正的游戏帧率是 guest 帧函数的进入频率（本作 `0x183BB8`，需 `GOW_PERF_FRAME_PC=0x183BB8`）【文档】。工程里出现过的"59.9 FPS 但画面是黑屏"，就是把这个数字当成了结论。
+- **纪律二：任何"更快"都要有 A/B 和噪声带。** 本工程的性能实验台账（`docs/research/performance-experiments.md`）明确要求：已被否证的实验不得因为"换了一个 AI 会话"就重跑；重测必须先引用上一次的实验编号，并说明实现、负载、硬件或测量口径有实质变化【文档】。
+- **纪律三：默认路径必须是玩家可用的路径。** 性能改进必须进入正常首次安装与启动默认，不允许要求玩家去开诊断开关、装外部调优工具或重跑优化阶段才生效（AGENTS.md §"Performance target for public builds"）【文档】。这条纪律直接决定了本文里很多"实验性补丁默认关闭"的写法。
+
+---
+
+## 1 这不是模拟器：一份被编译出来的游戏
+
+### 1.1 从机器码到 C++：PS2Recomp 做了什么
+
+PS2 的 EE 是一颗 MIPS R5900（128 位 SIMD 扩展的 MIPS III 变体）。静态重编译的做法是：
+
+```
+SCUS_973.99（ELF，MIPS 机器码）
+   │  解析 ELF 段、函数入口、跳转表、导入桩
+   ▼
+PS2Recomp（ps2xRecomp）
+   │  每条 MIPS 指令 → 一段 C++（寄存器映射到局部变量或 ctx 字段）
+   ▼
+generated/*.cpp（约 6,400 个 guest 函数）
+   │  clang（llvm-mingw）+ CMake + Ninja
+   ▼
+ps2EntryRunner.exe（本机 x86-64 程序）
+```
+
+关键差别在"翻译发生在什么时候"：
+
+| | 模拟器（PCSX2 等） | 本项目（静态重编译） |
+|---|---|---|
+| 指令翻译时机 | 运行时按基本块 JIT，带缓存 | 安装时一次性翻完，编译进 EXE |
+| 帧内抖动 | 首次遇到新代码要编译，可能卡顿 | 没有；首次遇到**未录制的 VU1 微码**才回退解释器 |
+| 优化手段 | 受限于 JIT 的编译预算 | 可用 PGO、LTO、`-O2`、AVX2、函数内联 |
+| 即时存档 | 可以（整机状态可序列化） | **不可以**（guest 线程跑在宿主栈上） |
+| 兼容性代价 | 逐指令语义精确 | 需要处理自修改代码、跳转表、对齐、浮点异常等边角 |
+
+【文档】这套选择写在 `docs/architecture.md` 与 `AGENTS.md` 的 "What the system is" 里：运行时不在仓库内，`engine/runtime.toml` 只钉一个仓库 + 提交，由 `fetch` 阶段克隆。
+
+### 1.2 版本史：从"1.0.0"退回"0.1.0"的那次事故
+
+`CHANGELOG.md` 记录了一次罕见的版本号重编号：最早的发行版被 tag 成 v1.0.0 / v2.0.0 / v3.0.0 / v3.0.1，而标题写的是 v0.0.x；2026-10-31 统一改成 v0.1.0 / v0.2.0 / v0.3.0 / v0.3.1，**文件内容不变**。后果是：旧启动器把"1.0.0–3.0.1"当作版本，永远看不到 0.x 的更新。官方给出的补救是"用 v0.4.0 的 setup 覆盖安装一次"，从 0.4.0 起自动更新恢复正常，游戏构建、光盘与存档都保留【文档】。
+
+这条事故对读者有两个用处：
+
+- 它解释了为什么本工程的版本号语义是 `0.MINOR.PATCH`，且 **1.0.0 被保留给"完整移植"**（全流程锁定 60 fps、无已知阻塞 bug），而不是"第一个能玩的版本"。
+- 它是"发布工程也是工程"的例证：一个 tag 命名错误，能让全部用户的更新通道断掉。
+
+### 1.3 0.6.1 带来了什么（玩家视角）
+
+README 与 CHANGELOG 列出的 0.6.1 内容，可以归成五类：
+
+| 类别 | 具体内容 | 证据 |
+|---|---|---|
+| 内游戏菜单 | F1 / Select+Start 暂停菜单：图形、控制、音频、可达性、纹理包、Cheats、Saves；受支持的改动持久化并与启动器同步 | 【文档】README §"What's new in 0.6.1" |
+| 原生存档槽 | 启动器与菜单里显示地点名、缩略图、时间戳；通过游戏自己的 loader 载入；祭坛存档后自动备份并保留历史 | 【文档】`docs/saves.md` |
+| 输入 | 按钮提示跟随最后使用的设备（Xbox / PlayStation / 键鼠）与重映射；键盘摇杆 QTE（半圈两键、整圈一键长按）；可达性里的"自动 QTE"也执行这些转向 | 【文档】CHANGELOG v0.6.1 §"Keyboard and mouse" |
+| 电影 | 修复电影画面之间闪出旧游戏帧或黑帧；修复 Cliffs of Madness 的电影挂起（#30，USA 版） | 【文档】CHANGELOG v0.6.1 §"Movies" |
+| 性能 | 随安装包提供与本补丁集匹配的 PGO 配置（198,964 个函数）；GS 帧延迟限制器（`zzz-326`）随包但**默认关闭** | 【文档】CHANGELOG v0.6.1 §"Performance" |
+
+同一节还写明三条**已知限制**：慢 CPU 上的重场景仍低于 60、Cronos 攀爬后的冻结（#33）仍未修、摇晃（wiggle）提示还没有键盘指引【文档】。这种"新版本先列没做到的"写法，是本工程文档的共同风格。
+
+### 1.4 发行物构成：你下载到的到底是什么
+
+这个目录不是 git 仓库，而是**安装后的发行版**。它包含：
+
+- 仓库侧的文档与补丁：`README.md`（31,457 B）、`CHANGELOG.md`（20,470 B）、`AGENTS.md`（68,253 B，给 AI 维护者的规范）、`docs/`（17 个文件，其中 4 份中文大文档合计约 64 万字节）、`engine/patches/`（147 个 `.patch`）、`engine/README.md`（55,000 B，补丁逐条说明）、`engine/runtime.toml`；
+- 构建入口：`build.cmd`（1,867 B）→ `tools/pipeline/build.ps1`；
+- 启动器运行时：`launcher/bin/`，含 `gow-launcher.exe`、`gow-session.exe`、Qt6 的 Core/Gui/Qml/Quick/Network/OpenGL 等 DLL、`libc++.dll`、`libunwind.dll`、`D3Dcompiler_47.dll`；
+- 卸载器：`uninstall.exe`（2,159,616 B）+ `uninstall.lst`（258,594 B，逐文件清单）；
+- 本地生成物：`data/_tools/`（便携工具链，CMake 3.31.12 就在里面）、`data/mods/`（Mod 管理器的仓库结构）、`data/gow1/logs/`、`data/build-root.txt`（内容为 `C:\gow-build`）。
+
+注意两个**不在**目录里的东西：
+
+- `engine/runtime/`（PS2Recomp 的克隆）不在。它由 `fetch` 阶段或启动器的"下载运行时"下载到那个位置，并被 `.gitignore` 排除【文档】。
+- `launcher/src/` 与 `installer/` 的源码不在（发行版只带二进制与脚本）。这意味着**这份副本能构建游戏、能跑启动器，但不能从源码重建启动器**；要改启动器得回到完整仓库。
+
+这个差别很重要：本文后面讲启动器时，讲的是"它做什么、它怎么驱动流水线"，而不是"它的 QML 文件第几行"。
+
+---
+
+## 2 目录解剖：824 MB 都花在哪
+
+### 2.1 顶层清单
+
+| 路径 | 大小/数量 | 性质 | 说明 |
+|---|---|---|---|
+| `data/_tools/cmake/cmake-3.31.12-windows-x86_64/` | 占 824 MB 的绝大部分 | 本地生成 | 便携 CMake（含 share/doc/Help 的上千个 `.rst`） |
+| `data/_tools/`（其它） | — | 本地生成 | Ninja、Python、llvm-mingw 等便携工具 |
+| `data/mods/` | 10 个子目录 + 2 个 JSON | 本地生成 | Mod 管理器的 journal / plans / staging / profiles |
+| `data/gow1/` | 仅 `logs/` | 本地生成 | 光盘准备、存档、录制代码都会落在这里 |
+| `docs/` | 17 个文件，约 690 KB | 仓库 | 含 4 份中文设计/交接文档 |
+| `engine/patches/` | 147 个 `.patch` | 仓库 | 运行时补丁栈 |
+| `engine/README.md` | 55,000 B | 仓库 | 每个补丁一段"改动/来源/实测" |
+| `launcher/bin/` | 20+ DLL/EXE | 发行物 | Qt6 运行时 + 两个 EXE |
+| `games/gow1`、`games/gow2` | 20 个文件（gow1） | 仓库 | 游戏档案（`game.toml`、区域 overlay、函数范围） |
+| `tools/` | `disc/`、`mods/`、`pipeline/`、`profile/`、`test/` | 仓库 | 光盘、流水线、采样 profiler、测试 |
+| `AGENTS.md` | 68,253 B | 仓库 | 维护者规范（含 contracts、pitfalls） |
+| `uninstall.exe` / `uninstall.lst` | 2.1 MB / 258 KB | 发行物 | 卸载器 + 安装清单 |
+
+统计口径：`Get-ChildItem -Recurse -File` 得到 **11,845 个文件、864,593,054 字节**。其中 `data/_tools` 里的 CMake 发行包一层就够解释"为什么一个 600 多 MB 的游戏移植，目录却有 824 MB"。
+
+### 2.2 哪些目录是"仓库"，哪些是"本机状态"
+
+这是接手这个工程时最容易搞混的一点。`.gitignore` 明确排除：
+
+- `data/`（准备好的光盘、存档、日志、录制的 VU1/IOP 代码、便携工具）
+- `engine/runtime/`（`fetch` 克隆的运行时）
+- `launcher/build*/`、`launcher/bin/`（启动器构建产物）
+- `games/*/pgo/`（PGO 训练数据）
+
+【文档】README 的 IMPORTANT 块与 AGENTS.md 都强调了这一点。实践含义：
+
+- **能删**：`data/`、`engine/runtime/`、`launcher/build*`。删了要重新下载/构建，但不会丢源码。
+- **不能删**：`engine/patches/`、`games/`、`tools/`、`docs/`。它们就是这个项目的"源代码"（除了运行时本体）。
+- **不能改**：`data/build-root.txt` 是流水线与启动器、卸载器共同读取的构建根记录；改它会让启动器找不到 runner，或让卸载器误删。
+
+### 2.3 `build-root.txt` 与 `pipeline.lock`：两个小文件的作用
+
+- `data/build-root.txt` 当前内容是 `C:\gow-build`。`build.ps1` 在 `C:\gow-build` 被另一份仓库占用时，会退到 `C:\gow-build-<hash>`，并把选择记进这个文件；启动器（找 runner 路径）和卸载器都读它【文档】。构建目录必须短，因为运行时的 CMake 依赖（git checkout）在长路径下会超 `MAX_PATH`【文档】。
+- `data/pipeline.lock` 是流水线互斥锁：Windows 侧持锁运行，Linux 侧用 `flock` 持同一份锁【文档】。作用是防止"启动器安装"和"命令行 `build.cmd`"同时跑，把同一份 recomp 输出写坏。
+
+**当前副本的 `pipeline.lock` 是空文件**，说明没有正在运行的流水线。这不是错误：锁是靠文件句柄的独占打开实现的，不是靠文件内容。
+
+### 2.4 一个容易误判的细节：`docs/` 有多大
+
+`docs/` 目录只有 690 KB，但其中四份中文文档分别是：
+
+| 文件 | 字节 | 内容 |
+|---|---|---|
+| `OPENGL-LOWSPEC-RENDERER-DESIGN-2026-11-05.zh-CN.md` | 196,503 | 老显卡上的 OpenGL 渲染器设计（16 章 + 附录） |
+| `handoff-launcher-mod-manager-2026-11-05.zh-CN.md` | 188,296 | 启动器与 Mod 管理器交接 |
+| `mod-manager-design.zh-CN.md` | 185,017 | Mod 管理器设计（三层注入模型） |
+| `tested-hardware.md` | 117,894 | 逐机器的性能记录 |
+| `RENDER-PIPELINE-HANDOFF-2026-11-04.zh-CN.md` | 68,156 | 渲染管线与 60 帧优化交接 |
+
+再加上 `README` 31 KB、`AGENTS` 68 KB、`engine/README` 55 KB、`CHANGELOG` 20 KB —— **这套纯文本（约 800 KB）本身就是工程的一部分**。这不是冗余：对一个由 AI 代理长期维护、跨多个会话交接的工程，文档就是"跨会话记忆"的唯一可靠载体。
+
+---
+## 3 架构：五个硬件单元的五层替身
+
+### 3.1 一张图
+
+`docs/architecture.md` 给出的流程图，是整个工程最短的一份真理：
+
+```
+            ISO(s) ──► tools/disc/identify.py ──► tools/disc/prepare.py ──► data/<id>/discs/*, languages.json, mc0
+                                                                                    │
+engine/runtime.toml ──► fetch: engine/runtime (PS2Recomp + game overrides) + engine/patches
+                                                                                    │
+games/<id>/game.toml ─► configure (CMake/Ninja, C:\gow-build) ─► recomp (ELF → C++) ─► sync ─► build ─► ps2EntryRunner.exe
+                                                                                    │
+                        optimize: scripted run records VU1 microcode + IOP modules ─► native: compiled into the game
+                                                                                    │
+launcher (Qt): Install tab drives all of the above (installer_backend → build.ps1); Play starts ps2EntryRunner with
+the chosen language's ELF and the settings as environment variables; while playing, new VU1 microcode is recorded.
+```
+
+【文档】这段流程图有四个信息密度很高的点：
+
+1. **一切以 `games/<id>/game.toml` 为唯一事实源**。ELF 名、CRC、`.text` SHA-1、运行时路径、光盘布局、版本（含翻译）、优化脚本、语言提示，全部写在档案里；AGENTS.md 的原话是"Never hard-code these"。
+2. **`recomp` 的输出不是最终 EXE**，中间还有 `sync`（把生成代码、覆盖文件同步进构建树）与 `build`（只编改动过的文件）。
+3. **`optimize` 与 `native` 是两次不同的编译**：前者跑一遍脚本化游戏，录制 VU1 微码与 IOP 模块；后者把"玩的时候录到的新代码"编进游戏。两者都改变最终二进制。
+4. **启动器不直接调 CMake**，它调 `build.ps1` —— 命令行与 GUI 走同一条流水线，这是本工程"GUI 不另开一条实现"的硬约束。
+
+### 3.2 五层替身：每个 PS2 部件被什么替代
+
+| PS2 部件 | 原生替代 | 关键实现 | 证据 |
+|---|---|---|---|
+| EE（Emotion Engine，游戏主 CPU） | 静态重编译的 C++（约 6,400 个函数） | `ps2xRecomp` + `PS2Runtime::callGuestFunction` 调度 | 【文档】architecture.md / patch 28 |
+| VU1（向量单元 1） | 录制的微码 → AOT 原生代码；未录制 → x64 JIT；再不行 → 解释器 | `vu1n_gen.py`、`ps2_vu1_x64.inl` | 【文档】patches 17/18/27/51/60 |
+| GS（Graphics Synthesizer） | OpenGL 4.3+ 后端（GPU render target，内部分辨率 1×–8×）；无 GL 时软件光栅兜底 | `gs_hw_backend.cpp`、`gs_sw_backend.*` | 【文档】design doc §1.1 |
+| IOP（I/O 处理器） | 游戏的 IRX 模块提前编译成原生；HLE 内核 | `iopn_<module>_p<k>.cpp`、HLE kernel | 【文档】patches 11/23/55 |
+| SPU2 / 手柄 / 记忆卡 / MPEG | 原生服务 | SPU2 混音器、pad、`Mcd001.ps2`、MPEG 播放器 | 【文档】architecture.md 表 |
+
+这套替身的分工决定了瓶颈位置：**EE 与 VU1 跑在 CPU 上，GS 跑在 GPU 上，IOP 与 SPU2 跑在各自的宿主线程上**。于是"帧率上不去"永远先问：是 VU1 线程忙满、还是 GS 提交/填充满、还是 EE 主线程满。§13 会给完整的判据。
+
+### 3.3 一次运行的数据流：`ps2EntryRunner.exe` 眼里的世界
+
+`architecture.md` 的 "Data flow per run" 一节写得很具体：
+
+- 启动参数是 `<disc folder>/SCUS_973.99`；
+- **ELF 所在目录就是 CD 根**，`.disc_layout` 列出每个文件按扇区的偏移（允许"文件超出光盘末尾"，用于打过补丁/重打包的盘）；
+- 那个目录里的 `mc0/` 就是记忆卡；
+- 覆盖（overrides）按 ELF 名匹配 —— 这就是"USA 原版 + 翻译版"能共用一套运行时、只换数据的原因。
+
+【文档】这个设计有一个副作用值得写进任何接手文档：**光盘目录是"不可变输入"**。运行时不写回光盘目录（除了 `mc0`），所有状态（设置、存档、日志）走别的路径。所以"重装游戏"不会毁掉存档，"换一张盘"也不会污染另一张。
+
+### 3.4 为什么每个语言一个光盘目录，而不是运行时切换语言
+
+`architecture.md` §"Why some choices" 给了四条理由，第一条最关键：
+
+- 不同语言版本是**不同的可执行文件**（不同 `.text`），必须分别重编译；
+- 因此"运行时切换语言"意味着同时持有两个重编译产物、两套函数表，切换时还要重建 GPU 状态；
+- 而"每个语言一个 disc 目录"只是多占一份数据，运行时零改动；
+- 额外好处：只要原版盘在，**原版电影（包括宽屏版）就还在**，翻译版可以只替换文本。
+
+这条选择的代价是磁盘：README 说"准备好的语言 + 一份 Release 构建"估计在 **10 GB 以内**【文档】；多语言、PGO 训练构建、Qt SDK 都另算。
+
+### 3.5 60 fps 的目标是怎么写在架构里的
+
+
+README 与 AGENTS.md 都把目标写成"**stable 60 guest FPS**"，而不是"60 Hz 窗口"。这句话的技术含义是：
+
+- guest 帧函数每秒进入 60 次（`GOW_PERF_FRAME_PC` 的频率）；
+- 呈现频率可以是 60、120 或显示器刷新率，但**present 不是帧率的来源**；
+- 帧节奏（frame pacing）与平均帧率是两个指标，0.6.1 的 `zzz-326` 与 patch 93 的 p50/p95/p99 统计就是为前者服务的。
+
+【文档】这套口径与"120/240 逻辑帧率实验"（`zzz-205`，默认关闭）并不冲突：实验改的是 guest 逻辑步进频率，而 60 fps 目标改的是"每一步能不能在 16.7 ms 内跑完"。
+
+### 3.6 光盘、翻译与版本识别：一张 SHA-1 决定一切
+
+`tools/disc/identify.py` 的输出是一个 JSON：`{game, edition, language, compatible, problems}`【文档】AGENTS.md。它的判定依据不是文件名，而是**可执行文件的 `.text` SHA-1**，登记在 `games/gow1/game.toml` 里【文档】README §"Translations and languages"。
+
+这套设计带来四条可预期的行为：
+
+| 你选的 ISO | 结果 |
+|---|---|
+| USA 原版 | 英文游戏 |
+| 兼容的翻译版（不改代码） | 翻译后的游戏，电影用该盘上的 |
+| USA 原版 + 兼容翻译版 | 原版电影（含宽屏）+ 翻译文本 |
+| 改过代码的翻译版 | **不能走这条流水线**（`.text` 哈希不匹配） |
+
+多语言时启动器会问"你要用哪种语言玩"【文档】。这条对玩家的实际价值是：**你可以同时保留原版与翻译版，用原版的电影配翻译的字幕**，而不必二选一。
+
+三个边界必须记住：
+
+1. **身份随可执行文件，不随文件名**。把日版 ELF 改名成 `SCUS_973.99` 不会让 USA 流水线接受它（§9.7）。
+2. **CHD 导入是"转换 + 校验"**，不是"直接读"：`tools/disc/chd.py` 把 CHDv5 DVD / 单 MODE1 轨转成本地 ISO 缓存，工具钉在 `toolchains.json[disc_import]`，锁内原子发布到 `data/imports/chd`【文档】。原盘镜像保持不动，但需要额外磁盘。
+3. **Demo 被排除**，区域版（Japan/Europe）有独立的、只验证到开场玩法的构建，不能使用 USA 的重编译/PGO【文档】。
+
+为什么用哈希而不是"版本号 + 文件名"？因为 PS2 光盘的版本差异常常只有几个字节（地区检查、语言表），文件名完全不可信；而 `.text` 哈希能精确区分"同一份代码"与"改过一个字节"。代价是：**任何合法的代码补丁（例如宽屏 hack）都会让它变成"未知版本"**，需要显式登记一个 edition 条目。
+
+---
+
+## 4 构建流水线：从 ISO 到 ps2EntryRunner.exe
+
+### 4.1 `build.cmd`：25 行里的三个设计决定
+
+`build.cmd` 全文只有 25 行，但每一行都在解决一个具体的 Windows 问题：
+
+```bat
+setlocal
+rem Avoid inheriting PowerShell 7 modules into Windows PowerShell 5.1.
+set "PSModulePath=%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules;%ProgramFiles%\WindowsPowerShell\Modules"
+set "STAGES=fetch,discs,configure,recomp,sync,build"
+echo %* | findstr /i /c:"-Stages" >nul && set "STAGES="
+if defined STAGES (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\pipeline\build.ps1" -Stages %STAGES% %*
+)
+set "GOW_BUILD_RC=%ERRORLEVEL%"
+if not "%GOW_BUILD_RC%"=="0" (echo. & echo BUILD FAILED) else (echo. & echo BUILD OK)
+endlocal & exit /b %GOW_BUILD_RC%
+```
+
+三个决定【文档】：
+
+1. **重置 `PSModulePath`**：如果用户在 PowerShell 7 里跑，继承的模块路径会让 Windows PowerShell 5.1 加载到不兼容的模块，脚本在 `Import-Module` 阶段就炸。这行注释写得很直白。
+2. **默认 stage 是 `fetch,discs,configure,recomp,sync,build`**，但用户只要显式传 `-Stages`，默认就被清空（用 `findstr` 检测参数）。这避免了"用户只想要 `pipeline -Stages pgo`，结果被塞进一次完整构建"。
+3. **退出码透传**：`GOW_BUILD_RC` 保存 PowerShell 的 `%ERRORLEVEL%`，最后 `exit /b`。启动器靠这个返回值判断"安装成功/失败"，并决定是否显示 "Failed (code N)"。
+
+### 4.2 stage 表：每个阶段做什么、什么时候要重跑
+
+| stage | 做什么 | 典型耗时 | 什么时候必须重跑 |
+|---|---|---|---|
+| `tools` | 下载便携工具链到 `data/_tools`（SHA-256 校验，不改 PATH） | 首次几分钟 | 换机器、清过 `data/` |
+| `fetch` | 按 `runtime.toml` 克隆运行时到 `engine/runtime`，再按文件名顺序 `git apply` 147 个补丁 | 首次几分钟 | 补丁集变化、`Runtime: Check/repair` |
+| `discs` | `identify.py` → `prepare.py`：识别版本/语言、解包 ISO、写 `languages.json`、建 `mc0` | 取决于盘大小 | 加新盘、换语言 |
+| `configure` | CMake + Ninja 生成构建树（`C:\gow-build`） | 1–3 分钟 | 改 CMake、换构建目录 |
+| `recomp` | `recompile.py`：ELF → C++，内容寻址 + 事务发布 | 10–20 分钟（6,400 函数） | 换盘、改 recompiler、改 codegen 模式 |
+| `sync` | 把生成的代码、overrides 同步进构建树（ownership 感知） | 秒级–分钟 | 每次 recomp 后 |
+| `build` | 只编改动过的翻译单元 | 分钟级（增量） | 改运行时 C++ 后 |
+| `optimize` | 脚本化跑一遍游戏，录制 VU1 微码 + IOP 模块 | 数分钟 | 首次安装、`Speed up visited areas` |
+| `native` | 把"玩的时候录到的新 VU1 代码"编进游戏 | 分钟级 | 玩过新区域后 |
+| `pgo` | 训练构建 + 用 profile 重建 | 约 20 分钟【文档】 | 未随包匹配 profile、换补丁集 |
+| `verify` | 无盘回归测试（内存、codegen、VU1 fuzz、QTE、存档等） | 分钟级 | 任何运行时改动 |
+| `launcher` | 从 pinned 源编一次 Qt，再编启动器 + 根目录快捷方式 | 可能远长于游戏构建 | 改 QML/C++ |
+| `installer` | 打 `data\_package\gow-native-pc-setup.exe` | 分钟级 | 发版 |
+
+【文档】表里的"典型耗时"来自 README 的历史参照（Xeon 整装约 30 分钟且当时还自训练 PGO；i3-10110U 笔记本约 75 分钟），以及补丁头注释里的单点数字（§5.4）。
+
+### 4.3 工具链：为什么"不需要 Visual Studio"
+
+README 写得很清楚：Git、Python、CMake、Ninja、clang（llvm-mingw）全部自动下载到 `data/_tools`，**不改系统 PATH**【文档】。这条设计有三个收益：
+
+- **可复现**：所有人用同一版 clang、同一版 CMake（本副本里就是 3.31.12），不会出现"我这儿能编、你那儿报错"；
+- **免管理员**：整个安装是 per-user 的，写 `HKCU`，不需要 UAC；
+- **可回滚**：删 `data/_tools` 就回到"什么都没装"的状态。
+
+代价是体积（便携 CMake 一层就几百 MB）与首次下载时间。这也是本目录 824 MB 的主因。
+
+### 4.4 `recompile.py` 的三条工程约束
+
+AGENTS.md 对 `recompile.py` 的描述只有一句，但信息量很大：**"content-addressed EE generation, transactional publication, ownership-aware sync"**【文档】。拆开：
+
+1. **内容寻址**：生成代码按输入内容（ELF 段、配置、生成器版本）寻址，输入没变就复用旧产物。这让"只改一个补丁、重跑 recomp"不必重翻 6,400 个函数。
+2. **事务发布**：新产物先写到临时位置，全部成功后才整体换入。半成品不会进入构建树 —— 对应 `data/pipeline.lock` 的互斥。
+3. **ownership 感知同步**：同步时只碰"本仓库拥有的文件"，不覆盖用户在运行时树里的手改。这条是 `git apply` 与 `sync` 能共存的前提。
+
+### 4.5 构建时间的历史账
+
+| 事件 | 前 | 后 | 补丁 | 证据 |
+|---|---|---|---|---|
+| `register_functions.cpp` 单独 -O1 编译（去掉 unity/PCH） | 331 s | 9.8 s | 41 | 【文档】 |
+| IOP 原生模块按 8 chunk 拆 part 文件并行编译（`989nomid`） | 单单元 126.5 s | 最长 part 24.5 s | 55 | 【文档】 |
+| 首次游玩录制后的 VU1 重建（只编 VU1 文件，不编整游戏） | 整游戏 | ~**959 步** | 16 | 【文档】 |
+| 依赖克隆改为按 tag 浅克隆（raylib/toml11/fmt/rabbitizer，toml11 去掉 345 MB 测试/文档） | 全量 | 浅 | 42 | 【文档】 |
+| 整装（Xeon，0.3.x，自训练 PGO） | — | 约 30 分钟 | — | 【文档】README |
+| 整装（i3-10110U 笔记本） | — | 约 75 分钟 | — | 【文档】README |
+
+这张表的价值在于：**"安装 75 分钟"不是编译 6,400 个函数的固有成本，而是可以被工程手段砍的**。补丁 41 与 55 分别砍掉了"链接/编译一个巨大 TU"和"一个巨大 IOP 单元"的临界路径。
+
+### 4.6 PGO：为什么它对这个项目特别重要
+
+静态重编译出来的 C++ 有一个特点：**分支密集、函数极多、热点集中**。6,400 个函数里，真正每帧跑的只有一小部分，但编译器在编译期不知道是哪一部分。PGO 解决的就是这个：
+
+- 训练运行（游戏自己玩自己）采出真实分支频率；
+- 用 profile 重建，热路径内联、冷路径缩边、布局紧凑；
+- 0.6.1 的 profile 是**在这个补丁集上训练出来的**（198,964 个函数）【文档】CHANGELOG；
+- 0.4.0 起 profile 随发行包提供，**不再需要在本机跑插桩构建 + 训练**；4 线程及以下的 CPU 以前会跳过 PGO，现在也有了【文档】README。
+
+一个容易被忽略的限制：**PGO profile 与补丁集强绑定**。换了运行时补丁（例如 0.6.1 新增 `zzz-*`），旧 profile 的函数 ID 就对不上，启动器会显示 "FPS optimisation recommended (PGO)" 并建议重新训练【文档】。这不是营销文案，是工程事实。
+
+### 4.7 首次游玩准备：那 4 分钟在干什么
+
+README 的安装三步里，第二步有一个默认勾选："**Prepare the first play (recommended)**"。它的实际行为是：
+
+> 一份游戏副本隐藏、静音地自跑 **4 分钟**，录制它用到的 VU1/IOP 代码，然后把这些代码编译进游戏。
+
+【文档】对应的是补丁 15（`GOW_WINDOW_HIDDEN=1`，raylib 的 `FLAG_WINDOW_HIDDEN`）与补丁 16（重建只编 VU1 文件）。为什么值得做：
+
+- VU1 的微码是**运行时才上传到微内存**的（VIF 的 MPG 包），静态重编译在安装时看不到全部；
+- 没录到的微码会落到解释器，速度差一个数量级（§7.1）；
+- 用"游戏自己跑"来录，比人工写脚本覆盖得更全（过场、菜单、战斗都会经过）。
+
+代价是安装时间 + 4 分钟，以及构建 RAM/磁盘压力。README 把它列为"推荐"，而不是强制 —— 关掉它，游戏仍能跑，只是首次遇到新 VU1 代码时会慢。
+
+### 4.8 命令行速查
+
+```bat
+:: 全流程（一条 ISO）
+build.cmd -Discs "D:\God of War (USA).iso"
+
+:: 多语言
+build.cmd -Discs "D:\usa.iso|D:\ptbr.iso"
+
+:: 只重建运行时 C++（改完源码）
+build.cmd -Stages sync,build
+
+:: 录制 + 编译 VU1/IOP 原生代码
+build.cmd -Stages optimize
+
+:: 把玩的时候录到的新 VU1 代码编进去
+build.cmd -Stages native
+
+:: 指定工具链重建
+build.cmd -Stages configure,recomp,sync,build
+
+:: PGO（游戏自己跑一段 + 用 profile 重建）
+build.cmd -Stages pgo
+
+:: 构建启动器（首次会从 pinned 源编 Qt）
+build.cmd -Stages launcher
+
+:: 打发行安装包
+build.cmd -Stages installer
+
+:: 无盘回归
+build.cmd -Stages verify
+```
+
+【文档】以上全部来自 `build.cmd` 的头注释与 README；`-Discs` 的 `|` 分隔符也是 README 明确给出的写法。
+
+---
+## 5 补丁栈：147 个文件如何组织成一部工程史
+
+### 5.1 为什么是"补丁"而不是 fork
+
+运行时不进仓库，`engine/patches` 是"本工程对运行时的全部改动"。这个结构有四层好处：
+
+1. **可审计**：每个改动一个文件，diff 就是它的全部。
+2. **可回退**：出问题时删掉/停用一个补丁，而不是在 fork 里翻历史。
+3. **可移植**：运行时升级（`runtime.toml` 换提交）时，按名字顺序重放。
+4. **可署名**：每个补丁头注释写明"从哪来"（本工程 / Waffle565 / KIexster / Killzone 移植 / gow-native-pc-optimization fork / PR 26），来源与许可链清楚。
+
+代价是**顺序即语义**：`git apply` 按文件名排序应用，所以编号不能随便改。AGENTS.md 对此有一句硬话："`zzz-` 前缀保持它们在 PR 之后的顺序；以后重编号也必须保持这个顺序"【文档】。
+
+### 5.2 编号体系
+
+本副本 `engine/patches` 共 **147 个文件**，按名字分成几段：
+
+| 区段 | 含义 | 例子 |
+|---|---|---|
+| `01`–`29` | 奠基期：构建选项、VU1 捕获、编译器修复、控制、窗口 | `01-release-ltcg-option`、`08-codegen-register-locals` |
+| `29a`–`29f` | 补丁 29 的子补丁：诊断、codegen 测试、帧指标、内存回归、scratchpad 链、DMA 指标 | `29e-scratchpad-chain-completion` |
+| `30`–`58` | 性能与稳定期：内存快路径、ThinLTO、AVX2 数学、VU1 早完成、链、JIT、fast 模式、纹理包、QTE、电影音频、IOP 并行 | `43-leaner-vu1-native-code`、`51-vu1-fast-mode` |
+| `59`–`94` | PR 26 集成期：顶点环、primitive run、depth per ZBP、状态 prelude、帧指标、shader 预热 | `59-gs-vertex-ring`、`66-gs-primitive-run` |
+| `zz-*` / `zzz-*` | PR 26 收尾 + fix-chore：环形所有权、软件后端、纹理预算、shader 生命周期、音频、电影尾、原生存档槽、Linux 内建、帧延迟、测试固定步 | `zzz-323-native-save-slots`、`zzz-326-gs-frame-latency` |
+| `(73)` / `(81)` | **已退役**：功能移进 `launcher/` 源码，不再作为运行时补丁 | engine/README 原文 |
+
+【文档】`engine/README.md` 的表格逐条给出"Patch | What | Origin"，本文后面引用的每个数字都能在那张表里找到对应行。
+
+### 5.3 一个必须先排除的困惑：README 说"01–58"，实际到 94
+
+README §"Required: the PS2Recomp runtime" 写的是"applies `engine/patches` (01–58 in this release)"，而 `engine/README.md` 的表已经列到 94，并且明确说"运行时补丁链在 91 结束，92–94 属于启动器/工具侧"【文档】。这是**文档漂移**，不是矛盾：
+
+- 玩家视角的 README 停留在"0.5 时代"；
+- 维护者视角的 engine/README 是持续更新的；
+- 92（区域安装诊断）、93（帧节奏指标）、94（shader 预热）中，92 明确"没有 `engine/patches` 文件"。
+
+接手时以 `engine/README.md` 为准，并以 `ls engine/patches | wc -l` 校验数量。
+
+### 5.4 十个必须知道的故事
+
+下面每一条都是"一个补丁 = 一次诊断 + 一个数字"。它们串起来，就是这台移植从 30 帧到 55 帧的路径。
+
+**① 补丁 04：从 Waffle565 回传的 CPU 优化，一次把 42–45 fps 推到 59–60**
+`04-cpu-backports-from-waffle` 的头注释写的是"EE / VIF1 / VU1 / DMA speed-ups"，并给出在参考机上的实测：**42–45 → 59–60 fps**【文档】。这是整个工程里"单补丁收益最大"的一个，也解释了为什么 fork 与上游之间必须保持可回传的补丁格式。
+
+**② 补丁 08：寄存器本地化，EE 线程时间 -22%**
+`08-codegen-register-locals` 引入 recompiler 模式 `PS2X_CODEGEN=locals`（流水线默认开启，`build.cmd -Codegen classic` 可关）：把 guest 寄存器放进 C++ 局部变量，`ctx->pc` 只在被读的地方写回。实测**战斗中 EE 线程时间少约 22%**【文档】。这条的价值在于它改的是"生成代码的形状"，而不是某个函数的实现 —— 属于"一次改 6,400 个函数"的杠杆。
+
+**③ 补丁 09：把启动器持续捕获的开销从 VU1 worker 里拿掉，战斗 47.6 → 57.6**
+VU1 捕获（为了下次能 AOT 编译）原本每变一次就要解码、算字节哈希、查文件系统，约占 VU1 worker 的 **15%**；同时 GS stage 包在锁内拷贝。补丁把解码/哈希/查询去掉、把 stage 拷贝移出锁，得到"战斗 + 启动器默认设置 **47.6 → 57.6 fps 平均**"【文档】。这是"诊断功能反噬性能"的经典案例。
+
+**④ 补丁 10：干净操作数分析，9,833 → 6,273 次归一化加载**
+`10-vu1-clean-operands` 在块间做"可证明不需要 Inf/NaN 归一化"的分析，把归一化加载从 **9,833 降到 6,273**，并在运行时按实际执行的块校验【文档】。这条是"精确模拟的语义成本可以被静态分析部分消除"的证明。
+
+**⑤ 补丁 43：更瘦的 VU1 原生代码，VU1 -8.6%、FPS +11%**
+四个改动叠在一起：更便宜的操作数归一化、round-toward-zero 下省掉冗余 clamp、operands/ACC 放进局部变量。**bit-identical**，VU1 时间 **-8.6%**，整体 **+11% FPS**（战斗 +8%）【文档】。0.3.1 的发布说明给的区间是"平均约 51 → 57、重战斗约 51 → 55"。
+
+**⑥ 补丁 44：GS stage 队列换成无锁字节环，每秒少约 15 万次线程唤醒**
+单生产者/单消费者、短暂自旋后再睡。**战斗在 43 之上再 +3.5%**【文档】。这条是"同步原语的成本可以量化"的样本：15 万次/秒的唤醒，换算成 3.5% 的帧率。
+
+**⑦ 补丁 51 / 60：Fast VU 模式，AOT 与 JIT 各一份**
+`51-vu1-fast-mode` 给每个生成的 VU1 部分再编一份 `vu1n::fast` 版本（不做操作数 Inf/NaN 归一化、不做 MADD 溢出检查，clamp 字段仍生效），战斗回放 **150.0 → 132.3 ms（-11.8%）**，4,000 条记录里 **23 条**与精确引擎不同、视觉无差异【文档】。
+`60-vu1-jit-fast-mode` 把同样语义做进 x64 JIT（日版是 JIT-only 构建，没有 AOT 块，所以 51 对日版无效）：标题 **52.6–55.8 → 59.6–60.1 fps**，`vu_ms` 4.55–4.60 s/5s → **4.00–4.13 s/5s（-11~12%）**【文档】。
+README 对外只承诺"Fast VU 约省 12% VU1 工作"，不承诺帧率，这是正确的措辞。
+
+**⑧ 补丁 52：PCSX2 格式纹理包，一次实测 81 张图、73 MB、帧率在噪声内**
+每张上传的纹理按 PCSX2 的命名规则生成名字（GS 块或反 swizzle 行的 XXH3-64、32 位调色板、PSM/TW/TH/TEXA 位），同名 PNG 替换，按自身分辨率带 mip 上传；PNG 在 worker 线程解码，GPU 内存预算 `GOW_TEXTURE_PACK_MB`（默认 1024 MB，LRU）。船甲板战斗实测：**81 张图生效、73 MB、FPS 在噪声内**【文档】。
+
+**⑨ 补丁 54：电影音频串味，从 187.5 Hz 蜂鸣到增益 0.9997**
+问题是：一部电影结束时被游戏回调拒收的音频包，进入了下一部电影刚重置的环形缓冲、排在它的头部之前，导致每个 512 字节的 L/R 对整体错位（PT-BR `A01MP02` 错 **184 字节**，听起来是 **187.5 Hz** 的蜂鸣、声道互换）。修法是"注册流回调时丢弃待处理音频"。PT-BR 原始混音对轨：**增益 0.74 / 残差 2245 → 0.9997 / 1.18**；USA 不变【文档】。这是全项目最"像刑侦"的一个补丁。
+
+**⑩ 补丁 59 / 66 / 69 / 72：GS 侧的四刀**
+- `59-gs-vertex-ring`：每批次 `glBufferData` → 一个 32 MB 顶点环 + `glBindVertexBuffer`；顺手修正 `PS2X_GS_HW_SCALE` 的 clamp（原来是 `max(1.0f, …)`，低配档位永远无效）。i3-4170/HD 4400、0.5×：guest **52.6–55.8**（基线 52.5–53.0），`gs_ms` **1940–2130**（原 2130–2200）；丢弃绘制后 59.9，说明剩下的墙是 VU1【文档】。
+- `66-gs-primitive-run`：共享同一 draw state 的图元合并成一条队列记录（`Op::Run`），前端每顶点提交 **366–427 → 86–118 ns**【文档】。
+- `69-gs-depth-per-zbp`：一个 RenderTarget 现在按 ZBP 拥有一份深度纹理，换 ZBP 只重新 attach。实测 0.5×、25 s：5 份深度纹理（关掉开关是 4 份），每帧只有 `fbp=348` 在 zbp 68/15c 之间交替，`zbpchg` 约 **2,000 次/5 s**【文档】。
+- `72-gs-batch-prelude`：Viewport / Scissor / Cull 的重复设置加缓存，`pre_fbo` **141–194 → 47–94 ms/5s**，`one_ms/batch` **83.5–92.8 → 69.4–71.8 µs**【文档】。
+
+### 5.5 补丁的分类学
+
+把 147 个文件按"它想解决什么"分类，比按编号读更有用：
+
+| 类别 | 数量（约） | 判据 | 代表 |
+|---|---|---|---|
+| 构建/工具链 | 6 | 改 CMake、编译选项、依赖克隆 | 01、31、41、42、55 |
+| 正确性/兼容 | 20+ | 修崩溃、区域差异、格式边界 | 03、05、06、12、29e、67、89 |
+| VU1 执行 | 25+ | 改生成器、JIT、链、捕获 | 02、10、13、17–22、27、33–35、43、45、50、51、60、76、78、79、85、86 |
+| GS 渲染 | 20+ | 改 GL 后端、队列、纹理、深度 | 05、09、12、38、40、44、46、47、52、59、61、66–75、80、89、90、94 |
+| IOP/音频/电影 | 12 | 音量、ADSR、混音、MPEG、尾包 | 11、23、24、48、54、zzz-100..103 |
+| 诊断/测量 | 15+ | 只加计数器，默认零开销 | 29c、36、62–65、70、93 |
+| 功能/体验 | 12 | 菜单、QTE、存档、纹理包、Mod VFS | 14、39、52、53、71、84、zzz-323、zzz-325..333 |
+| Linux | 2 | 头文件与流水线 | zzz-324、`tools/pipeline/linux.py` 相关 |
+
+【文档】数量是"按文件名与 engine/README 描述粗分"，不是精确统计；精确数字以 `engine/patches` 与 `engine/README.md` 为准。
+
+### 5.6 怎么读一个补丁（以及怎么写一个）
+
+`engine/README.md` 对补丁格式的说明只有一句：**"Each starts with a few lines saying what it changes, why, and where it came from; `git apply` skips those lines"**【文档】。实际读起来是这样：
+
+```
+# gs-stage-ring: GS stage queue as a lock-free byte ring ...
+#
+# Why: ...
+# Origin: this project
+# Measured: ...
+```
+
+写一个新补丁的最小要求（从 AGENTS.md 与既有补丁反推）：
+
+1. **文件名**：`NN-<短横线短语>.patch`，编号连续；实验性/收尾用 `zzz-`。
+2. **头注释**：改了什么、为什么、从哪来、实测多少、默认开还是关、开关名。
+3. **开关**：任何可能改变画面或语义的改动，必须有一个环境变量能退回旧路径（`GOW_*`）。
+4. **测量**：给出场景、机器、设置、窗口长度；没有测量的写"未测"，不能写"应该更快"。
+5. **顺序**：不能依赖后续补丁的上下文；`git apply` 是线性的。
+
+一条反面教材：补丁 59 第一次实现时把 `glBufferStorage` 的 flags 写成了 `GL_DYNAMIC_DRAW`（0x88E8），正确值是 `GL_DYNAMIC_STORAGE_BIT`（0x0100）。驱动返回 `GL_INVALID_VALUE`，映射失败，代码**静默回退**到 `BufferSubData`，性能没变化，只在日志里留下一次 GL error【文档】。这件事被写进交接文档，作为"静默回退会吃掉你的优化"的标本。
+
+### 5.7 补丁与"契约"的关系
+
+AGENTS.md 有一整节叫 "Contracts (do not break)"（第 365 行起）。它列出的不是代码风格，而是**跨补丁的语义契约**：调用调度、VU1 生成器与 JIT 的等价性、GS 队列顺序、存档钩子的边界、区域 overlay 不得进全局链、`.patch -text` 的 CRLF 约定等【文档】。破坏其中任何一条，都会出现"单个补丁测试通过、组合起来花屏"的现象。
+
+最容易被忽略的一条是 `.gitattributes` 里的 `*.patch -text`：Windows 克隆默认会把补丁 checkout 成 CRLF，`fetch` 阶段在**补丁 02** 就会失败【文档】。这不是代码问题，是 git 配置问题，但它能卡住整个安装。
+
+---
+
+## 6 EE 重编译：6,400 个函数怎么变快
+
+### 6.1 生成代码的形状
+
+重编译器的输出大致是：
+
+```cpp
+void func_00183BB8(PS2Runtime& rt, uint32_t pc)
+{
+    // guest 寄存器：局部变量（PS2X_CODEGEN=locals）或 ctx 字段
+    uint32_t v0 = rt.gpr[2], a0 = rt.gpr[4];
+    ...
+    rt.store32(addr, v0);
+    ...
+    rt.pc = 0x00183C10;
+}
+```
+
+三种形态的差别，决定了性能的上限：
+
+| 形态 | 寄存器存放 | `ctx->pc` 写入 | EE 线程时间 | 证据 |
+|---|---|---|---|---|
+| classic | `ctx->gpr[i]`（内存） | 每条指令后写 | 基线 | 【文档】patch 08 |
+| locals（默认） | C++ 局部变量 | 只在被读的地方写 | **-22%**（战斗） | 【文档】patch 08 |
+| 直呼（patch 28/29） | 同上 | 同上，但 `JAL/JALR` 走轻量路径 | 9.5 → **6.3 ns/调用** | 【文档】patch 28 |
+
+`locals` 模式的关键取舍是：guest 寄存器不再"每条指令都可见"，而只在**可能被观察的点**（函数返回、异常、DMA 回调、`ctx->pc` 读取）写回。这要求重编译器对"哪些指令会观察寄存器"有完整判断 —— 一旦漏一个，就是难以复现的存档/过场 bug。这也是为什么它有一个 `build.cmd -Codegen classic` 的回退。
+
+### 6.2 调用调度：9.5 ns 到 6.3 ns
+
+`28-recomp-direct-jal` 的做法是：静态 `JAL` 不再走完整的 `dispatchGuestBranch`，而是走 `PS2Runtime::callGuestFunction` —— 一条更瘦的路径，保留同样的 checkpoint 计费、函数表入口（所以 overrides 仍生效）、缺函数处理与返回检查，但去掉分支 trace ring、dispatch history、perf hook 与每次调用的 trace `getenv` 探测【文档】。微基准 **9.5 → 6.3 ns/调用**。`29-recomp-dispatch-trim` 把 `JALR` 也接上，并规定"只有在 `g_ps2FullCallDispatch` 置位时才触碰 `PS2X_GS_WORKER_TRACE` 的静态量"，同时删掉写宏里的空钩子 `ps2TraceGuestWrite`。
+
+为什么 9.5 → 6.3 ns 值得一个补丁？因为**调用密度极高**：6,400 个函数、每帧几十万次调用。3.2 ns × 50 万 = 1.6 ms/帧，接近 60 fps 预算的 10%。【推断】这个换算没有在仓库里直接给出，但量级与补丁头注释的"needs the recomp stage again"（需要重跑 recomp）相称。
+
+### 6.3 内存快路径与边界行为
+
+`30-mem-fast-path` 做的是"内联 RDRAM 镜像分类"，同时保留 scratchpad/MMIO 与标量边界行为【文档】。这条补丁的正确性风险最高：PS2 的地址空间是"镜像 + 别名 + 特殊寄存器"混合，任何分类错误都会表现为"某段数据偶尔错"。
+
+它的护栏是 `29d-native-memory-regressions`（恢复隔离内存测试套件，覆盖原生 DMA 完成、真实纹理存储/图元提交契约，并纳入无盘 `verify`）与 `29e`（SPR_FROM/SPR_TO 链完成后保持 STR 清除、保留字节/方向/一次完成）、`29f`（DMA 提交在 MMIO/HLE/空传输/scratchpad 上只计一次，**80 个内存测试通过**）【文档】。这三条是一组：**先有测试，再谈快路径**。
+
+### 6.4 AVX2 的真相：对 VU1 无效，对 EE 有限
+
+README 有一句非常具体的话："AVX2 builds (`-CpuTarget x86-64-v3`) were measured and **do not speed up the VU1 code**"【文档】。原因是 VU1 的语义是 4 分量 32 位浮点，生成器/JIT 已用 SSE 逐分量处理，SIMD 宽度不是瓶颈，**指令数与内存访问才是**（patch 65 的 opcode mix 显示 NOP 占 18.5–23%）。
+
+`32-xeon-avx2-math-flags` 因此只做了一件保守的事：关掉宿主数学的 errno/traps，保留显式的 portable/v3 选择，**不开 fast-math**【文档】。这是正确的取舍：VU1 的浮点语义必须可控，fast-math 会让 bit-exact 校验失效。
+
+### 6.5 EE 侧的"隐形税"
+
+除了指令翻译本身，EE 线程还要承担：
+
+- GS 寄存器写入与 VIF/DMA 提交（每次写都可能触发前端建 batch）；
+- 声音批次的入队（patch 11 把 SPU2 混音从"逐样本一把锁"改成"64 帧一批"）;
+- 每帧工作预算的计时（COP0 Count 跟随 EE 时钟，被 God of War 自己的 `0x185A20` 读）。
+
+【文档】patch 11 的实测是"SPU2 混音从约占游戏线程 **14% → 约 4%**"。这解释了为什么"音频优化"会出现在帧率补丁列表里：在 EE 线程上，混音是纯开销。
+
+---
+
+## 7 VU1：三档执行与那道 19 ms 的墙
+
+### 7.1 三档执行：AOT、JIT、解释器
+
+VU1 是 PS2 的向量协处理器，游戏把微码上传到它的 4 KB 微内存里执行。本工程对它的处理是**三档降级**：
+
+| 档 | 触发条件 | 实现 | 速度 |
+|---|---|---|---|
+| AOT（原生） | 安装时/首次游玩录到的微码 | `vu1n_gen.py` 生成 C++，编进游戏 | 最快（与游戏同编译器优化） |
+| x64 JIT | 运行时遇到未录制块，且开着 `GOW_VU1N_X64` | 进程内翻译成 x86-64（**10–65 µs/块**） | 约 0.99× AOT 指令数（patch 27） |
+| 后台编译器 | 开着 `GOW_VU1N_JIT` | 生成 C++ → 调本构建的 clang 编译 → 作为 DLL 加载注册 | 比解释器快约 20×（patch 17） |
+| 解释器 | 兜底 | 逐指令执行 | 最慢，帧率掉一个数量级 |
+
+【文档】patch 17/18/27/40 的头注释与 README 的 "Runtime layers" 表。
+
+三档的存在不是为了炫技，而是因为**微码是动态上传的**：安装时不可能看到全部代码（例如某个 boss 的粒子程序只在特定场景上传）。AOT 覆盖"已知的 99%"，JIT 覆盖"首次遇到的新块"，解释器覆盖"JIT 也失败"的边角。
+
+### 7.2 捕获：`vu1_capture` 与 `heads`
+
+录制机制的几个要点【文档】：
+
+- `02-vu1-capture-with-native`：在原生 VU1 生效的情况下也能录制微码（KIexster）。
+- `09-vu1-capture-gs-stage-copy`：把"每次变化都解码 + 字节哈希 + 文件系统查询"去掉，这是性能关键（§5.4 ③）。
+- `19-vu1-miss-capture`：只为**缺失的**被调度块建捕获上下文；JIT 成功前保留间接 head；原子快照发布。
+- `21-vu1-stable-shards`：块键稳定分配到 AOT 翻译单元，加一个块不会重排其他块（否则每次录制都会全量重编）。
+- `22-vu1-analysis-cache`：带校验和的压缩 JSON 分析缓存，按生成器/入口 heads/镜像内容失效，`--no-cache` 可做参考模式。
+- `26-saves-tab-capture-dedupe`：`GOW_VU1_CAPTURE_MISSES` 按微码镜像写一个 `miss_<hash>.bin`，而不是每个缺失块一个文件。
+- `07-vu1-heads-sound-batch-pdb`：`vu1n_heads_seen.txt` 记录"没有原生代码的块入口"。
+
+这套机制的工程目标只有一个：**让"玩"本身成为覆盖率的来源**，而不是靠人工写脚本跑遍全游戏。
+
+### 7.3 链与快路径：把"每个块一次调用"压到最低
+
+- `13-vu1-block-chaining`：块尾直接跳到后继（保证的 tail call，clang only，`GOW_VU1N_CHAIN`），结果 bit-exact，VU1 **约 -2%**。
+- `33-vu1-early-finish`：为大的 VIF1 提交加 per-instance barrier（可显式关闭用于测量）。
+- `34-vu1-chain-lite`：在可自链的 VU1 自环快路径上保持记账与计时语义。
+- `35-vu1-selfloop`：生成的 C++ 与 x64 JIT 自环等价，包含预算/深度退出。
+- `76-vu1-chain-warm`：链步在顶部就加载后继的 128 字节槽（带 L1 提示），并在内联判定 entry 计时 memo。A/B：`vu_ms` 31,441 → 31,153 ms（-0.9%），在噪声内。
+- `88-vu1-blockcode`：JIT 的边界块自己发出 exit/entry 记账并跳过后继 prologue，`chain_ms` 1,794 → 1,012（-44%），但 `block_ns` 177.5 → 185.2（+4%，因为边界被计进块内），`vu_ms` 4,660 → 4,631（-0.6%，在 ±1% 带内）。
+
+【文档】这一组补丁的共同特征：**收益小、风险低、默认关闭或只在 clang 下开**。它们不是"银弹"，而是把 VU1 的调用开销一层层削掉。
+
+### 7.4 诊断：VU1 的时间到底花在哪
+
+patch 62/63/65 是三个"只测量、不改行为"的补丁，它们给出了这个工程最重要的一组数字：
+
+- **entry PC 集中度**（patch 63，`GOW_VU1_HOT=1`）：i3-4170、0.5×、x64 fast、attract demo，每 5 s 打印 8 个最大入口。结果是三个入口吃掉全部墙时间：`pc=0` **44–45%**（13.8–16.6 ns/pair）、`pc=18` **30–31%**（13.0–14.8）、`pc=30` **25–26%**（11.7–13.0），每次 run 约 **2,350 pairs**，**27k–28k runs/s**。
+- **指令混合**（patch 65，`GOW_VU1_OPSTAT=1`）：上通道 FMAC **30.8–31.9%**、写 ACC 的 FMAC **29.7–30.8%**、special **14.5–14.6%**、NOP **21.2–23.1%**；下通道 IALU **33.7–34.7%**、内存 **27.3–27.6%**、分支 **12.6–12.9%**、FDIV **2.2–2.4%**、EFU 0.2%、XGKICK 0.1%、NOP **18.5–20.2%**。
+- **链成本**（patch 65 的 `chain` 分项）：**6.4–6.6M calls/s**（≈ 块数），每次 **68–72 ns**（1/16 rdtsc 采样），占块时间 **43–48%**；99% 的块读 entry flags、52% 有 tail、19% scalar、1% self-loop。
+
+【文档】这三组数字合起来回答了一个关键问题："为什么 19 ms 里优化不动？" —— 因为时间集中在**三个微程序自己的代码**里（不是 dispatch），而其中约 1/5 是 NOP（VU1 的双发射填充），且 ACC 读写占了近一半的 FMAC。这也解释了 patch 78（ACC 常驻寄存器）为什么"中性偏负"：ACC 已经在 L1 里，省下的 movaps 抵不过 helper 前后的 store/reload 括号。
+
+### 7.5 19 ms 是怎么算出来的，以及它能被谁改变
+
+README 的句子是："the remaining limit is the VU1 work on the CPU (**about 19 ms per frame in the heaviest combat, 16.7 ms are needed**)"【文档】。换算：60 fps = 16.67 ms，超出的 2.3 ms 就是"锁不住 60"的原因。
+
+能改变这个数字的东西，按收益排序【推断，依据 §7.4 的构成】：
+
+1. **减少每帧的 VU1 run 次数**（合批、跳过不可见的粒子/蒙皮）—— 属于游戏逻辑层，风险高；
+2. **减少每次 run 的 pair 数**（同一微码的重复计算）—— 需要理解具体微程序；
+3. **把 NOP 与填充吃掉**（生成器层面的调度）—— patch 65 显示 NOP 占约 20%，理论上可回收；
+4. **fast 模式**（-11~12%）—— 已做，代价是语义近似；
+5. **换更快的 CPU / 更高频内存** —— 对单线程依赖强的 VU1 有效，但不是工程手段。
+
+不能改变的：**换显卡**。VU1 在 CPU 上，与 GPU 无关；这也是 README 在笔记本测试里写"diagnostics 显示 VU1 线程占用 >90%、所以瓶颈是 CPU 不是 GPU"的原因【文档】。
+
+### 7.6 一个必须写下来的教训：诊断本身也会骗人
+
+patch 76 的头注释里有一句自我修正："Also fixes the patch-65 diagnostic: `chainFlagReads` was incremented on every chained block, so `[vu1-cost] flagread` always read ~100% and supported the false conclusion '99% of chained blocks read entry flags'; the real share is **4–11%**"【文档】。
+
+这是本工程最值得学的态度：**计数器语义错误比没有计数器更危险**，因为它会生成一个"看起来有数据支持"的错误结论。patch 86 因此专门把采样步长与每个 `[vu1-cost]` 计数器的契约写成常量 + 注释，并在 `blockTiming` 上写明"entry 计时不变式"。
+
+---
+## 8 GS 渲染器：把固定管线翻译成 OpenGL
+
+### 8.1 三套后端与一条"唯一可玩"的路径
+
+PS2 的 GS 是一台没有可编程着色器的固定功能光栅化器：4 MB 嵌入式显存、按 4×2 像素块排布、每像素 1–2 个周期。本工程用三种后端去"成为"它：
+
+| 后端 | 选择方式 | 实现 | 现状 |
+|---|---|---|---|
+| `GSHwBackend` | `PS2X_GS_RENDERER=hw`（默认） | OpenGL 4.3 core：GS 固定管线 → 纹理采样 + 片元着色器 + 混合状态 | 唯一可日常游玩的后端 |
+| `GSSwBackend` | `PS2X_GS_RENDERER=sw`（或 `PS2X_GS_HW=0`） | CPU 软光栅，直接写共享 4 MiB 显存，逐像素 swizzle | 已实现（`gs_sw_backend.*`，由 `00b3ca5` 的 `GSCpuBackend` 复原），无 GL 时兜底 |
+| `GSNullBackend` | 编译期/测试 | 什么都不做 | **未实现**：本工程没有空后端，基准用软件后端的空 VRAM |
+
+【文档】design doc §1.1 与 patch `zzz-002-software-reference`。
+
+这里有一个容易误读的历史：交接文档（2026-11-04）明确写"本次代码里不存在 `GSSwBackend`"，理由是 49 号补丁在这份工作副本的补丁链里缺失，所以"`engine/patches` 01–58 不能完整复现工作区"【文档】。而 PR 26 集成的 `zzz-002-software-reference` 又把软件参考后端补了回来。**结论：读这份代码前，先确认你看的是哪一版补丁链**，否则会得出"软件后端不存在"的过时结论。
+
+### 8.2 线程模型：一张表解释所有瓶颈
+
+`RENDER-PIPELINE-HANDOFF` 给出的线程占用表（标题 60 fps 时 / 每 5 s 窗口）【文档】：
+
+| 线程 | 职责 | 标题 60 fps | 重过场（约 35 fps） |
+|---|---|---|---|
+| EE（GameThread） | 重编译后的 MIPS 主线程、GS 寄存器写入、VIF/DMA 提交 | 2.0–2.1 s（40–42%） | 2.1–2.7 s |
+| VU1 worker | x64 JIT 执行 VU1 微程序（几何变换、粒子、蒙皮） | **4.0–4.13 s（80–83%）** | 4.2–4.6 s（84–92%） |
+| GS frontend/stage | GIF packet 解析、`buildDrawBatch`、入队；同步模式下等 worker | 计入 `gs_ms` | 计入 `gs_ms` |
+| GS worker | 线程后端出队、展开顶点、调 GL | 1.9–2.2 s（其中绘制提交约 0.55 s） | 2.5–4.8 s |
+| IOP | 音视频、文件、SIF | 0.35–0.4 s | 0.5–1.1 s |
+| Host present | 共享纹理 blit 到窗口，60 Hz 限速 | `host_wait` 4.8 s | 4.0–4.8 s |
+
+读法：**5 s 窗口里 VU1 忙 4.0–4.13 s，就是 80–83% 的单线程占用**。这意味着即使 GS 完全免费，帧率也只能到约 60（因为 4.13/5 s = 82.6%，1/0.826 ≈ 1.21×60）。这也解释了为什么"0.5× 降到 0.35× 只涨 1.5 帧"：降分辨率减的是 GS，而 GS 只剩不到 1 s。
+
+### 8.3 GS 数据流：从 `vertexKick` 到 `glDrawArrays`
+
+```
+EE 写 GS 寄存器 / VIF1 解包
+        │
+        ▼
+gs_frontend：每个 GS 原始图元 vertexKick
+   ├─ buildDrawBatch：把当前 GS 寄存器快照构建成 GSDrawState（约 200 字节）
+   ├─ Submit(batch) → GSThreadedBackend::Enqueue
+   │     队列按 64 KB chunk 分块，最多 256 个 pending chunk（约 4 MB）
+   ├─ 纹理上传 / CLUT / TEXFLUSH / FINISH / PRESENT 也按顺序入队
+        │
+        ▼
+GS worker（GSThreadedBackend::Execute）
+   ├─ 逐条命令解析；Op::Vertices 只 memcpy 顶点 + primitive 部分
+   ├─ 调 GSHwBackend::Submit(batch)
+        │
+        ▼
+GSHwBackend::Impl::submit
+   ├─ shuffle / depth-clear sprite / Z 反转 / PSM 检查
+   ├─ 三角/精灵展开成 HwVertex（精灵 6 顶点，三角 3 顶点）
+   ├─ pendingState == 当前 state 才继续追加，否则 flushPending
+        │
+        ▼
+flushPending → draw() → drawOne
+   ├─ 每个 state run 一次 GL draw
+   ├─ 纹理解码/上传、调色板纹理、shader uniform、状态设置
+   ├─ 顶点写入环（patch 59），glBindVertexBuffer + glDrawArrays
+        │
+        ▼
+Present → 共享纹理 → 窗口
+```
+
+【文档】handoff §2.2。三个关键数字：
+
+- 标题场景约 **1.4 万个图元/帧**，重过场 **1.6–2 万/帧**；
+- 每 5 s 批次约 **20,000**（≈ **380–400 批次/帧**）；
+- 即使 GL 绘制全丢（`PS2X_GS_DISCARD_DRAWS=1`），这条链路仍要花 **1.3–1.5 s/5s**。
+
+最后一条是整章最重要的：**重编译保留了 PS2 的提交粒度**（每个小图元一次），PC 端要把每个小图元翻译成状态与 GL 调用。这就是"20 年前的游戏为什么在 2026 年的机器上仍然慢"的第一层原因 —— 不是像素多，是批次碎。
+
+### 8.4 `GSDrawState` 与"为什么不能重排"
+
+`GSDrawState` 约 200 字节，装着 `GSContext` 的全部相关寄存器（FRAME、SCISSOR、TEX0、TEX1、MIPTBP、CLAMP、ALPHA、TEST、FBA、ZBUF、XYOFFSET、PRIM、TEXA、TEXCLUT、PABE、SCANMSK、DIMX、DTHE、COLCLAMP、FOG 颜色等）加预计算的纹理宽高/线性过滤标志【文档】。
+
+批次合并的唯一规则是：
+
+```cpp
+if (havePending && !sameState(pendingState, s))
+    flushPending();
+```
+
+`sameState` 就是 `GSDrawState::operator==`，**逐字段比较**。工程里试过更宽松的 `sameBatchState`（忽略后端不读的字段、忽略三角/精灵类型、ABE=false 时忽略 ALPHA、TME=false 时忽略纹理字段），逻辑上安全，但**批次几乎不降**（因为这些差异大多是真实状态变化），且比较分支更多、`gs_ms` 略升，未保留【文档】。
+
+为什么不能排序或重排？因为 GS 的混合、alpha test、DATE（目标 alpha 测试）、Z 别名都**依赖提交顺序**。允许的只有"相邻且状态相同/等价"的合并。这条约束决定了很多优化为什么"看起来能做却做不了"。
+
+### 8.5 顶点环：一个 32 MB 缓冲替代每批次 `glBufferData`
+
+原实现每批次：
+
+```cpp
+g.BindVertexArray(vao);
+g.BindBuffer(kArrayBuffer, vbo);
+g.BufferData(kArrayBuffer, bytes, dverts.data(), kStreamDraw);
+```
+
+Intel 驱动每次 `glBufferData` 都重新指定存储、分配新存储、拷贝，并在 GPU 还读上一份时产生同步。标题场景约 390 批次/帧，单这一项约 **0.71 s/5s**【文档】。
+
+patch 59 的方案：
+
+- 一个 **32 MB** 顶点缓冲；
+- 优先 `glBufferStorage` + `glMapBufferRange`（persistent + coherent + write）；4.3 上下文没有 `GL_ARB_buffer_storage` 时回退为 `glBufferData(NULL)` + `glBufferSubData`；
+- 顶点属性改用 `ARB_vertex_attrib_binding`（`glVertexAttribFormat` + `glVertexAttribBinding`），每批次只需一次 `glBindVertexBuffer`；
+- 环回绕时等待上一轮回绕插入的 fence；
+- `GOW_GS_HW_RING=0` 保留旧路径。
+
+实测：绘制提交成本约 **0.71 → 0.55 s/5s（约 -23%）**，标题帧率 +1–3 fps，重过场 GS 也下降【文档】。
+
+三个后续补丁把它补成"可长期运行"的：
+
+- `67-gs-ring-overflow-guard`：比整环还大的 chunk 返回 `kRingOverflow` 而不是回绕越界（旧代码会重置 offset 后拷贝越过映射末尾，堆损坏；实测最大批次 84 KB，从未触发）。绘制路径溢出到自己的 `spillVbo`，shuffle 路径到 `shuffleVbo`。0.5× 亚洲盘 30 s：`ringWraps=15 oversized=0`。
+- `68-gs-ring-stall-and-depth-zbp`：fence 超时不再"直接覆盖 GPU 可能还在读的那一圈"（改为阻塞 + `GL_TIMEOUT_IGNORED` + 计数 `ringStalls`）；同时测出 `zbpchg=2032/5s`（约每帧 17 次）。
+- `69-gs-depth-per-zbp`：按 ZBP 分配深度纹理（见下）。
+
+### 8.6 深度与 ZBP：一个"内容继承"的 bug
+
+`68` 的审计发现：一个 `RenderTarget` 只拥有一份深度纹理，却对任何 ZBP 都 attach 它，于是**切换 ZBP 后深度缓冲仍保留上一个缓冲的内容**。实测 0.5× 亚洲盘 30 s：`zbpchg=2032/5s`、`ringStalls=0`、`ringWraps=12`，帧分布未变（中位 28.2 fps）。
+
+`69` 的修法：每个 RenderTarget 按 ZBP 拥有一份深度纹理（`depthByZbp`）；切到已知 ZBP 只重新 `FramebufferTexture2D`，新 ZBP 才分配，超过四份后复用并计数（`zbpfull`）。证据：25 s、0.5×，修后 **5 份**深度纹理，关掉开关（`GOW_GS_DEPTH_PER_ZBP=0`）是 **4 份**；只有 `fbp=348` 每帧在 zbp 68/15c 之间交替；**像素尚未与录制对比**【文档】。
+
+这条补丁的态度值得抄下来：**它明确写了"像素还没比过"**。在一个以"黄金帧"为验收的工程里，这比"应该没问题"有价值得多。
+
+### 8.7 前端：primitive run 与状态 prelude
+
+`66-gs-primitive-run` 把"共享一个 draw state 的图元"合并成一条队列记录（`Op::Run`），而不是每个图元一条记录、一次锁、一次发布。run 会在任何 upload、CLUT、transfer、TEXFLUSH、FINISH/present、VRAM 访问前 flush，队尾也 flush，所以后端顺序不变（`PS2X_GS_RUN=0` 保留旧路径）。`GOW_GS_COST=1` 实测：前端每顶点提交 **366–427 → 86–118 ns**，build 42–55 → 42–46 ns，前端总计 **1.24–1.36 → 0.37–0.41 s/5s**；worker 端每图元 240–250 ns 不变（状态比较与顶点展开仍是逐图元）【文档】。
+
+`74-gs-run-state` 再把 worker 的 `SubmitRun` 优化成"只在第一个图元上比较一次 run 的 draw state"，而不是逐图元比较（`PS2X_GS_RUN_STATE_FAST=0` 恢复逐图元循环）。船甲板（`Athn01A`，t=15–60 s）：`compare_ms` **53–134 → 2–7 ms/5s**，每图元 **214–438 → 173–405 ns**；`gs_ms` 1.29–2.65 vs 1.20–2.20 s/5s（窗口重叠），guest fps 与 `vu_ms` 不变 —— **VU1 仍是墙**。
+
+`72-gs-batch-prelude` 处理的是"每批次都在重复设置的 GL 状态"：Viewport、Enable+Disable(SCISSOR_TEST)、Scissor、Disable(CULL_FACE)。三个 helper 缓存参数并跳过重复调用（`GOW_GS_STATE_CACHE=0` 恢复无条件调用）；`Disable(CULL_FACE)` 直接删掉（后端从不 enable 它），`draw()` 不再关 scissor（需要关的非绘制路径自己会关）。实测 `pre_fbo` **141–194 → 47–94 ms/5s**，`one_ms/batch` **83.5–92.8 → 69.4–71.8 µs**，0 个 GL error，标题与 legal 画面与上一版逐像素一致【文档】。
+
+注意这里的微妙之处：**"不做状态缓存"曾经是被证伪的（§8.9），但"缓存四个固定 prelude 调用"是有效的**。区别在于前者缓存的是"整条管线状态 + 跳过 setter"，后者只删掉"参数没变时的重复调用"。这两件事在 Intel 驱动上表现相反，不能类推。
+
+### 8.8 纹理：四条路径与一个命名规则
+
+`drawOne` 里的纹理选择有五种来源【文档】handoff §3.4：
+
+1. **直接色纹理**：key = `(tbp0, tbw, psm, tw, th, texa)`，失效时 `decodeDirect` 从 VRAM 解码成 RGBA8（逐行 `GSMem::ReadColorRun`，失败时逐 texel `GSSwizzle`），再 `glTexImage2D`。
+2. **调色板纹理**（PSMT8/PSMT4 及 H 变体）：索引纹理只存索引（R8），颜色由 `paletteFor` 生成的 256×1 RGBA 查表；key 含 `clutHash` 与 TEXA。**CLUT 变化不重解码索引纹理**，这是有意的。
+3. **渲染目标采样**：直接绑 RenderTarget 的 GL color/depth 纹理，`TextureBarrier` 保证同目标写入后再采样。
+4. **重解释（reinterpret）**：纹理内存其实来自某个 RenderTarget，但格式/宽度/布局不同，shader 里做地址映射 + 位重组。
+5. **Z 别名**：`ZBP == FBP` 时深度存在颜色内存里，shader 读目标颜色里的 Z 字。
+
+纹理包（patch 52）走的是第 1/2 条的"上传前替换"：每个上传纹理拿到 PCSX2 风格的替换名（XXH3-64 的 GS 块或反 swizzle 行、32 位调色板、PSM/TW/TH/TEXA 位），同名 PNG 按自身分辨率带 mip 替换；PNG 在 worker 线程解码，预算 `GOW_TEXTURE_PACK_MB`（默认 1024 MB，LRU）。实测：船甲板战斗 **81 张图、73 MB、FPS 在噪声内**【文档】。
+
+一个已记录的坑（patch 71）：**替换 PNG 的尺寸必须与 PCSX2 名字里的 TW/TH 一致**。一个 64×64 的 PNG 盖到 512×512 的纹理上，会在开场过场里让 runner 退出 —— 所以 CLI 在 validate 阶段就拒绝它【文档】。
+
+### 8.9 双墙模型：把"为什么只有 24 帧"算成两条直线
+
+同一台 i3-4170 + HD 4400，内部 1.00× / 0.50× / 0.35× 分别 24.3 / 40.4 / 41.9 guest fps【实测】。这三点的含义：
+
+```
+帧时间 = max( 提交时间 , 填充时间 ) + 固定开销
+```
+
+- 1.0×：填充是墙（像素多），降分辨率立刻涨 16 帧；
+- 0.5×：两条线交叉；
+- 0.35×：提交是墙（面积再小也没用），只涨 1.5 帧。
+
+由此得到三条**硬约束**（design doc §3.4 的"反直觉现象"）【文档】：
+
+1. **降分辨率只在填充是墙时有效**。在 VU1 是墙的机器上（Xeon/RX580 的战斗），降分辨率一点用没有 —— README 原话："Lowering the internal resolution helps only when the GPU is the limit"。
+2. **提交成本与像素数无关**。批次数、状态数、GL 调用数决定它，所以"减少批次"是唯一能同时改善两堵墙的手段（patch 66/74/72 都在这条线上）。
+3. **两堵墙的相对位置因机器而异**。所以任何"优化比例"都必须绑定机器与场景，不能跨机搬运（AGENTS.md 明令禁止把 RX 580 的结论外推到 i3-10110U）。
+
+### 8.10 被证伪的七件事（不要再做一遍）
+
+这份清单是本工程最贵的资产：每一条都做过完整实现、A/B 过、被否掉，并写进交接文档【文档】。
+
+| # | 方案 | 结果 | 解释 |
+|---|---|---|---|
+| 1 | 每批次 std140 UBO 替代约 35 个 `glUniform*` | 完整改造版 **50.7 fps**（比 ring-only 的 53–55 更慢）；`gs_ms` 2.0 → 2.26 s | Intel 驱动对同一 program 的 `glUniform` 更新很便宜，而 `BufferSubData + BindBufferRange` 每批次两次调用更贵 |
+| 2 | GL 状态缓存（跳过重复 setter） | **53–55 → 37–40 fps**，`gs_ms` 翻倍 | 推测驱动在 draw 时对"未显式重设"的状态做整条管线重新校验，冗余 setter 反而是廉价 fast path |
+| 3 | 调色板图集（跨 CLUT 合批） | 批次几乎不降（19.3k vs 19.1k/5s）；顶点 64→68 字节，shader 多 flat varying + 2D texelFetch | 批次主要由 TEST/PRIM/TEX0 的真实变化决定，不是 CLUT |
+| 4 | canonical 状态比较 | `gs_ms` 反而略升 | 比较本身有成本，且没有真正减少批次 |
+| 5 | TEXFLUSH 视为 no-op | 被否（语义不安全） | 纹理缓存失效点不能省 |
+| 6 | `TexSubImage2D` 复用纹理存储 | 被否 | 驱动路径更慢 |
+| 7 | 提高 GS worker 线程优先级 | 被否 | 没有可测收益 |
+
+【文档】设计文档还补了一条更狠的："3D alpha-blend 一刀切过滤"跳过了 840 万批次，结果**黑屏**。
+
+这七条给接手人的实际价值是：**省下至少两周**。任何人想"加个状态缓存应该会快"，先读这张表。
+
+### 8.11 能力分层：老显卡不是"更小的同一台机器"
+
+design doc 的结论是"**不要写第二个渲染器，给 `GSHwBackend` 做能力分层**"【文档】。分层的关键对象是 `DeviceCaps`：
+
+- GL 版本（4.3 / 4.4 / 4.5 / 4.6）；
+- `ARB_texture_barrier` / `NV_texture_barrier`（4.3 必需其一，否则同目标采样不安全）；
+- `ARB_buffer_storage`（没有就回退 `glBufferData(NULL)` + `glBufferSubData`）；
+- `ARB_vertex_attrib_binding`（没有就退回 6 个属性指针）；
+- 最大纹理尺寸、统一变量数量、驱动画像（已知坏路径表）。
+
+patch 47 就是这条思路的最小实现：**GS 的 GL 上下文从 4.6 往下降到 4.3 逐个尝试**（shader 是 GLSL 430），`glTextureBarrierNV` 兜底，`glBufferStorage` 可选。收益是"4.3–4.5 的老 GPU（例如 Intel HD 4000–4600）保住 GPU 渲染器，而不是掉到软件后端"【文档】。
+
+patch 52-renderer-failure-message 则处理"连 4.3 都没有"的情况：窗口用启动器的语言解释原因（没有 4.3 core context / 驱动拒绝 shader），而不是留一个品红色的占位画面（玩家报的"粉屏冻结"）。`GOW_GS_FAIL_TEST=context|shaders` 可以强制两种失败用于测试【文档】。
+
+### 8.12 呈现：共享纹理与"只画新帧"
+
+`Present` 把当前显示目标 blit/拷贝到共享纹理，由 host 线程以 `TOBIICHI_VENTANA_FPS`（默认 60）限速呈现；`present` **不是** guest 帧率的来源【文档】。
+
+这条路径上有两个已被验证的工程点：
+
+- `zzz-261-shared-present-no-host-wait`：GS publisher 持锁时，host 侧的获取改为**非阻塞**；host 线程的快照拥有当前 reading slot，正常 release 前不得回收，host 生命周期变化时重置。`gow_shared_present_tests` 用假 fence 测生产路径，纳入 `verify`。它去掉的是"一次锁等待"，不是全部等待 —— 所以 AGENTS.md 要求引用 GPU-02 的实验记录再扩展性能主张。
+- 0.6.1 的 `zzz-326-gs-frame-latency`：允许最多两帧 GS worker 绘制在 GPU 上在飞（有界 50 ms fence 等待，`GOW_GS_FRAME_LATENCY=0` 是参考行为）。但 CHANGELOG 明确写"**默认关闭**"，因为在 RX 580、GPU 饱和（3×、AF 16×）时限制为 2 会让帧节奏明显变差（**p95 33 → 51–74 ms**），限制为 3 是中性的【文档】。这是一个"理论上更好、实测在特定机器上更差"的典型。
+
+### 8.13 `drawOne` 的九步与它的成本中心
+
+handoff §3.6 把每批次工作列成九步：目标解析 → 绑 FBO/视口/scissor/关剔除 → 深度状态 → 混合状态 → `glUseProgram` + 约 35 个 uniform → 纹理选择与 4 个 `TexParameteri` → ATE/ATST/AREF（含 `afail` 第二遍绘制）→ 顶点写环 + `glDrawArrays` → 结束时关 scissor。
+
+patch 62 的 `[gs-cost]` 把成本拆开（i3-4170、0.5×、attract demo）【文档】：
+
+- 每图元 **259–285 ns**，`sameState` **39–44 ns**；
+- 每批次：**tex 42–47%**（其中 `tex_resolve` 430–472 ms，约 850 次解码）、**pre_fbo 134–444 ms**、**draw 19–22%**。
+
+于是 patch 72 的 `pre_fbo` 优化（141–194 → 47–94 ms）就落在这个最大的可控项上。而 `tex` 的 42–47% 说明：**纹理路径才是 GS 后端的真正成本中心**，而不是 draw call 本身 —— 这也解释了为什么 patch 61（shuffle 纹理复用）与 `zzz-004`（128 MiB 解码纹理预算 + LRU）值得做。
+
+### 8.14 shuffle：被低估的第二条管线
+
+`tryShuffle` / `flushShuffle` 处理 16 位目标之间的通道拷贝与 CT16 目标重排，有自己的 shader + VAO + FBO，把一批 shuffle 精灵一次性绘制。重过场里 `shuffles` 最高 **2.2 万/5s**，是 GS 侧最大开销来源之一【文档】。
+
+patch 61 的两个改动：
+
+- **shuffle 四边形每顶点携带源 halfword**，于是一个 state run 最多上传/绘制两个桶而不是四个（目标 half 仍决定颜色掩码），并优先用 patch 59 的顶点环；
+- **纹理复用**：上传后重新解码的纹理，如果它读的 GS 区间 XXH64 没变，就重新验证而不是重解码（`GOW_GS_TEXREUSE=0` 关闭）。
+
+实测（i3-4170、attract/replay、0.5×）：`texDecodes` **1641–1751 → 843–906 /5s**（texReuse 842–891），shuffleDraws **1344–1448 /5s**；guest fps 不变（33.7–35.6 vs 32.3–35.0，噪声），`gs_ms` 不变【文档】。
+
+这条补丁的价值不在帧率，而在**它证明了 shuffle 的重解码可以被内容哈希省掉一半**。对"重过场 33–41 fps"的场景，这是下一步的地基。
+
+---
+
+### 8.15 一道算术题：从 55 到 60 还差多少
+
+把 README 的数字搬进一张预算表（Xeon / RX 580、1080p、内部 2×、PGO）【实测】：
+
+| 项 | 每帧时间 | 说明 |
+|---|---|---|
+| 预算（60 fps） | **16.7 ms** | 硬上限 |
+| VU1（最重战斗） | **约 19 ms** | README 明写 |
+| 差额 | **约 2.3 ms** | 即"需要砍掉 12–14% 的 VU1 工作" |
+| 已做的 VU1 优化 | patch 43（-8.6%）、51/60（-11~12%）、13（-2%）、76（-0.9%）、88（-0.6%） | 部分叠加，但不是线性相加 |
+
+这意味着：
+
+- **再做一个"VU1 -5%"的补丁，仍然锁不住 60**：19 ms 的 5% 是 0.95 ms，只补掉差额的 40%。
+- **要锁 60，需要接近 -14% 的累计收益**，或者在"最重战斗"这个场景里减少 run 数（例如剔除不可见粒子、降低蒙皮频率），而后者属于游戏逻辑层，风险远高于代码生成层。
+- **Fast VU 已经是这条路径上最便宜的一刀**（-11~12%，语义近似），所以它的默认开关一直是社区最关心的设置之一；但它也解释了为什么"开了 Fast VU 还是 55"：11.8% 只是把 19 ms 压到 16.8 ms，刚好在预算边缘，任何别的开销都会把它顶回去。
+
+【推断】上表的"已做优化叠加"没有做严格相加，因为各补丁的测量场景不同（回放、标题、船甲板、attract demo）。工程里的正确做法是"在同一场景、同一设置下重新 A/B 当前构建"，而不是把历史百分比相加 —— 这正是 AGENTS.md 要求引用旧实验 ID 的原因。
+
+---
+
+## 9 IOP、SPU2、电影与存档
+
+### 9.1 IOP：把 IRX 模块变成原生代码
+
+IOP 是 PS2 的 I/O 协处理器（R3000A），游戏的文件、音频、SIF 通信都由它跑。本工程的处理：
+
+- 游戏的 IRX 模块**提前编译成原生 C++**（`iopn_<module>_p<k>.cpp` + dispatcher 文件），不是运行时解释；
+- 提供 HLE 内核（系统调用由宿主实现）；
+- `23-iop-stable-output`：原生维护期间保持 IOP 输出的字节级时间戳，避免不必要的模块重编译；
+- `55-iop-native-part-files`：超过 8 个 chunk 的模块写成每 8 chunk 一个 part 文件并行编译，生成代码字节不变。`989nomid` 模块：一个单元 **126.5 s → 最长 part 24.5 s**，这是"游戏构建与录制后原生重建"的临界路径【文档】。
+
+这条把 IOP 从"构建时间的黑洞"变成了"可并行的工作"。对一个首次安装要 30–75 分钟的项目，24.5 s vs 126.5 s 是用户能感知的差别。
+
+### 9.2 SPU2：从"逐样本一把锁"到"64 帧一批"
+
+`11-sound-batch-ee-count-iop-heap` 做了三件事：
+
+1. **SPU2 混音器逐 voice、按 64 帧一批**（bit-identical，可用 `GOW_SND_VERIFY` 校验），把混音从约占游戏线程 **14% → 约 4%**；
+2. **COP0 Count 跟随 EE 时钟**：God of War 自己的每帧工作预算在 `0x185A20` 读 Count，如果 Count 不准，游戏会误判"这一帧还有多少预算"，表现为逻辑步进异常；
+3. **IOP 堆复用释放的内存**（来自 Killzone 移植的 0028）。
+
+第 2 点特别值得记住：**PS2 游戏会把 CPU 计数器当"真实时间"用**。任何"把 Count 固定成常数"或"按宿主墙钟更新"的简化，都会让游戏的帧预算逻辑失真 —— 这是移植里最隐蔽的语义坑之一。
+
+### 9.3 音频：一个 35 秒后静音的 bug
+
+`48-sound-exponential-release` 复现了一个非常具体的现象：**战斗约 35 秒后，打击音与其他音效全部静音，直到换区域**。根因是 ADSR 包络的指数释放/衰减用了"向零截断的除法"，而不是算术右移（PCSX2 / DuckStation 的做法），导致它**永远到不了 ENVX 0**：被 key-off 的 voice 停在最高 1/8 电平上，把效果核心占满 —— 复现时 **24/24 voice 全占**。修后 **9–15 voice** 在用【文档】。
+
+这条的工程价值：
+
+- 它证明"模拟精度"不是抽象概念：一个右移 vs 除法的差别，35 秒后变成玩家能听见的静音；
+- 它给了可观测证据：`GOW_SND_VOICESTATS=1` 每 5 s 打印在用/释放中的 voice 数；`gow_sound_regression` 进 `verify`；
+- 它说明为什么"音频 bug"会出现在帧率补丁列表里：voice 占满会持续消耗 SPU2 混音预算。
+
+`24-audio-mix-overflow` 是同一族的另一个：在主音量乘法饱和之前先**加宽**（两条 SPU2 混音路径都改），并加了"大声的正/负多 voice 回归"【文档】。
+
+### 9.4 电影：MPEG 播放器的三个独立缺陷
+
+电影（过场动画）在 PS2 上走 MPEG 硬解 + IPU。本工程的三个修复各自独立：
+
+1. **`54-movie-audio-stale-packets`（音频串味）**：见 §5.4 ⑨。PT-BR `A01MP02` 的 184 字节错位 → 187.5 Hz 蜂鸣；修后增益 0.9997、残差 1.18。
+2. **`zzz-331`（闪旧帧）**：电影播放器往一个 buffer 画、并与第二个"仍装着上一帧游戏画面"的 buffer 交替显示。开场电影里，**11–23% 的截屏**能看到旧帧，修后为 **0**；游戏画面不受影响（该规则从不作用于游戏，即使 45 FPS）【文档】。
+3. **Cliffs of Madness 挂起（#30，USA 版）**：CHANGELOG 写"fixed the Cliffs of Madness movie hang (#30, USA build)"，具体机制在 0.6.0-rc.1 的 "movie drained-EOF loop" 条目里：保留解码出的最后画面，避免 EOF 处的循环等待【文档】。
+
+三条的共同点：**都是状态机/缓冲区生命周期问题**，不是解码算法问题。这与"渲染器最贵的 bug 全是状态与生命周期"（design doc §"一句必须先说的实话"）是同一个规律。
+
+### 9.5 存档：为什么不能做即时存档
+
+`docs/saves.md` 开篇就写死了这件事：
+
+- **没有 savestate**：这是静态重编译，guest 线程跑在宿主栈上，某一刻的完整状态（重编译函数里的 CPU 寄存器、宿主栈、GS/VU1/IOP worker 线程）无法写出再读回。模拟器能做，这个运行时不能【文档】。
+- **单个存档 = 祭坛槽位；备份 = 整张卡的拷贝**。游戏自己在祭坛把存档写进记忆卡镜像（`Mcd001.ps2`，PCSX2 `.ps2` 格式，8 MB 原始、528 字节一页）。拷贝这个文件，就拥有"拷贝时刻卡上写过的所有槽位"。载入它 = 用游戏自己的菜单载入游戏自己的存档。
+
+【文档】这条定义解决了一个长期的用户误解："为什么不能像模拟器一样 F5 快存？" 答案不是"没做"，而是"架构上不可能"。
+
+### 9.6 原生存档槽（`zzz-323`）与自动备份（`zzz-309`）
+
+- **槽位**：两个界面（启动器 Saves 页、F1 菜单）显示活动卡上已占用的槽位，带地点名、原始祭坛缩略图、本地存档时间、游玩时长。名字与图片来自所选光盘，项目不分发任何游戏美术资源。四条索引记录标识当前槽位（第五个 `dataN.bin` 可能是过时的）【文档】。
+- **载入**：选 **Load** 并确认；游戏用自己正常的"回菜单 + 载入"例程卸载当前区域并读取槽位。会有一个短暂的原生 loading 画面。**不写也不替换记忆卡、不创建 savestate、不保存上次祭坛之后的进度**。
+- **自动备份**：只有在祭坛的最终索引写成功（存档载荷已写入）之后才开始；打开祭坛、取消、载入、待写、写失败都不产生备份。成功拷贝显示 7 秒通知，并作为 automatic backup 出现在启动器 Saves 页（页面在游玩时每 2 秒刷新）。每个备份有日期文件夹与 `save.json`（`source: "auto"`），旧拷贝保留至玩家删除，每张原始卡约 **8.25 MiB**，不自动上传、不自动清理【文档】。
+- **失败处理**：目标不可写时，存档仍在活动卡上，通知报告备份失败，历史里不加入不完整的卡拷贝。
+
+一个实现细节值得写进任何接手文档：**F1 菜单的 Saves 页从不替换游戏正在用的卡**。运行中的游戏把卡留在内存里（`ps2xIOP/src/emulator/core/memory_card.*`），替换底层文件会被它覆盖回去。所以"手动拷贝"只是把卡拷到 `GOW_SAVES_DIR/<yyyyMMdd-HHmmss>/`，带上 `Mcd001.ps2` 与 `save.json`（`{label,time,source:"F1",card,bytes}`）【文档】。
+
+导入侧的边界：启动器只接受**恰好 8,650,752 字节**的 `.ps2` 卡文件；读取支持 8 MiB data-only 与 8.25 MiB 带备用字节的卡；未知/损坏索引不会作为载入目标出现；PS2 卡日期是 RTC 的日本时间，界面转换到宿主本地时区【文档】。
+
+### 9.7 区域版本：三套隔离的构建
+
+Europe `SCES_531.33` 与 Japan `SLPM_670.10` 有**独立的 Windows 构建**，只验证到开场船上的玩法。`games/gow1/regions` 存条件性的运行时 overlay、基线源码哈希、函数范围与重编译入口提示。规则很硬【文档】：
+
+- **绝不**把这些 overlay 应用到 USA 运行时，也**绝不**放进全局 ordinal 补丁链；
+- USA 编译流水线仍然拒绝这些"代码不同"的 ELF；
+- 使用独立的运行时快照、构建根、光盘、记忆卡与启动配置；
+- `tools/pipeline/register_region.py` 把已验证的隔离构建注册进 `data/<game>/regional-builds.json`（git-ignored）；
+- 启动器校验 ownership、CMake source、ELF/runner 哈希，把这些条目并入版本选择器，并按区域路由玩法、帧探针与存档；
+- 区域 JIT-only 构建关掉无用的 AOT 捕获文件。
+
+【文档】这条政策的实际含义：**"加一个区域"不是加一行配置，而是加一套完整的、可验证的、隔离的构建**。任何"把日版 ELF 塞进 USA 流水线"的尝试都会在 `identify`/`recomp` 处失败，这是设计如此。
+
+---
+## 10 启动器：一个 Qt6 前端如何驱动整条流水线
+
+### 10.1 它由什么组成
+
+`launcher/bin` 里的东西说明了技术栈：
+
+| 文件 | 作用 |
+|---|---|
+| `gow-launcher.exe` | Qt6/QML 启动器主体 |
+| `gow-session.exe` | 会话进程（游戏进程的宿主/守护，负责运行一次"会话"并收集诊断） |
+| `Qt6Core/Gui/Qml/Quick/Network/OpenGL/...dll` | Qt6 运行时（LGPL-3.0 动态链接） |
+| `libc++.dll`、`libunwind.dll` | LLVM 运行时（与 llvm-mingw 工具链一致） |
+| `D3Dcompiler_47.dll` | 着色器编译依赖（某些图形路径用） |
+
+【文档】`CREDITS.md` 与 README 说明 Qt 是动态链接、LGPL-3.0。这也解释了为什么发行包里有一堆 DLL：**玩家的机器不需要装 Qt**，库随包走。
+
+### 10.2 页面结构：0–8 号页
+
+AGENTS.md 对启动器结构的描述是精确到文件的【文档】：
+
+- `qml/Main.qml` = 侧边栏（`NavItem`）+ 页面，`pagina` 0 Home、1 Install、2–6 设置、7 Saves、8 Accessibility（`AccessibilityPage.qml`：输入辅助、纹理包、视觉 mod）；
+- `qml/InstallPage.qml` = 安装页，安装侧逻辑在 `src/installer_backend.*`（英文命名），玩法侧在 `src/lanzador.*`（Tobiichi 的西班牙语命名）；
+- `qml/Tema.qml` = 配色（`oro*` 持有猩红强调色）；
+- `qml/LoadingScreen.qml` = 长时间流水线运行期间覆盖整个启动器的加载屏（总进度条、剩余时间、`cargaDica1..N` 提示、玩家自己放在 `data/<id>/loading` 的图片）；
+- 截图开关 `TOBIICHI_CAPTURA=<png>` + `TOBIICHI_CAPTURA_PESTANA=<page>`。
+
+一个工程细节：**安装页与玩法页是两套命名风格**（英文 vs 西语）。这不是疏忽，而是历史：玩法侧继承自 Tobiichi 的启动器，安装侧是本工程新写的。改代码时要接受这个现实，不要试图"统一命名"——那会产生一个巨大的、无收益的 diff。
+
+### 10.3 安装三步与它背后的调用链
+
+README 的三步是：**Download tools → Add ISO/CHD → Install and build**。每一步对应的实际动作：
+
+| 步骤 | 启动器动作 | 底层 |
+|---|---|---|
+| Download tools | 下载便携工具到 `data/_tools`，SHA-256 校验 | `build.ps1` 的 `tools` stage |
+| Add ISO / CHD | 识别版本/语言，必要时把 CHD 转成本地 ISO 缓存 | `tools/disc/identify.py`、`chd.py`、`prepare.py` |
+| Install and build | 下载运行时、准备光盘、重编译、用随包 PGO 构建 | `fetch, discs, configure, recomp, sync, build` |
+| （默认勾选）Prepare the first play | 隐藏静音自跑 4 分钟，录 VU1/IOP 代码并编进去 | `optimize` + `native` |
+
+【文档】README §"Getting started" 与 `tools/disc/*` 的职责说明。
+
+启动器本身**不做任何 CMake 调用**，它只是把参数交给 `build.ps1`，再从 `data/build-root.txt` 读回 runner 路径。这条"GUI 不另开实现"的约束，保证命令行用户与 GUI 用户走完全相同的路径 —— 也就保证了"命令行能过、GUI 报错"这类问题不会出现。
+
+### 10.4 加载屏：为什么它需要"总进度 + 剩余时间 + 提示"
+
+一次完整安装要跑 6–8 个 stage，其中 `recomp` 要翻 6,400 个函数、`build` 要编一个巨大的翻译单元。如果不给进度，玩家会以为卡死。所以加载屏做了三件事【文档】：
+
+1. **总进度**来自 `installer.stages` 与 `build.ps1` 输出的 `=== <step> ===` 文本 —— 不是估算，是真实阶段标记；
+2. **剩余时间**按已完成的阶段外推；
+3. **提示**（`cargaDica1..N`）与**玩家自己的图片**（`data/<id>/loading/`，PNG/JPG/WebP）。
+
+这条设计有一个隐性收益：它把"安装"从黑箱变成了可解释过程。玩家看到"正在重编译 6,400 个函数"时，75 分钟的等待就不再像崩溃。
+
+### 10.5 更新、修复与"重建一切"
+
+启动器在启动时检查 GitHub Releases，在版本号下方提示新版本；更新保留准备好的光盘、存档、工具与录制代码。三个维护动作【文档】：
+
+| 动作 | 目的 | 对应命令 |
+|---|---|---|
+| Speed up visited areas | 把玩的时候录到的 VU1/IOP 代码编进去 | `build.cmd -Stages native` |
+| Quick rebuild | 同步生成代码/覆盖并只编改动文件 | `build.cmd -Stages sync,build` |
+| Profile-guided optimisation | 未带 PGO 的安装：训练 + 用 profile 重建，约 20 分钟 | `build.cmd -Stages pgo` |
+| Runtime: Check / repair | 重新拉钉住的运行时并应用补丁 | `fetch` |
+
+这里有一个"防错"设计值得单独说：**启动器在 PATH 加上 `-Stages` 的判断，避免"更新"变成"全量重建"**。玩家点"Quick rebuild"时，跑的是 `sync,build`，而不是默认的六阶段。
+
+### 10.6 诊断报告：不自动上传的 ZIP
+
+README §"Reporting problems" 写得很克制：启动器为每个会话记录**有界**的报告；出问题时用 **Other → Mark a problem during play** 标记，关闭游戏后用 **Other → Test and bug report** 导出 ZIP；**不自动上传**，游戏文件与存档被排除，详细诊断可选、会降 FPS【文档】。
+
+"有界"（bounded）这个词在本工程里出现频率很高：patch 71 的 VFS trace 上限 4096、patch 91 把上限检查挪到去重探测之前（否则一个开着的 trace 会随会话无限增长）、patch 93 的帧间隔环形缓冲 4096 样本。**诊断功能的第一设计约束是"不能吃内存"**，这是长期运行程序的基本功。
+
+### 10.7 安装器：Win32 + GDI+，不用 Qt
+
+AGENTS.md 写：`installer/setup.cpp` 是发布安装器，**Win32 + GDI+，不用 Qt，一个自包含 EXE**。同一个 EXE 负责打包（`--pack <dir> <out>`，LZMS 块附加 + footer）、按用户安装（HKCU Apps 条目、快捷方式、`uninstall.exe` + `uninstall.lst`）与卸载。无点击测试：`/S [/D=<dir>]`、`uninstall.exe /uninstall-from <dir> /S [/purge]`；`/purge` 只有在副本的 `CMakeCache` 指向 `<dir>` 时才删构建目录；`GOW_SETUP_CAPTURE=<png>` 截图【文档】。
+
+为什么不用 Qt 装 Qt 应用？因为安装器必须是**最小依赖、无需运行库、可在任何 Windows 10/11 上双击就跑**的那个程序。用 Qt 会让"安装 Qt 应用"依赖"已经有一个 Qt 运行时"。
+
+### 10.8 九种语言与"第一次启动跟随系统"
+
+启动器界面有九种语言：English、Português、Español、Türkçe、Français、Deutsch、Italiano、Русский、简体中文；**第一次启动跟随系统语言**，之后在 Other 页切换【文档】。游戏内 F1 菜单目前有英/葡/西/土四种文本【文档】。
+
+这条的不对称是真实的：启动器的翻译成本低（纯 UI 字符串），F1 菜单的翻译成本高（要跟游戏内文本、QTE 提示、可达性选项一起测）。0.6.1 的做法是"把 QTE 与可达性选项翻成德/法/意/俄"，而不是一次翻完整个菜单 —— 按玩家实际会碰到的界面优先。
+
+---
+
+## 11 内游戏菜单、Mods 与注入边界
+
+### 11.1 F1 菜单：一个"暂停 + 设置 + 存档"的壳
+
+0.3.0 引入 F1 菜单，0.6.0-rc.1 重做成"键盘、鼠标、手柄都能导航"，0.6.1 稳定。它能做的事【文档】：
+
+- **暂停玩法**；
+- 实时改图形/音频（部分需要重启的启动期选项除外）；
+- 控制绑定、可达性、Cheats、纹理包列表；
+- Saves：显示活动卡的原生槽位，载入时确认"丢弃上次祭坛后的进度"；
+- 受支持的设置**持久化并与启动器同步**。
+
+快捷键：**F1 / Select+Start** 打开菜单，**F2** 直接进 Cheats 页，**F11** 全屏/窗口（选了 borderless 就是无边框），**Ctrl+F1** 运行时调试器（开发者用）【文档】。
+
+技术上它是一个**宿主侧 UI**：不经过 guest 的渲染路径，所以即使游戏卡在某个状态，菜单仍能弹出（这也是它能当"逃生门"的原因）。这也是为什么"暂停"是它最重要的功能 —— 它让玩家能在不退出游戏的情况下改设置。
+
+### 11.2 Mods：三层注入模型与"绝不加载代码"
+
+`mod-manager-design.zh-CN.md` 的核心结论是三层注入【文档】：
+
+| 层 | 手段 | 已实现 | 边界 |
+|---|---|---|---|
+| 资源层 | `ModVfsTable`：guest 路径 → host 路径的 TSV 表（`GOW_MOD_VFS_TABLE`），最多 4096 条；`PS2Vfs::resolveHostPath` 在原生 host root 之后、设备 root 之前查它 | patch 71 | 未挂载/损坏的 mod 不能改变解析结果；空表等于一次失败的探测 |
+| 数据层 | `GOW_MOD_PATCH_TABLE`：六列 TSV（address/width/value/mask/expected/once），每 VBlank 最多 **512** 次数值写入，地址范围 **0x00100000–0x02000000**、宽度 1/2/4、对齐检查 | patch 84 | 是**数据**，不是代码：不加载 DLL、脚本或 guest 机器码；CLI 把补丁绑到 ELF `.text` 的 SHA-1，USA 地址不能应用到日版构建 |
+| 素材层 | 纹理包（PCSX2 命名，patch 52） | patch 52 | PNG 尺寸必须匹配名字里的 TW/TH；内存预算 LRU |
+
+【文档】patch 71 与 84 的头注释。这条设计的"铁律"是：**Mod 能改变资源、数值和外观，但不能改变可执行代码**。理由有三：
+
+1. **安全**：不加载第三方代码，就没有"装一个 mod 等于装一个木马"的风险；
+2. **可验证**：数据补丁可以逐行 range/width/alignment 检查，代码不行；
+3. **可回滚**：清空表就回到原状，不需要重编译。
+
+patch 84 还带一个"身份校验链"：CLI 把补丁绑到 ELF `.text` 的 SHA-1。这样"USA 版的 0x00123456"不会被误用到 Japan 构建上，避免"地址对上了但语义完全不同"的灾难。
+
+### 11.3 一次实测：Mod 开与不开
+
+patch 71 的头注释给出了一次真实对比（亚洲盘、200 s 脚本化基线）【文档】：
+
+- **无 mod**：玩法在 44.44 s 进入，`state=11`，没有 `[mod-vfs]`/`[gs-texpack]` 行，没有 `cannot read`；
+- **启用样例 mod**：`[mod-vfs] 1 overrides`，VFS `hits=1`；`[gs-texpack] 7 images` / `hits=4856 loads=7`；玩法在 47.36 s 进入，`state=11`；
+- 该次运行在 184.65 s 被杀（无异常行，与这台共享机器上偶发的基线退出相同）。
+
+这段记录的价值在于它**把"mod 生效"写成了可核对的日志证据**（hits/images/state），而不是"看起来变了"。
+
+### 11.4 `data/mods` 的目录语义
+
+本副本的 `data/mods` 有 10 个子目录 + `fingerprint.json` + `ingested.json`：
+
+| 目录 | 用途 |
+|---|---|
+| `hooks` | 运行时钩子/注入点描述 |
+| `journal` | 操作日志（可审计） |
+| `mods` | 已安装 mod（含 `README.txt`） |
+| `packages` | 原始包（未解包） |
+| `plans` | 应用计划（"将要写什么"，可先审后执行） |
+| `profiles` | 配置档 |
+| `reports` | 校验/冲突报告 |
+| `runs` | 每次运行的记录 |
+| `staging` | 暂存区（先落盘再原子换入） |
+
+`fingerprint.json` 与 `ingested.json` 是"身份与来源"的索引：前者记录安装指纹（用于判断"这套 mod 是否属于这个构建"），后者记录已导入的包。**`plans` 与 `staging` 的存在，说明这个管理器是"先算计划、再原子应用"的**，而不是"直接往游戏目录里拷"。
+
+【文档】目录结构来自现场 `Get-ChildItem`；语义来自 `mod-manager-design` 的组件职责章节与 patch 71/84 的 VFS/数据表描述。
+
+### 11.5 Mod 与存档、区域版的交叉约束
+
+三条不能破的交叉约束【文档】：
+
+1. **Mod 不得改存档**。存档是记忆卡镜像，改它等于改玩家进度；备份/载入走 `zzz-323`/`zzz-309` 的路径。
+2. **区域版构建不得共享 USA 的 mod 表**。地址绑 `.text` SHA-1，跨区域应用会被 CLI 拒绝。
+3. **纹理包的内存预算与"透明敌人"问题**：README 的已知限制里写"某些替换包会出现透明敌人，观察到的包/运行时交互仍未解决；报告时请对比不开替换的同一场景"【文档】。这是一个**未解**的兼容问题，不是配置错误。
+
+---
+
+## 12 输入、QTE 与可达性
+
+### 12.1 输入系统：三套布局与一套动作名
+
+`14-controller-layout` 让手柄布局在启动器里**逐按钮选择**（`TOBIICHI_MANDO`，与键盘映射用同一套动作名）；不设置时保留固定的 modern / classic 布局【文档】。
+
+键盘侧的演进（README 0.5.0 段）【文档】：
+
+- 完整键鼠绑定、classic/modern 手柄布局、逐按钮映射；
+- **Ctrl + Space 与 Ctrl + WASD 组合键被保留**；默认闪避是 **Alt + WASD**；
+- 可选的**摇杆手势**（默认 G）帮助摇杆类小游戏；
+- L1/L2/R1/R2 的连按可**逐个 opt-in**。
+
+这些细节看起来琐碎，但它们是"键鼠玩家能不能通关"的分界线：God of War 有大量"转摇杆""连按""按住"的 QTE，任何一个没映射好，玩家就卡在那里。
+
+### 12.2 键盘摇杆 QTE（#34）：半圈两键、整圈一键
+
+0.6.1 的重点修复【文档】：
+
+- **半圈**显示两个键：`A > D` 或 `D > A`，摇杆按提示转向沿底部或顶部扫过圆弧；
+- **整圈**显示 `W` + 一个环形箭头：按住它，摇杆就持续那个方向转；
+- 指引**不再跟随箭头的动画、也不在帧间翻转方向** —— 这正是以前"整圈和某些半圈必失败"的原因（`zzz-329`、`zzz-332`）；
+- 可达性里的 "Circle" 手势从指引的键开始、按提示方向转（`zzz-333`）。
+
+技术上这是"把动画时间轴从判定里剥离"：QTE 判定用**稳定的方向序列**（半圈 2 个键、整圈 1 个键 + 持续），而不是"当前箭头画到哪"。这条修复的验收场景是船上的小屋小游戏（ship cabin minigame）。
+
+### 12.3 "按住代替连打"（patch 53）
+
+`53-qte-hold-to-mash` 来自 ThisIsAkill 的 PR #10：**按住的按钮变成小游戏要求的那一串连按**（`GOW_QTE_HOLD`、`_HZ`、`_DELAY`、`_RELEASE`、`_DIAG`；启动器里是 Controls → "Hold instead of mashing"）。短按原样传给游戏，不设变量时行为完全不变；逻辑在 `runtime/gow_qte_hold.h`，由 `tools/test/qte_hold_test.cpp` 测试并进 `verify`【文档】。
+
+这是可达性里最"物理"的一条：它解决的不是视力或听力，而是**手指/关节无法高频连按**。同类还有自动按钮 QTE（`zzz-333` 把摇杆转向也纳入），仍默认关闭；摇晃（shake/wiggle）提示保持手动，且**还没有键盘指引**（README 已知限制）【文档】。
+
+### 12.4 按钮提示跟随设备
+
+0.6.0-rc.1 起，按钮提示跟随**最后活动的设备**与重映射，支持 Xbox、PlayStation、键鼠三种样式；被识别的原始按钮会被抑制；敌人的世界徽标保留游戏自己的动画。`zzz-325` 修的是"斯巴达风格 HUD"的一个具体缺陷：共享的希腊 R2 美术**只能在一个已验证的实时按钮实例内替换**，因为该符号的叶子网格也出现在实例之外，按叶子身份替换会破坏 HUD【文档】。
+
+这条的技术含义：**"改一张图"在移植里可能是一个身份问题，而不是一个渲染问题**。同一个网格被多处复用，任何"按名字替换"的做法都要先证明"这个名字在这一帧确实属于那个实例"。
+
+### 12.5 可达性页与它的文档
+
+`docs/accessibility.md`（2,855 B）与 `docs/input-accessibility.md`（4,794 B）覆盖：输入辅助、纹理包、视觉 mod、Hold instead of mashing、自动 QTE、摇杆手势。`docs/tested-hardware.md`（117,894 B）则是逐机器的性能记录 —— 它比很多项目的"支持列表"厚两个数量级，因为它记的是**配置 + 场景 + 数字 + 日期**，不是"支持/不支持"。
+
+---
+
+## 13 性能工程方法论：先分清哪堵墙
+
+### 13.1 两个频率，一个数字
+
+- **`guest_flip_hz`**：guest 帧函数（本作 `0x183BB8`）的进入频率，**真正的游戏帧率**。需要 `GOW_PERF_FRAME_PC=0x183BB8`【文档】。
+- **`host_hz`**：窗口呈现频率。60 只代表"vsync 下画了 60 次"，可能是重复帧。
+- `TOBIICHI_FPS_GOSTER=1` 的覆盖层用 `0x1837B8`，与 `GOW_PERF_FRAME_PC` 略有不同，但同样反映 guest 帧。
+
+工程里出现过的"59.9 FPS 但黑屏"，就是只看 `host_hz` 的后果。**任何性能结论必须先说清是哪一个。**
+
+### 13.2 分段计时：一帧被拆成七个桶
+
+`GOW_PERF_DIAG=1` 每 5 s 打印一行【文档】：
+
+```
+[gow-perf] t=... ee_ms=... vu_ms=... gs_ms=... iop_ms=... guest_wait_ms=... upload_ms=... host_wait_ms=... guest_flip_hz=... host_hz=...
+```
+
+| 字段 | 含义 | 判据 |
+|---|---|---|
+| `ee_ms` | EE 线程忙时 | 长期 > 5 s：主线程是墙 |
+| `vu_ms` | VU1 worker 忙时（含等 GS 队列） | 长期 > 4.5 s：VU1 是墙（本作常态） |
+| `gs_ms` | GS 前端 + 后端绘制（含驱动阻塞、纹理上传） | 与 `vu_ms` 接近时，两墙叠加 |
+| `iop_ms` | IOP 线程忙时 | 通常 0.35–1.1 s |
+| `guest_wait_ms` | guest 等宿主/同步的时间 | 高说明被外部阻塞 |
+| `upload_ms` | GS 线程里纹理上传/解码 | 高说明纹理流是瓶颈 |
+| `host_wait_ms` | host 线程等呈现 | 接近 5 s 说明呈现被限速 |
+
+读法：**`vu_ms` 4.5–4.7 s/5s 且 guest fps < 25 的场景，先不要碰渲染器**。这是本工程最常见的误判。
+
+### 13.3 5 秒窗口与分位数：patch 93 的贡献
+
+`93-frame-pacing-metrics` 加了 `FrameWindow::analyze()`：p50/p95/p99/p99.9/max、jitter（标准差）、超过 1.5× p50 的帧数与比例（stutter）、超过 max(2× p50, 100 ms) 的帧数（spike）、连续超 2× p50 的最长串、`over_200` / `over_300`。它每 5 s 窗口在帧间隔的拷贝上跑一次；`add()` 只多了两个计数器。对每个超阈值的帧，`recordGuestFrame()` 差分 `ps2_perf` 的每线程独占桶并打印 `[gow-frame-spike] t= ms= ee= vu= gs= iop= gwait= upload= hwait=`【文档】。
+
+实测（亚洲盘、船甲板、0.5×、Intel HD 4400、70 s、`GOW_PERF_DIAG=1 GOW_FRAME_DIAG=1`）【文档】：
+
+- **冷启动是一帧 4000.06 ms 的加载帧**（ee 311.5、iop 190.1、guest_wait 3498.3、host_wait 3874.1 ms）；
+- 稳态 t=46.7–66.8 s（80–89 帧/窗口）：**p50 52.1–59.6 ms、p95 76.6–119.0、p99 130.8–169.2、jitter 14.3–24.9 ms、stutter 4.5–11.2%、1–5 个 spike、最长连串 1–4**、`over_200=over_300=0`；
+- **每个稳态 spike 都归因到 VU1**：`t=52.392 ms=169.2 vu=159.6 gs=87.4 ee=78.2`；`t=57.396 ms=156.4 vu=152.4 gs=23.2`；
+- 同期 `[gs-gpu]` 测得每帧 4.6–11.7 ms，`vu_ms` 每 5 s 里 4,597–4,685 —— **VU1 才是帧的墙**。
+
+这段数据是"分位数比平均值有用"的教科书例证：平均 17–19 fps 的窗口里，p99 到 169 ms、最长连串 4 帧 —— 玩家感受到的卡顿在尾部，不在均值。
+
+### 13.4 丢弃绘制：一个 60 秒就能做的天花板测试
+
+```bat
+set PS2X_GS_DISCARD_DRAWS=1 & play.cmd
+```
+
+丢掉所有 GL 绘制后，如果 guest fps 跳到 59.9，说明**渲染器不是墙**（i3-4170 的实测就是这样：基线 52.5–53.0，丢弃后 59.9）【文档】。这条测试的价值是**用一分钟排除一整章的可能性**，比读十页渲染器代码有效。
+
+同理还有：
+
+- `PS2X_GS_RENDERER=sw`：软件后端的空 VRAM，用来分离"GL 驱动"与"GS 逻辑"；
+- `GOW_GS_HW_STATS=1`：每 5 s 一行 `[gs-hw]`，给出 draws/batches/shuffles/texDecodes/unsupportedBlend；
+- `GOW_GS_COST=1`：`[gs-cost]`/`[gs-cost2]` 给出每图元 ns、每批次 µs 与 pre/uni/tex/vert/draw/post 拆分。
+
+### 13.5 A/B 的正确姿势
+
+本工程对 A/B 的要求（handoff §4.5 与 AGENTS.md 的台账规则）【文档】：
+
+1. **同一台机器、同一场景、同一设置**；
+2. **交替成对运行**（ABAB），不是先跑 A 四次再跑 B 四次 —— 场景漂移（粒子、敌人随机行为）会污染结论；
+3. **给出噪声带**（本工程常用 ±1%）；
+4. **失败/中断/负结果必须保留**，不许从台账里删；
+5. **重测必须引用上一次实验编号**，并说明实现/负载/硬件/口径的实质变化。
+
+这套规则的代价是慢，收益是"结论可以跨会话复用"。对由 AI 代理维护的工程，这是唯一可行的知识积累方式。
+
+### 13.6 三台机器的三套结论
+
+| 机器 | 场景 | 数字 | 结论 |
+|---|---|---|---|
+| Xeon E5-2666 v3 / 16 GB / RX 580 2048SP | 1080p 全屏、内部 2×、PGO、Early FINISH | 开场船约 **55**；重战斗 **50–53**；30 分钟会话均值 **48**；VU1 最重战斗 **约 19 ms/帧** | VU1 是墙；60 未达成 |
+| i3-10110U / UHD（2 核 4 线程） | 1×、无 PGO、0.4.0 测试构建 | 菜单 **40–48**；船战 **约 20**；VU1 线程 >90% | CPU 是墙；Fast VU 约 **10%**；AVX2 构建**不提速** |
+| i3-4170 + HD 4400 | 0.5×、亚洲盘、x64 JIT、title/attract | guest **52.5–53.0**；1.0× **24.3**、0.5× **40.4**、0.35× **41.9** | 双墙模型；降分辨率在 0.35× 后失效 |
+
+【文档】README §"Performance" 与 handoff §5。
+
+AGENTS.md 明令：**不得在三台机器之间搬运 FPS 或构建时间**；i5-8265U 笔记本与 Xeon/RX 580 桌面是**各自独立的验收目标**；笔记本尚未达到 60【文档】。这条纪律是为了防止"在强机上测出 +20%，就宣布弱机也 +20%"。
+
+### 13.7 性能台账：为什么它比补丁更重要
+
+`docs/research/performance-experiments.md` 被 AGENTS.md 点名为"提性能实验前必读"，它索引三类东西：**回归、无效/中性的对比、以及缺少验收标准的收益**【文档】。规则是：
+
+- 已被否证的实验，不得因为"换了新会话/新代理"就重跑；
+- 重测必须先引用上一次实验 ID，并记录"实现、负载、硬件/工具链或测量口径"的实质变化；
+- 部分收益要验证"缺的那条验收"，而不是把已完成的检查重做一遍；
+- 新结果追加进台账与 `docs/tested-hardware.md`，**绝不删除负面或中断的证据**。
+
+这套制度的实际效果，就是本文 §8.10 那张"被证伪的七件事"表 —— 它不是某个人聪明，而是流程逼出来的。
+
+### 13.8 性能改进的发布纪律
+
+AGENTS.md 的原话：性能改进必须是**正常首次安装构建与启动默认**的一部分；不允许要求玩家去开诊断开关、装外部调优工具或重跑优化阶段才生效；已有的编译安装仍需匹配的新 runner【文档】。
+
+这条解释了很多"默认关闭"的补丁为什么仍然有价值：它们不是给玩家的功能，而是**给维护者的实验平台**；一旦某天在足够多的机器上验证通过，就把默认翻过来（例如 Fast VU 现在是玩家可选、默认关，但它是 0.4.0 之后最重要的"弱机救命开关"）。
+
+### 13.9 每帧预算：把 5 s 窗口摊成 16.67 ms
+
+design doc §7.1 把同一组 5 s 数字摊到每帧（标题场景、快模式）【实测】：
+
+| 线程/阶段 | 5 s 累计 | 每帧 | 占 16.67 ms | 读法 |
+|---|---|---|---|---|
+| EE | 2,000–2,120 ms | 6.7–7.1 ms | 40–42% | 还有余量 |
+| **VU1 worker** | **4,000–4,130 ms** | **13.3–13.8 ms** | **80–83%** | **最紧的一环** |
+| GS（前端+后端） | 1,925–2,177 ms | 6.4–7.3 ms | 38–44% | 其中绘制提交约 1.8 ms |
+| IOP | 360–390 ms | 1.2–1.3 ms | 7% | 不是问题 |
+| host present | 受 `host_wait` 限速 | — | — | 贴顶时 `host_wait` 接近满值，**不代表 CPU 空闲** |
+
+同一份文档还做了另一道算术（低配 41 fps 场景）：GS 占窗口 34%、VU1 占 68%，实测帧时间 **24.4 ms**，而 **24.4 ≈ 16.6 + 7.8** —— 说明 VU1 与 GS 并没有真正并行，而是**大部分串行**（VU1 产几何 → 入队 → 等 GS 消费）。这是【推断，由两个百分比反推，未做逐帧 trace】，但它导出了两个可检验的预测：GS 减半 ⇒ 约 **49.5 fps**；GS 归零 ⇒ 约 **60 fps**（无余量）。**所以"只改渲染器就能 60"在这台机器上是数学上不成立的。**
+
+### 13.10 案例：一台 24 帧的机器怎么到 47
+
+design doc §16 用主力测试机（i3-4170 + HD 4400 + 8 GB DDR3）走了一遍完整路径。**前三级有实测，后面是估算**，原文明确标注了这个差别【文档】：
+
+| 阶段 | 设置/改动 | guest fps | 呈现 Hz | 证据 |
+|---|---|---|---|---|
+| 起点 | 1.00×（512×448），窗口 1280×720，x64 JIT，快模式关 | **24.3** | 45.9 | 【实测】 |
+| ① 交出分辨率 | 0.70×（358×314），窗口不变 | **39.2** | 59.1 | 【实测】 |
+| ② 收回窗口 | 0.50×（256×224），窗口 640×360 | **41.3** | 58.9 | 【实测】 |
+| ③ 阶梯自动 | `PS2X_GS_HW_SCALE=auto`，窗口跟随内部高度 | 41–42（0.55× 稳定） | 59–60 | 估算 |
+| ④ 呈现守卫 | 同一 `renderSequence` 8 ms 内不重画 + 整数贴合 NEAREST | 41–42 | 60 | 估算 |
+| ⑤ 环 48 MB | 32 → 48 MB，`ringWraps` 从约 1.2 次/帧降到 0 | 42–43 | 60 | 估算 |
+| ⑥ range 提交 | 前端按 range 提交 | 43–45（标题）/ 过场大幅改善 | 60 | 估算 |
+| ⑦ 纹理脏矩形 | 脏矩形 + 安全阀 | 44–47（过场显著） | 60 | 估算 |
+
+三条必须一起读的结论【文档】：
+
+1. **前三步（24→41）是实测的，占全部收益的约 85%**；后四步加起来只多 6 帧，且都是估算。
+2. **47 不是 60**。差距来自 VU1 的 16.6 ms/帧，不是渲染器。
+3. **这 47 帧的画质是 0.55×**。想要 1× 又要 60，这台机器做不到 —— 任何声称做到的方案，要么在骗人，要么改变了渲染语义。
+
+这套路径的方法论可以一句话概括：**性能优化不是"把每个环节都优化一遍"，而是"找到当前主导项，把它削到不再是主导项，然后重复"**。每削一次，主导项就换人（1× 时是填充 → 0.70× 时是 VU1 开始顶上来 → 0.50× 时是提交成本）。换到"削不动"为止；这台机器上最后削不动的是 VU1，就该停手。
+
+### 13.11 ROI 排序：只有一天该做哪一刀
+
+design doc §7.3 给过一张按"预期收益 ÷（工作量 × 风险）"排序的表【文档】。前四项是它推荐的顺序：
+
+| # | 改动 | 预期收益 | 工作量 | 风险 | 依据 |
+|---|---|---|---|---|---|
+| 1 | 分辨率阶梯 + 窗口贴合 | 1.0×→0.5× 实测 24.3→40.4；呈现 20.6→32.7 Hz | 1 天 | 低 | 【实测】 |
+| 2 | 呈现只画新帧 + 整数贴合 + 去掉全屏后处理 | 1–3 fps，纯收益 | 半天 | 极低 | 全屏 pass 在 iGPU 约每次 1/3 呈现率 |
+| 3 | 顶点环 32→48 MB | 0.5–1.5 fps | 1 小时 | 极低 | 每次回绕 1–3 ms 的 fence【实测】 |
+| 4 | 前端 range 提交 | 重过场 +2–4 fps；抬地板 1.3–1.5 s/5s | 3–4 天 | 中 | 丢弃绘制仍 1.3–1.5 s/5s【实测】 |
+| 5 | 纹理脏矩形 | 重过场 +1–3 fps（`upload_ms` 777→约 300） | 4–5 天 | 中高 | `texDecodes` 3,017/5s |
+| 6 | shuffle 保守合批 | +1–2 fps | 2–3 天 | 中 | `shuffles` 22,176/5s【实测】 |
+| 7 | 跳过全透明批次 | 0–2 fps | 2 小时 | 低 | 需先统计 alpha=0 批次占比 |
+| 8 | 删每批次未使用的 uniform | 1–2% | 半天 | 低 | 约 35 个里有一批只在特定分支用 |
+| 9 | 顶点压缩 64→32 B | 未知 | 3 天 | 中 | 需先 A/B |
+| 10 | UBO / 状态缓存 | **负收益** | 已做过 | — | §8.10 |
+
+原文的提醒值得抄下来：**第 1 项的收益比第 3–8 项加起来还大，而工作量最小**。"这不是说后面的不值得做，而是说：如果你只有一天，做第 1 项；如果有两周，按 1→2→3→4 做。"
+
+---
+
+## 14 已知限制与风险登记
+
+### 14.1 项目自己列出的限制
+
+README §"Known limitations" 七条【文档】，逐条给出技术解释：
+
+| 限制 | 技术原因 | 现状 |
+|---|---|---|
+| 重战斗仍达不到锁定 60 | VU1 约 19 ms/帧 vs 16.7 ms 预算 | 开放；路线图第 2 项 |
+| 只深度测过开场区域（船） | 后续区域需要存档路线 + 逐场景 A/B | 开放 |
+| 区域切换仍可能短暂卡顿/音频断 | 纹理流 + 电影/音频状态切换 | 部分修复（patch 54） |
+| 某些替换包出现透明敌人 | 包/运行时交互未解 | 开放 |
+| 2 核 4 线程笔记本战斗约 20 fps | CPU 单线程瓶颈（VU1 >90%） | 开放 |
+| 画面异常时需关 "Finish frames early" 与 Fast VU | 两者都改变语义/时序 | 诊断手段 |
+| Linux 实验性；Steam Deck 未验证 | 只做过 WSL 构建与冒烟 | 开放 |
+
+### 14.2 未修的 bug：#33 Cronos 攀爬后的冻结
+
+CHANGELOG 0.6.1 的 Diagnostics 段写："Missing-target reports also print the saved registers `$s2`-`$s7` and the words they point to (`zzz-327`), which identifies the null object behind the freeze after the Cronos climb (#33) in the next report. **The freeze itself is not fixed yet**"【文档】。
+
+这条的价值是展示一种"把未修 bug 变成可推进问题"的做法：不猜、不掩盖，而是**先让下一次报告能定位到那个空指针**。`zzz-327` 只加诊断，不改行为。
+
+### 14.3 诊断功能的性能税
+
+README 0.6.1 写："Keep **Performance diagnostics** off while playing (on the test desktop they cost about **15–20 %** in the ship's storm section)"【文档】。
+
+这是一个真实的取舍：`GOW_PERF_DIAG=1` 每帧做差分、每 5 s 做分位数统计；`GOW_GS_COST=1`/`GOW_VU1_COST=1` 每条路径加分支。**默认关闭是必须的**，否则"诊断"会变成"永久降速"。工程里的做法是"未设置时只留一个静态分支"（patch 62/63 的头注释反复强调）。
+
+### 14.4 文档漂移：三个已知的不一致
+
+接手时必须知道的三处：
+
+1. **README 说补丁 01–58，engine/README 列到 94**（§5.3）。以 engine/README 与 `ls` 为准。
+2. **交接文档（2026-11-04）说 `GSSwBackend` 不存在、49 号补丁缺失**，而 PR 26 的 `zzz-002` 已把它补回（§8.1）。两份文档都对，但对应不同时间点的补丁链。
+3. **`gs_hw_backend.cpp` 的行数**：design doc 写 **3,634 行**，handoff 写"约 4,500 行"【文档】。两份都是不同时间点的快照；引用时写"约 3.6–4.5 千行（随补丁链变化）"更诚实。
+
+文档漂移本身不是错误，**它是"多会话、多代理维护"的必然产物**。正确的应对是：任何关键数字，回到源码或补丁头注释核对一次，而不是引用文档。
+
+### 14.5 不可逆操作清单（谨慎）
+
+本工程里真正不可逆的动作只有几类：
+
+- **删 `data/`**：丢准备好的光盘、存档、录制代码、工具链（可重建，但存档不可恢复）；
+- **删 `C:\gow-build`**：丢整个构建树（重新构建要 30–75 分钟）；
+- **改 `data/build-root.txt`**：启动器找不到 runner，卸载器可能误判；
+- **卸载器的 `/purge`**：在副本的 `CMakeCache` 指向该目录时会删构建目录（这是设计，但对用户是破坏性的）；
+- **手动改记忆卡文件**：运行中的游戏把卡留在内存里，替换底层文件会被覆盖回去，还可能损坏存档（§9.6）。
+
+【文档】AGENTS.md 与 `docs/saves.md` 对这些都有明确警告。
+
+---
+
+## 15 质量保证：让 bug 活不过一天
+
+### 15.1 `verify`：无盘回归
+
+`build.cmd -Stages verify` 不需要光盘就能跑一组回归【文档】。它覆盖的东西（从补丁头注释与 AGENTS.md 汇总）：
+
+| 领域 | 代表测试 | 证据 |
+|---|---|---|
+| 内存 | 隔离内存套件、原生 DMA 完成、纹理存储/图元提交契约（**80 个内存测试通过**） | patch 29d/29f |
+| codegen | MMIO codegen 期望（**68 个 case**） | patch 29b |
+| VU1 | fuzz 摘要（模块/JIT 双向）、等价性（`vu1-equivalence.py`、`vu1_equiv.sh`）、任务回放 | patches 27/37/88、`tools/test/vu1_*` |
+| GS | 软件参考后端对照、渲染交付（ring/submit_run）、共享呈现假 fence | `zzz-002`/`zzz-300`、`gow_shared_present_tests` |
+| 音频 | `gow_sound_regression`（ADSR/voice 占用） | patch 48 |
+| 输入/QTE | `qte_hold_test`、`qte_input_test`、`qte-controls.py` | patch 53 |
+| 存档 | 原生槽位 reader、备份路径 | `zzz-323`/`zzz-309`、`tools/test/save-slots.py` |
+| 区域 | `regional_launcher_test.cpp`、`register-region-tests.py` | patch 92 |
+| 启动器/流水线 | `pipeline-tests.ps1`、`build-root-tests.ps1`、`setup-build-location.py` | AGENTS.md |
+
+`tools/test` 目录下是几十个 `.py` / `.cpp` / `.cpp.in` / `.ps1` 脚本，命名基本等于它测的东西（`movie-audio-compare.py`、`perf-compare.ps1`、`vu1-task-ab.py`、`window-lifecycle.py`…）。这种"测试文件名即文档"的约定，让接手人不必先读一套测试框架。
+
+### 15.2 摘要（digest）：bit-exact 的硬证据
+
+VU1 的改动只要声称"等价"，就必须给摘要。工程里出现过的具体值【文档】：
+
+- patch 78（ACC 常驻寄存器）：模块 1/3 `088a96beccb2f96a`、2/6 `a64d30bcdf1d434a`、4/12 `8e2c2f39b854d8fa`；JIT `x64` 与 `x64-calls` 均为 `a64d30bcdf1d434a`；
+- patch 88（块尾自记账）：开与关、`x64` 与 `x64-calls`、4 图/12 试均为 `8e2c2f39b854d8fa`；`GOW_FUZZ_SPECIAL=1` 两种设置均为 `9a9b264958dd8be2`；
+- patch 85（helper 去重）：同指令同数值，"bit-identical"；`GOW_VU1N_VERIFY=1` 50 s 船甲板：**0 mismatch、anomalies=0**。
+
+这套做法的意义：**"等价"不是形容词，是一个可比对的字符串**。换一个人、换一台机器，跑同一组输入，摘要必须一致；不一致就是有语义漂移，不管帧率多好看。
+
+### 15.3 黄金帧：唯一能声称"没有回归"的手段
+
+design doc §6.4 的立场很硬：任何"没有回归"的声明，唯一可接受的证据是**确定性的黄金帧对比**【文档】。工程里的实践包括：
+
+- 帧索引截图（同一 guest 帧号，例如 `g100`）前后对比：`cmp_add_g100.png`、`cmp_nf_g100.png`、`cmp_sh_g100.png`、`cmp_fog_g100.png`（patch 80 的效果开关实测）；
+- 标题与 legal 画面"与上一版逐像素一致"（patch 72）；
+- 船甲板战斗 t=40–52 s 的多次截图（patch 88）；
+- `zzz-328-test-fixed-step`：测试专用的 1/60 s 固定步进（`GOW_PAD_TEST=1` + `GOW_TEST_FIXED_STEP=1`），让帧索引的脚本场景在慢机上也能复现 —— **永远不是玩家模式**【文档】。
+
+### 15.4 失败降级链：从 GPU 到软件到"说清楚为什么"
+
+一个渲染器必须有"出问题时怎么办"的路径：
+
+```
+GL 4.6 → 4.5 → 4.4 → 4.3（patch 47，逐个尝试）
+   │ 都失败
+   ▼
+窗口用启动器的语言说明原因（patch 52-renderer-failure-message）
+   （没有 4.3 core / 驱动拒绝 shader / 远程桌面 / 通用显示驱动）
+```
+
+注意**没有**"自动掉到软件后端"这一步：软件后端是"无 GL 兜底 + 逐像素对照基准"，2–5 Hz，不是可玩路径【文档】design doc §1.1。让它自动接管，只会让玩家以为"游戏能跑但特别慢"，而不是"驱动不满足"。**明确的失败比隐式的降级更有用。**
+
+### 15.5 一个复盘模板
+
+design doc §6.8 给了六段式模板：症状 / 判据 / 根因 / 修复 / 为什么之前没发现 / 如何防止复发。§6.9 用它复盘了"3D 场景全黑、标题正常"【文档】。
+
+这个模板的价值在最后两段。"为什么之前没发现"逼你说出**测试的盲区**（例如"只测了标题，没测 3D 场景"）；"如何防止复发"逼你补一条**可执行的检查**（例如"加一帧 3D 场景的黄金帧"），而不是"以后注意"。
+
+本工程历史上最贵的三个 bug —— **场景全黑、整帧花屏、几何撕裂** —— 全是"状态与生命周期不同步"，不是"算法写错"【文档】。这类 bug 恰好可以被断言抓住，所以模板的重点永远在"补哪条断言"。
+
+---
+
+## 16 维护者手册：AGENTS.md 的硬约束
+
+### 16.1 这份文件为什么存在
+
+`AGENTS.md` 的开头一句是："This repository is maintained mainly by AI agents. Read this first; keep it current when you change the architecture."【文档】
+
+它解决的问题很具体：**AI 代理没有跨会话记忆**。如果没有一份"系统是什么、契约是什么、怎么改、怎么测、有哪些坑"的文件，每个新会话都会重新猜一遍架构，然后做出与既有补丁冲突的改动。
+
+### 16.2 Ponytail 工作流：最小完整改动
+
+AGENTS.md 指定的编码流程是 `ponytail` 技能的默认 `full` 模式（源：`DietrichGebert/ponytail`）。技能不可用时的要点【文档】：
+
+- trace 受影响的代码与调用者；
+- 复用既有 helper；
+- 做**最小完整**的改动；
+- 避免投机性抽象与依赖；
+- 搜索与输出聚焦在受影响路径；
+- **保留所有契约与必需检查** —— token 节省永远不能成为跳过验证、可达性或错误处理的理由；
+- 报告实际跑过的检查与剩余限制，**没有测量就不要声称节省**。
+
+这套规则的针对性很强：AI 代理最常见的两种失败是"过度重构"与"跳过验证"。Ponytail 用"最小完整"与"报告实际检查"把两头都堵住。
+
+### 16.3 契约（不要破坏）
+
+AGENTS.md 的 "Contracts (do not break)" 一节列的是**跨补丁语义**，不是代码风格。从补丁头注释与文档能确认的几条：
+
+1. **调用调度**：`callGuestFunction` 与完整 dispatch 的 fallback 关系（patch 28/29）。任何"更快"的调用路径必须保留 override、缺函数处理与返回检查。
+2. **VU1 等价性**：生成器与 JIT 必须给出相同摘要；任何 codegen 改动都要 `GOW_VU1N_VERIFY=1` + 重建 + A/B（patch 87 明文）。
+3. **GS 队列顺序**：run 必须在任何 upload/CLUT/transfer/TEXFLUSH/FINISH/present/VRAM 访问前 flush；每次 flush 只允许一个 open run（patch 87 的"run-flush contract"）。
+4. **存档钩子**：只对已验证的 USA 可执行文件（含兼容翻译）安装；区域版没有完成钩子（`docs/saves.md`）。
+5. **区域 overlay**：绝不进全局 ordinal 补丁链（§9.7）。
+6. **补丁文件换行**：`.gitattributes` 的 `*.patch -text`，否则 Windows 克隆会让 `fetch` 在补丁 02 失败（§5.7）。
+7. **默认路径**：性能改进必须在正常安装/启动默认里生效（§13.8）。
+
+### 16.4 语言与命名约定
+
+AGENTS.md 有 "Language conventions" 一节（第 486 行）。从可见材料能确认的实践：
+
+- 运行时代码与补丁注释用英文；面向玩家的文档有多语言版本（README/CHANGELOG 有 pt-BR，启动器九语言）；
+- 中文文档用于**深度设计与交接**（`docs/*.zh-CN.md` 四份，几千行）；
+- 启动器里玩法侧保留 Tobiichi 的西语命名（`lanzador.*`、`pagina`），安装侧用英文 —— **不强行统一**（§10.2）。
+
+这不是"风格混乱"，而是**尊重历史边界**：重命名一个跨 3,000 行的外部来源文件，收益为零，风险为"每一处引用都要改"。
+
+### 16.5 已知坑（AGENTS.md §Known pitfalls）
+
+该节存在（第 620 行），本文未逐条复述，因为其中大量条目是"具体文件的具体陷阱"，脱离上下文抄写反而危险。**接手时请直接读原文**，并与本文 §14.4（文档漂移）、§5.7（CRLF）、§8.9（被证伪方案）、§9.4（电影状态机）交叉对照。
+
+### 16.6 直接启动与诊断
+
+AGENTS.md §"Direct launch and diagnostics"（第 666 行）覆盖"不经启动器、手工起 runner"的场景。这需要设置环境变量（`GOW_MC0`、`GOW_SAVES_DIR` 等），否则 F1 的 Saves 页会直接告诉你缺什么【文档】`docs/saves.md`。
+
+对调试者，手工启动的价值是：**能加任意环境变量、能直接看 stderr、能挂在调试器下**。启动器把这些都封装了，反而挡住了细节。
+
+---
+
+## 17 三种人的上手路径
+
+### 17.1 玩家：三步 + 三个开关
+
+1. 下载 `gow-native-pc-setup.exe`，**INSTALL**（无需管理员）；
+2. 启动器 Install 页：Download tools → Add ISO/CHD → Install and build（保留 "Prepare the first play"）；
+3. Graphics 页选档（内部分辨率、锐化、FXAA、各向异性），Controls 页配键鼠，PLAY。
+
+三个最值得先试的开关：**内部分辨率**（GPU 是墙时最有效）、**Fast VU**（弱 CPU 时约 10–12%）、**Allow external tools**（要用 Lossless Scaling / ReShade / OBS 时必须开无边框）。【文档】
+
+### 17.2 贡献者：先跑 verify，再改一个补丁
+
+```
+1. build.cmd -Stages verify          :: 确认基线是绿的
+2. 读 engine/README.md 的对应行 + 该补丁的头注释
+3. 改引擎/runtime 源码（在 engine/runtime 里，不是本仓库）
+4. 生成补丁：git diff > engine/patches/NN-<name>.patch，补头注释
+5. build.cmd -Stages sync,build      :: 只编改动
+6. A/B + 黄金帧 + verify
+7. 更新 engine/README.md 的表行与 docs/tested-hardware.md
+```
+
+【文档】AGENTS.md §"How to change things" / §"How to test" 的基本流程；第 4 步的"补丁头注释"格式见 §5.6。
+
+### 17.3 研究者：从这三份文档开始
+
+| 想知道什么 | 读哪份 | 规模 |
+|---|---|---|
+| 系统全貌、目录职责、契约 | `docs/architecture.md` + `AGENTS.md` | 2 KB + 68 KB |
+| 渲染器为什么这么设计、双墙模型、被证伪清单 | `docs/OPENGL-LOWSPEC-RENDERER-DESIGN-2026-11-05.zh-CN.md` | 196 KB |
+| 当前瓶颈、patch 59/60 的实现、环境变量总表 | `docs/RENDER-PIPELINE-HANDOFF-2026-11-04.zh-CN.md` | 68 KB |
+| 每个补丁的改动/来源/实测 | `engine/README.md` | 55 KB |
+| 逐机器性能记录 | `docs/tested-hardware.md` | 118 KB |
+
+读的顺序建议是：architecture → engine/README 的表格（先建立"补丁 = 一次诊断"的直觉）→ render handoff 的 §4/§8 → 需要细节时再进 196 KB 的设计文档。**不要一上来读 196 KB**：它的第 1 章是"先把问题定义清楚"，如果还没有具体问题，读它只会得到一堆抽象原则。
+
+---
+
+## 18 附录：FAQ、术语、命令速查
+
+### 18.1 二十问
+
+**Q1：这是模拟器吗？**
+不是。游戏机器码在安装时被静态翻译成 C++ 并编译成本机 EXE（§1.1）。运行时提供 GS/VU1/IOP/SPU2 等硬件替身，但不逐条解释 guest 指令。
+
+**Q2：为什么不能像 PCSX2 那样即时存档？**
+guest 线程跑在宿主栈上，某一刻的完整状态无法序列化（§9.5）。能保存的只有游戏自己的记忆卡存档。
+
+**Q3：为什么我 4090 也只有 55 帧？**
+因为墙在 CPU 的 VU1（约 19 ms/帧），不在 GPU（§7.5）。降内部分辨率只在 GPU 是墙时有效。
+
+**Q4：为什么降分辨率到 0.35× 几乎不涨帧？**
+已经撞到提交成本的墙（§8.9）。i3-4170 上 0.5×→0.35× 只涨 1.5 帧。
+
+**Q5：Fast VU 安全吗？**
+它是语义近似（不做 Inf/NaN 归一化、不做 MADD 溢出检查）。AOT 版 4,000 条回放中 23 条不同、视觉无差异（§5.4 ⑦）。画面异常时先关它复测。
+
+**Q6：为什么安装要 30–75 分钟？**
+要翻译并编译约 6,400 个 guest 函数，还要录制并编译 VU1/IOP 代码（§4.5）。补丁 41/55 已经把两个临界路径砍掉一个数量级。
+
+**Q7：`engine/runtime` 是什么？能删吗？**
+是 `fetch` 克隆的 PS2Recomp 运行时（+147 个补丁）。能删，但要重新下载并重跑 `fetch`（§2.2）。
+
+**Q8：为什么 Windows 克隆后 `fetch` 在补丁 02 就失败？**
+`.gitattributes` 的 `*.patch -text` 缺失或未生效，补丁被 checkout 成 CRLF（§5.7）。
+
+**Q9：为什么日志里 `[gs-hw]` 的批次数这么高？**
+重编译保留了 PS2 的提交粒度：约 1.4 万图元/帧、380–400 批次/帧（§8.3）。这是设计现实，不是 bug。
+
+**Q10：为什么纹理包会出现透明敌人？**
+包/运行时交互的未解问题（§14.1）。报告时请附"不开替换的同一场景"对照。
+
+**Q11：Mod 会加载代码吗？**
+不会。资源层是 VFS 表、数据层是每 VBlank 最多 512 次数值写入、素材层是 PNG（§11.2）。不加载 DLL/脚本/guest 机器码。
+
+**Q12：为什么我的日版盘不能直接用 USA 流水线？**
+不同 `.text`，需要独立的区域构建与注册（§9.7）。USA 流水线会主动拒绝。
+
+**Q13：`zzz-326` 的帧延迟限制器为什么默认关？**
+在 RX 580 饱和场景下 limit=2 让 p95 从 33 ms 恶化到 51–74 ms（§8.12）。
+
+**Q14：`GOW_FRAME_DIAG` 会不会影响帧率？**
+会。诊断在船上风暴段约 15–20% 开销（§14.3）。默认关是有意设计。
+
+**Q15：为什么 0.6.1 的 PGO 不用本机训练了？**
+随包提供在 198,964 个函数上训练的 profile；旧安装或换补丁集后仍建议重训（§4.6）。
+
+**Q16：`verify` 需要光盘吗？**
+不需要。`build.cmd -Stages verify` 是专门的无盘回归（§15.1）。
+
+**Q17：怎么判断"这次优化是真的"？**
+同一机器/场景/设置、交替成对、给噪声带、保留负结果、引用旧实验 ID（§13.5）。没有这些，数字只是传闻。
+
+**Q18：为什么 `[vu1-cost] flagread` 曾经显示 100%？**
+计数器语义错误（每个链块都自增）。真实比例 4–11%（§7.6）。这是"计数器也会骗人"的标本。
+
+**Q19：启动器能离线用吗？**
+能启动并游玩已安装的构建；下载工具、运行时、更新需要网络（§10.3）。
+
+**Q20：这个项目完成了吗？**
+没有。0.6.1 是 stable 但仍是 experimental：60 未锁定、#33 未修、Linux/Steam Deck 未验证（§14）。
+
+### 18.2 术语表
+
+| 术语 | 含义 |
+|---|---|
+| EE | Emotion Engine，PS2 主 CPU（MIPS R5900） |
+| VU1 | Vector Unit 1，向量协处理器，跑几何/粒子微码 |
+| GS | Graphics Synthesizer，固定功能光栅化器，4 MB eDRAM |
+| IOP | I/O Processor（R3000A），文件/音频/SIF |
+| SPU2 | 声音合成单元，ADSR 包络 + 24 voice |
+| GIF / PATH1 / PATH3 | GS 的命令通道；PATH1 走 XGKICK（VU1 提交），PATH3 走 DMA |
+| VIF1 | EE → VU1 的接口，MPG 包上传微码 |
+| 微内存（micro memory） | VU1 的 4 KB 指令/数据内存 |
+| XGKICK | VU1 把打包好的 GIF 包踢给 GS 的指令 |
+| CLUT | 调色板查找表（PSMT4/PSMT8 用） |
+| ZBP / FBP | Z 缓冲基址 / 帧缓冲基址（GS 的页地址） |
+| shuffle | 16 位目标之间的通道重排/拷贝路径 |
+| AOT | Ahead-Of-Time，安装时编译好的 VU1 原生代码 |
+| JIT | Just-In-Time，运行时把 VU1 块翻成 x64 |
+| dispatch | guest 函数调用的调度路径 |
+| guest fps | guest 帧函数进入频率，真帧率 |
+| host Hz | 窗口呈现频率，不等于帧率 |
+| PGO | Profile-Guided Optimization |
+| overlay | 区域版的条件运行时补丁层 |
+| VFS | 虚拟文件系统（mod 的路径重定向） |
+
+### 18.3 命令速查
+
+```bat
+:: 全流程
+build.cmd -Discs "D:\God of War (USA).iso"
+:: 多语言
+build.cmd -Discs "D:\usa.iso|D:\ptbr.iso"
+:: 只编改动
+build.cmd -Stages sync,build
+:: 录制/编译 VU1+IOP
+build.cmd -Stages optimize
+:: 玩过的新区域编进游戏
+build.cmd -Stages native
+:: PGO
+build.cmd -Stages pgo
+:: 启动器 / 安装包
+build.cmd -Stages launcher
+build.cmd -Stages installer
+:: 无盘回归
+build.cmd -Stages verify
+```
+
+### 18.4 环境变量速查（按用途分组）
+
+| 用途 | 变量 |
+|---|---|
+| 性能计时 | `GOW_PERF_DIAG=1`、`GOW_PERF_FRAME_PC=0x183BB8`、`GOW_FRAME_DIAG=1` |
+| GS 统计 | `GOW_GS_HW_STATS=1`、`GOW_GS_COST=1`、`GOW_GS_GPU_PROFILE=1` |
+| GS 回退/开关 | `PS2X_GS_RENDERER=hw\|sw`、`PS2X_GS_HW=0`、`PS2X_GS_DISCARD_DRAWS=1`、`GOW_GS_HW_SCALE=0.5`、`GOW_GS_HW_RING=0`、`PS2X_GS_RUN=0`、`PS2X_GS_RUN_STATE_FAST=0`、`GOW_GS_STATE_CACHE=0`、`GOW_GS_DEPTH_PER_ZBP=0`、`GOW_GS_TEXREUSE=0`、`GOW_GS_WARM_SHADERS=0`、`GOW_GS_FRAME_LATENCY=2` |
+| VU1 | `GOW_VU1_FAST=1`、`GOW_VU1N_X64=1`、`GOW_VU1N_JIT=1`、`GOW_VU1N_CHAIN=1`、`GOW_VU1_CHAIN_WARM=0`、`GOW_VU1_ACC_REG=1`、`GOW_VU1_VF_FWD=1`、`GOW_VU1_BLOCKCODE=1`、`GOW_VU1X_AVX=0`、`GOW_VU1X_SPECULATE=0`、`GOW_VU1N_VERIFY=1` |
+| VU1 测量 | `GOW_VU1_COST=1`、`GOW_VU1_HOT=1`、`GOW_VU1_OPSTAT=1` |
+| 音频 | `GOW_SND_VERIFY`、`GOW_SND_VOICESTATS=1`、`GOW_AUDIO_TRACE` |
+| 纹理/Mod | `GOW_TEXTURE_PACK=<dir>`、`GOW_TEXTURE_PACK_MB=1024`、`GOW_TEX_PCSX2_NAMES=<file>`、`GOW_MOD_VFS_TABLE`、`GOW_MOD_PATCH_TABLE`、`GOW_MOD_VFS_STATS` |
+| 输入/QTE | `GOW_QTE_HOLD`、`GOW_QTE_HOLD_HZ`、`GOW_QTE_HOLD_DELAY`、`GOW_QTE_HOLD_RELEASE`、`GOW_QTE_HOLD_DIAG`、`TOBIICHI_MANDO` |
+| 存档 | `GOW_MC0`、`GOW_SAVES_DIR` |
+| 构建/运行时 | `PS2X_CODEGEN=locals\|classic`、`PS2X_RELEASE_LTCG`、`PS2X_RELEASE_PDB`、`PS2X_STATIC_CALLS=dispatch`、`GOW_DISPATCH_FULL=1`、`GOW_WINDOW_HIDDEN=1` |
+| 测试/实验 | `GOW_PAD_TEST=1`、`GOW_TEST_FIXED_STEP=1`、`GOW_EXPERIMENTAL_LOGIC_FPS=120\|240`、`GOW_SETUP_TEST_IDENTITY` |
+
+【文档】以上全部来自补丁头注释、`docs/*` 与 AGENTS.md；`GOW_QTE_HOLD_HZ` 等的具体取值请以 patch 53 头注释为准（本文只列变量名）。
+
+### 18.5 日志与文件位置
+
+| 内容 | 位置 |
+|---|---|
+| 游戏日志 | `data/gow1/logs/` |
+| 共享记忆卡 | `data/gow1/mc0/`（NTFS 支持目录联接的盘） |
+| 存档备份 | `GOW_SAVES_DIR/<日期-时间>/`（`Mcd001.ps2` + `save.json`） |
+| 构建根 | `C:\gow-build`（记录在 `data/build-root.txt`） |
+| 加载屏自定义图 | `data/gow1/loading/` |
+| Mod 仓库 | `data/mods/`（journal/plans/staging/…） |
+| 区域构建注册 | `data/<game>/regional-builds.json`（git-ignored） |
+
+### 18.6 光盘格式与导入的边界
+
+`docs/disc-import.md`（7,318 B）覆盖 ISO/CHD 与区域兼容。可确认的边界【文档】：
+
+- **ISO 与 CHD 都接受**；CHD 需要先转成本地 ISO 缓存（`data/imports/chd`），原镜像不动，但要多占磁盘；
+- **提取器是 ISO9660**（`iso_extract.py`，Waffle565），写 `.disc_layout` / `.disc_meta`；
+- **打过补丁/重打包的盘可能缺电影或被裁剪**，此时需要原盘（README 已知限制）；
+- **区域版**（Europe `SCES_531.33`、Japan `SLPM_670.10`）有隔离构建，注册后启动器可选，但不能用 USA 的重编译/PGO；
+- **Demo 排除**；身份随 ELF，不随文件名。
+
+一条实践建议：**保留原始 ISO 的只读备份**。README 明写"准备好之后游玩不再需要 ISO，但请单独保存你的备份"【文档】—— 因为 `data/gow1/discs/` 里的解包产物是可以重建的，而你的原盘不一定还能再读一次。
+
+### 18.7 Linux 实验路径：同一条流水线，另一套宿主
+
+0.5.0 起有实验性 Linux 支持。它的技术事实（来自 AGENTS.md 与 README）【文档】：
+
+| 项 | Windows | Linux（实验） |
+|---|---|---|
+| 入口 | `build.cmd` → `tools/pipeline/build.ps1` | `bash build.sh` → `tools/pipeline/linux.py` |
+| 前置 | 便携工具链（自动下载） | Python 3.12+、原生 Clang、系统/SDK Qt 6.5+、SDL2 |
+| 锁 | `data/pipeline.lock`（Windows 句柄） | 同一文件，`flock` |
+| 构建目录 | `C:\gow-build`（`data/build-root.txt`） | `data/build-linux/<game>`（`data/build-root-linux.txt`） |
+| 工具/PGO 复用 | — | **不复用** Windows 的工具与 PGO profile |
+| 手柄捕获 | — | SDL2（玩法仍是 raylib） |
+| 安装器 | `gow-native-pc-setup.exe` | `.run`（Ubuntu 26.04 库，非通用 AppImage） |
+
+几条硬约束【文档】：
+
+- **不要从"能编译"推断"GPU 已验证"**：渲染器与 System V 的 VU1 JIT 有 Linux 路径，但 GPU 验证只在 Windows 做过；
+- **Linux PGO/自动录制、IOP 训练、便携依赖打包、二进制更新仍未实现**；
+- `package_linux.py` 产出的是"宿主库 + 启动器/源码归档 + OS/依赖清单 + 成员哈希校验"，**不得标成通用 SteamOS 兼容**；
+- Linux 诊断采集读 `/proc/<child>/stat` 的 CPU/RSS，**RSS 不是 Windows 的 private bytes**，不能跨平台比较内存数字；
+- 光盘规范化会保留原始 IRX 名，并为 Linux guest 请求创建缺失的小写别名，不改动既有文件。
+
+安装路径（README）【文档】：`bash gow-native-pc-linux-x86_64-ubuntu26.04-experimental.run`，然后 `bash "$HOME/.local/share/gow-native-pc-0.6.1/start-linux.sh"`；安装器拒绝已存在的目标目录（保护游戏与存档）。
+
+这条路径的定位很明确：**它证明"架构可移植"，而不是"Linux 已支持"**。Steam Deck 的硬件与性能都未验证，任何"能在 Deck 上跑 60"的说法都没有证据。
+
+### 18.8 结语：这个项目的可迁移经验
+
+如果只带走三条：
+
+1. **"翻译一次、编译一次"能换来巨大的运行时确定性**，代价是放弃即时存档、并且必须处理自修改代码与浮点语义。对一个"要把整部游戏跑顺"的项目，这笔交易是划算的。
+2. **性能必须按墙分工**：EE / VU1 / GS 是三条独立的时间线，先测出哪条满，再决定改哪里。本工程最贵的误判都是"在 VU1 是墙的机器上优化渲染器"。
+3. **把否证写进文档**。147 个补丁里最有价值的不是那些生效的，而是 §8.10 那七条"做过、测过、更慢、别再做"的记录 —— 它们让下一个接手人不必重走一遍。
+
+---
+
+===== END FILE =====

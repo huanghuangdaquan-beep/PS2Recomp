@@ -1,0 +1,437 @@
+﻿===== FILE: r10_b1_g1-s1_scope.md | Size=6125 | Hash=7936A664A03A =====
+# B1 G1-S1 范围登记与基线证据（本机实测，2026-12-18 UTC+8）
+
+## 1. 执行依据
+- 任务书：`C:\Users\nb\Desktop\zhz3\第10轮蜂群优化任务书（G0修订2版）.md`，版本「G0修订2版」。
+- 问题台账：`C:\Users\nb\Desktop\zhz3\_diag\r10_issue_ledger.md`。
+- Gate 台账（只读）：`C:\Users\nb\Desktop\zhz3\_diag\r10_gate_ledger.md`，G0 终态：双通道均放行 G1。
+
+## 2. 基线命令与原始输出（退出码 0）
+
+命令（仓库在 `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`，`zhz3` 根目录不是 git 仓库）：
+- `git log -1 --format="%H %ci %s"` → `cb0e586a498bfeb043decec257b64b5f9102ff4c 2026-12-07 18:57:15 -0300 Merge pull request #28 from Yuukii-i/recomp/scenery-shadows`
+- `git status --porcelain` → **17 行**（6 个 `M` + 11 个 `??`；17 是 porcelain 输出行数，不等于 17 个实际脏文件：`PS2Recomp` 可能反映子模块状态，`_diag/` 等目录项可能含多个文件）。
+  - 6 个 `M`：`CMakeLists.txt`、`PS2Recomp`、`config.toml`、`tools/clang_recomp/CMakeLists.txt`、`tools/fix_hidden_entries.py`、`tools/split_returns.txt`
+  - 11 个 `??`：`SCAJ_201.44`、`_diag/`、`asia_config_raw.toml`、`build-recomp/`、`build_clang/`、`config_us.toml.bak`、`renderer_failure.txt`、`tools/fix_delay_slots_asia.py`、`tools/hidden_entries_asia.txt`、`tools/opt_recomp_codegen.py`、`vc140.pdb`
+- 可执行文件 `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`：大小 **173,209,600 B**；修改时间 **2026-12-18 00:04:58**；SHA256 `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（前缀 `F4844031E6BF`）。
+- 在 `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build` 目录运行 `ctest -N` → 末行 **`Total Tests: 0`**（当前 CTest 零注册；G1 不改 CMake/测试源，注册方案属 B5）。
+
+## 3. 本人文件范围与写权分级（本机实测大小/mtime/SHA256）
+
+| 绝对路径 | 字节 | 修改时间 | SHA256 | 本阶段写权分级 |
+|---|---:|---|---|---|
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp` | 272023 | 2026-12-17 23:46:11 | `4E68912DA082EA6CFDF2364FA93645875D678DE2477F849316C7EBD0855D667C` | B1 主实现文件（G1 只读；G2 获批后写） |
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\include\runtime\gs\gs_backend.h` | 1963 | 2026-12-16 09:25:06 | `B38E6153D48116A11558C239DF5F440C0DE26C26844DD211ED58C63DF17FA088` | 后端头，任务书 §6 归 B1；G1 只读，改前须标注跨区影响 |
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\include\runtime\gs\gs_cpu_backend.h` | 3770 | 2026-12-16 09:25:06 | `F39226EC713B14277F7BAD8D63A50A72A371EA988E65009DA1EA16CBC054DCEC` | 只读；写权归属待确认，跨区修改须呈报双通道由所有者实施 |
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\include\runtime\gs\gs_types.h` | 6203 | 2026-12-16 09:25:06 | `9F1C87FE3A5EE7B756EE3E18ADB733324D90D57F8D4196E870BCE9A5B03043AD` | 只读；写权归属待确认，跨区修改须呈报双通道由所有者实施 |
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\include\runtime\gs\ps2_gs_common.h` | 1178 | 2026-12-16 09:25:06 | `6C214BBAE93C3931CDE3572044C9BA804EBA99810E2CE7DBD63D7116A155004A` | 只读；写权归属待确认，跨区修改须呈报双通道由所有者实施 |
+
+不属本人战区（仅登记，不越界）：
+- `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp`（B2）
+- `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_gif_arbiter.cpp`（B2）
+- `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\ps2_vif1_interpreter.cpp`（B3）
+- `ps2_gs_memory.cpp`、`gs_cpu_backend.cpp`、`ps2_vk_backend.cpp`、`ps2_vk_gs_backend.cpp`（其他后端）
+
+## 4. 本人负责台账项（本步仅登记任务归属，未做源码语义判定；当前源码状态待 Step 2 以当前源码+原始证据核验，标「待核验」）
+
+- **06**：bbox 相交即拆批；avgBatch≈1.044（历史日志口径，待核验源码定义与 ovl 分母）。
+- **07**：默认未启的退化跳过/整段提交；回退脏页复制/同步映射成本待核验。
+- **08**：非批处理无实例路径 `Draw(4,count)` 第二参语义；报告记录已修 `Draw(4,0)`（待核验当前源码；测试规格交 B5）。
+- **09**：legacy 路径逐图元比较/复制状态模板仅用于差异计数；待定位当前源码。
+- **RING**：`PS2X_DX11_RING` 默认关、需同时 `RUNBATCH=1`；32MiB / 16–64MiB / `kPrimBytes=320B` 为任务书编写时抽查值（待核验）；历史 A/B `C:\Users\nb\Desktop\zhz3\_diag\r9_g2_ring_analyze.out.txt` 归历史复核类，不作已验证结论。
+- **M2 rev2**：HW_RT 设计尚未编码、默认关；红线见任务书 §3.3，待严格快核。
+
+## 5. G0 放行原始回执（附件，仅作上一 Gate 背景依据，不代替本步回执）
+
+- Gemini：`C:\Users\nb\Desktop\zhz3\_diag\r10_g0_rev2_reply_gemini.md`，含「实际响应模型: 4 Neon」「执行阶段: ROUTED -> STREAMING -> COMPLETED」「conversationId=c_c1382c99a12ea545」，裁决「裁定：通过并放行启动 6 子代理进入 G1」。
+- GPT：`C:\Users\nb\Desktop\zhz3\_diag\r10_g0_rev2_followup_gpt61.md`，model=GPT-6.1 Terra、answerTier=6.1 Terra 极高、conversationId=6b24c100-72a4-83ec-ad76-ab1424512037，裁决「G0 最终裁定：通过并放行启动 6 个子代理进入 G1」。
+
+## 6. 写入边界与纪律
+
+- 本阶段唯一可写：本人名下 `C:\Users\nb\Desktop\zhz3\_diag\r10_b1_*`（prompt/报告/证据/回执）。
+- 禁止手改：`r10_ask_commanders.ps1`、`r10_agent_sessions.json`、`r10_comm_log.md`、`r10_locks/**`、`r10_gate_ledger.md`、他代理文件；不新建子代理。
+- G1 严格只读：不改码、不翻默认、不编译、不实跑 `ps2EntryRunner.exe`；未实测事项标「待核验/未验证」；不沿用旧行号/旧结论；不把「报告记录已修」写成「已验证」。
+
+===== END FILE =====
+===== FILE: r10_b1r_blocker_channel_1060.md | Size=4065 | Hash=E8220DBCA293 =====
+# B1R · G2-0 / G2-0-HW 通道阻塞记录（Gemini 1060 Precondition）
+
+- 记录时间：2026-12-18 18:37（UTC+8）。
+- 状态：两项静态分析已完成、报告与派生 prompt 已落盘；wrapper 提交被 Gemini 通道服务端 1060 阻塞，**未取得有效裁决回执**，待通道恢复后按原命令重提。
+
+## 一、阻塞现象
+
+- 自 18:23 起，本批所有代理（B1R/B2/B3/B4R/B5/C1）wrapper 调用 Gemini 均返回：
+  - 生效配置：模型=4 Neon (pro) `e6fa609c3fa255c0`；通道 webchannel；Agent=FEATURE_MODE_REMY。
+  - `执行阶段: FAILED`；`服务端错误: code=1060 message=Precondition check failed.`
+  - wrapper 判据：`实际响应模型: 4 Neon` / `COMPLETED` / `模型输出:` 非空 / `conversationId=c_…` 均不满足；退出码 2。
+- comm log 失败记录：B1R/G2-0 18:23:47、18:30:51；B2/G2-0 18:25:45；B5/G2-0B 18:27:30、18:35:03；B4R/G2-0-HW 18:29:14、18:33:29；B3/g2-0-hw 18:32:29；C1/G2-C1-S2 18:36:44。
+
+## 二、隔离诊断（只读，未改源码/配置/账号）
+
+1. 会话状态：`~/.config/agx/session_state.json` 登录态 `logged_in=true`，email `huanghuangdaquan@gmail.com`，cookie 17 键、`core_ok=true`、`signing_ok=true`；`--auto-sync` 重新抓取页面参数/XSRF/可用模型后，1060 依旧。
+2. 模型隔离：`-m neon` 与 `-m fast`（4 Hydrogen）均 1060 → 非 Neon 模型专属问题。
+3. 传输隔离：`--mode webchannel` 与 `--mode http` 均 1060（HTTP 200，GraphQL body 1060）→ 非 webchannel 专属问题。
+4. 特征模式隔离：`--feature-mode remy` 与 `chat` 均 1060 → 非 remy 专属问题。
+5. 账号池：`~/.config/agx/accounts.json` 不存在，单账号，无故障转移槽位。
+6. 本地代理：`127.0.0.1:65532` 监听存活；返回 HTTP 200 + GraphQL 错误体，非连接拒绝/代理宕机特征。
+
+## 三、结论与处置建议
+
+- 1060 为 Google 侧账号/会话级前置条件拒绝（跨模型/传输/特征模式复现），非本批 prompt 或 wrapper 缺陷；本步静态材料已就绪，不需重做分析。
+- 不在 B1R 只读范围内改动 agx 账号/cookie/配置。建议：等待 Google 侧恢复后重提；若持续，需用户侧重新登录/切换可用账号（`agx login` 或账号池）。
+- 恢复后重提命令（Gemini-only，不传 `-IncludeGpt`）：
+  - G2-0：`& 'C:\Users\nb\Desktop\zhz3\_diag\r10_ask_commanders.ps1' -Agent B1R -Step G2-0 -PromptFile 'C:\Users\nb\Desktop\zhz3\_diag\r10_b1r_g2-0_prompt_with_report.md' -Files @('C:\Users\nb\Desktop\zhz3\_diag\r10_b1r_g2-0_report.md','C:\Users\nb\Desktop\zhz3\_diag\r10_issue_ledger.md')`
+  - G2-0-HW：`& 'C:\Users\nb\Desktop\zhz3\_diag\r10_ask_commanders.ps1' -Agent B1R -Step G2-0-HW -PromptFile 'C:\Users\nb\Desktop\zhz3\_diag\r10_b1r_g2-0-hw_prompt_with_report.md' -Files @('C:\Users\nb\Desktop\zhz3\_diag\r10_b1r_g2-0-hw_report.md','C:\Users\nb\Desktop\zhz3\_diag\r10_issue_ledger.md')`
+  - G2-1（待裁决队列 P-01..P-07）：`& 'C:\Users\nb\Desktop\zhz3\_diag\r10_ask_commanders.ps1' -Agent B1R -Step G2-1 -PromptFile 'C:\Users\nb\Desktop\zhz3\_diag\r10_b1r_g2-1_prompt_with_report.md' -Files @('C:\Users\nb\Desktop\zhz3\_diag\r10_b1r_g2-1_report.md','C:\Users\nb\Desktop\zhz3\_diag\r10_issue_ledger.md')`
+- 有效回执判据：`实际响应模型: 4 Neon`、`ROUTED -> STREAMING -> COMPLETED`、`模型输出:` 非空、`conversationId=c_…`；明确「通过/放行」才进下一步。
+
+## 四、本步已落盘产物
+
+- `_diag\r10_b1r_g2-0_report.md`（G2-0 复核报告）
+- `_diag\r10_b1r_g2-0_prompt.md` / `r10_b1r_g2-0_prompt_with_report.md`（G2-0 prompt + 内联派生件）
+- `_diag\r10_b1r_g2-0-hw_report.md`（G2-0-HW 审计报告，HW-B1R-01..10）
+- `_diag\r10_b1r_g2-0-hw_prompt.md` / `r10_b1r_g2-0-hw_prompt_with_report.md`（HW prompt + 内联派生件）
+- `_diag\r10_b1r_g2-1_report.md`、`r10_b1r_g2-1_prompt.md`、`r10_b1r_g2-1_prompt_with_report.md`（G2-1 深排/草案/待裁决队列 P-01..P-07）
+- 历史备份：`r10_b1r_g2-0_reply_gemini_attempt1.md`（投递缺漏，不计内容打回）。
+
+===== END FILE =====
+===== FILE: r10_b1r_g1-s2_report.md | Size=21317 | Hash=A88341E5B2BF =====
+# B1R · G1 Step 2 最终报告（台账 06/07/08/09 + RING + M2 rev2 边界）
+
+- 代理：B1R（B1 的干净上下文替补；B1 因 G1-S2 三次内容打回被 §7.4 弃用）
+- 阶段/步骤：G1 · Step 2（只读分析/复现/测试规格/证据包）；时间：2026-12-18（UTC+8）
+- 裁决通道：按 17:25 用户直接指令，**Gemini 4 Neon 单通道**；GPT 通道停用，`gpt=SKIPPED`（封装脚本 comm log 记录），不以缺少 GPT 回执为阻塞。
+- 纪律：本步未编译、未实跑 `ps2EntryRunner.exe`、未改源码/CMake/测试/配置、未翻默认、未做 git 写操作；仅在 `_diag\r10_b1r_*` 写本人产出。
+
+## 1. 前序 S1 已通过引用
+
+- `_diag\r10_b1_g1-s1_report.md`：B1 的 G1-S1 已经通过（Gemini conv `c_5e53509176125afc` 裁决【通过】；GPT conv `6b24eb1f-505c-83e8-a970-d1907c6e7667` 裁决【对／通过】；均为历史记录）。本步在 S1 基线之上完成 S2 只读分析，未越权重开 S1 范围。
+
+## 2. 基线锚点（本人当场只读命令实测，与 G1 基线快照一致）
+
+| 项 | 实测值 |
+|---|---|
+| git HEAD | `cb0e586a498bfeb043decec257b64b5f9102ff4c`（2026-12-07 18:57:15 -0300, Merge pull request #28 from Yuukii-i/recomp/scenery-shadows） |
+| `git status --porcelain` | **17 行**：6 `M`（CMakeLists.txt、PS2Recomp、config.toml、tools/clang_recomp/CMakeLists.txt、tools/fix_hidden_entries.py、tools/split_returns.txt）+ 11 `??`（SCAJ_201.44、_diag/、asia_config_raw.toml、build-recomp/、build_clang/、config_us.toml.bak、renderer_failure.txt、tools/fix_delay_slots_asia.py、tools/hidden_entries_asia.txt、tools/opt_recomp_codegen.py、vc140.pdb） |
+| 主后端源码 | `PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp`，272,023 B，mtime 2026-12-17 23:46:11，SHA256 `4E68912DA082EA6CFDF2364FA93645875D678DE2477F849316C7EBD0855D667C` |
+| `ps2EntryRunner.exe` | 173,209,600 B，2026-12-18 00:04:58，SHA256 `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（前缀 `F4844031E6BF`，尾段 `B5CB61`） |
+| `ctest -N` | 末行 `Total Tests: 0`——仅表示 CTest 未注册，不代表测试逻辑通过或失败；注册方案属 B5 |
+| 常量 | `kPrimStride=80u`（161）、`kPrimBytes=320B`（164）、`kMaxBatchPrims=256u`（168）、`kRunMaxPrims=512u`（169）；单 run 上限 512×320=163,840 B=160 KiB |
+
+## 3. S2 结论与逐项证据定位
+
+证据全文：`_diag\r10_b1r_g1-s2_evidence.md`（源码原文+文件:行号、历史 A/B 原始行定位、未验证项清单）；提交 prompt：`_diag\r10_b1r_g1-s2_prompt.md`；内联附录派生件：`_diag\r10_b1r_g1-s2_prompt_with_evidence.md`。
+
+### 3.1 台账 06：bbox 拆批 / avgBatch / ovl 分母
+
+- 相交判断 `bboxOverlapsBatch`（证据 §1.1；源码 3922–3933）：闭区间整数像素盒相交 `bx0 <= ox1 && ox0 <= bx1 && by0 <= oy1 && oy0 <= by1`（3929）。
+- 拆批调用点：旧/逐图元 `gpuDraw`（4216–4219、4249–4250）；run 路径 `accumulateRunSlot`（4401–4404、4429–4430）。
+- 计数（3939–3945）：cause 0=重叠→`fOverlap_`；1=批满→`fFull_`；2=其他→`fExt_`。
+- 日志口径（4467、4474–4475、5823、5846、5855）：`avgBatch = gpuPrims_/gpuBatches_`；日志 `gpuDraws=` 位填 `gpuBatches_`（**批次数/绘制调用数，非图元数**）；`gpuPrims_` 为图元数；`ovl=` 位填 `fOverlap_`。`ovl/gpuDraws` 为计数器比值，**不等于已证明某百分比拆批同因**；计数增量语义与全部读者核实前保持条件化。本 TU 内 `fOverlap_/fFull_/fExt_` 仅 3943–3945 增量、5855–5857 输出；跨 TU 读者【待核验】。
+- 安全边界：bbox 为保守上界，拆批只增不少；不相交盒保证 RMW 无竞态（4176–4183 注释）。更紧相交测试可行性/收益、战斗窗真实分母【待核验】。G2 连续段合并必须保留两两不相交条件与程序顺序，不得删除重叠保护。
+
+### 3.2 台账 07：回退脏页复制 / 同步映射
+
+- Submit 回退（证据 §2.1；源码 2319–2339）：`!dxReady_||vertexCount==0`→`cpuDraw`；`gpuDraw` 返回 reason>0→`++fallback_[min(reason,15)]`；reason 9 且 skip mask 位开启→`++skipEmpty_`，否则 `cpuDraw`。
+- SubmitRun 回退（2352–2357、2405–2416、2419–2433、2457–2469、2478–2490）：`!runBatch_||count==0||count>kRunMaxPrims||slotCbBroken_`、needPerPrim、runBegin 失败、`okCount==0`、上传失败，均回逐图元 `submitOneLocked`。
+- 原因码图例（2741–2745）：1=非三角/精灵，2=帧 PSM，3=Z PSM，4=纹理 PSM，5=索引 CLUT/纹理尺寸，6=裁剪，8=DX 未就绪，9=bbox/顶点填充失败。
+- 脏页路径：`pushGpu`（2834–2859）逐脏页 `UpdateSubresource(vramBuf)`；`pullGpu`（2888–2927）`CopyResource`（2901）+ `Map(READ)` 阻塞同步映射（2903）+ 按脏页 `memcpy` 到 host（2918–2923）+ `Unmap`（2924）；Map 失败 `latchDeviceRemoved` 置 `dxReady_=false`（2904–2916）。`cpuDraw`（2929–2945）先 `flushPending` 再 `pullGpu` 全量同步。
+- 观测缺口【待核验】：未按原因码统计复制字节；未记录同步映射等待时长；pushGpu 上传字节/耗时未进主统计；`otherMs` 为残差（5714–5717）。建议观测方案（G2 获批后、默认关、基线不变）见证据 §2.5。07 实际复制字节/等待/性能占比本步未测量。
+
+### 3.3 台账 08：`Draw(4,0)` 第二参语义
+
+- 落盘段（4139–4144）：`useInstancedDraw = batchEnabled_ || (instSlotActive_ && runMode_)`；true→`DrawInstanced(4,count,0,startInstanceLocation)`（4142）；false→`Draw(4,0)`（4144）。
+- D3D11 语义：`Draw(VertexCount, StartVertexLocation)`，第二参 0 为起始顶点位置，**非实例数**；`SV_VertexID` 索引四角 `corner[0..3]`。本 TU 驱动 Draw 仅 4142/4144 两处；当前源码已无第二处 `Draw(4,count)`。
+- 复验规格（交 B5，未执行）：SV_VertexID∈{0..3} 无实例偏移；单图元 vs 实例化批次 CMP_DETAIL 逐像素；INST_SLOT=1 run/BATCH=0 回归 SLOTID 不卡 0；与 CPU 参考帧 1-ULP/像素中心比对。结果【待核验】。
+
+### 3.4 台账 09：legacy 逐图元比较/复制状态模板
+
+- 源码（4208–4212）：`hasPrevTmpl_ && memcmp(prevTmpl_, tmpl, sizeof(tmpl))!=0 → ++stDiff_;` 随后**无条件** `memcpy(prevTmpl_, tmpl, sizeof(tmpl)); hasPrevTmpl_=true;`。
+- 本 TU 内读者：`prevTmpl_/hasPrevTmpl_` 仅 4209–4212 读写；`stDiff_` 仅 4467 定义、5858 输出。跨 TU 读者与复位时机【待核验】；「无业务语义依赖」须跨文件读者核实后定论。候选：诊断关闭时跳过 memcmp/memcpy（G2 获批后）；80 字 memcmp+80 字 memcpy/图元实际开销【待核验】。
+
+### 3.5 RING 生命周期
+
+#### 3.5.1 创建 Desc、返回值、规范冲突、能力查询
+
+- 声明 1408–1409；`makeStructured` Desc（1503–1511）：`ByteWidth/Usage/BindFlags/CPUAccessFlags/MiscFlags=BUFFER_STRUCTURED/StructureByteStride=4`；`CreateBuffer`/`CreateShaderResourceView` 非 S_OK 即 `return false`（1514–1522）。
+- primsBuf 实参（1832–1839）：`primDynamic=dynamicPrims||ringActive`；`primUsage=primDynamic?DYNAMIC:DEFAULT`；`primCpu=primDynamic?CPU_ACCESS_WRITE:0`；`primBufBytes=ringActive?ringCapacityBytes:(kRunMaxPrims*kPrimBytes)`。
+- **ringActive 实际 Desc**：Usage=DYNAMIC；BindFlags=SHADER_RESOURCE；CPUAccessFlags=CPU_ACCESS_WRITE；MiscFlags=BUFFER_STRUCTURED；Stride=4；ByteWidth=ringCapacityBytes_。
+- **规范冲突（如实登记，创建合法性待实测）**：Microsoft Learn `D3D11_RESOURCE_MISC_FLAG` Remarks：「The D3D11_RESOURCE_MISC_FLAG cannot be used when creating resources with D3D11_CPU_ACCESS flags.」`BUFFER_STRUCTURED`（MISC）与 `CPU_ACCESS_WRITE` 同 Desc；该创建合法性先于 Map 的 NO_OVERWRITE 合规性。本步未编译未实跑，CreateBuffer 实际返回/Debug Layer 表现/WARP-REF 兜底均未实测。
+- 返回值/失败回退：`makeStructured` 失败→`return false`；`initDx11Ctx` 1838–1840 收到 false 直接 `return false`，上下文初始化失败；`dxReady_` 保持 false，后续走 cpuDraw/legacy 逐图元。创建期无「换 Desc 重建缓冲」的运行时回退；CreateBuffer 失败后外层回退行为在补齐调用链证据前保持条件化。
+- **`MapNoOverwriteOnDynamicBufferSRV`（D3D11.1，D3D11_FEATURE_D3D11_OPTIONS）是独立前置条件**，不能替代创建合法性分析。源码实证：现有 `CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS)` 仅用于 INST_SLOT 门控（1589–1607），`opt.ConstantBufferOffsetting` 仅记日志；**全文件未查询 `MapNoOverwriteOnDynamicBufferSRV`**（grep 无命中；本 TU 亦无 `ID3D11Query`/fence）。目标 GPU（HD 4400）NO_OVERWRITE 动态 SRV 支持性【待核验】。
+- 开关/容量（2046–2088）：`ringActive_ = ringUploadWanted_ && runBatch_`（无 RUNBATCH 惰性无效）；容量默认 32 MiB，非法/0 回退 32 MiB，clamp 16–64 MiB，按 320B 对齐向下。
+
+#### 3.5.2 绑定读取方式（3433–3459）
+
+VS `VSSetShaderResources(2,1,{primsSrv})`（3433–3435）；PS `PSSetShaderResources(0,3,{tablesSrv,clutSrv,primsSrv})`（3442–3443）；slotCb 绑 VS/PS b0（3436–3439、3444–3447）；IA INST_SLOT 绑 `slotInstBuf`（3453–3459），**不是 primsBuf**；primsBuf 不作 IA VB、不作 CBV。
+
+#### 3.5.3 生命周期：入口/锁/返回/末尾 flush/区间对应
+
+- 入口锁 `std::lock_guard<std::mutex> lk(m_);`（2359），持有到函数退出（2575）；跨 run 顺序由 `m_` 串行化；本 TU 内未见另一处释放 `m_` 的早返。
+- 早返路径（均回逐图元 `submitOneLocked`）：2352–2357、2405–2416、2419–2433、2457–2469、2478–2490。
+- Phase 1 纯填 staging（2436–2456）；上传 `uploadBytes=count*kPrimBytes`（2473），`uploadRunSlots(uploadBytes)`（2475）。
+- Phase 2（2499–2557）：`runMode_=true; batchPending_=0; runSlotFail_=false; runFailFirst_=0; abortAt=0xFFFFFFFFu`（2499–2504）；填充失败→`flushPending(2u)`（2515），`runSlotFail_` 置位则 `abortAt=runFailFirst_; break;`（2516–2526）；否则 `accumulateRunSlot`（2540），置位则 `abortAt=runFailFirst_; break;`（2541–2549）。
+- **Phase 2 末尾 flush（关键前提静态位置）**：`if (abortAt==0xFFFFFFFFu) { flushPending(2u); if (runSlotFail_) abortAt=runFailFirst_; }`（2551–2556）；随后 `runMode_=false`（2557）。本 run 已累积、未被中途打断的批次，在 `SubmitRun` 返回前经此末尾 flush 发出 draw。
+- 后缀重提（2558–2573）：`abortAt!=0xFFFFFFFFu`→清空半累积批次（2563–2565）→legacy 循环 `[abortAt,count)` 经 `submitOneLocked` 重提（2566–2573）；更早批次已画。
+- flushPending 内失败早返：空批 3941–3942；`!dxReady_||!ctx||!primsBuf` 3948–3953；ring slotCb 失败 3979–3987；inst/普通 slotCb 失败 3989–4006；legacy ring `updateSlotBase(0)` 失败 4016–4023；legacy `updateSlotBase(0)` 失败 4025–4030；legacy Map WRITE_DISCARD 失败 4039–4057。实际 draw 4130–4149；批次计数 `++gpuBatches_`（4173）。
+- **区间对应（静态核对一致）**：写入字节区间 `[baseBytes, baseBytes+bytes)`；槽位区间 `[baseBytes/320, baseBytes/320+count)` = `[ringRunBaseSlot_, ringRunBaseSlot_+count)`；shader 读取 `ringFirst=ringRunBaseSlot_+batchFirst_`（3979），slotCb 叠加 SV_InstanceID（注释 3971–3973），批次第 k 槽读 `ringFirst+k`；写指针每次按 `bytes=count×320B` 推进（4345），DISCARD/legacy/溢出归零（4314、4067）。
+- 覆盖路径：首帧/新帧 `newFrame=(ringFrameId_!=frameId)`（4292–4293）→ WRITE_DISCARD，写指针归零；跨帧同帧追加→WRITE_NO_OVERWRITE；legacy 交替→legacy Map WRITE_DISCARD，Unmap 后 `ringWriteBytes_=0; ringDiscardPending_=true; ++ringLegacyDiscard_`（4067–4069），强制下次 run DISCARD；失败路径 Map 失败/超容量不上传、保留 pending DISCARD，整 run 回 legacy 逐图元。
+
+#### 3.5.4 容量边界与算术（本步计算，计算器核对）
+
+- 16 MiB=16,777,216 B→对齐后 **16,776,960 B（52,428 槽）**，尾差 **256 B**；32 MiB=33,554,432 B→对齐后 **33,554,240 B（104,857 槽）**，尾差 **192 B**。对齐后容量为 320B 整数倍，不能「恰好填满」到原始 16/32 MiB 字节数；末 run 可落地 `W+bytes==C`（对齐后 C）。
+- 最大不越界：`W+n×320 ≤ C`；下一 run 触发回绕：`W+bytes > C`→整次 run 上传前判溢出（4294–4295），WRITE_DISCARD 重命名；**单次上传不拆环两端**（单次 Map 内 memcpy 到 `baseBytes` 一处，4339–4341）。
+- 5 类受控压测用例（交 B5/G2，未执行）：恰好填满 / 跨界回绕 / 帧内多次回绕 / legacy 交替 / 失败注入。每例写明起始写指针与 run 长度控制、预期映射类型（DISCARD/NO_OVERWRITE）、计数变化（`ringRuns_/ringBytesUsed_/ringAllocFail_/ringMidFrameDiscard_/ringLegacyDiscard_`）、帧/提交序号对齐（`lastCallNo_/frameId/ringFrameId_`）、CMP_DETAIL 重复/遗漏检测。规格全文见证据 §5.4.2。
+
+#### 3.5.5 历史 A/B 可得性边界与原始行定位
+
+- 材料：仅已落盘 `_diag\r9_g2_ring_analyze.out.txt`（101 行）；上游逐帧/逐 present 原始记录与采集器 stderr 未附。本步未重跑采集器、未独立重算窗口/分母。
+- 关键原始行（证据 §5.5.2 逐行定位）：段一第 7 行 `b1 240 -1 True True 66 270 70.69 355.05 …84`；第 8 行 `r1 240 -1 True True 56 340 15.19 328.11 …37`；第 9 行 `b2 191 0 False True 96 150 52.23 180.28 …11`；第 10 行 `b3 240 -1 True True 92 230 86.33 267.71 …41`；第 11–14 行 r2/r3/r2b/r3b 退出 `-1073741510`（0xC000013A）、WindowFound=False。段二第 25–34 行 upd_diag 窗聚合；段三第 57–79 行 r1 steady 窗：前两窗（Present 110–130）Upd=0.03（加载/菜单）；Present 130–310 窗 UpdMsPerPresent **16.02–24.38 ms**（最低 16.02 见 250–260 行 71，最高 24.38 见 160–170 行 62）；末三窗 35.27→68.77→73.90 末窗回弹。
+- 口径/排除项（基于报告自述，未独立重算）：Upd/Draw MsPerPresent 为窗内每 present 平均；RunSlots/SlotCb/Other/UploadSum MsPerFrame 为窗内每帧分解；combat 窗阈值 `present>=120`；steady 为 10-present 滑动窗（列头 PresentFrom/PresentTo，按 present 序号非秒）。限制：单次 A/B 未配对随机；present 分母 b1=270、r1=340 未对齐；b2/b3 非 RING；r2/r3/r2b/r3b 退出码异常无窗数据；GpuPrims 列截断；r1 末三窗回弹原因报告未解释。CSV（98–100 行）未打开核对一致性【待核验】。
+- **可得性声明**：若后续门禁要求独立复核 A/B 数值而上游原始日志仍不可得，该项登记为「**该项 G1 未完成，交后续门禁处置**」；本步不称独立复核完成。
+
+#### 3.5.6 失败路径静态分析
+
+- `runFailFirst_` 后缀重提链：flush 失败置 `runSlotFail_=true; runFailFirst_=batchFirst_`（3982–3983、4001–4002）→Phase 2 `abortAt=runFailFirst_; break`（2516–2526、2541–2549）→清空半累积批次→legacy `[abortAt,count)` `submitOneLocked` 重提（2563–2573）。前缀已画与后缀重提之间**是否重复/遗漏**，源码未见去重/遗漏计数；等价性须 CMP_DETAIL 逐帧验证，不能证明的保留待验证。
+- `slotCbBroken_` 粘性：slotCb Map 失败→`++slotFail_; slotCbBroken_=true`（3501–3502）；2352 起本会话禁用 run 偏移快路径；定义 4527（`sticky: disable run offset forever`）。后续失败是否再次置位/计数【待核验】。
+
+### 3.6 M2 rev2 边界
+
+- 当前 M1（源码实证，证据 §7.1）：`hwEvaluate` 拒绝非三角族/fbpsm≠0/zmask==0 或 ztst≠ALWAYS/DATE/ABE/PABE/FBA/ATE/FGE/DTHE/COLCLAMP/FBMSK（3555–3625+）；DSV `D32_FLOAT`（1928/1935），`DepthWriteMask=ZERO`（1952），`DepthEnable=FALSE`（1951），`BlendEnable=FALSE`（1942）；**当前源码无 `SRC1_ALPHA`/双源混合**（grep 0 命中）。
+- rev2 冲突原文（【历史复核】`r9_g2_b1_m2_rev1.md` 第 9、18 行）：「禁止把 ZMSK=0 回退 UAV」「M2 首版即对 ZMSK=0 建 D32_FLOAT DSV 并 DepthWriteMask=ALL」。该口径与任务书 §3.3 冲突，**须在 rev3 撤销**。
+- §3.3 改判口径：ZMSK=0 是优先研究高频候选；只有完整联合状态、深度精度、混合、页交接均证明等价才进原生 D32F；**任何不支持或未证明安全的状态（含 ZMSK=0）必须保序回退 UAV**；覆盖率不达标不得通过禁止回退强行达标；禁 `DepthEnable=TRUE` 时常数 z=0 冒充深度测试。
+- rev3 清单（后续设计要求，**不是已实现/已验证**）：红线改写；覆盖率口径（边际/历史预测不相乘，新 SURVEY 按提交顺序+联合状态统计）；状态测试矩阵；双源混合 FL10_1+ 能力检测与回退；深度精度双帧 1-ULP 验证；启动门控 `HW_RT_M2=0` 与 M1 逐字节一致。联合状态覆盖、双源混合能力与数值精度、深度与 Z 页交接继续列为【待核验】。
+
+## 4. 未验证 / 待核验项清单（不得写成已验证结论）
+
+1. CreateBuffer 实际返回 S_OK 与否、Debug Layer 告警/错误级别、WARP/REF 兜底表现（本步未编译未实跑）。
+2. `MapNoOverwriteOnDynamicBufferSRV` 目标 GPU（HD 4400）支持性；源码未查询该特性。
+3. 源码未见 fence/Query 跟踪先前 run 完成；回绕/帧内 DISCARD 是否波及在途槽位【未证明，后续阻塞项】。
+4. `runFailFirst_` 后缀重提与已画前缀之间是否重复/遗漏，须 CMP_DETAIL 逐帧等价验证。
+5. 06/07/08/09 全部性能数字、战斗窗真实 `avgBatch/ovl` 分母、07 回退复制字节/等待时长/性能占比、08 复验结果、09 模板比较/复制实际开销。
+6. 跨 TU 读者与 `prevTmpl_/hasPrevTmpl_` 复位时机。
+7. 历史 A/B 上游原始日志缺失；独立复核未完成项交后续门禁处置；CSV 与报告数值一致性未核对。
+8. M2 联合状态覆盖率、目标 GPU 双源混合能力与数值精度、深度与 Z 页 swizzle/resolve/pull 交接闭环。
+9. CreateBuffer 失败后外层调用链是否存在除 `dxReady_=false` 外的其他早返/报错分支（G2 设计期携带复核项，见 §5 注记 2）。
+10. B5 测试注册与 08 复验测试结果；G1 未改 CMake/测试源。
+
+## 5. 裁决回执身份字段与原句（逐字摘录）
+
+### 5.1 Gemini 4 Neon 回执（`_diag\r10_b1r_g1-s2_reply_gemini.md`）
+
+- 生效配置（第 1 行）：`模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY`
+- 执行阶段（第 3 行）：`ROUTED -> STREAMING -> COMPLETED`
+- 实际响应模型（第 4 行）：`实际响应模型: 4 Neon`
+- 会话坐标（第 5 行）：`conversationId=c_21dcc14cc59f9bcc requestId=r_7fb5705bfc0bee39 responseId=rc_7ec8afcee1e087d1`
+- `模型输出:`（第 12 行）后正文非空。
+- 裁决原句（第 13 行）：**「裁决结论：【对／通过】；【放行进入 G1 Gate 汇总】（Gemini 4 Neon 单通道终裁，无阻塞返工项；文末附 2 条非阻塞笔误与后续携带复核注记，汇入 G1 Gate 汇总时顺手修正即可）。」**
+- 最终指令（第 45 行）：**「B1R 的 G1 Step 2 通过并放行，可携带上述 2 条注记直接进入 G1 Gate 汇总。」**
+- comm log（`_diag\r10_comm_log.md`，2026-12-18 17:33:02）：`- 2026-12-18 17:33:02 | B1R/G1-S2 | gemini=True (ok conv=c_21dcc14cc59f9bcc attempt=2) -> C:\Users\nb\Desktop\zhz3\_diag\r10_b1r_g1-s2_reply_gemini.md | gpt=SKIPPED (user directive 2026-12-18: Gemini-4-only)`
+- 退出码：0；封装输出 `GEMINI_ONLY_REPLY_RECEIVED`。
+
+### 5.2 GPT 通道（按 17:25 指令停用）
+
+- `gpt=SKIPPED (user directive 2026-12-18: Gemini-4-only)`；未启动 chatgpt-web-mcp、未生成 GPT 回执、未做会话/锁绕过。attempt-1 投递缺漏回执备份于 `_diag\r10_b1r_g1-s2_reply_gemini_attempt1.md`（不计 §7.4 内容打回）。
+
+## 6. 非阻塞校准注记（Gemini 回执 §3，已据实修正证据/prompt）
+
+1. **历史 A/B 时间口径**：段三列头为 `PresentFrom/PresentTo`（present 序号，非秒）；r1 Present 130–310 窗 UpdMsPerPresent 区间 **16.02–24.38 ms**（最低 16.02 行 71，最高 24.38 行 62）；原「130s 起 17–24ms」表述已在证据 §5.5.2 与 prompt §3.5.5 更正。
+2. **G2 设计期携带复核项**（不阻塞 G1）：① `initDx11Ctx` 收到 `makeStructured` 返回 `false` 后外层调用链是否存在除 `dxReady_=false` 外的其他早返/错误分支；② `ringFirst = ringRunBaseSlot_ + batchFirst_` 与 `slotCb`/`SV_InstanceID` 在 `INST_SLOT` 开/关两种模式下的偏移叠加关系。
+
+## 7. 产出文件清单（绝对路径）
+
+- 证据：`C:\Users\nb\Desktop\zhz3\_diag\r10_b1r_g1-s2_evidence.md`
+- prompt：`C:\Users\nb\Desktop\zhz3\_diag\r10_b1r_g1-s2_prompt.md`
+- 内联附录派生件：`C:\Users\nb\Desktop\zhz3\_diag\r10_b1r_g1-s2_prompt_with_evidence.md`
+- Gemini 回执：`C:\Users\nb\Desktop\zhz3\_diag\r10_b1r_g1-s2_reply_gemini.md`
+- attempt-1 备份：`C:\Users\nb\Desktop\zhz3\_diag\r10_b1r_g1-s2_reply_gemini_attempt1.md`
+- 本报告：`C:\Users\nb\Desktop\zhz3\_diag\r10_b1r_g1-s2_report.md`
+
+===== END FILE =====
+===== FILE: r10_b1r_g2-0_report.md | Size=12906 | Hash=3F392CD07741 =====
+# B1R · G2-0 报告（N6 携带项复核 + RING CreateBuffer 追查）
+
+- 代理：B1R；阶段：G2 · Step G2-0；时间：2026-12-18（UTC+8）；纪律：只读，未编译/未实跑/未改源码/CMake/测试/配置/默认开关。
+- 基线：HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；主后端 cpp 272,023 B，SHA256 前缀 `4E68912DA082`；`ctest -N` Total Tests: 0（仅未注册）。源码文件：`PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp`（下称 cpp）。
+- 证据分层：【源码实证】= 本步当场 Read 当前磁盘源码；【规范引用】= Microsoft Learn；【待核验/未证明】= 未编译实跑或需跨文件/受控验证。
+
+## 1. N6-① `makeStructured` 返回 false 后的外层调用链早返分支
+
+### 1.1 构造器失败点（源码实证，cpp 1500–1525）
+
+```cpp
+1500  bool makeStructured(ID3D11Device *dev, uint32_t bytes, uint32_t bind, const void *init, ID3D11Buffer **buf, ID3D11ShaderResourceView **srv,
+1501                      D3D11_USAGE usage = D3D11_USAGE_DEFAULT, UINT cpuAccess = 0u)
+1502  {
+1503      D3D11_BUFFER_DESC bd{};
+1504      bd.ByteWidth = bytes;
+1507      bd.Usage = init ? D3D11_USAGE_IMMUTABLE : usage;
+1508      bd.BindFlags = bind;
+1509      bd.CPUAccessFlags = init ? 0u : cpuAccess;
+1510      bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+1511      bd.StructureByteStride = 4;
+1514      if (dev->CreateBuffer(&bd, init ? &sd : nullptr, buf) != S_OK)
+1515          return false;
+1516      if (srv)
+1518          D3D11_SHADER_RESOURCE_VIEW_DESC srd{};
+1519          srd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+1520          srd.Buffer.NumElements = bytes / 4;
+1521          if (dev->CreateShaderResourceView(*buf, &srd, srv) != S_OK)
+1522              return false;
+1523      }
+1524      return true;
+1525  }
+```
+
+### 1.2 initDx11Ctx 内全部调用点与失败回退（源码实证）
+
+| # | 行号 | 目标对象 | 失败处理（原文/要点） |
+|---|---|---|---|
+| 1 | 1781–1782 | `vramBuf`（UAV+SRV，kVramSize） | `if (!makeStructured(...)) return false;` |
+| 2 | 1787–1788 | `vramUav` | `CreateUnorderedAccessView(...) != S_OK) return false;` |
+| 3 | 1793–1794 | `vramStaging`（STAGING/READ） | `CreateBuffer(...) != S_OK) return false;` |
+| 4 | 1805–1808 | 页表缺失 | `std::printf("[dx11] page table %d missing\n"); return false;` |
+| 5 | 1814–1817 | 页表总长 ≠ 1441792 | `std::printf(...); return false;` |
+| 6 | 1819–1820 | `tablesBuf/tablesSrv` | `if (!makeStructured(...)) return false;` |
+| 7 | 1826–1827 | `clutBuf/clutSrv` | `if (!makeStructured(...)) return false;` |
+| 8 | 1838–1840 | `primsBuf/primsSrv`（RING 缓冲） | `if (!makeStructured(...)) return false;` → `return false;` |
+| 9 | 1864–1865 | `slotCb`（DYNAMIC/CB） | `CreateBuffer(...) != S_OK) return false;` |
+| 10 | 1884–1888 | `slotInstBuf`（identity VB） | `CreateBuffer(...) != S_OK)` → `failReason="slot instance buffer creation failed"; return false;` |
+
+### 1.3 外层 `Initialize` 接收 false 后的分支（源码实证，2228–2260）
+
+```cpp
+2228  if (!dxReady_ && !dxFailed_)
+2229  {
+2230      initFailDetail_.clear();
+2231      bool instSlotSupported = false;
+2232      dxReady_ = initDx11Ctx(initFailDetail_, dynamicRing_, probeMode_,
+2233                             instSlotWanted_, instSlotSupported,
+2234                             hwRtWanted_, hwRtReady_,
+2235                             ringActive_, ringCapacityBytes_);
+2238      instSlotActive_ = dxReady_ && instSlotSupported;
+2239      if (dxReady_)
+2240      {
+2243          lastSlotBaseWritten_ = 0u;
+2244          lastProbeWritten_ = probeMode_;
+2245          lastInstWritten_ = instSlotActive_ ? 1u : 0u;
+2249          pushAll();
+2250      }
+2251      else
+2252      {
+2256          dxFailed_ = true;
+2257          if (initFailDetail_.empty())
+2258              initFailDetail_ = "DX11 initialization failed";
+2259          ps2xRendererFailureNotice("dx11-gs", initFailDetail_.c_str());
+2260      }
+2261  }
+```
+
+**结论（N6-①）**：
+- `initDx11Ctx` 内部除上表 10 个失败点外，**未发现其他早返分支**；设备创建失败（1567–1580）走 HW→WARP 兜底，两者均失败才 `return false`（1575–1579）。`g_dx.tried` 缓存：第二次调用直接返回缓存的 `g_dx.ok`（1532–1533）。
+- 外层 `Initialize` 收到 false：置 `dxFailed_=true` 粘性，调 `ps2xRendererFailureNotice("dx11-gs", ...)` 通知玩家；**无「换 Desc 重建缓冲」或「降级到另一资源方案」的运行时回退**。
+- 下游兜底（本 TU 内实证）：`Submit` 2319 `!dxReady_`→`cpuDraw`；`SubmitRun` 2352/2405/2419/2457/2478 各失败路径回逐图元 `submitOneLocked`；`pullGpu` 2890–2891 `!dxReady_` 直接返回；`pushGpu` 2836–2840 无脏页/未就绪跳过。
+- **跨 TU 未核验**：谁在 `Initialize` 之外持有后端实例、设备丢失后是否触发后端重建，属本文件之外的调用链，本步不推断为已兜底。
+- 注意：HW_RT 颜色/深度目标创建失败**只禁用 HW_RT**（1894 注释；1964–1968 `hwRtReady` 门控），不使整个上下文失败；与上表 RING/主缓冲失败回退不同。
+
+## 2. N6-② `ringFirst=ringRunBaseSlot_+batchFirst_` 与 slotCb/SV_InstanceID 两模式偏移叠加
+
+### 2.1 VS 着色器索引公式（源码实证，cpp 697–713）
+
+```hlsl
+697  VSOut main(uint vid : SV_VertexID, uint iid : SV_InstanceID, uint slotIdx : SLOTID)
+711  const uint base = (g_instMode != 0u)
+712      ? (slotIdx * STRIDE + BBOX)
+713      : ((iid + g_slotBase) * STRIDE + BBOX);
+```
+- `g_instMode=1`：索引取 identity VB 的 `slotIdx`（+运行时 StartInstanceLocation 偏移）；
+- `g_instMode=0`：索引取 `iid + g_slotBase`（逐子批次 cbuffer 基址）。
+
+### 2.2 后端三分支（源码实证，3968–4007）
+
+```cpp
+3968  UINT startInstanceLocation = 0;
+3969  if (runMode_)
+3970  {
+3974      if (ringActive_)
+3975      {
+3979          const uint32_t ringFirst = ringRunBaseSlot_ + batchFirst_;
+3980          if (!updateSlotBase(ringFirst, /*forceLegacyInst=*/true))
+3981          { runSlotFail_ = true; runFailFirst_ = batchFirst_; ... return; }
+3988      }
+3989      else if (instSlotActive_)
+3990      {
+3993          startInstanceLocation = static_cast<UINT>(batchFirst_);
+3994      }
+3995      else if (!updateSlotBase(batchFirst_))
+3996      { runSlotFail_ = true; runFailFirst_ = batchFirst_; ... return; }
+3997  }
+```
+
+`updateSlotBase` 写 cbuffer（3481–3518）：
+```cpp
+3481  const uint32_t instWord =
+3482      (forceLegacyInst || !instSlotActive_) ? 0u : 1u;
+3517  const uint32_t slotData[4] = {first, probeMode_, instWord, 0u};
+```
+
+### 2.3 两模式实际索引计算与结论
+
+| 模式 | 条件 | 运行时写入 | cbuffer 实例字 | 着色器实际槽位索引 |
+|---|---|---|---|---|
+| **A：RING（ringActive_）** | `runMode_ && ringActive_` | `startInstanceLocation=0`；`g_slotBase=ringFirst=ringRunBaseSlot_+batchFirst_`（3979–3980） | `instWord=0`（forceLegacyInst，3481–3482） | 公式 `iid + ringFirst`（713 行 legacy 分支）；批次第 k 槽读 `ringRunBaseSlot_+batchFirst_+k` |
+| **B：INST_SLOT（非 ring）** | `runMode_ && instSlotActive_ && !ringActive_` | `startInstanceLocation=batchFirst_`（3993）；identity VB 带 `SLOTID=i`（1875–1877）；`g_instMode=1` 初始化常驻（1861、2245） | `instWord=1` | 公式 `slotIdx*STRIDE`（711–712）；VS 收到绝对槽 `i+batchFirst_` |
+| **C：legacy 无 INST_SLOT** | `runMode_ && !instSlotActive_` | `g_slotBase=batchFirst_`（3995） | `instWord=0` | `iid+batchFirst_`（713） |
+
+- 非 run legacy 批次（4008–4030）：复位 `g_slotBase=0`；INST_SLOT 模式 VS 忽略 `g_slotBase`，常驻 `g_instMode=1` 不重 Map；RING run 强制 inst=0 后恢复常驻字（4015–4016 注释）。
+- **结论**：两模式索引叠加链路在静态源码内闭环——RING 路径因 identity VB 仅 `kRunMaxPrims=512` 条、无法寻址 ring 偏移（3976–3978 注释），故强制走 cbuffer 基址；INST_SLOT 路径走 StartInstanceLocation+identity VB。
+- **PS 端槽位读取路径（源码实证）**：主 PS cbuffer 仅 `g_slotBase/g_probeMode`（734），主 PS 体 `uint b = (iid + g_slotBase) * STRIDE`（1385）；HW PS 1696 `o.slot = (g_instMode != 0u) ? slotIdx : (iid + g_slotBase)`。即槽位索引由 VS 与 PS 各自按 cbuffer（b0）/identity VB 计算，**不经 VS 插值器传槽位**。
+- **残留状态观察（静态推断，未证明，列入后续阻塞项）**：`ringActive_` 与 `instSlotActive_` 由两个独立 env 开关决定（2109–2111 INST_SLOT；2088 RING），同会话可共存。RING 批次经 `updateSlotBase(ringFirst, forceLegacyInst=true)` 把 `instWord=0` 写入 cbuffer 并缓存（3481–3482、3488–3495）；其后若进入 INST_SLOT 非 ring 批次（3989–3994），分支只设 `startInstanceLocation=batchFirst_`，**未调 `updateSlotBase` 恢复 `instWord=1`**。此时 VS/PS legacy 公式仍取残留 `g_slotBase`，与 StartInstanceLocation 偏移是否叠加出错，无运行时 trace，不能判为已正确。非 run legacy 批次复位 `g_slotBase=0`（4016–4023）；INST_SLOT 常驻 `g_instMode=1` 在 RING 强制 inst=0 后是否被恢复，源码未见显式回写。
+
+## 3. N6-③ RING `CreateBuffer` Desc / 返回值 / 失败回退 / 能力探测现状（静态追到行号）
+
+### 3.1 实际 Desc（源码实证，1832–1839 + 1503–1511）
+
+```cpp
+1832  const bool primDynamic = dynamicPrims || ringActive;
+1833  const D3D11_USAGE primUsage = primDynamic ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT;
+1834  const UINT primCpu = primDynamic ? D3D11_CPU_ACCESS_WRITE : 0u;
+1835  const UINT primBufBytes = ringActive
+1836      ? ringCapacityBytes
+1837      : static_cast<UINT>(kRunMaxPrims * kPrimBytes);
+1838  if (!makeStructured(g_dx.dev, primBufBytes, D3D11_BIND_SHADER_RESOURCE, nullptr,
+1839                      &g_dx.primsBuf, &g_dx.primsSrv, primUsage, primCpu))
+1840      return false;
+```
+- ringActive 时：`Usage=DYNAMIC`；`BindFlags=SHADER_RESOURCE`；`CPUAccessFlags=CPU_ACCESS_WRITE`；`MiscFlags=BUFFER_STRUCTURED`；`StructureByteStride=4`；`ByteWidth=ringCapacityBytes_`。
+
+### 3.2 规范冲突（如实登记，创建合法性待实测）
+
+- 【规范引用】Microsoft Learn `D3D11_RESOURCE_MISC_FLAG` Remarks：「The D3D11_RESOURCE_MISC_FLAG cannot be used when creating resources with D3D11_CPU_ACCESS flags.」
+- **冲突已登记**：`BUFFER_STRUCTURED`（MISC）与 `CPU_ACCESS_WRITE`（CPU 访问）同 Desc；该创建合法性先于 Map 的 NO_OVERWRITE 合规性。本步未编译未实跑，CreateBuffer 实际返回、Debug Layer 告警/错误级别、WARP/REF 兜底均未实测。
+- 返回值/失败回退：见 §1.2 第 8 行；外层 `Initialize` 见 §1.3。创建期无「换 Desc 重建缓冲」运行时回退；外层除 `dxReady_=false`+失败通知外的其他早返/报错分支，本 TU 内未发现（跨 TU 未核验）。
+
+### 3.3 `MapNoOverwriteOnDynamicBufferSRV` 探测现状（如实写）
+
+- 【规范引用】该选项（`D3D11_FEATURE_D3D11_OPTIONS`，D3D11.1）是独立前置条件，不能由创建合法性分析替代。
+- 源码实证：现有 `CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS)`（1592–1597）仅用于 INST_SLOT 门控，读取 `opt.ConstantBufferOffsetting` 记日志（1598–1606）；**全文件未查询 `MapNoOverwriteOnDynamicBufferSRV`**（grep 无命中）；本 TU 内亦无 `ID3D11Query`/fence 跟踪先前 run 完成。
+- 目标 GPU（HD 4400）NO_OVERWRITE 动态 SRV 支持性【待核验】。
+
+## 4. 未验证 / 后续阻塞项清单
+
+1. CreateBuffer 在目标 GPU 的实际 S_OK/失败、Debug Layer 级别、WARP/REF 表现（本步未编译未实跑）。
+2. `MapNoOverwriteOnDynamicBufferSRV` 设备支持性；源码未探测该特性。
+3. 无 fence/Query 跟踪在途 GPU 读取；回绕/帧内 DISCARD 是否波及在途槽位【未证明】。
+4. RING/INST_SLOT/legacy 三模式同帧混合切换的 cbuffer/identity VB 残留状态与着色器行为；含 RING 强制 inst=0 后 INST_SLOT 批次是否恢复 `g_instMode=1`（3989–3994 无 Map 回写）【未证明】。
+5. 后端实例在 `Initialize` 之外的持有/重建链（跨 TU）【未核验】。
+6. `runFailFirst_` 后缀重提与已画前缀之间重复/遗漏等价性（G1 已列，待 CMP_DETAIL 逐帧验证）。
+
+## 5. 证据定位索引
+
+- makeStructured 构造器：cpp 1500–1525；调用点 1781、1787、1793、1805、1814、1819、1826、1838、1864、1884。
+- 外层 Initialize：cpp 2228–2260；设备创建 HW→WARP：1557–1580；tried 缓存：1532–1533。
+- VS 索引公式：cpp 697–713；运行时分支 3968–4007；updateSlotBase 3475–3524；identity VB 创建 1873–1890。
+- RING Desc：1832–1839；特性探测 1589–1607；上传/生命周期 4279–4355。
+
+===== END FILE =====

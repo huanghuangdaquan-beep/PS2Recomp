@@ -1,0 +1,1865 @@
+﻿===== FILE: r13_phase0_source_extract.md | Size=95012 | Hash=C226182DCF11 =====
+# ps2_dx11_gs_backend.cpp Phase-0/1 源码摘录（给评审/出方案用）
+
+文件: `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`  
+SHA256: `6E90552EF4D8CE5E3D6994D23855F9F16CF612DF781F1A83CE634B77FC419B6E`  行数: 7121  生成时间: 2026-12-19 14:57
+
+## 索引（当前行号）
+
+| 符号 | 行 | 说明 |
+|---|---|---|
+| kVsSrc | 897-944 | 共享 VS：bbox 四角展开，DrawInstanced(4,count)，SV_InstanceID 选 slot，输出 SV_Position（无 Z） |
+| kPsSrcA/B/C | 946-1618 | PS 基座：sampleTexture/shade/edge clip（UAV-RMW 与 HW PS 共用） |
+| HwBlendKey | 1625-1639 | W2 Dual-Source 混合键（enable/srcBlend/dstBlend/blendOp/factorKind/fix） |
+| HW VS/PS 构建 | 1991-2110 | 在 kVsSrc/psSrc 上打补丁：HW VS 加 slot:TEXCOORD0；HW PS 换 main（SV_Target0+SV_Target1.a，vram 移到 u1） |
+| mapW2Blend / getOrCreateHwBlend | 3977-4090 | ALPHA 寄存器 -> HwBlendKey 白名单映射 + 24 槽 BlendState 缓存 |
+| hwEvaluate | 4091-4229 | W2/M1 白名单判定（tri/fbpsm/z32hi/texFbOvl/texZOvl/date/abe/pabe/fba/ate/fge/dthe/colclamp/fbmsk/scissor/texpsm） |
+| noteHwEligibility | 4233-4302 | 每个 fill 成功图元调用：累计 hwBatchOk_，混合键/目标/scissor 不同则 HW_R_MIXED_STATE |
+| activateHwTarget / initHwPagesForBatch | 4308-4372 | RTV 目标激活（FBP/FBW/PSM）+ 脏页 host->RTV 反 swizzle（CPU UpdateSubresource） |
+| resolveHwRt | 4377-4435 | RTV -> staging Map(READ) -> host_（**CPU 同步回读**） |
+| bindHwState | 4440-4508 | 绑 RTV/DSV + hwVs/hwPs + 光栅/混合/深度状态 |
+| flushPending | 4631-4878 | 批次收尾：HW 候选 -> activate/init/bind -> DrawInstanced(4,count) 或 UAV 回退 |
+| gpuDraw | 4890-4962 | 逐图元：fillPrimFields/bbox 重叠拆分/pagesForRect/noteHwEligibility |
+| HW_RT 成员 | 5312-5360 | HwRtReason 枚举 + hwRtWanted_/hwW2_/hwBatch* 等 |
+
+## kVsSrc (HLSL) — 共享 bbox-quad VS  [L893-L944]
+
+```cpp
+  893:     // HLSL SM5.0 port of vk/gs_draw.vert + vk/gs_draw.frag. Prim block is a
+  894:     // single-primitive StructuredBuffer (vPrim == 0); VRAM writes use one Draw
+  895:     // per primitive, so the plain 32-bit RMW stays race-free (16-bit PSMs keep
+  896:     // the atomic half-word RMW of the GLSL). Z interpolation is double-single.
+  897:     static const char kVsSrc[] = R"hlsl(
+  898: StructuredBuffer<uint> prims : register(t2);
+  899: // Run-batch slot base. SV_InstanceID restarts at 0 for every Draw call and
+  900: // does NOT include StartInstanceLocation, so the host passes the first slot
+  901: // index of the flushed contiguous batch here. Default 0 = legacy packed batch.
+  902: // g_probeMode: R8-1 PERF_PROBE; 1 = early-out (no vertex expansion), 2 unused
+  903: // in shaders (Draw is skipped on the CPU side). 0 = baseline behavior.
+  904: // g_instMode: R8-3 INST_SLOT; 1 = use the per-instance SLOTID identity VB
+  905: // (absolute run slot) instead of iid+g_slotBase.
+  906: cbuffer Cb : register(b0) { uint g_slotBase; uint g_probeMode; uint g_instMode; };
+  907: 
+  908: static const uint STRIDE = 80u;
+  909: static const uint BBOX = 62u;
+  910: 
+  911: struct VSOut
+  912: {
+  913:     float4 pos : SV_Position;
+  914: };
+  915: 
+  916: VSOut main(uint vid : SV_VertexID, uint iid : SV_InstanceID, uint slotIdx : SLOTID)
+  917: {
+  918:     VSOut o;
+  919:     if (g_probeMode != 0u)
+  920:     {
+  921:         // R8-1 probe=1: keep the Draw call / constant upload / state bind on
+  922:         // the CPU side, but produce no geometry and no PS invocation.
+  923:         o.pos = float4(0.0, 0.0, 0.0, 0.0);
+  924:         return o;
+  925:     }
+  926:     // One instance per primitive slot in the batched prim buffer.
+  927:     // R8-3: g_instMode=1 -> slotIdx is the absolute run-slot index (the
+  928:     // identity VB is offset by StartInstanceLocation); otherwise the
+  929:     // legacy local-iid + per-subbatch g_slotBase path.
+  930:     const uint base = (g_instMode != 0u)
+  931:         ? (slotIdx * STRIDE + BBOX)
+  932:         : ((iid + g_slotBase) * STRIDE + BBOX);
+  933:     const float minX = float(int(prims[base + 0u]));
+  934:     const float maxX = float(int(prims[base + 1u])) + 1.0;
+  935:     const float minY = float(int(prims[base + 2u]));
+  936:     const float maxY = float(int(prims[base + 3u])) + 1.0;
+  937:     const float2 corner[4] = { float2(minX, minY), float2(maxX, minY), float2(minX, maxY), float2(maxX, maxY) };
+  938:     const float2 p = corner[vid];
+  939:     // 2048x2048 viewport, D3D11 maps NDC y=+1 to the top row: ndc = p / 1024 - 1 (x),
+  940:     // ndc.y = 1 - p.y / 1024 (GS pixel y grows downward)
+  941:     o.pos = float4(p.x / 1024.0 - 1.0, 1.0 - p.y / 1024.0, 0.0, 1.0);
+  942:     return o;
+  943: }
+  944: )hlsl";
+```
+
+## kPsSrcA/B/C (HLSL) — sampleTexture / shade / edge clip 基座  [L946-L1618]
+
+```cpp
+  946:     static const char kPsSrcA[] = R"hlsl(
+  947: RWStructuredBuffer<uint> vram : register(u0);
+  948: StructuredBuffer<uint> tbl : register(t0);
+  949: StructuredBuffer<uint> clut : register(t1);
+  950: StructuredBuffer<uint> prims : register(t2);
+  951: // Batch 0: optional pixel census UAV (u2). Only written by the PS when the
+  952: // pixel probe was injected at compile time (PS2X_DX11_PS_STATS=1); unused =>
+  953: // optimized out, u2 binding is ignored.
+  954: RWStructuredBuffer<uint> probePix : register(u2);
+  955: // g_probeMode: R8-1 PERF_PROBE=1 early-outs before any texture sample or
+  956: // Interlocked UAV RMW. 0 = baseline shading.
+  957: cbuffer Cb : register(b0) { uint g_slotBase; uint g_probeMode; };
+  958: 
+  959: static const uint STRIDE = 80u;
+  960: static const uint X0 = 0u, Y0 = 3u, Z0 = 6u, Q0 = 12u, S0 = 15u, T0 = 18u, RGBA0 = 21u, UV0 = 24u, FOG0 = 27u;
+  961: static const uint FLAGS = 30u, OFX = 31u, OFY = 32u, SCX0 = 33u, SCX1 = 34u, SCY0 = 35u, SCY1 = 36u;
+  962: static const uint FBP = 37u, FBW = 38u, FPSM = 39u, FBMSK = 40u, ZBP = 41u, ZPSM = 42u;
+  963: static const uint TEST = 43u, ALPHA = 44u, ALPHAFIX = 45u;
+  964: static const uint TBP0 = 46u, TBW = 47u, TPSM = 48u, TCC = 49u, TFX = 50u, CPSM = 51u, CSM = 52u, CSA = 53u;
+  965: static const uint TEXW = 54u, TEXH = 55u, CLAMP_LO = 56u, CLAMP_HI = 57u, TA0 = 58u, AEM = 59u, TA1 = 60u, FOGRGB = 61u;
+  966: static const uint SPR_UX0 = 66u, SPR_UY0 = 67u, SPR_U0F = 70u, SPR_V0F = 71u, SPR_U1F = 72u, SPR_V1F = 73u;
+  967: static const uint SPR_W = 74u, SPR_H = 75u, SPR_Z = 76u, FBA = 77u, CLUTSLOT = 78u;
+  968: 
+  969: static const uint F_SPRITE = 1u, F_IIP = 2u, F_TME = 4u, F_FST = 8u, F_FGE = 16u, F_ABE = 32u, F_PABE = 64u, F_LINEAR = 128u;
+  970: static const uint F_ZMASK = 256u;
+  971: 
+  972: // page-table offsets (in u16 entries) inside the Tables buffer
+  973: static const uint T_C32 = 0u, T_Z32 = 65536u, T_C16 = 131072u, T_C16S = 262144u, T_Z16 = 393216u, T_Z16S = 524288u;
+  974: static const uint T_P8 = 655360u, T_P4 = 917504u;
+  975: 
+  976: uint P(uint b, uint i) { return prims[b + i]; }
+  977: float PF(uint b, uint i) { return asfloat(prims[b + i]); }
+  978: int PI(uint b, uint i) { return int(prims[b + i]); }
+  979: 
+  980: int clampU8(int v) { return clamp(v, 0, 255); }
+  981: 
+  982: // ---- double-single (two-float) arithmetic: SM5 target has no fp64 ----
+  983: struct ds { float hi; float lo; };
+  984: ds dsMake(float hi, float lo) { ds d; d.hi = hi; d.lo = lo; return d; }
+  985: ds dsNeg(ds a) { return dsMake(-a.hi, -a.lo); }
+  986: ds dsAdd(ds a, ds b)
+  987: {
+  988:     float s = a.hi + b.hi;
+  989:     float v = s - a.hi;
+  990:     float e = (a.hi - (s - v)) + (b.hi - v);
+  991:     float w = a.lo + b.lo;
+  992:     e += w;
+  993:     float hi = s + e;
+  994:     return dsMake(hi, e - (hi - s));
+  995: }
+  996: void twoProd(float a, float b, out float p, out float e)
+  997: {
+  998:     p = a * b;
+  999:     const float C = 134217729.0;
+ 1000:     float ca = C * a;
+ 1001:     float ah = ca - (ca - a);
+ 1002:     float al = a - ah;
+ 1003:     float cb = C * b;
+ 1004:     float bh = cb - (cb - b);
+ 1005:     float bl = b - bh;
+ 1006:     e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+ 1007: }
+ 1008: ds dsMulF(ds a, float f)
+ 1009: {
+ 1010:     float p, e;
+ 1011:     twoProd(a.hi, f, p, e);
+ 1012:     e += a.lo * f;
+ 1013:     float hi = p + e;
+ 1014:     return dsMake(hi, e - (hi - p));
+ 1015: }
+ 1016: // IEEE754 double bits (lo32, hi32) -> double-single value. Exact for the
+ 1017: // 48-bit mantissa we keep; PS2 Z magnitudes (< 2^32) are covered exactly.
+ 1018: ds dsFromDoubleBits(uint lo, uint hi)
+ 1019: {
+ 1020:     uint sign = (hi >> 31) != 0u ? 1u : 0u;
+ 1021:     int e = int((hi >> 20) & 0x7FFu);
+ 1022:     if (e == 0)
+ 1023:         return dsMake(0.0, 0.0);
+ 1024:     int exp10 = e - 1023;
+ 1025:     uint mHi = (hi & 0xFFFFFu) << 3;
+ 1026:     uint top = 0x800000u | (mHi | (lo >> 29)); // 24-bit significand (implicit 1 + 23 bits)
+ 1027:     uint low24 = (lo >> 5) & 0xFFFFFFu;
+ 1028:     float fHi = float(top);
+ 1029:     float fLo = float(low24);
+ 1030:     if (exp10 > 60)
+ 1031:         exp10 = 60; // garbage guard: clamp absurd exponents
+ 1032:     if (exp10 < -60)
+ 1033:         return dsMake(0.0, 0.0);
+ 1034:     float sHi = exp2(float(exp10 - 23));
+ 1035:     float sLo = exp2(float(exp10 - 47));
+ 1036:     float h = fHi * sHi;
+ 1037:     float l = fLo * sLo;
+ 1038:     if (sign != 0u) { h = -h; l = -l; }
+ 1039:     return dsMake(h, l);
+ 1040: }
+ 1041: float dsToF(ds a) { return a.hi + a.lo; }
+ 1042: 
+ 1043: uint pixelAddr(uint tableOff, uint pageW, uint pageH, uint pixPerPage, uint base, uint bw, uint x, uint y)
+ 1044: {
+ 1045:     const uint basePage = base / 32u;
+ 1046:     const uint row = (y / pageH) * ((bw * 64u) / pageW);
+ 1047:     const uint col = x / pageW;
+ 1048:     const uint page = basePage + row + col;
+ 1049:     const uint idx = tableOff + (((base % 32u) * pageH + (y % pageH)) * pageW + (x % pageW));
+ 1050:     uint e = tbl[idx >> 1];
+ 1051:     e = ((idx & 1u) != 0u) ? (e >> 16) : (e & 0xFFFFu);
+ 1052:     return page * pixPerPage + e;
+ 1053: }
+ 1054: 
+ 1055: uint readPsm(uint psm, uint base, uint bw, uint x, uint y)
+ 1056: {
+ 1057:     uint a;
+ 1058:     switch (psm)
+ 1059:     {
+ 1060:     case 0u: // CT32
+ 1061:         a = pixelAddr(T_C32, 64u, 32u, 2048u, base, bw, x, y);
+ 1062:         return vram[a & 0xFFFFFu];
+ 1063:     case 1u: // CT24
+ 1064:         a = pixelAddr(T_C32, 64u, 32u, 2048u, base, bw, x, y);
+ 1065:         return vram[a & 0xFFFFFu] & 0x00FFFFFFu;
+ 1066:     case 48u: // Z32
+ 1067:         a = pixelAddr(T_Z32, 64u, 32u, 2048u, base, bw, x, y);
+ 1068:         return vram[a & 0xFFFFFu];
+ 1069:     case 49u: // Z24
+ 1070:         a = pixelAddr(T_Z32, 64u, 32u, 2048u, base, bw, x, y);
+ 1071:         return vram[a & 0xFFFFFu] & 0x00FFFFFFu;
+ 1072:     case 2u: case 10u: case 50u: case 58u:
+ 1073:     {
+ 1074:         uint off = (psm == 2u) ? T_C16 : (psm == 10u) ? T_C16S : (psm == 50u) ? T_Z16 : T_Z16S;
+ 1075:         a = pixelAddr(off, 64u, 64u, 4096u, base, bw, x, y);
+ 1076:         const uint byteAddr = (a * 2u) & 0x3FFFFEu;
+ 1077:         return (vram[byteAddr >> 2] >> ((byteAddr & 2u) * 8u)) & 0xFFFFu;
+ 1078:     }
+ 1079:     case 19u: // T8
+ 1080:     {
+ 1081:         a = pixelAddr(T_P8, 128u, 64u, 8192u, base, bw, x, y);
+ 1082:         const uint byteAddr = a & 0x3FFFFFu;
+ 1083:         return (vram[byteAddr >> 2] >> ((byteAddr & 3u) * 8u)) & 0xFFu;
+ 1084:     }
+ 1085:     case 20u: // T4
+ 1086:     {
+ 1087:         a = pixelAddr(T_P4, 128u, 128u, 16384u, base, bw, x, y);
+ 1088:         const uint bits = a * 4u;
+ 1089:         const uint byteAddr = (bits >> 3) & 0x3FFFFFu;
+ 1090:         return (vram[byteAddr >> 2] >> ((byteAddr & 3u) * 8u + (bits & 7u))) & 0xFu;
+ 1091:     }
+ 1092:     case 27u: // T8H
+ 1093:         a = pixelAddr(T_C32, 64u, 32u, 2048u, base, bw, x, y);
+ 1094:         return (vram[a & 0xFFFFFu] >> 24) & 0xFFu;
+ 1095:     case 36u: // T4HL
+ 1096:         a = pixelAddr(T_C32, 64u, 32u, 2048u, base, bw, x, y);
+ 1097:         return (vram[a & 0xFFFFFu] >> 24) & 0xFu;
+ 1098:     case 44u: // T4HH
+ 1099:         a = pixelAddr(T_C32, 64u, 32u, 2048u, base, bw, x, y);
+ 1100:         return (vram[a & 0xFFFFFu] >> 28) & 0xFu;
+ 1101:     }
+ 1102:     return 0xFFFF00FFu;
+ 1103: }
+ 1104: 
+ 1105: void writePsm(uint psm, uint base, uint bw, uint x, uint y, uint value)
+ 1106: {
+ 1107:     uint a;
+ 1108:     switch (psm)
+ 1109:     {
+ 1110:     case 0u:
+ 1111:         a = pixelAddr(T_C32, 64u, 32u, 2048u, base, bw, x, y);
+ 1112:         vram[a & 0xFFFFFu] = value;
+ 1113:         return;
+ 1114:     case 48u:
+ 1115:         a = pixelAddr(T_Z32, 64u, 32u, 2048u, base, bw, x, y);
+ 1116:         vram[a & 0xFFFFFu] = value;
+ 1117:         return;
+ 1118:     case 1u:
+ 1119:     {
+ 1120:         a = pixelAddr(T_C32, 64u, 32u, 2048u, base, bw, x, y);
+ 1121:         const uint w = a & 0xFFFFFu;
+ 1122:         vram[w] = (vram[w] & 0xFF000000u) | (value & 0x00FFFFFFu);
+ 1123:         return;
+ 1124:     }
+ 1125:     case 49u:
+ 1126:     {
+ 1127:         a = pixelAddr(T_Z32, 64u, 32u, 2048u, base, bw, x, y);
+ 1128:         const uint w = a & 0xFFFFFu;
+ 1129:         vram[w] = (vram[w] & 0xFF000000u) | (value & 0x00FFFFFFu);
+ 1130:         return;
+ 1131:     }
+ 1132:     case 2u: case 10u: case 50u: case 58u:
+ 1133:     {
+ 1134:         uint off = (psm == 2u) ? T_C16 : (psm == 10u) ? T_C16S : (psm == 50u) ? T_Z16 : T_Z16S;
+ 1135:         a = pixelAddr(off, 64u, 64u, 4096u, base, bw, x, y);
+ 1136:         const uint byteAddr = (a * 2u) & 0x3FFFFEu;
+ 1137:         const uint sh = (byteAddr & 2u) * 8u;
+ 1138:         uint old;
+ 1139:         InterlockedAnd(vram[byteAddr >> 2], ~(0xFFFFu << sh), old);
+ 1140:         InterlockedOr(vram[byteAddr >> 2], (value & 0xFFFFu) << sh, old);
+ 1141:         return;
+ 1142:     }
+ 1143:     }
+ 1144: }
+ 1145: 
+ 1146: uint rgba5551To8888(uint c)
+ 1147: {
+ 1148:     const uint r = ((c >> 0) & 0x1Fu) << 3;
+ 1149:     const uint g = ((c >> 5) & 0x1Fu) << 3;
+ 1150:     const uint b = ((c >> 10) & 0x1Fu) << 3;
+ 1151:     const uint a = ((c >> 15) & 1u) << 7;
+ 1152:     return r | (g << 8) | (b << 16) | (a << 24);
+ 1153: }
+ 1154: 
+ 1155: uint rgba8888To5551(uint c)
+ 1156: {
+ 1157:     const uint r = ((c >> 0) & 0xFFu) >> 3;
+ 1158:     const uint g = ((c >> 8) & 0xFFu) >> 3;
+ 1159:     const uint b = ((c >> 16) & 0xFFu) >> 3;
+ 1160:     const uint a = ((c >> 24) & 0xFFu) >> 7;
+ 1161:     return r | (g << 5) | (b << 10) | (a << 15);
+ 1162: }
+ 1163: 
+ 1164: uint applyTexa(uint b, uint psm, uint texel)
+ 1165: {
+ 1166:     if (psm == 0u)
+ 1167:         return texel;
+ 1168:     const uint r = texel & 0xFFu, g = (texel >> 8) & 0xFFu, bch = (texel >> 16) & 0xFFu;
+ 1169:     const bool rgbZero = (r == 0u && g == 0u && bch == 0u);
+ 1170:     uint a = (texel >> 24) & 0xFFu;
+ 1171:     const bool aem = P(b, AEM) != 0u;
+ 1172:     if (psm == 1u)
+ 1173:         a = (aem && rgbZero) ? 0u : P(b, TA0);
+ 1174:     else if (psm == 2u || psm == 10u)
+ 1175:     {
+ 1176:         if ((a & 0x80u) != 0u)
+ 1177:             a = P(b, TA1);
+ 1178:         else
+ 1179:             a = (aem && rgbZero) ? 0u : P(b, TA0);
+ 1180:     }
+ 1181:     return (texel & 0x00FFFFFFu) | (a << 24);
+ 1182: }
+ 1183: 
+ 1184: uint clutRead(uint b, uint i) { return (clut[P(b, CLUTSLOT) * 256u + (i >> 1)] >> ((i & 1u) * 16u)) & 0xFFFFu; }
+ 1185: 
+ 1186: uint lookupClut(uint b, uint index, uint cpsm, uint csa, uint sourcePsm)
+ 1187: {
+ 1188:     const bool sixteen = (cpsm == 2u || cpsm == 10u);
+ 1189:     const uint csaMask = sixteen ? 0x1Fu : 0x0Fu;
+ 1190:     const uint clutBase = (csa & csaMask) << 4;
+ 1191:     const bool four = (sourcePsm == 20u || sourcePsm == 36u || sourcePsm == 44u);
+ 1192:     const uint srcIndex = four ? (index & 0x0Fu) : index;
+ 1193:     const uint ci = (clutBase + srcIndex) & (sixteen ? 0x1FFu : 0x0FFu);
+ 1194:     if (cpsm == 0u)
+ 1195:         return applyTexa(b, cpsm, clutRead(b, ci) | (clutRead(b, ci + 256u) << 16));
+ 1196:     if (cpsm == 1u)
+ 1197:         return applyTexa(b, cpsm, (clutRead(b, ci) | (clutRead(b, ci + 256u) << 16)) & 0x00FFFFFFu);
+ 1198:     if (cpsm == 2u || cpsm == 10u)
+ 1199:         return applyTexa(b, cpsm, rgba5551To8888(clutRead(b, ci)));
+ 1200:     return 0xFFFF00FFu;
+ 1201: }
+ 1202: 
+ 1203: int wrapCoord(int coord, int size, uint mode, uint regMin, uint regMax)
+ 1204: {
+ 1205:     switch (mode & 3u)
+ 1206:     {
+ 1207:     case 0u: return int(uint(coord) & uint(size - 1));
+ 1208:     case 1u: return clamp(coord, 0, size - 1);
+ 1209:     case 2u: return min(max(coord, int(regMin)), int(regMax));
+ 1210:     default: return int((uint(coord) & regMin) | regMax);
+ 1211:     }
+ 1212: }
+ 1213: 
+ 1214: uint samplePoint(uint b, int su, int sv)
+ 1215: {
+ 1216:     const int texW = PI(b, TEXW), texH = PI(b, TEXH);
+ 1217:     const uint clampLo = P(b, CLAMP_LO), clampHi = P(b, CLAMP_HI);
+ 1218:     const uint wrapU = clampLo & 3u, wrapV = (clampLo >> 2) & 3u;
+ 1219:     const uint minU = (clampLo >> 4) & 0x3FFu;
+ 1220:     const uint maxU = ((clampLo >> 14) & 0x3FFu);
+ 1221:     const uint minV = ((clampLo >> 24) | (clampHi << 8)) & 0x3FFu;
+ 1222:     const uint maxV = (clampHi >> 2) & 0x3FFu;
+ 1223:     su = wrapCoord(su, texW, wrapU, minU, maxU);
+ 1224:     sv = wrapCoord(sv, texH, wrapV, minV, maxV);
+ 1225:     const uint psm = P(b, TPSM);
+ 1226:     const uint raw = readPsm(psm, P(b, TBP0), P(b, TBW), uint(su), uint(sv));
+ 1227:     switch (psm)
+ 1228:     {
+ 1229:     case 0u: case 1u:
+ 1230:         return applyTexa(b, psm, raw);
+ 1231:     case 48u: case 49u:
+ 1232:         return raw;
+ 1233:     case 2u: case 10u:
+ 1234:         return applyTexa(b, psm, rgba5551To8888(raw));
+ 1235:     case 50u: case 58u:
+ 1236:         return rgba5551To8888(raw);
+ 1237:     case 19u: case 27u: case 20u: case 36u: case 44u:
+ 1238:         return lookupClut(b, raw & 0xFFu, P(b, CPSM), P(b, CSA), psm);
+ 1239:     }
+ 1240:     return 0xFFFF00FFu;
+ 1241: }
+ 1242: 
+ 1243: int roundClamped(float x)
+ 1244: {
+ 1245:     const int i = int(x);
+ 1246:     return i + (((x - float(i)) >= 0.5) ? 1 : 0);
+ 1247: }
+ 1248: 
+ 1249: int lerpChannel(int c00, int c10, int c01, int c11, float fx, float fy)
+ 1250: {
+ 1251:     const float top = float(c00) + (float(c10) - float(c00)) * fx;
+ 1252:     const float bottom = float(c01) + (float(c11) - float(c01)) * fx;
+ 1253:     return clampU8(roundClamped(top + (bottom - top) * fy));
+ 1254: }
+ 1255: 
+ 1256: float fabsQ(float q) { return (abs(q) > 1.0e-8) ? q : 1.0; }
+ 1257: 
+ 1258: uint sampleTexture(uint b, float s, float t, float q, uint u, uint v, bool fst, bool linF)
+ 1259: {
+ 1260:     const int texW = PI(b, TEXW), texH = PI(b, TEXH);
+ 1261:     float texUf, texVf;
+ 1262:     if (fst)
+ 1263:     {
+ 1264:         texUf = float(u) / 16.0;
+ 1265:         texVf = float(v) / 16.0;
+ 1266:     }
+ 1267:     else
+ 1268:     {
+ 1269:         const float invQ = 1.0 / fabsQ(q);
+ 1270:         texUf = s * invQ * float(texW);
+ 1271:         texVf = t * invQ * float(texH);
+ 1272:     }
+ 1273:     if (!linF)
+ 1274:         return samplePoint(b, int(texUf), int(texVf));
+ 1275:     const float sU = texUf - 0.5, sV = texVf - 0.5;
+ 1276:     const int u0 = int(floor(sU)), v0 = int(floor(sV));
+ 1277:     const float fx = sU - float(u0), fy = sV - float(v0);
+ 1278:     const uint c00 = samplePoint(b, u0, v0), c10 = samplePoint(b, u0 + 1, v0);
+ 1279:     const uint c01 = samplePoint(b, u0, v0 + 1), c11 = samplePoint(b, u0 + 1, v0 + 1);
+ 1280:     uint outc = 0u;
+ 1281:     for (uint ch = 0u; ch < 4u; ++ch)
+ 1282:     {
+ 1283:         const uint sh = ch * 8u;
+ 1284:         const int c = lerpChannel(int((c00 >> sh) & 0xFFu), int((c10 >> sh) & 0xFFu),
+ 1285:                                   int((c01 >> sh) & 0xFFu), int((c11 >> sh) & 0xFFu), fx, fy);
+ 1286:         outc |= uint(c) << sh;
+ 1287:     }
+ 1288:     return outc;
+ 1289: }
+ 1290: 
+ 1291: )hlsl";
+ 1292: 
+ 1293:     static const char kPsSrcB[] = R"hlsl(
+ 1294: int4 combineTexture(uint b, int4 vtx, int4 tex)
+ 1295: {
+ 1296:     const bool hasA = P(b, TCC) != 0u;
+ 1297:     int4 o = int4(tex.rgb, hasA ? tex.a : vtx.a);
+ 1298:     switch (P(b, TFX))
+ 1299:     {
+ 1300:     case 0u:
+ 1301:         o.rgb = int3(clampU8((tex.r * vtx.r) >> 7), clampU8((tex.g * vtx.g) >> 7), clampU8((tex.b * vtx.b) >> 7));
+ 1302:         o.a = hasA ? clampU8((tex.a * vtx.a) >> 7) : vtx.a;
+ 1303:         break;
+ 1304:     case 1u:
+ 1305:         break;
+ 1306:     case 2u:
+ 1307:         o.rgb = int3(clampU8(((tex.r * vtx.r) >> 7) + vtx.a), clampU8(((tex.g * vtx.g) >> 7) + vtx.a),
+ 1308:                      clampU8(((tex.b * vtx.b) >> 7) + vtx.a));
+ 1309:         o.a = hasA ? clampU8(tex.a + vtx.a) : vtx.a;
+ 1310:         break;
+ 1311:     case 3u:
+ 1312:         o.rgb = int3(clampU8(((tex.r * vtx.r) >> 7) + vtx.a), clampU8(((tex.g * vtx.g) >> 7) + vtx.a),
+ 1313:                      clampU8(((tex.b * vtx.b) >> 7) + vtx.a));
+ 1314:         o.a = hasA ? tex.a : vtx.a;
+ 1315:         break;
+ 1316:     default:
+ 1317:         break;
+ 1318:     }
+ 1319:     return o;
+ 1320: }
+ 1321: 
+ 1322: void rmw(uint b, int x, int y, int r, int g, int bch, int a, uint zv, uint flags, uint test, uint fpsm, uint fbp, uint fbw, uint zbp, uint zpsm,
+ 1323:          bool writeRgb, bool writeAlpha, bool writeDepth, bool writesFb, uint zmethod, bool preserveDestAlpha, bool is16)
+ 1324: {
+ 1325:     uint rawFb = 0u;
+ 1326:     uint fbrgba = 0u;
+ 1327:     if (writesFb || (((test >> 14) & 1u) != 0u))
+ 1328:     {
+ 1329:         rawFb = readPsm(fpsm, fbp, fbw, uint(x), uint(y));
+ 1330:         fbrgba = rawFb;
+ 1331:         if (is16)
+ 1332:             fbrgba = rgba5551To8888(fbrgba);
+ 1333:         else if (fpsm == 1u)
+ 1334:             fbrgba |= 0x80000000u;
+ 1335:     }
+ 1336: 
+ 1337:     // destination alpha test
+ 1338:     if (((test >> 14) & 1u) != 0u)
+ 1339:     {
+ 1340:         const bool datm = ((test >> 15) & 1u) != 0u;
+ 1341:         bool dpass = true;
+ 1342:         if (fpsm == 0u)
+ 1343:             dpass = (((rawFb >> 31) & 1u) != 0u) == datm;
+ 1344:         else if (is16)
+ 1345:             dpass = (((rawFb >> 15) & 1u) != 0u) == datm;
+ 1346:         if (!dpass)
+ 1347:         {
+ 1348:             return;
+ 1349:         }
+ 1350:     }
+ 1351: 
+ 1352:     bool zpass = false;
+ 1353:     uint storedZ = 0u;
+ 1354:     if (zmethod == 1u)
+ 1355:         zpass = true;
+ 1356:     else if (zmethod >= 2u)
+ 1357:     {
+ 1358:         storedZ = readPsm(zpsm, zbp, fbw, uint(x), uint(y));
+ 1359:         zpass = (zmethod == 2u) ? (zv >= storedZ) : (zv > storedZ);
+ 1360:     }
+ 1361:     if (!zpass)
+ 1362:     {
+ 1363:         return;
+ 1364:     }
+ 1365: 
+ 1366:     if (writesFb)
+ 1367:     {
+ 1368:         const int srcR = r, srcG = g, srcB = bch;
+ 1369:         if ((flags & F_ABE) != 0u)
+ 1370:         {
+ 1371:             const int dr = int(fbrgba & 0xFFu), dg = int((fbrgba >> 8) & 0xFFu), db = int((fbrgba >> 16) & 0xFFu), da = int((fbrgba >> 24) & 0xFFu);
+ 1372:             if (!((flags & F_PABE) != 0u && (a & 0x80) == 0))
+ 1373:             {
+ 1374:                 const uint alphaReg = P(b, ALPHA);
+ 1375:                 const uint asel = alphaReg & 3u, bsel = (alphaReg >> 2) & 3u, csel = (alphaReg >> 4) & 3u, dsel = (alphaReg >> 6) & 3u;
+ 1376:                 const int fix = int(P(b, ALPHAFIX) & 0xFFu);
+ 1377:                 const int cAlpha = (csel == 0u) ? a : (csel == 1u) ? da : fix;
+ 1378:                 int cs[3];
+ 1379:                 cs[0] = r; cs[1] = g; cs[2] = bch;
+ 1380:                 int cd[3];
+ 1381:                 cd[0] = dr; cd[1] = dg; cd[2] = db;
+ 1382:                 int o[3];
+ 1383:                 for (int i = 0; i < 3; ++i)
+ 1384:                 {
+ 1385:                     const int A = (asel == 0u) ? cs[i] : (asel == 1u) ? cd[i] : 0;
+ 1386:                     const int B = (bsel == 0u) ? cs[i] : (bsel == 1u) ? cd[i] : 0;
+ 1387:                     const int D = (dsel == 0u) ? cs[i] : (dsel == 1u) ? cd[i] : 0;
+ 1388:                     o[i] = clampU8((((A - B) * cAlpha) >> 7) + D);
+ 1389:                 }
+ 1390:                 r = o[0]; g = o[1]; bch = o[2];
+ 1391:             }
+ 1392:             else
+ 1393:             {
+ 1394:                 r = srcR; g = srcG; bch = srcB;
+ 1395:             }
+ 1396:         }
+ 1397:         if (writeAlpha && ((P(b, FBA) & 1u) != 0u) && fpsm != 1u)
+ 1398:             a = a | 0x80;
+ 1399: 
+ 1400:         uint pixel = uint(r) | (uint(g) << 8) | (uint(bch) << 16) | (uint(a) << 24);
+ 1401:         const uint fbmsk = P(b, FBMSK);
+ 1402:         if (fbmsk != 0u)
+ 1403:             pixel = (pixel & ~fbmsk) | (fbrgba & fbmsk);
+ 1404:         if (preserveDestAlpha)
+ 1405:             pixel = (pixel & 0x00FFFFFFu) | (fbrgba & 0xFF000000u);
+ 1406:         if (is16)
+ 1407:             pixel = rgba8888To5551(pixel);
+ 1408:         writePsm(fpsm, fbp, fbw, uint(x), uint(y), pixel);
+ 1409:     }
+ 1410: 
+ 1411:     if (writeDepth && (flags & F_ZMASK) == 0u)
+ 1412:         writePsm(zpsm, zbp, fbw, uint(x), uint(y), zv);
+ 1413: }
+ 1414: 
+ 1415: )hlsl";
+ 1416: 
+ 1417:     static const char kPsSrcC[] = R"hlsl(
+ 1418: struct PixelIn
+ 1419: {
+ 1420:     int x, y, r, g, b, a;
+ 1421:     uint zv, flags, test, fpsm, fbp, fbw, zbp, zpsm;
+ 1422:     bool writeRgb, writeAlpha, writeDepth, writesFb;
+ 1423:     uint zmethod;
+ 1424:     bool preserveDestAlpha, is16;
+ 1425: };
+ 1426: 
+ 1427: bool shade(uint b, float4 fragPos, out PixelIn pin)
+ 1428: {
+ 1429:     const int x = int(fragPos.x);
+ 1430:     const int y = int(fragPos.y);
+ 1431:     const uint flags = P(b, FLAGS);
+ 1432:     const bool sprite = (flags & F_SPRITE) != 0u;
+ 1433:     const bool tme = (flags & F_TME) != 0u;
+ 1434:     const bool fst = (flags & F_FST) != 0u;
+ 1435:     const bool linF = (flags & F_LINEAR) != 0u;
+ 1436: 
+ 1437:     int4 col;
+ 1438:     uint zv;
+ 1439:     int fogv;
+ 1440: 
+ 1441:     if (sprite)
+ 1442:     {
+ 1443:         const uint rgba = prims[b + RGBA0 + 1u];
+ 1444:         col = int4(int(rgba & 0xFFu), int((rgba >> 8) & 0xFFu), int((rgba >> 16) & 0xFFu), int((rgba >> 24) & 0xFFu));
+ 1445:         zv = P(b, SPR_Z);
+ 1446:         fogv = int(prims[b + FOG0 + 1u]);
+ 1447:         if (tme)
+ 1448:         {
+ 1449:             const float spriteW = PF(b, SPR_W), spriteH = PF(b, SPR_H);
+ 1450:             const float u0f = PF(b, SPR_U0F), v0f = PF(b, SPR_V0F), u1f = PF(b, SPR_U1F), v1f = PF(b, SPR_V1F);
+ 1451:             const float ty = (float(y - PI(b, SPR_UY0)) + 0.5) / spriteH;
+ 1452:             const float tx = (float(x - PI(b, SPR_UX0)) + 0.5) / spriteW;
+ 1453:             const float texVf = v0f + (v1f - v0f) * ty;
+ 1454:             const float texUf = u0f + (u1f - u0f) * tx;
+ 1455:             uint texel;
+ 1456:             if (fst)
+ 1457:             {
+ 1458:                 const int fixedU = int((texUf * 16.0) + 0.5);
+ 1459:                 const int fixedV = int((texVf * 16.0) + 0.5);
+ 1460:                 texel = sampleTexture(b, 0.0, 0.0, 1.0, uint(clamp(fixedU, 0, 0xFFFF)), uint(clamp(fixedV, 0, 0xFFFF)), true, linF);
+ 1461:             }
+ 1462:             else
+ 1463:             {
+ 1464:                 texel = sampleTexture(b, texUf / float(PI(b, TEXW)), texVf / float(PI(b, TEXH)), 1.0, 0u, 0u, false, linF);
+ 1465:             }
+ 1466:             const int4 tx4 = int4(int(texel & 0xFFu), int((texel >> 8) & 0xFFu), int((texel >> 16) & 0xFFu), int((texel >> 24) & 0xFFu));
+ 1467:             col = combineTexture(b, col, tx4);
+ 1468:         }
+ 1469:     }
+ 1470:     else
+ 1471:     {
+ 1472:         const float ofx = float(PI(b, OFX)), ofy = float(PI(b, OFY));
+ 1473:         const float fx0 = PF(b, X0 + 0u) - ofx, fx1 = PF(b, X0 + 1u) - ofx, fx2 = PF(b, X0 + 2u) - ofx;
+ 1474:         const float fy0 = PF(b, Y0 + 0u) - ofy, fy1 = PF(b, Y0 + 1u) - ofy, fy2 = PF(b, Y0 + 2u) - ofy;
+ 1475:         const float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
+ 1476:         const float winding = (denom < 0.0) ? -1.0 : 1.0;
+ 1477:         const float invAbsDenom = 1.0 / abs(denom);
+ 1478:         const float px = float(x) + 0.5, py = float(y) + 0.5;
+ 1479:         const float w0 = (((fy1 - fy2) * (px - fx2) + (fx2 - fx1) * (py - fy2)) * winding) * invAbsDenom;
+ 1480:         const float w1 = (((fy2 - fy0) * (px - fx2) + (fx0 - fx2) * (py - fy2)) * winding) * invAbsDenom;
+ 1481:         const float w2 = 1.0 - w0 - w1;
+ 1482:         const float eps = 1.0e-4;
+ 1483:         if (w0 < -eps || w1 < -eps || w2 < -eps)
+ 1484:             return false;
+ 1485: 
+ 1486:         const ds z0 = dsFromDoubleBits(P(b, Z0 + 0u), P(b, Z0 + 1u));
+ 1487:         const ds z1 = dsFromDoubleBits(P(b, Z0 + 2u), P(b, Z0 + 3u));
+ 1488:         const ds z2 = dsFromDoubleBits(P(b, Z0 + 4u), P(b, Z0 + 5u));
+ 1489:         const ds zd = dsAdd(dsAdd(z0, dsMulF(dsAdd(z1, dsNeg(z0)), w1)), dsMulF(dsAdd(z2, dsNeg(z0)), w2));
+ 1490:         const float zrf = dsToF(dsAdd(zd, dsMake(0.5, 0.0)));
+ 1491:         zv = (zrf <= 0.0) ? 0u : uint(zrf);
+ 1492: 
+ 1493:         uint rgbaV[3];
+ 1494:         rgbaV[0] = P(b, RGBA0 + 0u); rgbaV[1] = P(b, RGBA0 + 1u); rgbaV[2] = P(b, RGBA0 + 2u);
+ 1495:         if ((flags & F_IIP) != 0u)
+ 1496:         {
+ 1497:             for (uint c = 0u; c < 4u; ++c)
+ 1498:             {
+ 1499:                 const uint sh = c * 8u;
+ 1500:                 const float f = float((rgbaV[0] >> sh) & 0xFFu) * w0 + float((rgbaV[1] >> sh) & 0xFFu) * w1 + float((rgbaV[2] >> sh) & 0xFFu) * w2;
+ 1501:                 col[c] = clampU8(int(f));
+ 1502:             }
+ 1503:         }
+ 1504:         else
+ 1505:         {
+ 1506:             const uint r2 = rgbaV[2];
+ 1507:             col = int4(int(r2 & 0xFFu), int((r2 >> 8) & 0xFFu), int((r2 >> 16) & 0xFFu), int((r2 >> 24) & 0xFFu));
+ 1508:         }
+ 1509: 
+ 1510:         if (tme)
+ 1511:         {
+ 1512:             float is = 0.0, it = 0.0, iq = 1.0;
+ 1513:             uint iu = 0u, iv = 0u;
+ 1514:             if (fst)
+ 1515:             {
+ 1516:                 const uint uv0 = P(b, UV0 + 0u), uv1 = P(b, UV0 + 1u), uv2 = P(b, UV0 + 2u);
+ 1517:                 const float fu = float(uv0 & 0xFFFFu) * w0 + float(uv1 & 0xFFFFu) * w1 + float(uv2 & 0xFFFFu) * w2;
+ 1518:                 const float fv = float(uv0 >> 16) * w0 + float(uv1 >> 16) * w1 + float(uv2 >> 16) * w2;
+ 1519:                 iu = uint(int(fu)) & 0xFFFFu;
+ 1520:                 iv = uint(int(fv)) & 0xFFFFu;
+ 1521:             }
+ 1522:             else
+ 1523:             {
+ 1524:                 is = PF(b, S0 + 0u) * w0 + PF(b, S0 + 1u) * w1 + PF(b, S0 + 2u) * w2;
+ 1525:                 it = PF(b, T0 + 0u) * w0 + PF(b, T0 + 1u) * w1 + PF(b, T0 + 2u) * w2;
+ 1526:                 iq = PF(b, Q0 + 0u) * w0 + PF(b, Q0 + 1u) * w1 + PF(b, Q0 + 2u) * w2;
+ 1527:             }
+ 1528:             const uint texel = sampleTexture(b, is, it, iq, iu, iv, fst, linF);
+ 1529:             const int4 tx4 = int4(int(texel & 0xFFu), int((texel >> 8) & 0xFFu), int((texel >> 16) & 0xFFu), int((texel >> 24) & 0xFFu));
+ 1530:             col = combineTexture(b, col, tx4);
+ 1531:         }
+ 1532:         const float ff = float(P(b, FOG0 + 0u)) * w0 + float(P(b, FOG0 + 1u)) * w1 + float(P(b, FOG0 + 2u)) * w2;
+ 1533:         fogv = clampU8(int(ff));
+ 1534:     }
+ 1535: 
+ 1536:     // ---- WritePixel ----
+ 1537:     const uint fpsm = P(b, FPSM);
+ 1538:     const uint fbp = P(b, FBP), fbw = max(P(b, FBW), 1u);
+ 1539:     const uint zbp = P(b, ZBP), zpsm = P(b, ZPSM);
+ 1540:     const uint test = P(b, TEST);
+ 1541:     int r = col.r, g = col.g, bch = col.b, a = col.a;
+ 1542: 
+ 1543:     if ((flags & F_FGE) != 0u)
+ 1544:     {
+ 1545:         const uint fogRgb = P(b, FOGRGB);
+ 1546:         const uint inv = 255u - uint(fogv);
+ 1547:         const uint fr = uint(fogv);
+ 1548:         // Batch 1 (P0-A): project split fog formula, explicitly clamped to 8-bit
+ 1549:         // (sum is <= 254 for any fr in 0..255, clamp is defensive and identical).
+ 1550:         r = int(min(255u, ((fr * uint(r)) >> 8) + ((inv * (fogRgb & 0xFFu)) >> 8)));
+ 1551:         g = int(min(255u, ((fr * uint(g)) >> 8) + ((inv * ((fogRgb >> 8) & 0xFFu)) >> 8)));
+ 1552:         bch = int(min(255u, ((fr * uint(bch)) >> 8) + ((inv * ((fogRgb >> 16) & 0xFFu)) >> 8)));
+ 1553:     }
+ 1554: 
+ 1555:     // alpha test classification
+ 1556:     bool writeRgb = true, writeAlpha = true, writeDepth = true;
+ 1557:     if ((test & 1u) != 0u)
+ 1558:     {
+ 1559:         const uint atst = (test >> 1) & 7u;
+ 1560:         const int aref = int((test >> 4) & 0xFFu);
+ 1561:         bool okPass;
+ 1562:         switch (atst)
+ 1563:         {
+ 1564:         case 0u: okPass = false; break;
+ 1565:         case 1u: okPass = true; break;
+ 1566:         case 2u: okPass = a < aref; break;
+ 1567:         case 3u: okPass = a <= aref; break;
+ 1568:         case 4u: okPass = a == aref; break;
+ 1569:         case 5u: okPass = a >= aref; break;
+ 1570:         case 6u: okPass = a > aref; break;
+ 1571:         default: okPass = a != aref; break;
+ 1572:         }
+ 1573:         if (!okPass)
+ 1574:         {
+ 1575:             switch ((test >> 12) & 3u)
+ 1576:             {
+ 1577:             case 1u: writeRgb = true; writeAlpha = true; writeDepth = false; break;
+ 1578:             case 2u: writeRgb = false; writeAlpha = false; writeDepth = true; break;
+ 1579:             case 3u:
+ 1580:                 if (fpsm == 0u) { writeRgb = true; writeAlpha = false; writeDepth = false; }
+ 1581:                 else { writeRgb = true; writeAlpha = true; writeDepth = false; }
+ 1582:                 break;
+ 1583:             default: writeRgb = false; writeAlpha = false; writeDepth = false; break;
+ 1584:             }
+ 1585:         }
+ 1586:     }
+ 1587:     const bool writesFb = writeRgb || writeAlpha;
+ 1588:     if (!writesFb && !writeDepth)
+ 1589:         return false;
+ 1590: 
+ 1591:     const uint zmethod = (test >> 17) & 3u;
+ 1592:     const bool preserveDestAlpha = writeRgb && !writeAlpha && fpsm == 0u;
+ 1593:     const bool is16 = (fpsm == 2u || fpsm == 10u);
+ 1594: 
+ 1595:     pin.x = x; pin.y = y; pin.r = r; pin.g = g; pin.b = bch; pin.a = a;
+ 1596:     pin.zv = zv; pin.flags = flags; pin.test = test; pin.fpsm = fpsm;
+ 1597:     pin.fbp = fbp; pin.fbw = fbw; pin.zbp = zbp; pin.zpsm = zpsm;
+ 1598:     pin.writeRgb = writeRgb; pin.writeAlpha = writeAlpha; pin.writeDepth = writeDepth; pin.writesFb = writesFb;
+ 1599:     pin.zmethod = zmethod; pin.preserveDestAlpha = preserveDestAlpha; pin.is16 = is16;
+ 1600:     return true;
+ 1601: }
+ 1602: 
+ 1603: // One instance per primitive in the batch: SV_InstanceID selects the prim slot.
+ 1604: void main(float4 pos : SV_Position, uint iid : SV_InstanceID)
+ 1605: {
+ 1606:     // R8-1 PERF_PROBE=1: skip all texture sampling, shading and Interlocked
+ 1607:     // UAV writes. The CPU still issues the Draw and uploads constants.
+ 1608:     if (g_probeMode != 0u)
+ 1609:         return;
+ 1610:     const uint b = (iid + g_slotBase) * STRIDE;
+ 1611:     PixelIn p;
+ 1612:     const bool ok = shade(b, pos, p);
+ 1613:     if (ok)
+ 1614:     {
+ 1615:         rmw(b, p.x, p.y, p.r, p.g, p.b, p.a, p.zv, p.flags, p.test, p.fpsm, p.fbp, p.fbw, p.zbp, p.zpsm, p.writeRgb, p.writeAlpha, p.writeDepth, p.writesFb, p.zmethod, p.preserveDestAlpha, p.is16);
+ 1616:     }
+ 1617: }
+ 1618: )hlsl";
+```
+
+## HwBlendKey  [L1620-L1639]
+
+```cpp
+ 1620:     // Batch 1 (P0-B): W2 dual-source blend key. srcBlend/dstBlend are D3D11_BLEND
+ 1621:     // numeric values (fit uint8). factorKind: 0 = none (opaque / degenerate),
+ 1622:     // 1 = SRC1_ALPHA / INV_SRC1_ALPHA (dual-source: PS passes As/128 in
+ 1623:     // SV_Target1.a), 2 = BLEND_FACTOR / INV_BLEND_FACTOR (constant fix/128
+ 1624:     // passed at OMSetBlendState). fix holds the raw PS2 FIX (0..0x80).
+ 1625:     struct HwBlendKey
+ 1626:     {
+ 1627:         uint8_t enable = 0;
+ 1628:         uint8_t srcBlend = 0;
+ 1629:         uint8_t dstBlend = 0;
+ 1630:         uint8_t blendOp = 0;
+ 1631:         uint8_t factorKind = 0;
+ 1632:         uint8_t fix = 0;
+ 1633:         uint8_t pad0 = 0, pad1 = 0;
+ 1634:         bool operator==(const HwBlendKey &o) const
+ 1635:         {
+ 1636:             return enable == o.enable && srcBlend == o.srcBlend && dstBlend == o.dstBlend &&
+ 1637:                    blendOp == o.blendOp && factorKind == o.factorKind && fix == o.fix;
+ 1638:         }
+ 1639:     };
+```
+
+## HW_RT 初始化：HW VS / HW PS 补丁与编译  [L1991-L2110]
+
+```cpp
+ 1991:         // R8-2 HW_RT M1: optional hardware shaders. The VS is the same bbox
+ 1992:         // quad expansion (the PS still does the exact triangle edge clip via
+ 1993:         // shade()), but additionally forwards the absolute slot index so the
+ 1994:         // HW PS does not depend on the per-subbatch slotCb. The HW PS reuses
+ 1995:         // the whole A+B+C shading source (sampleTexture/shade) and only
+ 1996:         // replaces the UAV-RMW main with an SV_Target output. Any failure is
+ 1997:         // non-fatal: hwRtReady_ stays false and the UAV path is used.
+ 1998:         if (hwRtWanted)
+ 1999:         {
+ 2000:             auto replaceAll = [](std::string &s, const std::string &from, const std::string &to) {
+ 2001:                 if (from.empty())
+ 2002:                     return;
+ 2003:                 size_t p = 0;
+ 2004:                 while ((p = s.find(from, p)) != std::string::npos)
+ 2005:                 {
+ 2006:                     s.replace(p, from.size(), to);
+ 2007:                     p += to.size();
+ 2008:                 }
+ 2009:             };
+ 2010:             // ---- HW VS ----
+ 2011:             std::string hwVsSrc = kVsSrc;
+ 2012:             replaceAll(hwVsSrc,
+ 2013:                        "struct VSOut\n{\n    float4 pos : SV_Position;\n};",
+ 2014:                        "struct VSOut\n{\n    float4 pos : SV_Position;\n    uint slot : TEXCOORD0;\n};");
+ 2015:             replaceAll(hwVsSrc, "VSOut o;\n", "VSOut o;\n    o.slot = 0u;\n");
+ 2016:             replaceAll(hwVsSrc,
+ 2017:                        "o.pos = float4(p.x / 1024.0 - 1.0, 1.0 - p.y / 1024.0, 0.0, 1.0);",
+ 2018:                        "o.pos = float4(p.x / 1024.0 - 1.0, 1.0 - p.y / 1024.0, 0.0, 1.0);\n"
+ 2019:                        "    o.slot = (g_instMode != 0u) ? slotIdx : (iid + g_slotBase);");
+ 2020:             DxBlob hwVsBlob, hwVsErr;
+ 2021:             hr = D3DCompile(hwVsSrc.c_str(), hwVsSrc.size(), "gs_hw_vs.hlsl", nullptr, nullptr,
+ 2022:                             "main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+ 2023:                             hwVsBlob.out(), hwVsErr.out());
+ 2024:             if (FAILED(hr) || !hwVsBlob.p)
+ 2025:             {
+ 2026:                 std::printf("[dx11] HW_RT VS compile failed: %s\n",
+ 2027:                             hwVsErr.p ? (const char *)hwVsErr.p->GetBufferPointer() : "?");
+ 2028:                 std::printf("[dx11] HW_RT disabled: VS compile failed (UAV fallback)\n");
+ 2029:             }
+ 2030:             else if (g_dx.dev->CreateVertexShader(hwVsBlob.p->GetBufferPointer(),
+ 2031:                                                    hwVsBlob.p->GetBufferSize(), nullptr,
+ 2032:                                                    &g_dx.hwVs) != S_OK)
+ 2033:             {
+ 2034:                 std::printf("[dx11] HW_RT VS creation failed; HW_RT disabled (UAV fallback)\n");
+ 2035:             }
+ 2036: 
+ 2037:             // ---- HW PS: reuse A+B+C, add g_instMode, replace main ----
+ 2038:             std::string hwPsSrc = psSrc;
+ 2039:             replaceAll(hwPsSrc,
+ 2040:                        "cbuffer Cb : register(b0) { uint g_slotBase; uint g_probeMode; };",
+ 2041:                        "cbuffer Cb : register(b0) { uint g_slotBase; uint g_probeMode; uint g_instMode; };");
+ 2042:             // A pixel shader that writes SV_Target0 cannot also bind a UAV at
+ 2043:             // u0 (X4509: UAVs and outputs share the register namespace). Move
+ 2044:             // the read-only vram UAV to u1; bindHwState uses UAVStartSlot=1.
+ 2045:             replaceAll(hwPsSrc,
+ 2046:                        "RWStructuredBuffer<uint> vram : register(u0);",
+ 2047:                        "RWStructuredBuffer<uint> vram : register(u1);");
+ 2048:             const std::string mainMarker = "void main(float4 pos : SV_Position, uint iid : SV_InstanceID)";
+ 2049:             const size_t mainPos = hwPsSrc.find(mainMarker);
+ 2050:             if (mainPos == std::string::npos)
+ 2051:             {
+ 2052:                 std::printf("[dx11] HW_RT PS main marker not found; HW_RT disabled (UAV fallback)\n");
+ 2053:             }
+ 2054:             else
+ 2055:             {
+ 2056:                 hwPsSrc.erase(mainPos);
+ 2057:                 hwPsSrc += R"hlsl(
+ 2058: // Batch 1 HW_RT entry (W2-capable): shade() performs texture sampling, fog
+ 2059: // (exact split formula when FGE), alpha classification, FBA source alpha and
+ 2060: // the exact triangle edge test. Outputs SV_Target0 (rgba8) and the dual-source
+ 2061: // blend factor SV_Target1.a = pre-FBA As/128 (PS2 C=As). With ABE=0 the blend
+ 2062: // state is disabled and SV_Target1 is ignored.
+ 2063: struct HwPsOut
+ 2064: {
+ 2065:     float4 color : SV_Target0;
+ 2066:     float4 fac : SV_Target1;
+ 2067: };
+ 2068: HwPsOut main(float4 pos : SV_Position, uint slot : TEXCOORD0)
+ 2069: {
+ 2070:     const uint b = slot * STRIDE;
+ 2071:     PixelIn p;
+ 2072:     if (!shade(b, pos, p))
+ 2073:         discard;
+ 2074:     if (!p.writesFb)
+ 2075:         discard;
+ 2076:     // Batch 1 (P0-A): FBA identical to rmw(): only when alpha is written, the
+ 2077:     // prim has FBA=1 and the frame buffer PSM is not CT24.
+ 2078:     uint aout = p.a;
+ 2079:     if (p.writeAlpha && ((P(b, FBA) & 1u) != 0u) && p.fpsm != 1u)
+ 2080:         aout = aout | 0x80u;
+ 2081:     HwPsOut o;
+ 2082:     o.color = float4(float(p.r) / 255.0, float(p.g) / 255.0,
+ 2083:                      float(p.b) / 255.0, float(aout) / 255.0);
+ 2084:     o.fac = float4(0.0, 0.0, 0.0, saturate(float(p.a) / 128.0));
+ 2085:     return o;
+ 2086: }
+ 2087: )hlsl";
+ 2088:                 if (pixProbeWanted)
+ 2089:                     strReplaceOnce(hwPsSrc,
+ 2090:                                    "if (!p.writesFb)\n        discard;",
+ 2091:                                    "if (!p.writesFb)\n        discard;\n    InterlockedAdd(probePix[0], 1u); if (p.a > 128) InterlockedAdd(probePix[1], 1u);");
+ 2092:                 DxBlob hwPsBlob, hwPsErr;
+ 2093:                 hr = D3DCompile(hwPsSrc.c_str(), hwPsSrc.size(), "gs_hw_ps.hlsl", nullptr, nullptr,
+ 2094:                                 "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+ 2095:                                 hwPsBlob.out(), hwPsErr.out());
+ 2096:                 if (FAILED(hr) || !hwPsBlob.p)
+ 2097:                 {
+ 2098:                     std::printf("[dx11] HW_RT PS compile failed: %s\n",
+ 2099:                                 hwPsErr.p ? (const char *)hwPsErr.p->GetBufferPointer() : "?");
+ 2100:                     std::printf("[dx11] HW_RT disabled: PS compile failed (UAV fallback)\n");
+ 2101:                 }
+ 2102:                 else if (g_dx.dev->CreatePixelShader(hwPsBlob.p->GetBufferPointer(),
+ 2103:                                                      hwPsBlob.p->GetBufferSize(), nullptr,
+ 2104:                                                      &g_dx.hwPs) != S_OK)
+ 2105:                 {
+ 2106:                     std::printf("[dx11] HW_RT PS creation failed; HW_RT disabled (UAV fallback)\n");
+ 2107:                 }
+ 2108:             }
+ 2109:         }
+ 2110: 
+```
+
+## mapW2Blend + getOrCreateHwBlend  [L3977-L4090]
+
+```cpp
+ 3977:         static bool mapW2Blend(const GSDrawState &st, HwBlendKey &k)
+ 3978:         {
+ 3979:             k = HwBlendKey{};
+ 3980:             if (!st.prim.abe)
+ 3981:                 return true; // opaque: blend disabled (copy)
+ 3982:             if (st.pabe)
+ 3983:                 return false;
+ 3984:             const uint64_t alpha = st.context.alpha;
+ 3985:             const uint32_t A = static_cast<uint32_t>(alpha & 3u);
+ 3986:             const uint32_t B = static_cast<uint32_t>((alpha >> 2) & 3u);
+ 3987:             const uint32_t C = static_cast<uint32_t>((alpha >> 4) & 3u);
+ 3988:             const uint32_t D = static_cast<uint32_t>((alpha >> 6) & 3u);
+ 3989:             const uint32_t fix = static_cast<uint32_t>((alpha >> 32) & 0xFFu);
+ 3990:             if (A == 3u || B == 3u || C == 3u || D == 3u)
+ 3991:                 return false;
+ 3992:             if (C == 1u) // C = Ad: destination alpha is not a D3D11 blend factor
+ 3993:                 return false;
+ 3994:             if (C == 2u && fix > 0x80u) // FIX > 1.0
+ 3995:                 return false;
+ 3996:             const bool useFix = (C == 2u);
+ 3997:             const uint32_t fpos = useFix ? static_cast<uint32_t>(D3D11_BLEND_BLEND_FACTOR)
+ 3998:                                          : static_cast<uint32_t>(D3D11_BLEND_SRC1_ALPHA);
+ 3999:             const uint32_t finv = useFix ? static_cast<uint32_t>(D3D11_BLEND_INV_BLEND_FACTOR)
+ 4000:                                          : static_cast<uint32_t>(D3D11_BLEND_INV_SRC1_ALPHA);
+ 4001:             k.enable = 1u;
+ 4002:             k.factorKind = useFix ? 2u : 1u;
+ 4003:             k.fix = static_cast<uint8_t>(useFix ? fix : 0u);
+ 4004:             if (A == B)
+ 4005:             {
+ 4006:                 // (A-B)==0: out = D only (no factor needed).
+ 4007:                 k.factorKind = 0u;
+ 4008:                 k.fix = 0u;
+ 4009:                 if (D == 0u) { k.srcBlend = D3D11_BLEND_ONE; k.dstBlend = D3D11_BLEND_ZERO; }
+ 4010:                 else if (D == 1u) { k.srcBlend = D3D11_BLEND_ZERO; k.dstBlend = D3D11_BLEND_ONE; }
+ 4011:                 else { k.srcBlend = D3D11_BLEND_ZERO; k.dstBlend = D3D11_BLEND_ZERO; }
+ 4012:                 k.blendOp = D3D11_BLEND_OP_ADD;
+ 4013:                 return true;
+ 4014:             }
+ 4015:             const uint32_t abd = (A << 4) | (B << 2) | D;
+ 4016:             switch (abd)
+ 4017:             {
+ 4018:             case (0u << 4) | (1u << 2) | 1u: // Cs*C + Cd*(1-C): src-over
+ 4019:                 k.srcBlend = fpos; k.dstBlend = finv; k.blendOp = D3D11_BLEND_OP_ADD; break;
+ 4020:             case (1u << 4) | (0u << 2) | 0u: // Cs*(1-C) + Cd*C
+ 4021:                 k.srcBlend = finv; k.dstBlend = fpos; k.blendOp = D3D11_BLEND_OP_ADD; break;
+ 4022:             case (0u << 4) | (2u << 2) | 1u: // Cs*C + Cd (additive)
+ 4023:                 k.srcBlend = fpos; k.dstBlend = D3D11_BLEND_ONE; k.blendOp = D3D11_BLEND_OP_ADD; break;
+ 4024:             case (2u << 4) | (0u << 2) | 1u: // Cd - Cs*C
+ 4025:                 k.srcBlend = fpos; k.dstBlend = D3D11_BLEND_ONE; k.blendOp = D3D11_BLEND_OP_REV_SUBTRACT; break;
+ 4026:             case (0u << 4) | (1u << 2) | 2u: // (Cs - Cd)*C
+ 4027:                 k.srcBlend = fpos; k.dstBlend = fpos; k.blendOp = D3D11_BLEND_OP_SUBTRACT; break;
+ 4028:             case (0u << 4) | (2u << 2) | 2u: // Cs*C
+ 4029:                 k.srcBlend = fpos; k.dstBlend = D3D11_BLEND_ZERO; k.blendOp = D3D11_BLEND_OP_ADD; break;
+ 4030:             case (2u << 4) | (0u << 2) | 0u: // Cs - Cs*C
+ 4031:             case (2u << 4) | (0u << 2) | 2u: // Cs - Cs*C
+ 4032:                 k.srcBlend = finv; k.dstBlend = D3D11_BLEND_ZERO; k.blendOp = D3D11_BLEND_OP_ADD; break;
+ 4033:             case (1u << 4) | (0u << 2) | 2u: // Cd*C - Cs*C
+ 4034:                 k.srcBlend = fpos; k.dstBlend = fpos; k.blendOp = D3D11_BLEND_OP_REV_SUBTRACT; break;
+ 4035:             case (1u << 4) | (2u << 2) | 0u: // Cd*C
+ 4036:             case (1u << 4) | (2u << 2) | 2u: // Cd*C
+ 4037:                 k.srcBlend = D3D11_BLEND_ZERO; k.dstBlend = fpos; k.blendOp = D3D11_BLEND_OP_ADD; break;
+ 4038:             default:
+ 4039:                 k = HwBlendKey{};
+ 4040:                 return false;
+ 4041:             }
+ 4042:             return true;
+ 4043:         }
+ 4044: 
+ 4045:         // Batch 1 (P0-B): cached ID3D11BlendState for k (created lazily, under m_).
+ 4046:         ID3D11BlendState *getOrCreateHwBlend(const HwBlendKey &k) const
+ 4047:         {
+ 4048:             if (k.enable == 0u)
+ 4049:                 return g_dx.hwBlendOpaque;
+ 4050:             for (int i = 0; i < g_dx.hwBlendCount; ++i)
+ 4051:             {
+ 4052:                 const HwBlendKey *e = static_cast<const HwBlendKey *>(g_dx.hwBlendKeys[i]);
+ 4053:                 if (e && *e == k)
+ 4054:                     return g_dx.hwBlendCache[i];
+ 4055:             }
+ 4056:             if (g_dx.hwBlendCount >= 24 || !g_dx.dev)
+ 4057:                 return g_dx.hwBlendOpaque;
+ 4058:             D3D11_BLEND_DESC bd{};
+ 4059:             bd.RenderTarget[0].BlendEnable = TRUE;
+ 4060:             bd.RenderTarget[0].SrcBlend = static_cast<D3D11_BLEND>(k.srcBlend);
+ 4061:             bd.RenderTarget[0].DestBlend = static_cast<D3D11_BLEND>(k.dstBlend);
+ 4062:             bd.RenderTarget[0].BlendOp = static_cast<D3D11_BLEND_OP>(k.blendOp);
+ 4063:             bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+ 4064:             bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+ 4065:             bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+ 4066:             bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+ 4067:             ID3D11BlendState *bs = nullptr;
+ 4068:             const HRESULT hr = g_dx.dev->CreateBlendState(&bd, &bs);
+ 4069:             if (FAILED(hr) || !bs)
+ 4070:             {
+ 4071:                 ps2xSafeLog("[dx11:hwrt] W2 CreateBlendState failed hr=0x%08lX src=%u dst=%u op=%u\n",
+ 4072:                             static_cast<unsigned long>(hr), (unsigned)k.srcBlend,
+ 4073:                             (unsigned)k.dstBlend, (unsigned)k.blendOp);
+ 4074:                 return g_dx.hwBlendOpaque;
+ 4075:             }
+ 4076:             HwBlendKey *slot = static_cast<HwBlendKey *>(g_dx.hwBlendKeys[g_dx.hwBlendCount]);
+ 4077:             if (!slot)
+ 4078:             {
+ 4079:                 slot = new HwBlendKey(k);
+ 4080:                 g_dx.hwBlendKeys[g_dx.hwBlendCount] = slot;
+ 4081:             }
+ 4082:             else
+ 4083:             {
+ 4084:                 *slot = k;
+ 4085:             }
+ 4086:             g_dx.hwBlendCache[g_dx.hwBlendCount] = bs;
+ 4087:             ++g_dx.hwBlendCount;
+ 4088:             return bs;
+ 4089:         }
+ 4090: 
+```
+
+## hwEvaluate  [L4091-L4229]
+
+```cpp
+ 4091:         bool hwEvaluate(const GSDrawState &st, uint32_t &reason) const
+ 4092:         {
+ 4093:             reason = HW_R_OK;
+ 4094:             const GSContext &ctx = st.context;
+ 4095:             const GSPrimType type = st.prim.type;
+ 4096:             const bool tri = (type == GS_PRIM_TRIANGLE || type == GS_PRIM_TRISTRIP ||
+ 4097:                               type == GS_PRIM_TRIFAN);
+ 4098:             if (!tri)
+ 4099:             {
+ 4100:                 reason = HW_R_NOT_TRI;
+ 4101:                 return false;
+ 4102:             }
+ 4103:             if (ctx.frame.psm != 0u) // M1: R8G8B8A8 only; C24/C16 conversion queued
+ 4104:             {
+ 4105:                 reason = HW_R_FBP_PSM;
+ 4106:                 return false;
+ 4107:             }
+ 4108:             // Depth: M1 does not write the DSV from the PS and does not do
+ 4109:             // hardware depth compare. Require the exact rmw condition under
+ 4110:             // which no depth is written (zmask) and no Z rejection (ALWAYS).
+ 4111:             const uint32_t ztst = (ctx.test >> 17) & 3u;
+ 4112:             if (!ctx.zbuf.zmask || ztst != 1u)
+ 4113:             {
+ 4114:                 reason = HW_R_Z_WRITE;
+ 4115:                 return false;
+ 4116:             }
+ 4117:             if (((ctx.test >> 14) & 1u) != 0u) // DATE
+ 4118:             {
+ 4119:                 reason = HW_R_DATE;
+ 4120:                 return false;
+ 4121:             }
+ 4122:             if (st.prim.abe) // M1: opaque only; W2: Dual-Source blend whitelist
+ 4123:             {
+ 4124:                 HwBlendKey bk;
+ 4125:                 if (!hwW2_ || !mapW2Blend(st, bk))
+ 4126:                 {
+ 4127:                     reason = HW_R_ABE;
+ 4128:                     return false;
+ 4129:                 }
+ 4130:             }
+ 4131:             if (st.pabe)
+ 4132:             {
+ 4133:                 reason = HW_R_PABE;
+ 4134:                 return false;
+ 4135:             }
+ 4136:             if (ctx.fba != 0u)
+ 4137:             {
+ 4138:                 // Batch 1 (P0-A): W2 accepts FBA=1. The HW PS applies
+ 4139:                 // a |= 0x80 under the same (writeAlpha && fpsm != CT24) rule as rmw().
+ 4140:                 if (!hwW2_)
+ 4141:                 {
+ 4142:                     reason = HW_R_FBA;
+ 4143:                     return false;
+ 4144:                 }
+ 4145:             }
+ 4146:             if ((ctx.test & 1u) != 0u) // ATE
+ 4147:             {
+ 4148:                 // Batch 1 (P0-A): W2 accepts ATE=1 only when the alpha test is
+ 4149:                 // mathematically always-pass: ATST=ALWAYS (1) or ATST=GEQUAL (5)
+ 4150:                 // with AREF==0. Any other ATE case (including all AFAIL != KEEP
+ 4151:                 // half-updates) stays on the proven UAV path.
+ 4152:                 const uint32_t atst = (ctx.test >> 1) & 7u;
+ 4153:                 const uint32_t aref = (ctx.test >> 4) & 0xFFu;
+ 4154:                 const bool alwaysPass = (atst == 1u) || (atst == 5u && aref == 0u);
+ 4155:                 if (!hwW2_ || !alwaysPass)
+ 4156:                 {
+ 4157:                     reason = HW_R_ATE;
+ 4158:                     return false;
+ 4159:                 }
+ 4160:             }
+ 4161:             if (st.prim.fge)
+ 4162:             {
+ 4163:                 // Batch 1 (P0-A): W2 accepts FGE. shade() already computes the
+ 4164:                 // project's exact split fog formula for the HW PS as well.
+ 4165:                 if (!hwW2_)
+ 4166:                 {
+ 4167:                     reason = HW_R_FOG;
+ 4168:                     return false;
+ 4169:                 }
+ 4170:             }
+ 4171:             if (st.dthe != 0u)
+ 4172:             {
+ 4173:                 reason = HW_R_DTHE;
+ 4174:                 return false;
+ 4175:             }
+ 4176:             if (st.colclamp != 0u)
+ 4177:             {
+ 4178:                 // Batch 0 audit (red line ①): the frontend writes raw 0x1
+ 4179:                 // (CLAMP) for 100% of prims (colclampRaw1=1415, other=0).
+ 4180:                 // W2 accepts raw == 1 only; 0 (MASK) or stray high bits stay
+ 4181:                 // on the UAV path.
+ 4182:                 if (!(hwW2_ && st.colclamp == 1ull))
+ 4183:                 {
+ 4184:                     reason = HW_R_COLCLAMP;
+ 4185:                     return false;
+ 4186:                 }
+ 4187:             }
+ 4188:             if (ctx.frame.fbmsk != 0u)
+ 4189:             {
+ 4190:                 reason = HW_R_FBMSK;
+ 4191:                 return false;
+ 4192:             }
+ 4193:             if (ctx.scissor.x1 > 2047u || ctx.scissor.y1 > 2047u ||
+ 4194:                 ctx.scissor.x0 > ctx.scissor.x1 || ctx.scissor.y0 > ctx.scissor.y1)
+ 4195:             {
+ 4196:                 reason = HW_R_SCISSOR;
+ 4197:                 return false;
+ 4198:             }
+ 4199:             if (st.prim.tme)
+ 4200:             {
+ 4201:                 if (!isTexPsm(ctx.tex0.psm))
+ 4202:                 {
+ 4203:                     reason = HW_R_TEX_PSM;
+ 4204:                     return false;
+ 4205:                 }
+ 4206:                 // Self-feedback / texture-vs-target overlap (barrier 2): a
+ 4207:                 // texture page that intersects pages this activation has
+ 4208:                 // already drawn (hwOwned_), the current unflushed batch
+ 4209:                 // (batchColor_/batchZ_, which also covers the current prim's
+ 4210:                 // own output and cross-prim races inside one Draw) cannot be
+ 4211:                 // sampled from the stale vram UAV during an HW draw. M1
+ 4212:                 // rejects the batch and the proven UAV path handles it.
+ 4213:                 PageSet texPages;
+ 4214:                 const uint32_t tw = st.textureWidth ? st.textureWidth : 1u;
+ 4215:                 const uint32_t th = st.textureHeight ? st.textureHeight : 1u;
+ 4216:                 pagesForRect(texPages, ctx.tex0.tbp0 << 5u, ctx.tex0.tbw, ctx.tex0.psm,
+ 4217:                              0u, tw - 1u, 0u, th - 1u);
+ 4218:                 for (uint32_t pg = 0; pg < 512u; ++pg)
+ 4219:                 {
+ 4220:                     if (texPages.test(pg) &&
+ 4221:                         (hwOwned_.test(pg) || batchColor_.test(pg) || batchZ_.test(pg)))
+ 4222:                     {
+ 4223:                         reason = HW_R_TEX_OVERLAP;
+ 4224:                         return false;
+ 4225:                     }
+ 4226:                 }
+ 4227:             }
+ 4228:             return true;
+ 4229:         }
+```
+
+## noteHwEligibility  [L4231-L4302]
+
+```cpp
+ 4231:         // Called for every successfully filled prim in a batch. Default-off
+ 4232:         // is a single bool return; only HW_RT=1 does the work.
+ 4233:         void noteHwEligibility(const GSDrawState &st) const
+ 4234:         {
+ 4235:             if (!hwRtWanted_)
+ 4236:                 return;
+ 4237:             if (!hwRtReady_)
+ 4238:             {
+ 4239:                 if (hwBatchOk_)
+ 4240:                 {
+ 4241:                     hwBatchOk_ = false;
+ 4242:                     hwBatchReason_ = HW_R_DISABLED;
+ 4243:                 }
+ 4244:                 return;
+ 4245:             }
+ 4246:             uint32_t reason = HW_R_OK;
+ 4247:             if (hwEvaluate(st, reason))
+ 4248:             {
+ 4249:                 const GSContext &c = st.context;
+ 4250:                 const int sx[4] = {static_cast<int>(c.scissor.x0),
+ 4251:                                    static_cast<int>(c.scissor.y0),
+ 4252:                                    static_cast<int>(c.scissor.x1),
+ 4253:                                    static_cast<int>(c.scissor.y1)};
+ 4254:                 // Batch 1 (P0-B): one HW Draw has one blend state, so the
+ 4255:                 // per-batch blend key must match too.
+ 4256:                 HwBlendKey bk{};
+ 4257:                 if (hwW2_)
+ 4258:                     mapW2Blend(st, bk);
+ 4259:                 if (!hwBatchHasTarget_)
+ 4260:                 {
+ 4261:                     hwBatchHasTarget_ = true;
+ 4262:                     hwBatchFbp_ = c.frame.fbp;
+ 4263:                     hwBatchFbw_ = c.frame.fbw;
+ 4264:                     hwBatchFpsm_ = c.frame.psm;
+ 4265:                     hwBatchBlend_ = bk;
+ 4266:                     for (int k = 0; k < 4; ++k)
+ 4267:                         hwBatchScissor_[k] = sx[k];
+ 4268:                 }
+ 4269:                 else if (c.frame.fbp != hwBatchFbp_ || c.frame.fbw != hwBatchFbw_ ||
+ 4270:                          c.frame.psm != hwBatchFpsm_ ||
+ 4271:                          sx[0] != hwBatchScissor_[0] || sx[1] != hwBatchScissor_[1] ||
+ 4272:                          sx[2] != hwBatchScissor_[2] || sx[3] != hwBatchScissor_[3] ||
+ 4273:                          !(bk == hwBatchBlend_))
+ 4274:                 {
+ 4275:                     // One HW Draw has a single RTV and a single scissor rect;
+ 4276:                     // a merged batch with differing fixed-function state must
+ 4277:                     // fall back to the per-slot UAV shader.
+ 4278:                     reason = HW_R_MIXED_STATE;
+ 4279:                     if (hwBatchOk_)
+ 4280:                     {
+ 4281:                         hwBatchOk_ = false;
+ 4282:                         hwBatchReason_ = reason;
+ 4283:                         ++hwReject_[reason];
+ 4284:                     }
+ 4285:                     return;
+ 4286:                 }
+ 4287:                 hwFbp_ = c.frame.fbp;
+ 4288:                 hwFbw_ = c.frame.fbw;
+ 4289:                 hwFpsm_ = c.frame.psm;
+ 4290:                 hwScissor_[0] = sx[0];
+ 4291:                 hwScissor_[1] = sx[1];
+ 4292:                 hwScissor_[2] = sx[2];
+ 4293:                 hwScissor_[3] = sx[3];
+ 4294:             }
+ 4295:             else if (hwBatchOk_)
+ 4296:             {
+ 4297:                 hwBatchOk_ = false;
+ 4298:                 hwBatchReason_ = reason;
+ 4299:                 if (reason < HW_R_REASON_COUNT)
+ 4300:                     ++hwReject_[reason];
+ 4301:             }
+ 4302:         }
+```
+
+## activateHwTarget + initHwPagesForBatch  [L4304-L4372]
+
+```cpp
+ 4304:         // C32 framebuffer is page-table swizzled (see HLSL pixelAddr), so a
+ 4305:         // raw linear row memcpy is wrong. Activation only records the target;
+ 4306:         // pages are de-swizzled lazily by initHwPagesForBatch() right before
+ 4307:         // the first HW draw that touches them.
+ 4308:         bool activateHwTarget() const
+ 4309:         {
+ 4310:             if (!hwRtReady_ || !g_dx.hwRtv || !g_dx.hwColorTex)
+ 4311:                 return false;
+ 4312:             if (hwRtActive_ && hwBoundFbp_ == hwFbp_ && hwBoundFbw_ == hwFbw_ &&
+ 4313:                 hwBoundFpsm_ == hwFpsm_)
+ 4314:                 return true; // same target already bound
+ 4315:             if (hwRtActive_)
+ 4316:             {
+ 4317:                 // FBP/ZBP switch: write the old target back to host and push
+ 4318:                 // those pages to the vram UAV before the new target's HW draw
+ 4319:                 // (a texture sample could read the old FBP). resolve only
+ 4320:                 // marks hostNewer; the explicit push makes the UAV current.
+ 4321:                 resolveHwRt();
+ 4322:                 pushGpu();
+ 4323:             }
+ 4324:             if (hwFpsm_ != 0u || hwFbw_ == 0u || host_ == nullptr)
+ 4325:                 return false;
+ 4326:             hwRtActive_ = true;
+ 4327:             hwDirty_ = false;
+ 4328:             hwOwned_.clear();
+ 4329:             hwInitPages_.clear();
+ 4330:             hwBoundFbp_ = hwFbp_;
+ 4331:             hwBoundFbw_ = hwFbw_;
+ 4332:             hwBoundFpsm_ = hwFpsm_;
+ 4333:             return true;
+ 4334:         }
+ 4335: 
+ 4336:         // De-swizzle every not-yet-initialized page of the current batch
+ 4337:         // from host_ into the linear RTV (64x32 C32 tiles). Called before the
+ 4338:         // HW draw so uncovered pixels inside a touched page retain host
+ 4339:         // values and a later resolve cannot clobber them.
+ 4340:         void initHwPagesForBatch() const
+ 4341:         {
+ 4342:             if (!hwRtActive_ || !g_dx.hwColorTex || !cpu_)
+ 4343:                 return;
+ 4344:             ID3D11DeviceContext *c = g_dx.ctx;
+ 4345:             const uint32_t ppr = std::max(1u, hwFbw_); // C32: pages per row
+ 4346:             for (uint32_t pg = 0; pg < 512u; ++pg)
+ 4347:             {
+ 4348:                 if (!batchColor_.test(pg) || hwInitPages_.test(pg))
+ 4349:                     continue;
+ 4350:                 const int32_t lin = (static_cast<int32_t>(pg) -
+ 4351:                                       static_cast<int32_t>(hwFbp_)) & 511;
+ 4352:                 const uint32_t rr = static_cast<uint32_t>(lin) / ppr;
+ 4353:                 const uint32_t cc = static_cast<uint32_t>(lin) % ppr;
+ 4354:                 const uint32_t x0 = cc * 64u;
+ 4355:                 const uint32_t y0 = rr * 32u;
+ 4356:                 for (uint32_t ly = 0; ly < 32u; ++ly)
+ 4357:                 {
+ 4358:                     uint32_t row[64];
+ 4359:                     for (uint32_t lx = 0; lx < 64u; ++lx)
+ 4360:                     {
+ 4361:                         // CPU PageId does base/32 (C32 BlocksPerPage=32), so the
+ 4362:                         // base argument is the byte-block address fbp<<5, not
+ 4363:                         // the raw 9-bit page number. The lin/cc/rr inverse
+ 4364:                         // above intentionally uses the raw page number.
+ 4365:                         row[lx] = cpu_->ReadVram(0u, hwFbp_ << 5u, hwFbw_, x0 + lx, y0 + ly);
+ 4366:                     }
+ 4367:                     D3D11_BOX box{x0, y0 + ly, x0 + 64u, y0 + ly + 1u, 1u, 1u};
+ 4368:                     c->UpdateSubresource(g_dx.hwColorTex, 0, &box, row, 0, 0);
+ 4369:                 }
+ 4370:                 hwInitPages_.set(pg);
+ 4371:             }
+ 4372:         }
+```
+
+## resolveHwRt  [L4374-L4435]
+
+```cpp
+ 4374:         // RTV -> staging -> swizzled host_ for every dirty page. Called before
+ 4375:         // any host readback/TRX/CPU write, on FBP switch, and before a UAV
+ 4376:         // fallback draw so host_ never goes stale.
+ 4377:         void resolveHwRt() const
+ 4378:         {
+ 4379:             if (!hwRtActive_)
+ 4380:             {
+ 4381:                 hwOwned_.clear();
+ 4382:                 hwInitPages_.clear();
+ 4383:                 hwDirty_ = false;
+ 4384:                 return;
+ 4385:             }
+ 4386:             if (hwDirty_ && g_dx.hwStagingTex && g_dx.hwColorTex && cpu_)
+ 4387:             {
+ 4388:                 unbindGpuState();
+ 4389:                 ID3D11DeviceContext *c = g_dx.ctx;
+ 4390:                 c->CopyResource(g_dx.hwStagingTex, g_dx.hwColorTex);
+ 4391:                 D3D11_MAPPED_SUBRESOURCE mp{};
+ 4392:                 if (SUCCEEDED(c->Map(g_dx.hwStagingTex, 0, D3D11_MAP_READ, 0u, &mp)))
+ 4393:                 {
+ 4394:                     const uint32_t ppr = std::max(1u, hwFbw_);
+ 4395:                     const uint32_t *src = static_cast<const uint32_t *>(mp.pData);
+ 4396:                     const uint32_t pitchWords = mp.RowPitch / 4u;
+ 4397:                     for (uint32_t pg = 0; pg < 512u; ++pg)
+ 4398:                     {
+ 4399:                         if (!hwOwned_.test(pg))
+ 4400:                             continue;
+ 4401:                         const int32_t lin = (static_cast<int32_t>(pg) -
+ 4402:                                               static_cast<int32_t>(hwFbp_)) & 511;
+ 4403:                         const uint32_t rr = static_cast<uint32_t>(lin) / ppr;
+ 4404:                         const uint32_t cc = static_cast<uint32_t>(lin) % ppr;
+ 4405:                         const uint32_t x0 = cc * 64u;
+ 4406:                         const uint32_t y0 = rr * 32u;
+ 4407:                         for (uint32_t ly = 0; ly < 32u; ++ly)
+ 4408:                         {
+ 4409:                             for (uint32_t lx = 0; lx < 64u; ++lx)
+ 4410:                             {
+ 4411:                                 const uint32_t v = src[(y0 + ly) * pitchWords + (x0 + lx)];
+ 4412:                                 // base is fbp<<5 (CPU PageId does base/32); the
+ 4413:                                 // lin/cc/rr inverse above uses raw page fbp.
+ 4414:                                 cpu_->WriteVram(0u, hwFbp_ << 5u, hwFbw_, x0 + lx, y0 + ly, v);
+ 4415:                             }
+ 4416:                         }
+ 4417:                     }
+ 4418:                     c->Unmap(g_dx.hwStagingTex, 0);
+ 4419:                     ++hwResolve_;
+ 4420:                     // Only mark host-newer after the staging readback actually
+ 4421:                     // succeeded; a failed Map must not claim host pages were
+ 4422:                     // updated. The resolved pages live in host_ (cpu VRAM) but
+ 4423:                     // NOT in the vram UAV, so the next pushGpu (or the explicit
+ 4424:                     // push in the UAV-fallback branch) uploads them before a
+ 4425:                     // UAV RMW draw.
+ 4426:                     hostNewer_.orWith(hwOwned_);
+ 4427:                 }
+ 4428:             }
+ 4429:             hwRtActive_ = false;
+ 4430:             hwDirty_ = false;
+ 4431:             hwOwned_.clear();
+ 4432:             hwInitPages_.clear();
+ 4433:             hwBoundFbp_ = hwBoundFbw_ = hwBoundFpsm_ = 0u;
+ 4434:         }
+ 4435: 
+```
+
+## bindHwState  [L4436-L4508]
+
+```cpp
+ 4436:         // Bind RTV/DSV + HW shaders + HW raster/scissor. The vram UAV stays
+ 4437:         // bound read-only for manual texture decode (the HW PS never writes
+ 4438:         // it). gpuStateBound_ is forced false first so bindGpuState's cache
+ 4439:         // cannot skip the different OM/RS state.
+ 4440:         void bindHwState() const
+ 4441:         {
+ 4442:             if (!g_dx.ctx || !g_dx.hwPs || !g_dx.hwRtv)
+ 4443:                 return;
+ 4444:             gpuStateBound_ = false;
+ 4445:             ++dBinds_;
+ 4446:             ID3D11DeviceContext *c = g_dx.ctx;
+ 4447:             ID3D11ShaderResourceView *vsSrv[1] = {g_dx.primsSrv};
+ 4448:             c->VSSetShader(g_dx.hwVs, nullptr, 0);
+ 4449:             c->VSSetShaderResources(2, 1, vsSrv);
+ 4450:             if (g_dx.slotCb)
+ 4451:             {
+ 4452:                 ID3D11Buffer *cbs[1] = {g_dx.slotCb};
+ 4453:                 c->VSSetConstantBuffers(0, 1, cbs);
+ 4454:             }
+ 4455:             c->PSSetShader(g_dx.hwPs, nullptr, 0);
+ 4456:             ID3D11ShaderResourceView *srvs[3] = {g_dx.tablesSrv, g_dx.clutSrv, g_dx.primsSrv};
+ 4457:             c->PSSetShaderResources(0, 3, srvs);
+ 4458:             if (g_dx.slotCb)
+ 4459:             {
+ 4460:                 ID3D11Buffer *cbs[1] = {g_dx.slotCb};
+ 4461:                 c->PSSetConstantBuffers(0, 1, cbs);
+ 4462:             }
+ 4463:             ID3D11RenderTargetView *rtvs[1] = {g_dx.hwRtv};
+ 4464:             // HW PS declares vram at u1 (u0 is reserved by the SV_Target0
+ 4465:             // output namespace, X4509). Bind u0=null, u1=vram and u2=probe in
+ 4466:             // one call so a stale legacy u0 from the previous UAV batch is cleared.
+ 4467:             ID3D11UnorderedAccessView *uavs[3] = {nullptr, g_dx.vramUav,
+ 4468:                                                   g_dx.probePixOn ? g_dx.probePixUav : nullptr};
+ 4469:             c->OMSetRenderTargetsAndUnorderedAccessViews(1, rtvs, g_dx.hwDsv, 0, 3, uavs, nullptr);
+ 4470:             if (instSlotActive_ && g_dx.slotInputLayout && g_dx.slotInstBuf)
+ 4471:             {
+ 4472:                 c->IASetInputLayout(g_dx.slotInputLayout);
+ 4473:                 const UINT vbStride = sizeof(uint32_t);
+ 4474:                 const UINT vbOffset = 0;
+ 4475:                 ID3D11Buffer *vbs[1] = {g_dx.slotInstBuf};
+ 4476:                 c->IASetVertexBuffers(0, 1, vbs, &vbStride, &vbOffset);
+ 4477:             }
+ 4478:             else
+ 4479:             {
+ 4480:                 c->IASetInputLayout(nullptr);
+ 4481:             }
+ 4482:             c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+ 4483:             c->RSSetViewports(1, &g_dx.vp);
+ 4484:             if (g_dx.hwRaster)
+ 4485:                 c->RSSetState(g_dx.hwRaster);
+ 4486:             D3D11_RECT rc{static_cast<LONG>(hwScissor_[0]), static_cast<LONG>(hwScissor_[1]),
+ 4487:                           static_cast<LONG>(hwScissor_[2]) + 1,
+ 4488:                           static_cast<LONG>(hwScissor_[3]) + 1};
+ 4489:             c->RSSetScissorRects(1, &rc);
+ 4490:             // Batch 1 (P0-B): W2 per-batch blend state (dual-source or constant
+ 4491:             // factor); M1 / default keeps the single opaque state.
+ 4492:             ID3D11BlendState *bs = g_dx.hwBlendOpaque;
+ 4493:             float bf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+ 4494:             if (hwW2_ && hwBatchBlend_.enable != 0u)
+ 4495:             {
+ 4496:                 bs = getOrCreateHwBlend(hwBatchBlend_);
+ 4497:                 if (hwBatchBlend_.factorKind == 2u)
+ 4498:                 {
+ 4499:                     const float ff = static_cast<float>(hwBatchBlend_.fix) / 128.0f;
+ 4500:                     bf[0] = bf[1] = bf[2] = bf[3] = ff;
+ 4501:                 }
+ 4502:             }
+ 4503:             if (bs)
+ 4504:                 c->OMSetBlendState(bs, bf, 0xFFFFFFFFu);
+ 4505:             if (g_dx.hwDepthState)
+ 4506:                 c->OMSetDepthStencilState(g_dx.hwDepthState, 0u);
+ 4507:             gpuStateBound_ = true;
+ 4508:         }
+```
+
+## flushPending  [L4631-L4878]
+
+```cpp
+ 4631:         void flushPending(uint32_t cause = 2u) const
+ 4632:         {
+ 4633:             if (batchPending_ == 0)
+ 4634:                 return;
+ 4635:             if (cause == 0u) ++fOverlap_;
+ 4636:             else if (cause == 1u) ++fFull_;
+ 4637:             else ++fExt_;
+ 4638:             const uint32_t count = batchPending_;
+ 4639:             batchPending_ = 0;
+ 4640:             // G2-1: the pending batch is over (drawn or dropped on any early
+ 4641:             // return below). Clear the D1 tile occupancy + D2 texture-read
+ 4642:             // set O(1) by bumping the generation stamped into d1d2Stamp_.
+ 4643:             if (d1d2Wanted_)
+ 4644:             {
+ 4645:                 batchTexReads_.clear();
+ 4646:                 if (++d1d2Gen_ == 0u)
+ 4647:                 {
+ 4648:                     std::memset(d1d2Stamp_, 0, sizeof(d1d2Stamp_));
+ 4649:                     d1d2Gen_ = 1u;
+ 4650:                 }
+ 4651:             }
+ 4652:             if (!dxReady_ || !g_dx.ctx || !g_dx.primsBuf)
+ 4653:             {
+ 4654:                 batchColor_.clear();
+ 4655:                 batchZ_.clear();
+ 4656:                 return;
+ 4657:             }
+ 4658:             // One push per batch: all host-written pages go up before the draw.
+ 4659:             static const bool s_noDraw = []() {
+ 4660:                 const char *e = std::getenv("PS2X_DX11_NODRAW");
+ 4661:                 return e && e[0] == '1';
+ 4662:             }();
+ 4663:             const uint64_t t0 = __rdtsc();
+ 4664:             pushGpu();
+ 4665:             const uint64_t t1 = __rdtsc();
+ 4666:             const uint64_t qUpdFlush0 = updDiag_ ? updQpcUs() : 0;
+ 4667:             ID3D11DeviceContext *c = g_dx.ctx;
+ 4668:             // R8-3: in INST_SLOT mode the run path passes the batch's first
+ 4669:             // slot as StartInstanceLocation (the identity VB is offset by
+ 4670:             // the runtime and VS SLOTID is absolute); otherwise 0 and the
+ 4671:             // legacy cbuffer g_slotBase is used.
+ 4672:             UINT startInstanceLocation = 0;
+ 4673:             if (runMode_)
+ 4674:             {
+ 4675:                 // Run path: every slot of the whole run was uploaded once at
+ 4676:                 // SubmitRun entry. Point the slot-base cbuffer at this batch's
+ 4677:                 // first run index; the shader adds it to SV_InstanceID.
+ 4678:                 if (ringActive_)
+ 4679:                 {
+ 4680:                     // R9-2: the run was appended at ringRunBaseSlot_; the
+ 4681:                     // identity VB only has kRunMaxPrims entries, so force the
+ 4682:                     // slotCb path and add the ring base.
+ 4683:                     const uint32_t ringFirst = ringRunBaseSlot_ + batchFirst_;
+ 4684:                     if (!updateSlotBase(ringFirst, /*forceLegacyInst=*/true))
+ 4685:                     {
+ 4686:                         runSlotFail_ = true;
+ 4687:                         runFailFirst_ = batchFirst_;
+ 4688:                         batchColor_.clear();
+ 4689:                         batchZ_.clear();
+ 4690:                         return;
+ 4691:                     }
+ 4692:                 }
+ 4693:                 else if (instSlotActive_)
+ 4694:                 {
+ 4695:                     // No per-subbatch Map/Unmap: g_instMode=1 was written at
+ 4696:                     // init and the VS indexes via SLOTID + StartInstanceLocation.
+ 4697:                     startInstanceLocation = static_cast<UINT>(batchFirst_);
+ 4698:                 }
+ 4699:                 else if (!updateSlotBase(batchFirst_))
+ 4700:                 {
+ 4701:                     // Never Draw with a stale/zero slot base (would render the
+ 4702:                     // wrong slots). The batch's dirty-page union is discarded
+ 4703:                     // because no GPU write occurred; SubmitRun re-submits the
+ 4704:                     // undrawn suffix from runFailFirst_ via the legacy path.
+ 4705:                     runSlotFail_ = true;
+ 4706:                     runFailFirst_ = batchFirst_;
+ 4707:                     batchColor_.clear();
+ 4708:                     batchZ_.clear();
+ 4709:                     return;
+ 4710:                 }
+ 4711:             }
+ 4712:             else
+ 4713:             {
+ 4714:                 // Critic fix (legacy g_slotBase reset): a previous run may
+ 4715:                 // have left a nonzero batchFirst_ in the cbuffer. The legacy
+ 4716:                 // packed upload always places this batch at slot 0, so reset
+ 4717:                 // the base. In INST_SLOT mode the VS ignores g_slotBase and
+ 4718:                 // the init-time g_instMode=1 is already resident, so no Map.
+ 4719:                 // R9-2: a ring run forced inst=0; restore the resident word.
+ 4720:                 if (ringActive_)
+ 4721:                 {
+ 4722:                     if (!updateSlotBase(0u))
+ 4723:                     {
+ 4724:                         batchColor_.clear();
+ 4725:                         batchZ_.clear();
+ 4726:                         return;
+ 4727:                     }
+ 4728:                 }
+ 4729:                 else if (!instSlotActive_ && !updateSlotBase(0u))
+ 4730:                 {
+ 4731:                     batchColor_.clear();
+ 4732:                     batchZ_.clear();
+ 4733:                     return;
+ 4734:                 }
+ 4735:                 const uint32_t bytes = count * kPrimStride * 4u;
+ 4736:                 const uint64_t qLegacy0 = updDiag_ ? updQpcUs() : 0;
+ 4737:                 if (dynamicRing_ || ringActive_)
+ 4738:                 {
+ 4739:                     // DYNAMIC buffers must be updated via Map, not
+ 4740:                     // UpdateSubresource (D3D11 rule). DISCARD renames so the
+ 4741:                     // GPU can still be reading the previous allocation.
+ 4742:                     D3D11_MAPPED_SUBRESOURCE mp{};
+ 4743:                     const HRESULT mapHr = c->Map(g_dx.primsBuf, 0, D3D11_MAP_WRITE_DISCARD, 0u, &mp);
+ 4744:                     if (FAILED(mapHr))
+ 4745:                     {
+ 4746:                         // Do not Draw the previous buffer contents (wrong
+ 4747:                         // prims). Device removal is latched at the next
+ 4748:                         // Present; the CPU path takes over then.
+ 4749:                         ++dDynMapFail_;
+ 4750:                         if (!dynMapFailLogged_)
+ 4751:                         {
+ 4752:                             dynMapFailLogged_ = true;
+ 4753:                             ps2xSafeLog(
+ 4754:                                 "[dx11] primsBuf Map(WRITE_DISCARD) failed hr=0x%08lX; "
+ 4755:                                 "skipping this batch draw\n",
+ 4756:                                 static_cast<unsigned long>(mapHr));
+ 4757:                         }
+ 4758:                         batchColor_.clear();
+ 4759:                         batchZ_.clear();
+ 4760:                         return;
+ 4761:                     }
+ 4762:                     std::memcpy(mp.pData, batchPrims_, bytes);
+ 4763:                     c->Unmap(g_dx.primsBuf, 0);
+ 4764:                     ++dDynMap_;
+ 4765:                     if (ringActive_)
+ 4766:                     {
+ 4767:                         // This legacy fallback DISCARD-renamed the ring buffer.
+ 4768:                         // Force the next run upload to DISCARD as well: a
+ 4769:                         // NO_OVERWRITE append must not overwrite slots the GPU
+ 4770:                         // may still be reading from the legacy draw.
+ 4771:                         ringWriteBytes_ = 0;
+ 4772:                         ringDiscardPending_ = true;
+ 4773:                         ++ringLegacyDiscard_;
+ 4774:                     }
+ 4775:                 }
+ 4776:                 else
+ 4777:                 {
+ 4778:                     // DEFAULT usage (RING/DYNAMIC are both Map-only).
+ 4779:                     D3D11_BOX box{0u, 0u, 0u, bytes, 1u, 1u};
+ 4780:                     c->UpdateSubresource(g_dx.primsBuf, 0, &box, batchPrims_, 0, 0);
+ 4781:                 }
+ 4782:                 if (updDiag_)
+ 4783:                 {
+ 4784:                     updWinLegacyUs_ += updQpcUs() - qLegacy0;
+ 4785:                     updWinBytes_ += static_cast<uint64_t>(bytes);
+ 4786:                     ++updWinLegacyUploads_;
+ 4787:                 }
+ 4788:             }
+ 4789:             if (updDiag_)
+ 4790:                 updWinFlushUs_ += updQpcUs() - qUpdFlush0;
+ 4791:             const uint64_t t2 = __rdtsc();
+ 4792:             // R8-2 HW_RT M1: the per-prim whitelist was accumulated into
+ 4793:             // hwBatchOk_/hwBatchReason_. A candidate batch either activates
+ 4794:             // the RTV and draws through the HW PS, or resolves any active RTV
+ 4795:             // and falls back to the proven UAV path.
+ 4796:             const bool hwCandidate =
+ 4797:                 hwRtWanted_ && hwRtReady_ && hwBatchOk_ &&
+ 4798:                 !s_noDraw && probeMode_ == 0u;
+ 4799:             bool usedHw = false;
+ 4800:             if (hwCandidate && activateHwTarget())
+ 4801:             {
+ 4802:                 initHwPagesForBatch(); // de-swizzle touched host pages into RTV
+ 4803:                 bindHwState();
+ 4804:                 usedHw = true;
+ 4805:             }
+ 4806:             else
+ 4807:             {
+ 4808:                 if (hwCandidate)
+ 4809:                 {
+ 4810:                     // Activation failed (e.g. unsupported PSM/host bounds):
+ 4811:                     // resolve and count the target failure, then UAV draw.
+ 4812:                     resolveHwRt();
+ 4813:                     ++hwReject_[HW_R_TARGET];
+ 4814:                     ++hwFlushUav_;
+ 4815:                 }
+ 4816:                 else if (hwRtActive_)
+ 4817:                 {
+ 4818:                     // A previously HW batch is followed by a UAV batch (state
+ 4819:                     // switch / barrier / whitelist miss): write RTV back.
+ 4820:                     resolveHwRt();
+ 4821:                     if (hwRtWanted_ && hwRtReady_)
+ 4822:                         ++hwFlushUav_;
+ 4823:                 }
+ 4824:                 // resolveHwRt() marked the written pages host-newer; upload
+ 4825:                 // them to the vram UAV before the UAV RMW draw so the UAV
+ 4826:                 // sees the HW result. No-op when nothing was resolved.
+ 4827:                 pushGpu();
+ 4828:                 bindGpuState();
+ 4829:             }
+ 4830:             const uint64_t t3 = __rdtsc();
+ 4831:             // R8-1 PERF_PROBE=2: keep all CPU submission (push/upload/bind)
+ 4832:             // but skip the actual driver Draw call. gpuBatches_ still counts
+ 4833:             // the flushed batch; probeDrawsSkipped_ counts the skipped draws.
+ 4834:             if (!s_noDraw && probeMode_ != 2u)
+ 4835:             {
+ 4836:                 // C1 fix (R8-3 red team): in run mode with BATCH=0
+ 4837:                 // (maxBatch_=1) + INST_SLOT=1 the old condition fell through to
+ 4838:                 // c->Draw(4,count), which ignores StartInstanceLocation and
+ 4839:                 // leaves SV_InstanceID/SLOTID at 0 for every prim, so the 2nd
+ 4840:                 // and later prims read slot 0. Use the instanced draw whenever
+ 4841:                 // the run path has a nonzero StartInstanceLocation (INST_SLOT
+ 4842:                 // active). Default (INST_SLOT=0) keeps the exact legacy branch.
+ 4843:                 const bool useInstancedDraw =
+ 4844:                     batchEnabled_ || (instSlotActive_ && runMode_);
+ 4845:                 if (useInstancedDraw)
+ 4846:                     c->DrawInstanced(4, count, 0, startInstanceLocation);
+ 4847:                 else
+ 4848:                     c->Draw(4, 0); // SV_VertexID indexes corner[0..3]; the second argument is not an instance count.
+ 4849:             }
+ 4850:             else if (probeMode_ == 2u)
+ 4851:             {
+ 4852:                 ++probeDrawsSkipped_;
+ 4853:             }
+ 4854:             const uint64_t t4 = __rdtsc();
+ 4855:             dCycPush_ += t1 - t0;
+ 4856:             dCycUpd_ += t2 - t1;
+ 4857:             dCycBind_ += t3 - t2;
+ 4858:             dCycDraw_ += t4 - t3;
+ 4859:             if (usedHw)
+ 4860:             {
+ 4861:                 // Color pages now live in the RTV (not the UAV vram); mark
+ 4862:                 // them owned/dirty and do NOT merge into gpuColor_ (pullGpu
+ 4863:                 // copies vram, which was not written).
+ 4864:                 hwDirty_ = true;
+ 4865:                 hwOwned_.orWith(batchColor_);
+ 4866:                 ++hwBatches_;
+ 4867:                 hwPrims_ += count;
+ 4868:                 ++hwDraws_;
+ 4869:             }
+ 4870:             else
+ 4871:             {
+ 4872:                 gpuColor_.orWith(batchColor_);
+ 4873:                 gpuZ_.orWith(batchZ_);
+ 4874:             }
+ 4875:             batchColor_.clear();
+ 4876:             batchZ_.clear();
+ 4877:             ++gpuBatches_;
+ 4878:         }
+```
+
+## gpuDraw  [L4880-L4962]
+
+```cpp
+ 4880:         // Consecutive primitives are accumulated into one DrawInstanced(4, N)
+ 4881:         // only while their clamped screen bboxes are pairwise disjoint. Every
+ 4882:         // slot carries the complete state (fillPrimFields merges state+vertex
+ 4883:         // data, CLUT slot included), so a state switch needs no flush: the
+ 4884:         // shader reads all per-prim state through its own slot base. Disjoint
+ 4885:         // boxes mean every pixel (and every 32-bit VRAM word / atomic 16-bit
+ 4886:         // half-word) is touched by at most one primitive in the draw, so the
+ 4887:         // per-word RMW stays race-free exactly like the single-primitive path.
+ 4888:         // A bbox overlap, a full batch or any VRAM-affecting backend call
+ 4889:         // flushes the pending prims first.
+ 4890:         int gpuDraw(const GSPrimitiveBatch &batch)
+ 4891:         {
+ 4892:             const GSPrimitiveBatch &b = batch;
+ 4893:             const bool sprite = (b.state.prim.type == GS_PRIM_SPRITE);
+ 4894:             alignas(64) uint32_t tmpl[kPrimStride];
+ 4895:             const int rb = runBegin(b.state, tmpl);
+ 4896:             if (rb != 0)
+ 4897:             {
+ 4898:                 // Keep program order: earlier queued GPU prims draw/fall back first.
+ 4899:                 flushPending();
+ 4900:                 return rb < 0 ? 0 : rb;
+ 4901:             }
+ 4902: 
+ 4903:             alignas(64) uint32_t prim[kPrimStride];
+ 4904:             int bx0, bx1, by0, by1;
+ 4905:             uint32_t failWhy = FILL_OK;
+ 4906:             if (!fillPrimFields(b.state, b.vertices.data(), b.vertexCount, sprite, tmpl, prim, bx0, bx1, by0, by1, failWhy))
+ 4907:             {
+ 4908:                 flushPending();
+ 4909:                 noteFillFail(failWhy);
+ 4910:                 return 9;
+ 4911:             }
+ 4912:             // Diagnostic only: how often consecutive prims change state.
+ 4913:             if (hasPrevTmpl_ && std::memcmp(prevTmpl_, tmpl, sizeof(tmpl)) != 0)
+ 4914:                 ++stDiff_;
+ 4915:             std::memcpy(prevTmpl_, tmpl, sizeof(tmpl));
+ 4916:             hasPrevTmpl_ = true;
+ 4917: 
+ 4918:             if (batchPending_ > 0)
+ 4919:             {
+ 4920:                 const bool mustFlush = d1d2Wanted_
+ 4921:                     ? d1d2Test(bx0, bx1, by0, by1, b.state)
+ 4922:                     : bboxOverlapsBatch(bx0, bx1, by0, by1);
+ 4923:                 if (mustFlush)
+ 4924:                     flushPending(0u);
+ 4925:                 else if (batchPending_ >= maxBatch_)
+ 4926:                     flushPending(1u);
+ 4927:             }
+ 4928:             if (batchPending_ == 0u)
+ 4929:             {
+ 4930:                 batchFirst_ = 0u; // legacy packed slots always start at 0
+ 4931:                 hwBatchOk_ = true;
+ 4932:                 hwBatchReason_ = HW_R_OK;
+ 4933:                 hwBatchHasTarget_ = false;
+ 4934:             }
+ 4935: 
+ 4936:             uint32_t *slot = batchPrims_ + static_cast<size_t>(batchPending_) * kPrimStride;
+ 4937:             std::memcpy(slot, prim, kPrimStride * 4u);
+ 4938:             batchBBox_[batchPending_][0] = bx0;
+ 4939:             batchBBox_[batchPending_][1] = bx1;
+ 4940:             batchBBox_[batchPending_][2] = by0;
+ 4941:             batchBBox_[batchPending_][3] = by1;
+ 4942:             ++batchPending_;
+ 4943:             if (d1d2Wanted_)
+ 4944:                 d1d2Record(bx0, bx1, by0, by1, b.state);
+ 4945: 
+ 4946:             // Dirty-page union of this primitive; merged into gpuColor_/gpuZ_
+ 4947:             // once per batch at flush.
+ 4948:             const GSContext &ctx = b.state.context;
+ 4949:             if (sprite) ++dSprite_; else ++dTri_;
+ 4950:             dArea_ += static_cast<uint64_t>(static_cast<int64_t>(bx1) - bx0 + 1) * static_cast<uint64_t>(static_cast<int64_t>(by1) - by0 + 1);
+ 4951:             psStatsAccumulate(b.state, bx0, bx1, by0, by1);
+ 4952:             pagesForRect(batchColor_, ctx.frame.fbp << 5u, ctx.frame.fbw, ctx.frame.psm, bx0, bx1, by0, by1);
+ 4953:             if (!ctx.zbuf.zmask)
+ 4954:                 pagesForRect(batchZ_, ctx.zbuf.zbp << 5u, ctx.frame.fbw, ctx.zbuf.psm, bx0, bx1, by0, by1);
+ 4955:             ++gpuPrims_;
+ 4956:             noteHwEligibility(b.state);
+ 4957: 
+ 4958:             // Legacy mode (maxBatch_ == 1) and full batches draw immediately.
+ 4959:             if (batchPending_ >= maxBatch_)
+ 4960:                 flushPending(1u);
+ 4961:             return 0;
+ 4962:         }
+```
+
+## HW_RT 成员（HwRtReason / hwW2_ / hwBatch*）  [L5312-L5360]
+
+```cpp
+ 5312:         // ---- R8-2 HW_RT M1 (default off; all mutable under m_) ----
+ 5313:         // Eligibility reason codes (also index hwReject_). 0 = eligible.
+ 5314:         enum HwRtReason : uint32_t
+ 5315:         {
+ 5316:             HW_R_OK = 0,
+ 5317:             HW_R_NOT_TRI = 1,     // sprite / unsupported prim type
+ 5318:             HW_R_FBP_PSM = 2,     // M1 only PSMCT32 color target
+ 5319:             HW_R_Z_WRITE = 3,     // depth write/test not in the M1 safe subset
+ 5320:             HW_R_DATE = 4,        // destination alpha test
+ 5321:             HW_R_ABE = 5,         // alpha blending enabled (M1 opaque only)
+ 5322:             HW_R_PABE = 6,        // per-pixel alpha blend / preserve dest alpha
+ 5323:             HW_R_FBA = 7,         // framebuffer alpha write
+ 5324:             HW_R_ATE = 8,         // source alpha test (AFAIL half-update)
+ 5325:             HW_R_FOG = 9,         // fog
+ 5326:             HW_R_DTHE = 10,       // dithering
+ 5327:             HW_R_COLCLAMP = 11,   // color clamp
+ 5328:             HW_R_FBMSK = 12,      // partial framebuffer write mask
+ 5329:             HW_R_TEX_OVERLAP = 13,// sampled texture overlaps dirty HW FB pages
+ 5330:             HW_R_TEX_PSM = 14,    // unsupported texture PSM / CLUT
+ 5331:             HW_R_SCISSOR = 15,    // invalid scissor
+ 5332:             HW_R_DISABLED = 16,   // switch off / resources unavailable
+ 5333:             HW_R_TARGET = 17,     // RTV activation / copy failure
+ 5334:             HW_R_MIXED_STATE = 18,// batch merged differing scissor/FBP (one HW target)
+ 5335:             HW_R_REASON_COUNT = 19
+ 5336:         };
+ 5337:         bool hwRtWanted_ = false;
+ 5338:         bool hwW2_ = false;        // Batch 1: W2 relaxations on top of M1 (default off)
+ 5339:         bool hwRtReady_ = false;   // resources + HW shaders created
+ 5340:         // Batch 1 (P0-B): per-batch blend key (one HW Draw == one blend state).
+ 5341:         mutable HwBlendKey hwBatchBlend_{};
+ 5342:         mutable bool hwRtActive_ = false; // an RTV target is currently bound
+ 5343:         mutable bool hwDirty_ = false;     // RTV has pixels not yet in host_
+ 5344:         mutable PageSet hwOwned_;          // 8KB pages owned by the RTV
+ 5345:         mutable PageSet hwInitPages_;      // pages already copied host->RTV
+ 5346:         mutable uint32_t hwFbp_ = 0, hwFbw_ = 0, hwFpsm_ = 0; // pending target
+ 5347:         mutable uint32_t hwBoundFbp_ = 0, hwBoundFbw_ = 0, hwBoundFpsm_ = 0; // active RTV
+ 5348:         mutable int hwScissor_[4] = {0, 0, 2047, 2047};
+ 5349:         // Per-flush eligibility, accumulated from every prim in the batch.
+ 5350:         mutable bool hwBatchOk_ = true;
+ 5351:         mutable uint32_t hwBatchReason_ = HW_R_OK;
+ 5352:         // Fixed-function HW state is global per Draw, so a merged batch may
+ 5353:         // only share one FBP/Fbw/PSM and one scissor rect.
+ 5354:         mutable bool hwBatchHasTarget_ = false;
+ 5355:         mutable uint32_t hwBatchFbp_ = 0, hwBatchFbw_ = 0, hwBatchFpsm_ = 0;
+ 5356:         mutable int hwBatchScissor_[4] = {0, 0, 2047, 2047};
+ 5357:         // Stats.
+ 5358:         mutable uint64_t hwBatches_ = 0, hwPrims_ = 0, hwDraws_ = 0, hwResolve_ = 0;
+ 5359:         mutable uint64_t hwFlushUav_ = 0;
+ 5360:         mutable uint64_t hwReject_[HW_R_REASON_COUNT] = {};
+```
+
+
+===== END FILE =====

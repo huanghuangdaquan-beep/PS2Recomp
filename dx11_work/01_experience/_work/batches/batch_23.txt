@@ -1,0 +1,326 @@
+﻿===== FILE: r10_b4_g1-s1_prompt_v2.md | Size=7784 | Hash=10753C37EAE5 =====
+当前阶段/步骤：阶段3 - 子代理#B4 - 第1步（双通道连通/身份自检 + 范围登记）｜返工 v2（逐条回应上一轮 GPT 打回的 5 项意见）
+
+本步目标：完成双通道（Gemini 4 Neon / GPT-6.1 Terra）连通与身份自检，登记 G1 只读范围与当前基线；不改任何业务源码、不翻默认开关、不编译、不启动 ps2EntryRunner.exe。
+
+附件（经 -Files 挂载，原始回执随附）：
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b4_g1-s1_baseline.md`：69 个负责文件的大小/mtime/SHA256 完整清单。
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_g0_rev2_reply_gemini.md`：G0 修订2版 Gemini 原始回执。
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_g0_rev2_followup_gpt61.md`：G0 修订2版 GPT 原始回执。
+
+## 0. 上一轮回执状态与返工要点
+- Gemini 上一轮回执（conversationId=c_8c172174c255ba8b，requestId=r_cca0de0b45bbf891）裁决「通过并放行」进入 Step 2。
+- GPT 上一轮回执（conversationId=6b24e3ed-c6b4-83e8-89ba-7a6684fad3b6）裁决「暂不放行进入 Step 2」，提出 5 项意见：①未见 G0 双通道原始回执/B4 本步原始回执；②文件计数 5.3 实为 57 而非 58；③17 是 porcelain 状态行，不等于 17 个实际变更文件（PS2Recomp 可能为子模块）；④ctest -N 零项只代表未注册测试，不代表测试通过；⑤两个 IOP exe 的构建来源与当前源码一致性未证明，运行结果不能证明当前 JALR 源码通过。
+- 本 v2 逐条回应：第①项已挂载 G0 两份原始回执；第②项已更正为 57（4/4/57/4=69）；第③④⑤项口径见下文明示。
+
+## 1. 任务书版本与 G0 放行证据
+- 唯一执行依据：《第10轮蜂群优化任务书（G0修订2版）》（38,473B，2026-12-18 13:29:40）。
+- G0 Gemini 回执（附件 r10_g0_rev2_reply_gemini.md）：实际响应模型 4 Neon、执行阶段 COMPLETED、conversationId=c_c1382c99a12ea545，裁决原句「裁定：「通过并放行启动 6 子代理进入 G1」」。
+- G0 GPT 回执（附件 r10_g0_rev2_followup_gpt61.md）：model=GPT-6.1 Terra、answerTier=6.1 Terra 极高、conversationId=6b24c100-72a4-83ec-ad76-ab1424512037，裁定原句「G0 最终裁定：通过并放行启动 6 个子代理进入 G1。」
+
+## 2. 亲自实测基线（命令与原始输出）
+仓库：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（zhz3 根目录非 git 仓库）。
+- `git log -1`：HEAD = `cb0e586a498bfeb043decec257b64b5f9102ff4c`，2026-12-07 18:57:15 -0300，Merge pull request #28 from Yuukii-i/recomp/scenery-shadows。
+- `git status --porcelain`：共 **17 个状态行**（口径更正：17 是 porcelain 输出行数，不声称等于 17 个实际变更文件）：
+  - 已跟踪修改 6 行：` M CMakeLists.txt`、` M PS2Recomp`、` M config.toml`、` M tools/clang_recomp/CMakeLists.txt`、` M tools/fix_hidden_entries.py`、` M tools/split_returns.txt`。
+  - 未跟踪 11 行：`?? SCAJ_201.44`、`?? _diag/`、`?? asia_config_raw.toml`、`?? build-recomp/`、`?? build_clang/`、`?? config_us.toml.bak`、`?? renderer_failure.txt`、`?? tools/fix_delay_slots_asia.py`、`?? tools/hidden_entries_asia.txt`、`?? tools/opt_recomp_codegen.py`、`?? vc140.pdb`。
+  - 子模块核实：`.gitmodules` 注册子模块 `PS2Recomp`（url=https://github.com/Yuukii-i/PS2Recomp.git）；`git submodule status` 显示 `4a2cbbb98bcaba1cc3e288fb264cc1cf34965857 PS2Recomp (safe-2026-11-02-240-g4a2cbbb)`。porcelain 中的 ` M PS2Recomp` 仅表示子模块记录指针与上游记录不一致，不展开为子模块内具体文件；本子模块内部改动本步未展开统计。
+- 已构建产物 `build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`：173,209,600 B，mtime 2026-12-18 00:04:58，SHA256 = `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（前缀 F4844031E6BF）。本阶段未启动该 exe。
+- `ctest -N`（工作目录 `...\ApeEscape3_Recomp\build`）：`Total Tests: 0`，退出码 0。口径更正：这仅表示该 build 目录未注册任何已注册测试，既不代表测试通过、也不代表失败；本步未实跑 runner，线上测试结果留待 G2 受控实跑。
+
+## 3. B4 负责范围登记（文件计数已更正）
+- 5.1 运行时/诊断核心：**4** 个；5.2 platform/**：**4** 个；5.3 ps2xIOP/**（不含 tests/**）：**57** 个；5.4 脚本/根启动脚本：**4** 个；合计 **69** 个。完整大小/mtime/SHA256 清单见附件 baseline.md §5。
+- 核心文件哈希（内联）：
+  - `ps2_runtime.cpp`：506,777B，SHA256 F5389A24DB2BA8E64B741B7EBFDC7662DD9CCF25D0D13C50DF01BB605C16C191（11,687 行）。
+  - `ps2_memory.cpp`：245,068B，SHA256 5DC747D8C50574BD1E3C227E80372AD4AF7F1CEE647065599B2C62197DC91D0B（5,424 行）。
+  - `Kernel\EeScheduler.cpp`：151,693B，SHA256 C1653803888355848BD108222B1A02A22CB5CD09C3039DE78CE17F6D44FF2B1A（3,897 行）。
+  - `diag\DiagSampler.h`：23,427B，SHA256 E8F2F9F09E43C7A14939D59E01DC12631DCFA685845F622158C1C7637D09893A（450 行）。
+  - `ps2xIOP\src\emulator\core\iop_cpu.cpp`：17,764B，SHA256 8A03BD41D16DC6CCF2B82B0B37FE974F2410EC0F96CBF54BA4FD14A5ECB3BF68（500 行）。
+- 排除项：`PS2Recomp\ps2xIOP\tests\**` 5 个测试源（iop_compat_test_support.h / iop_compatibility_tests.cpp / iop_emulator_tests.cpp / iop_import_tests.cpp / iop_import_version_tests.cpp）归 B5，不在 B4 写者范围；`ps2xTest/**`、`elf_analyzer.cpp`、`r9_pixdiff.py` 等亦非 B4 范围。
+- 本步负责台账 ID：02（IOP JALR）、03（EeScheduler 生命周期）、04（DiagSampler 指标）、11（ps2_memory 等待标注）、12（ps2_runtime 帧计数）、13（ps2_runtime 长帧）、14（ps2_runtime 可观测性）、19（run.ps1 版本/异常吞掉）、27（启动游戏.bat 路径/镜像）、28（启动游戏_DX11.bat 配置污染）。
+
+## 4. 既有 IOP 测试 exe（G1 仅运行、不重新编译；口径更正回应第⑤项）
+- `.workbuddy\iop-build\ps2_iop_emulator_tests.exe`：286,208B，2026-12-18 00:13:00，SHA256 63831F6C11F590044E4DDEA5AF044B3E0B8C6C4FA834DB56605A8FC7441CD2DB；退出码 0，stdout `ps2xIOP emulator smoke tests passed`，stderr 空。
+- `.workbuddy\jalr-tests\iop_emulator_tests.exe`：825,856B，2026-12-17 23:46:34，SHA256 655E0892EC770207D444CC6AB8FD56364495C31DF0CB65A8B9BFF56E3232CB59；退出码 0，stdout 同上，stderr 空。
+- 明示未证明项：两个 exe 的构建来源与当前源码一致性未独立核实；其运行结果不能证明当前 JALR 源码已通过；exe 用例总数未枚举；exe 运行期是否产生写入、落点是否落在允许范围内，本步未核查。以上留待 G2 受控实跑与独立复核。本机 PowerShell 版本 7.6.4。
+
+## 5. 写入边界与承诺（G1 严格只读）
+- 严禁修改 ApeEscape3_Recomp 下任何源码/CMake/脚本/测试/配置（含 ps2xIOP/tests/**，该目录属 B5）；严禁翻默认开关；严禁编译；严禁启动 ps2EntryRunner.exe；严禁 git checkout/reset/clean/commit。
+- 唯一可写：本阶段 `_diag\r10_b4_*` 提示词/报告/证据文件。禁止手改 r10_ask_commanders.ps1、r10_agent_sessions.json、r10_comm_log.md、r10_locks/**、r10_gate_ledger.md 及他代理文件；不新建子代理。
+
+## 6. 请总指挥裁决
+请先确认已收到并读到以上关键证据（请复述：任务书版本「G0修订2版」、git HEAD `cb0e586a...`、porcelain 状态行 17、exe SHA 前缀 F4844031E6BF、ctest Total Tests: 0、范围计数 4/4/57/4=69），再判断：
+1. 本步双通道自检与范围登记是否正确？文件归属与排除项是否准确？
+2. 第②③④⑤项口径更正是否到位？是否还有统计口径或证据缺口？
+3. 有无走偏或引入新风险？是否放行进入 Step 2（只读 G1 分析/复现/设计）？
+
+===== END FILE =====
+===== FILE: r10_b4_g1-s1_prompt_v3.md | Size=8458 | Hash=562217A68764 =====
+当前阶段/步骤：阶段3 - 子代理#B4 - 第1步（双通道连通/身份自检 + 范围登记）｜返工 v3（按副总控官裁决口径纠偏）
+
+## 角色段（致 GPT-6.1 Terra 通道 · 总指挥·通道 B）
+【致 GPT-6.1 Terra 通道（总指挥·通道 B）】本次调用即为本步 GPT 通道裁决请求本身；本步 GPT 回执就是你这条回复，不可能也不需要预先附上"本步 GPT 回执"。同批次 Gemini 4 Neon 通道（通道 A）回执已由封装脚本先序生成，原文作为附件 `C:\Users\nb\Desktop\zhz3\_diag\r10_b4_g1-s1_reply_gemini.md` 附上（含 4 Neon / COMPLETED / conversationId / 裁决原句）。请核验其身份字段与裁决后，仅就你本通道给出明确结论：本步【对/通过】还是【错/打回】？是否放行进入 Step 2？如打回请逐条列纠偏项。不得以"未提供本步双通道回执"为由拒绝裁决。
+
+本步目标：完成双通道（Gemini 4 Neon / GPT-6.1 Terra）连通与身份自检，登记 G1 只读范围与当前基线；不改任何业务源码、不翻默认开关、不编译、不启动 ps2EntryRunner.exe。
+
+附件（经 -Files 挂载）：
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b4_g1-s1_reply_gemini.md`：本步通道 A（Gemini 4 Neon）回执，wrapper 先序生成。
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_issue_ledger.md`：第10轮 28 条问题台账（B4 负责 02/03/04/11/12/13/14/19/27/28）。
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b4_g1-s1_baseline.md`：69 个负责文件的大小/mtime/SHA256 完整清单。
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_g0_rev2_reply_gemini.md`、`C:\Users\nb\Desktop\zhz3\_diag\r10_g0_rev2_followup_gpt61.md`：G0 修订2版双通道原始回执。
+
+## 1. 任务书版本与 G0 放行证据
+- 唯一执行依据：《第10轮蜂群优化任务书（G0修订2版）》（38,473B，2026-12-18 13:29:40）。
+- G0 Gemini 回执（附件 r10_g0_rev2_reply_gemini.md）：实际响应模型 4 Neon、执行阶段 COMPLETED、conversationId=c_c1382c99a12ea545，裁决原句「裁定：「通过并放行启动 6 子代理进入 G1」」。
+- G0 GPT 回执（附件 r10_g0_rev2_followup_gpt61.md）：model=GPT-6.1 Terra、answerTier=6.1 Terra 极高、conversationId=6b24c100-72a4-83ec-ad76-ab1424512037，裁定原句「G0 最终裁定：通过并放行启动 6 个子代理进入 G1。」
+
+## 2. 亲自实测基线（命令与原始输出）
+仓库：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（zhz3 根目录非 git 仓库）。
+- `git log -1`：HEAD = `cb0e586a498bfeb043decec257b64b5f9102ff4c`，2026-12-07 18:57:15 -0300，Merge pull request #28 from Yuukii-i/recomp/scenery-shadows。
+- `git status --porcelain`：共 **17 个状态行**（口径：17 是 porcelain 输出行数，不声称等于 17 个实际变更文件；已跟踪修改与未跟踪分别列出）：
+  - 已跟踪修改 6 行：` M CMakeLists.txt`、` M PS2Recomp`、` M config.toml`、` M tools/clang_recomp/CMakeLists.txt`、` M tools/fix_hidden_entries.py`、` M tools/split_returns.txt`。
+  - 未跟踪 11 行：`?? SCAJ_201.44`、`?? _diag/`、`?? asia_config_raw.toml`、`?? build-recomp/`、`?? build_clang/`、`?? config_us.toml.bak`、`?? renderer_failure.txt`、`?? tools/fix_delay_slots_asia.py`、`?? tools/hidden_entries_asia.txt`、`?? tools/opt_recomp_codegen.py`、`?? vc140.pdb`。
+  - 子模块核实：`.gitmodules` 注册子模块 `PS2Recomp`（url=https://github.com/Yuukii-i/PS2Recomp.git）；`git submodule status` 显示 `4a2cbbb98bcaba1cc3e288fb264cc1cf34965857 PS2Recomp (safe-2026-11-02-240-g4a2cbbb)`。porcelain 中的 ` M PS2Recomp` 仅表示子模块记录指针与上游记录不一致，不展开为子模块内具体文件；本子模块内部改动本步未展开统计。
+- 已构建产物 `build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`：173,209,600 B，mtime 2026-12-18 00:04:58，SHA256 = `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（前缀 F4844031E6BF）。本阶段未启动该 exe。
+- `ctest -N`（工作目录 `...\ApeEscape3_Recomp\build`）：`Total Tests: 0`，退出码 0。口径：这仅表示该 build 目录未注册任何已注册测试，既不代表测试通过、也不代表失败；本步未实跑 runner，线上测试结果留待 G2 受控实跑。
+
+## 3. B4 负责范围登记（IOP 文件数笔误已更正：57 个）
+- 5.1 运行时/诊断核心：**4** 个；5.2 platform/**：**4** 个；5.3 ps2xIOP/**（不含 tests/**）：**57** 个；5.4 脚本/根启动脚本：**4** 个；合计 **69** 个（4+4+57+4=69）。完整大小/mtime/SHA256 清单见附件 baseline.md §5。
+- 核心文件哈希（内联）：
+  - `ps2_runtime.cpp`：506,777B，SHA256 F5389A24DB2BA8E64B741B7EBFDC7662DD9CCF25D0D13C50DF01BB605C16C191（11,687 行）。
+  - `ps2_memory.cpp`：245,068B，SHA256 5DC747D8C50574BD1E3C227E80372AD4AF7F1CEE647065599B2C62197DC91D0B（5,424 行）。
+  - `Kernel\EeScheduler.cpp`：151,693B，SHA256 C1653803888355848BD108222B1A02A22CB5CD09C3039DE78CE17F6D44FF2B1A（3,897 行）。
+  - `diag\DiagSampler.h`：23,427B，SHA256 E8F2F9F09E43C7A14939D59E01DC12631DCFA685845F622158C1C7637D09893A（450 行）。
+  - `ps2xIOP\src\emulator\core\iop_cpu.cpp`：17,764B，SHA256 8A03BD41D16DC6CCF2B82B0B37FE974F2410EC0F96CBF54BA4FD14A5ECB3BF68（500 行）。
+- 排除项：`PS2Recomp\ps2xIOP\tests\**` 5 个测试源（iop_compat_test_support.h / iop_compatibility_tests.cpp / iop_emulator_tests.cpp / iop_import_tests.cpp / iop_import_version_tests.cpp）归 B5，不在 B4 写者范围；`ps2xTest/**`、`elf_analyzer.cpp`、`r9_pixdiff.py` 等亦非 B4 范围。
+- 本步负责台账 ID：02（IOP JALR）、03（EeScheduler 生命周期）、04（DiagSampler 指标）、11（ps2_memory 等待标注）、12（ps2_runtime 帧计数）、13（ps2_runtime 长帧）、14（ps2_runtime 可观测性）、19（run.ps1 版本/异常吞掉）、27（启动游戏.bat 路径/镜像）、28（启动游戏_DX11.bat 配置污染）。
+
+## 4. 既有 IOP 测试 exe（G1 仅运行、不重新编译；实测记录见 Step 2 日志）
+- `.workbuddy\iop-build\ps2_iop_emulator_tests.exe`：286,208B，2026-12-18 00:13:00，SHA256 63831F6C11F590044E4DDEA5AF044B3E0B8C6C4FA834DB56605A8FC7441CD2DB；退出码 0，stdout `ps2xIOP emulator smoke tests passed`，stderr 空（日志 `r10_b4_g1-s2_iop_build_tests.log`）。
+- `.workbuddy\jalr-tests\iop_emulator_tests.exe`：825,856B，2026-12-17 23:46:34，SHA256 655E0892EC770207D444CC6AB8FD56364495C31DF0CB65A8B9BFF56E3232CB59；退出码 0，stdout `ps2xIOP emulator smoke tests passed`，stderr 空（日志 `r10_b4_g1-s2_jalr_tests.log`）。
+- 明示未证明项：两个 exe 的构建来源与当前源码一致性未独立核实；其运行结果不能证明当前 JALR 源码已通过；exe 用例总数未枚举；exe 运行期是否产生写入、落点是否落在允许范围内，本步未核查。以上留待 G2 受控实跑与独立复核。上述两份日志为提前采集的只读复跑记录；Step 2 将核对运行前后 `git status --porcelain` 是否仍为 17 行。本机 PowerShell 版本 7.6.4。
+
+## 5. 写入边界与承诺（G1 严格只读）
+- 严禁修改 ApeEscape3_Recomp 下任何源码/CMake/脚本/测试/配置（含 ps2xIOP/tests/**，该目录属 B5）；严禁翻默认开关；严禁编译；严禁启动 ps2EntryRunner.exe；严禁 git checkout/reset/clean/commit。
+- 唯一可写：本阶段 `_diag\r10_b4_*` 提示词/报告/证据文件。禁止手改 r10_ask_commanders.ps1、r10_agent_sessions.json、r10_comm_log.md、r10_locks/**、r10_gate_ledger.md 及他代理文件；不新建子代理。
+
+## 6. 请总指挥裁决
+请先核验附件中通道 A（Gemini 4 Neon）回执的身份字段（4 Neon / COMPLETED / conversationId / 裁决原句），再确认已收到并读到以上关键证据（请复述：任务书版本「G0修订2版」、git HEAD `cb0e586a...`、porcelain 状态行 17、exe SHA 前缀 F4844031E6BF、ctest Total Tests: 0、范围计数 4/4/57/4=69），然后仅就你本通道给出明确结论：
+1. 本步双通道自检与范围登记是否正确？文件归属与排除项是否准确？
+2. 上述统计口径（17 状态行、子模块指针、ctest 零注册、57 个 IOP 文件、exe 未证明项）是否到位？是否还有证据缺口？
+3. 本步【对/通过】还是【错/打回】？是否放行进入 Step 2（只读 G1 分析/复现/设计）？如打回请逐条列纠偏项。
+
+===== END FILE =====
+===== FILE: r10_b4_g1-s1_prompt_v4.md | Size=8317 | Hash=D929DC661876 =====
+当前阶段/步骤：阶段3 - 子代理#B4 - 第1步（双通道连通/身份自检 + 范围登记）｜返工 v4（中性正文；GPT 专属说明置于末节）
+
+本步目标：完成双通道（Gemini 4 Neon / GPT-6.1 Terra）连通与身份自检，登记 G1 只读范围与当前基线；不改任何业务源码、不翻默认开关、不编译、不启动 ps2EntryRunner.exe。
+
+附件（经 -Files 挂载）：
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b4_g1-s1_reply_gemini.md`：本步通道 A（Gemini 4 Neon）回执，wrapper 先序生成。
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_issue_ledger.md`：第10轮 28 条问题台账（B4 负责 02/03/04/11/12/13/14/19/27/28）。
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b4_g1-s1_baseline.md`：69 个负责文件的大小/mtime/SHA256 完整清单。
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_g0_rev2_reply_gemini.md`、`C:\Users\nb\Desktop\zhz3\_diag\r10_g0_rev2_followup_gpt61.md`：G0 修订2版双通道原始回执。
+
+## 1. 任务书版本与 G0 放行证据
+- 唯一执行依据：《第10轮蜂群优化任务书（G0修订2版）》（38,473B，2026-12-18 13:29:40）。
+- G0 Gemini 回执（附件 r10_g0_rev2_reply_gemini.md）：实际响应模型 4 Neon、执行阶段 COMPLETED、conversationId=c_c1382c99a12ea545，裁决原句「裁定：「通过并放行启动 6 子代理进入 G1」」。
+- G0 GPT 回执（附件 r10_g0_rev2_followup_gpt61.md）：model=GPT-6.1 Terra、answerTier=6.1 Terra 极高、conversationId=6b24c100-72a4-83ec-ad76-ab1424512037，裁定原句「G0 最终裁定：通过并放行启动 6 个子代理进入 G1。」
+
+## 2. 亲自实测基线（命令与原始输出）
+仓库：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（zhz3 根目录非 git 仓库）。
+- `git log -1`：HEAD = `cb0e586a498bfeb043decec257b64b5f9102ff4c`，2026-12-07 18:57:15 -0300，Merge pull request #28 from Yuukii-i/recomp/scenery-shadows。
+- `git status --porcelain`：共 **17 个状态行**（口径：17 是 porcelain 输出行数，不声称等于 17 个实际变更文件；已跟踪修改与未跟踪分别列出）：
+  - 已跟踪修改 6 行：` M CMakeLists.txt`、` M PS2Recomp`、` M config.toml`、` M tools/clang_recomp/CMakeLists.txt`、` M tools/fix_hidden_entries.py`、` M tools/split_returns.txt`。
+  - 未跟踪 11 行：`?? SCAJ_201.44`、`?? _diag/`、`?? asia_config_raw.toml`、`?? build-recomp/`、`?? build_clang/`、`?? config_us.toml.bak`、`?? renderer_failure.txt`、`?? tools/fix_delay_slots_asia.py`、`?? tools/hidden_entries_asia.txt`、`?? tools/opt_recomp_codegen.py`、`?? vc140.pdb`。
+  - 子模块核实：`.gitmodules` 注册子模块 `PS2Recomp`（url=https://github.com/Yuukii-i/PS2Recomp.git）；`git submodule status` 显示 `4a2cbbb98bcaba1cc3e288fb264cc1cf34965857 PS2Recomp (safe-2026-11-02-240-g4a2cbbb)`。porcelain 中的 ` M PS2Recomp` 仅表示子模块记录指针与上游记录不一致，不展开为子模块内具体文件；本子模块内部改动本步未展开统计。
+- 已构建产物 `build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`：173,209,600 B，mtime 2026-12-18 00:04:58，SHA256 = `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（前缀 F4844031E6BF）。本阶段未启动该 exe。
+- `ctest -N`（工作目录 `...\ApeEscape3_Recomp\build`）：`Total Tests: 0`，退出码 0。口径：这仅表示该 build 目录未注册任何已注册测试，既不代表测试通过、也不代表失败；本步未实跑 runner，线上测试结果留待 G2 受控实跑。
+
+## 3. B4 负责范围登记（IOP 文件数笔误已更正：57 个）
+- 5.1 运行时/诊断核心：**4** 个；5.2 platform/**：**4** 个；5.3 ps2xIOP/**（不含 tests/**）：**57** 个；5.4 脚本/根启动脚本：**4** 个；合计 **69** 个（4+4+57+4=69）。完整大小/mtime/SHA256 清单见附件 baseline.md §5。
+- 核心文件哈希（内联）：
+  - `ps2_runtime.cpp`：506,777B，SHA256 F5389A24DB2BA8E64B741B7EBFDC7662DD9CCF25D0D13C50DF01BB605C16C191（11,687 行）。
+  - `ps2_memory.cpp`：245,068B，SHA256 5DC747D8C50574BD1E3C227E80372AD4AF7F1CEE647065599B2C62197DC91D0B（5,424 行）。
+  - `Kernel\EeScheduler.cpp`：151,693B，SHA256 C1653803888355848BD108222B1A02A22CB5CD09C3039DE78CE17F6D44FF2B1A（3,897 行）。
+  - `diag\DiagSampler.h`：23,427B，SHA256 E8F2F9F09E43C7A14939D59E01DC12631DCFA685845F622158C1C7637D09893A（450 行）。
+  - `ps2xIOP\src\emulator\core\iop_cpu.cpp`：17,764B，SHA256 8A03BD41D16DC6CCF2B82B0B37FE974F2410EC0F96CBF54BA4FD14A5ECB3BF68（500 行）。
+- 排除项：`PS2Recomp\ps2xIOP\tests\**` 5 个测试源（iop_compat_test_support.h / iop_compatibility_tests.cpp / iop_emulator_tests.cpp / iop_import_tests.cpp / iop_import_version_tests.cpp）归 B5，不在 B4 写者范围；`ps2xTest/**`、`elf_analyzer.cpp`、`r9_pixdiff.py` 等亦非 B4 范围。
+- 本步负责台账 ID：02（IOP JALR）、03（EeScheduler 生命周期）、04（DiagSampler 指标）、11（ps2_memory 等待标注）、12（ps2_runtime 帧计数）、13（ps2_runtime 长帧）、14（ps2_runtime 可观测性）、19（run.ps1 版本/异常吞掉）、27（启动游戏.bat 路径/镜像）、28（启动游戏_DX11.bat 配置污染）。
+
+## 4. 既有 IOP 测试 exe（G1 仅运行、不重新编译；实测记录见 Step 2 日志）
+- `.workbuddy\iop-build\ps2_iop_emulator_tests.exe`：286,208B，2026-12-18 00:13:00，SHA256 63831F6C11F590044E4DDEA5AF044B3E0B8C6C4FA834DB56605A8FC7441CD2DB；退出码 0，stdout `ps2xIOP emulator smoke tests passed`，stderr 空（日志 `r10_b4_g1-s2_iop_build_tests.log`）。
+- `.workbuddy\jalr-tests\iop_emulator_tests.exe`：825,856B，2026-12-17 23:46:34，SHA256 655E0892EC770207D444CC6AB8FD56364495C31DF0CB65A8B9BFF56E3232CB59；退出码 0，stdout `ps2xIOP emulator smoke tests passed`，stderr 空（日志 `r10_b4_g1-s2_jalr_tests.log`）。
+- 明示未证明项：两个 exe 的构建来源与当前源码一致性未独立核实；其运行结果不能证明当前 JALR 源码已通过；exe 用例总数未枚举；exe 运行期是否产生写入、落点是否落在允许范围内，本步未核查。以上留待 G2 受控实跑与独立复核。上述两份日志为提前采集的只读复跑记录；Step 2 将核对运行前后 `git status --porcelain` 是否仍为 17 行。本机 PowerShell 版本 7.6.4。
+
+## 5. 写入边界与承诺（G1 严格只读）
+- 严禁修改 ApeEscape3_Recomp 下任何源码/CMake/脚本/测试/配置（含 ps2xIOP/tests/**，该目录属 B5）；严禁翻默认开关；严禁编译；严禁启动 ps2EntryRunner.exe；严禁 git checkout/reset/clean/commit。
+- 唯一可写：本阶段 `_diag\r10_b4_*` 提示词/报告/证据文件。禁止手改 r10_ask_commanders.ps1、r10_agent_sessions.json、r10_comm_log.md、r10_locks/**、r10_gate_ledger.md 及他代理文件；不新建子代理。
+
+## 6. 请双通道分别裁决
+请先确认已收到并读到以上关键证据（请复述：任务书版本「G0修订2版」、git HEAD `cb0e586a...`、porcelain 状态行 17、exe SHA 前缀 F4844031E6BF、ctest Total Tests: 0、范围计数 4/4/57/4=69），再分别给出本通道结论：
+1. 本步双通道自检与范围登记是否正确？文件归属与排除项是否准确？
+2. 上述统计口径（17 状态行、子模块指针、ctest 零注册、57 个 IOP 文件、exe 未证明项）是否到位？是否还有证据缺口？
+3. 本步【对/通过】还是【错/打回】？是否放行进入 Step 2（只读 G1 分析/复现/设计）？如打回请逐条列纠偏项。
+
+## 7. 【以下仅致 GPT-6.1 Terra 通道（通道 B）；通道 A Gemini 4 Neon 请忽略本节】
+本次调用即为本步 GPT 通道裁决请求本身；本步 GPT 回执就是你这条回复，不可能也不需要预先附上"本步 GPT 回执"。同批次 Gemini 4 Neon 通道（通道 A）回执已由封装脚本先序生成，原文作为附件 `C:\Users\nb\Desktop\zhz3\_diag\r10_b4_g1-s1_reply_gemini.md` 附上（含 4 Neon / COMPLETED / conversationId / 裁决原句）。请核验其身份字段与裁决后，仅就你本通道给出明确结论：本步【对/通过】还是【错/打回】？是否放行进入 Step 2？如打回请逐条列纠偏项。不得以"未提供本步双通道回执"为由拒绝裁决。
+
+===== END FILE =====
+===== FILE: r10_b4_g1-s1_prompt_v5.md | Size=9561 | Hash=1CBA1E4E5313 =====
+当前阶段/步骤：阶段3 - 子代理#B4 - 第1步（双通道连通/身份自检 + 范围登记）｜返工 v5（中性正文；GPT 专属说明置于末节；子模块状态按核实结果更正）
+
+本步目标：完成双通道（Gemini 4 Neon / GPT-6.1 Terra）连通与身份自检，登记 G1 只读范围与当前基线；不改任何业务源码、不翻默认开关、不编译、不启动 ps2EntryRunner.exe。
+
+附件（经 -Files 挂载；Gemini 通道 CLI 不携带附件，关键基线已内联正文，附件供 GPT 通道与台账核验）：
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b4_g1-s1_reply_gemini.md`：本步通道 A（Gemini 4 Neon）回执，wrapper 先序生成。
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_issue_ledger.md`：第10轮 28 条问题台账（B4 负责 02/03/04/11/12/13/14/19/27/28）。
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b4_g1-s1_baseline.md`：69 个负责文件的大小/mtime/SHA256 完整清单（含 §2.2.1 子模块核实记录）。
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_g0_rev2_reply_gemini.md`、`C:\Users\nb\Desktop\zhz3\_diag\r10_g0_rev2_followup_gpt61.md`：G0 修订2版双通道原始回执。
+
+## 1. 任务书版本与 G0 放行证据
+- 唯一执行依据：《第10轮蜂群优化任务书（G0修订2版）》（38,473B，2026-12-18 13:29:40）。
+- G0 Gemini 回执（附件 r10_g0_rev2_reply_gemini.md）：实际响应模型 4 Neon、执行阶段 COMPLETED、conversationId=c_c1382c99a12ea545，裁决原句「裁定：「通过并放行启动 6 子代理进入 G1」」。
+- G0 GPT 回执（附件 r10_g0_rev2_followup_gpt61.md）：model=GPT-6.1 Terra、answerTier=6.1 Terra 极高、conversationId=6b24c100-72a4-83ec-ad76-ab1424512037，裁定原句「G0 最终裁定：通过并放行启动 6 个子代理进入 G1。」
+
+## 2. 亲自实测基线（命令与原始输出）
+仓库：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（zhz3 根目录非 git 仓库）。
+- `git log -1`：HEAD = `cb0e586a498bfeb043decec257b64b5f9102ff4c`，2026-12-07 18:57:15 -0300，Merge pull request #28 from Yuukii-i/recomp/scenery-shadows。
+- `git status --porcelain`：共 **17 个状态行**（口径：17 是 porcelain 输出行数，不声称等于 17 个实际变更文件；已跟踪修改与未跟踪分别列出）：
+  - 已跟踪修改 6 行：` M CMakeLists.txt`、` M PS2Recomp`、` M config.toml`、` M tools/clang_recomp/CMakeLists.txt`、` M tools/fix_hidden_entries.py`、` M tools/split_returns.txt`。
+  - 未跟踪 11 行：`?? SCAJ_201.44`、`?? _diag/`、`?? asia_config_raw.toml`、`?? build-recomp/`、`?? build_clang/`、`?? config_us.toml.bak`、`?? renderer_failure.txt`、`?? tools/fix_delay_slots_asia.py`、`?? tools/hidden_entries_asia.txt`、`?? tools/opt_recomp_codegen.py`、`?? vc140.pdb`。
+- 子模块 PS2Recomp 核实（16:19 补录，只读；原始前导字符保留）：
+  - `.gitmodules` 注册子模块 `PS2Recomp`（url=https://github.com/Yuukii-i/PS2Recomp.git）。
+  - `git submodule status` 原始输出：` 4a2cbbb98bcaba1cc3e288fb264cc1cf34965857 PS2Recomp (safe-2026-11-02-240-g4a2cbbb)`（前导空格 = 检出提交与主仓索引记录一致）。
+  - `git ls-tree HEAD PS2Recomp`：`160000 commit 4a2cbbb98bcaba1cc3e288fb264cc1cf34965857 PS2Recomp`；`git -C PS2Recomp rev-parse HEAD`：`4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`。两者一致，**提交指针无差异**。
+  - 主仓 porcelain 的 ` M PS2Recomp` 表示子模块**工作树内部有改动**，不是指针漂移；子模块内部 `git status --porcelain` 共 **27 行**（23 已跟踪修改 + 4 未跟踪：`ps2xRuntime/src/lib/ae3_version_map.h`、`ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`、`ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp`、`vc140.pdb`）。
+  - 未核实项（原因待核实）：子模块内部改动与上游远程分支的对应关系、各内部文件改动归属，本步未展开核对；§5 清单哈希取自当前脏工作树实测值。
+- 已构建产物 `build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`：173,209,600 B，mtime 2026-12-18 00:04:58，SHA256 = `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（前缀 F4844031E6BF）。本阶段未启动该 exe。
+- `ctest -N`（工作目录 `...\ApeEscape3_Recomp\build`）：`Total Tests: 0`，退出码 0。口径：这仅表示该 build 目录未注册任何已注册测试，既不代表测试通过、也不代表失败；本步未实跑 runner，线上测试结果留待 G2 受控实跑。
+
+## 3. B4 负责范围登记（IOP 文件数笔误已更正：57 个）
+- 5.1 运行时/诊断核心：**4** 个；5.2 platform/**：**4** 个；5.3 ps2xIOP/**（不含 tests/**）：**57** 个；5.4 脚本/根启动脚本：**4** 个；合计 **69** 个（4+4+57+4=69）。完整大小/mtime/SHA256 清单见附件 baseline.md §5。
+- 核心文件哈希（内联）：
+  - `ps2_runtime.cpp`：506,777B，SHA256 F5389A24DB2BA8E64B741B7EBFDC7662DD9CCF25D0D13C50DF01BB605C16C191（11,687 行）。
+  - `ps2_memory.cpp`：245,068B，SHA256 5DC747D8C50574BD1E3C227E80372AD4AF7F1CEE647065599B2C62197DC91D0B（5,424 行）。
+  - `Kernel\EeScheduler.cpp`：151,693B，SHA256 C1653803888355848BD108222B1A02A22CB5CD09C3039DE78CE17F6D44FF2B1A（3,897 行）。
+  - `diag\DiagSampler.h`：23,427B，SHA256 E8F2F9F09E43C7A14939D59E01DC12631DCFA685845F622158C1C7637D09893A（450 行）。
+  - `ps2xIOP\src\emulator\core\iop_cpu.cpp`：17,764B，SHA256 8A03BD41D16DC6CCF2B82B0B37FE974F2410EC0F96CBF54BA4FD14A5ECB3BF68（500 行）。
+- 排除项：`PS2Recomp\ps2xIOP\tests\**` 5 个测试源（iop_compat_test_support.h / iop_compatibility_tests.cpp / iop_emulator_tests.cpp / iop_import_tests.cpp / iop_import_version_tests.cpp）归 B5，不在 B4 写者范围；`ps2xTest/**`、`elf_analyzer.cpp`、`r9_pixdiff.py` 等亦非 B4 范围。
+- 本步负责台账 ID：02（IOP JALR）、03（EeScheduler 生命周期）、04（DiagSampler 指标）、11（ps2_memory 等待标注）、12（ps2_runtime 帧计数）、13（ps2_runtime 长帧）、14（ps2_runtime 可观测性）、19（run.ps1 版本/异常吞掉）、27（启动游戏.bat 路径/镜像）、28（启动游戏_DX11.bat 配置污染）。
+
+## 4. 既有 IOP 测试 exe（G1 仅运行、不重新编译；实测记录见 Step 2 日志）
+- `.workbuddy\iop-build\ps2_iop_emulator_tests.exe`：286,208B，2026-12-18 00:13:00，SHA256 63831F6C11F590044E4DDEA5AF044B3E0B8C6C4FA834DB56605A8FC7441CD2DB；退出码 0，stdout `ps2xIOP emulator smoke tests passed`，stderr 空（日志 `r10_b4_g1-s2_iop_build_tests.log`）。
+- `.workbuddy\jalr-tests\iop_emulator_tests.exe`：825,856B，2026-12-17 23:46:34，SHA256 655E0892EC770207D444CC6AB8FD56364495C31DF0CB65A8B9BFF56E3232CB59；退出码 0，stdout `ps2xIOP emulator smoke tests passed`，stderr 空（日志 `r10_b4_g1-s2_jalr_tests.log`）。
+- 明示未证明项：两个 exe 的构建来源与当前源码一致性未独立核实；其运行结果不能证明当前 JALR 源码已通过；exe 用例总数未枚举；exe 运行期是否产生写入、落点是否落在允许范围内，本步未核查。
+- 口径补充：运行前后 porcelain 行数同为 17 不能证明无写入——条数相同内容可能不同，未跟踪目录内部变化会被折叠；后续如要运行，须先确认写入行为与允许落点，并比较完整状态与必要目录证据。以上留待 G2 受控实跑与独立复核。上述两份日志为提前采集的只读复跑记录。本机 PowerShell 版本 7.6.4。
+
+## 5. 写入边界与承诺（G1 严格只读）
+- 严禁修改 ApeEscape3_Recomp 下任何源码/CMake/脚本/测试/配置（含 ps2xIOP/tests/**，该目录属 B5）；严禁翻默认开关；严禁编译；严禁启动 ps2EntryRunner.exe；严禁 git checkout/reset/clean/commit。
+- 唯一可写：本阶段 `_diag\r10_b4_*` 提示词/报告/证据文件。禁止手改 r10_ask_commanders.ps1、r10_agent_sessions.json、r10_comm_log.md、r10_locks/**、r10_gate_ledger.md 及他代理文件；不新建子代理。
+
+## 6. 请双通道分别裁决
+请先确认已收到并读到以上关键证据（请复述：任务书版本「G0修订2版」、git HEAD `cb0e586a...`、porcelain 状态行 17、子模块 HEAD 与索引一致且工作树内部 27 行改动、exe SHA 前缀 F4844031E6BF、ctest Total Tests: 0、范围计数 4/4/57/4=69），再分别给出本通道结论：
+1. 本步双通道自检与范围登记是否正确？文件归属与排除项是否准确？
+2. 上述统计口径（17 状态行、子模块指针/内部改动区分、ctest 零注册、57 个 IOP 文件、exe 未证明项与写入边界口径）是否到位？是否还有证据缺口？
+3. 本步【对/通过】还是【错/打回】？是否放行进入 Step 2（只读 G1 分析/复现/设计）？如打回请逐条列纠偏项。
+
+## 7. 【以下仅致 GPT-6.1 Terra 通道（通道 B）；通道 A Gemini 4 Neon 请忽略本节】
+本次调用即为本步 GPT 通道裁决请求本身；本步 GPT 回执就是你这条回复，不可能也不需要预先附上"本步 GPT 回执"。同批次 Gemini 4 Neon 通道（通道 A）回执已由封装脚本先序生成，原文作为附件 `C:\Users\nb\Desktop\zhz3\_diag\r10_b4_g1-s1_reply_gemini.md` 附上（含 4 Neon / COMPLETED / conversationId / 裁决原句）。请核验其身份字段与裁决后，仅就你本通道给出明确结论：本步【对/通过】还是【错/打回】？是否放行进入 Step 2？如打回请逐条列纠偏项。不得以"未提供本步双通道回执"为由拒绝裁决。
+
+===== END FILE =====
+===== FILE: r10_b4_g1-s1_prompt.md | Size=5433 | Hash=2707414B0BD4 =====
+当前阶段/步骤：阶段3 - 子代理#B4 - 第1步（通道连通/身份自检 + 范围登记）
+
+本步目标：完成双通道（Gemini 4 Neon / GPT-6.1 Terra）连通与身份自检，登记 G1 只读范围与当前基线；不改任何业务源码、不翻默认开关、不编译、不启动 ps2EntryRunner.exe。
+
+改动/分析内容（本步零改动；以下为亲自实测的原始基线证据，命令与输出已另存 `C:\Users\nb\Desktop\zhz3\_diag\r10_b4_g1-s1_baseline.md`）：
+
+1. 任务书版本：唯一执行依据为《第10轮蜂群优化任务书（G0修订2版）》（38,473B，2026-12-18 13:29:40）；G0 双通道终态已放行 G1——Gemini `_diag\r10_g0_rev2_reply_gemini.md` 裁定「通过并放行启动 6 子代理进入 G1」；GPT `_diag\r10_g0_rev2_followup_gpt61.md` 裁定「G0 最终裁定：通过并放行启动 6 个子代理进入 G1」。
+
+2. git 仓库：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（zhz3 根目录非 git 仓库）。
+   - `git log -1`：HEAD = `cb0e586a498bfeb043decec257b64b5f9102ff4c`，2026-12-07 18:57:15 -0300，Merge pull request #28 from Yuukii-i/recomp/scenery-shadows。
+   - `git status --porcelain` 行数 = 17（与基线快照一致）：M CMakeLists.txt / M PS2Recomp / M config.toml / M tools/clang_recomp/CMakeLists.txt / M tools/fix_hidden_entries.py / M tools/split_returns.txt；未跟踪 SCAJ_201.44 / _diag/ / asia_config_raw.toml / build-recomp/ / build_clang/ / config_us.toml.bak / renderer_failure.txt / tools/fix_delay_slots_asia.py / tools/hidden_entries_asia.txt / tools/opt_recomp_codegen.py / vc140.pdb。
+
+3. 已构建产物 `build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`：173,209,600 B，mtime 2026-12-18 00:04:58，SHA256 = `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（前缀 F4844031E6BF）。本步未启动该 exe。
+
+4. `ctest -N`（工作目录 `...\ApeEscape3_Recomp\build`）：Total Tests: 0，退出码 0。
+
+5. B4 负责范围登记（69 个文件；完整大小/mtime/SHA256 清单见基线证据文件 §5）。关键运行时/诊断核心：
+   - `PS2Recomp\ps2xRuntime\src\lib\ps2_runtime.cpp`：506,777B，SHA256 F5389A24DB2BA8E64B741B7EBFDC7662DD9CCF25D0D13C50DF01BB605C16C191
+   - `PS2Recomp\ps2xRuntime\src\lib\ps2_memory.cpp`：245,068B，SHA256 5DC747D8C50574BD1E3C227E80372AD4AF7F1CEE647065599B2C62197DC91D0B
+   - `PS2Recomp\ps2xRuntime\src\lib\Kernel\EeScheduler.cpp`：151,693B，SHA256 C1653803888355848BD108222B1A02A22CB5CD09C3039DE78CE17F6D44FF2B1A
+   - `PS2Recomp\ps2xRuntime\src\lib\diag\DiagSampler.h`：23,427B，SHA256 E8F2F9F09E43C7A14939D59E01DC12631DCFA685845F622158C1C7637D09893A
+   - `platform/**`：ps2_dx11_present.cpp / ps2_sdl_platform.cpp / ps2x_discord.cpp / ps2x_discord.h（4 个）
+   - `ps2xIOP/**`（不含 tests/**）：CMakeLists.txt、README.md、include/、src/ 共 58 个；其中 `src\emulator\core\iop_cpu.cpp`：17,764B，SHA256 8A03BD41D16DC6CCF2B82B0B37FE974F2410EC0F96CBF54BA4FD14A5ECB3BF68
+   - 脚本：`ApeEscape3_Recomp\scripts\run.ps1`（5,704B，SHA256 36019AE27A0F918134370D1E135D403FD5EBD66F5F49D6ABEEAA26A449A69845）；`_diag\capture_game.ps1`（33,714B，SHA256 D2DA777CB6043E3F4F529A00E61F3962EF821F3833F0D2DF13DD89E17BD30040）
+   - 根启动脚本（G1 仅只读登记）：`启动游戏.bat`（1,220B，SHA256 158ED05E2E6E0228FDFE986DB41C3EAAB6DD04A3C194AE8631194B871A8DD222）；`启动游戏_DX11.bat`（1,796B，SHA256 04F62554A9AD922BEC54BC8BFCE7415331BF9F436BBCFDBB9DA7C33EA1FCCEE5）
+   - 排除项：`PS2Recomp\ps2xIOP\tests\**` 5 个测试源归 B5，不在 B4 写者范围；`ps2xTest/**`、`elf_analyzer.cpp`、`r9_pixdiff.py` 等亦非 B4 范围。
+
+6. 本步负责台账 ID：02（IOP JALR）、03（EeScheduler 生命周期）、04（DiagSampler 指标）、11（ps2_memory 等待标注）、12（ps2_runtime 帧计数）、13（ps2_runtime 长帧）、14（ps2_runtime 可观测性）、19（run.ps1 版本/异常吞掉）、27（启动游戏.bat 路径/镜像）、28（启动游戏_DX11.bat 配置污染）。
+
+7. 已构建的 IOP 测试 exe（G1 仅运行、不重新编译；Step 2 复跑记录完整 stdout/stderr/退出码/用例数）：
+   - `.workbuddy\iop-build\ps2_iop_emulator_tests.exe`：286,208B，2026-12-18 00:13:00，SHA256 63831F6C11F590044E4DDEA5AF044B3E0B8C6C4FA834DB56605A8FC7441CD2DB
+   - `.workbuddy\jalr-tests\iop_emulator_tests.exe`：825,856B，2026-12-17 23:46:34，SHA256 655E0892EC770207D444CC6AB8FD56364495C31DF0CB65A8B9BFF56E3232CB59
+   本机 PowerShell 版本 7.6.4。
+
+8. 写入边界与承诺：G1 严格只读——严禁修改 ApeEscape3_Recomp 下任何源码/CMake/脚本/测试/配置（含 ps2xIOP/tests/**）；严禁翻默认开关；严禁编译；严禁启动 ps2EntryRunner.exe；严禁 git checkout/reset/clean/commit。唯一可写：本阶段 `_diag\r10_b4_*` 提示词/报告/证据文件。禁止手改 r10_ask_commanders.ps1、r10_agent_sessions.json、r10_comm_log.md、r10_locks/**、r10_gate_ledger.md 及他代理文件；不新建子代理。
+
+请总指挥裁决：请先确认你已收到并读到以上关键证据（请复述：任务书版本「G0修订2版」、git HEAD `cb0e586a...`、脏文件数 17、exe SHA 前缀 F4844031E6BF、ctest Total Tests: 0），再判断：本步自检与范围登记是否正确？文件归属与排除项是否准确？有无走偏或引入新风险？是否放行进入 Step 2（只读 G1 分析/复现/设计）？
+
+===== END FILE =====
+===== FILE: r10_b4_g1-s1_reply_gemini.bak-1543.md | Size=3058 | Hash=C02CD34BFD51 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=8T__U7...C3_w)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_8c172174c255ba8b requestId=r_cca0de0b45bbf891 responseId=rc_900eeeea9a183977
+Agent 状态更新:
+  - 登记 B4 代理的只读分析范围并确认基线
+  - 核对基线证据并执行自检裁决
+  - 验证基线数据并批准进入第二阶段分析。
+模型输出:
+已再次确认收到并核对子代理 #B4 第 1 步基线证据，现复述关键基线并出具裁决。
+
+### 一、关键基线证据复述确认
+- **任务书版本**：《第10轮蜂群优化任务书（G0修订2版）》（38,473B，2026-12-18 13:29:40），G0 双通道终态均已放行 G1。
+- **git HEAD**：`cb0e586a498bfeb043decec257b64b5f9102ff4c`（`cb0e586a...`），位于 `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`。
+- **脏文件数**：`git status --porcelain` 共 **17** 行（与基线快照一致）。
+- **已构建产物 SHA 前缀**：`build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`（173,209,600 B）SHA256 前缀 **`F4844031E6BF`**，未启动。
+- **ctest 状态**：`ctest -N` 输出 **`Total Tests: 0`**（退出码 0）。
+
+### 二、逐项审查结论
+1. **自检与范围登记**：正确且完整。双通道连通、任务书版本、仓库路径、HEAD 与 17 项脏状态、产物哈希、PowerShell 7.6.4 及两个既有 IOP 测试 exe 基线均已核验并落盘至 `_diag\r10_b4_g1-s1_baseline.md`，满足零改动、不编译、不启动 `ps2EntryRunner.exe` 的要求。
+2. **文件归属与排除项**：准确。69 个登记文件与 B4 负责的 10 个台账 ID（02、03、04、11、12、13、14、19、27、28）匹配；`PS2Recomp\ps2xIOP\tests\**`（5 个测试源归 B5）以及 `ps2xTest/**`、`elf_analyzer.cpp`、`r9_pixdiff.py` 排除边界清晰；根启动脚本 `启动游戏.bat` / `启动游戏_DX11.bat` 在 G1 仅作只读登记。
+3. **风险与走偏检查**：无走偏，未引入新风险。已严守只读与共享文件禁改边界。
+
+### 三、Step 2 执行约束提醒
+- 复跑 `.workbuddy\iop-build\ps2_iop_emulator_tests.exe` 与 `.workbuddy\jalr-tests\iop_emulator_tests.exe` 时，仅运行既有二进制并完整记录 stdout/stderr、退出码与用例数，严禁重新编译，并保持仓库脏文件数为 17。
+- 台账 19、27、28 涉及的脚本仅做只读静态分析与方案设计，不要试跑启动链以免拉起 `ps2EntryRunner.exe` 或污染 `config.toml`。
+- 台账 02（IOP JALR）若后续需要修改或补充 `ps2xIOP\tests\**`，需在 Step 2 设计中明确标注交接给 B5，防止 G2 越界写入。
+
+### 四、最终裁决
+**通过并放行**：批准子代理 #B4 进入 **Step 2（只读 G1 分析 / 既有用例复跑 / 方案设计）**。
+生成遥测: 出 693 tok · 解码 137.0 t/s (峰值 173) · 端到端 21.2 t/s · 首字 14.7s · 总 28.0s
+
+===== END FILE =====
+===== FILE: r10_b4_g1-s1_reply_gpt.bak-1543.md | Size=2427 | Hash=B79009EA934C =====
+# GPT-6.1 Terra 回执
+
+- model/tier: GPT-6.1 Terra | 6.1 Terra 极高
+- conversationId: 6b24e3ed-c6b4-83e8-89ba-7a6684fad3b6
+
+已收到并读到关键证据：执行依据是《第10轮蜂群优化任务书（G0修订2版）》，报告的 git HEAD 为 cb0e586a498bfeb043decec257b64b5f9102ff4c，git status --porcelain 为 17 行，ps2EntryRunner.exe 的 SHA256 前缀为 F4844031E6BF，ctest -N 输出 Total Tests: 0。
+
+裁决：范围划分基本正确，但本步尚不能判定完成双通道身份自检，暂不放行进入 Step 2。 我读到了任务书和 B4 基线附件，但没有收到所述 G0 双通道原始回执或 B4 本步双通道原始回执，也无法从当前环境独立访问所述 Windows 仓库核实实际状态。上述基线数字因此是附件记录，而非我独立实测的结果。
+
+范围与风险核对如下：
+
+B4 的 runtime、platform、IOP、脚本范围及 ps2xIOP/tests/** 归 B5 的排除规则，与任务书一致；ps2xTest/**、elf_analyzer.cpp、r9_pixdiff.py 也不属于 B4 写者范围。根启动脚本在 G1 仅登记、核实，后续修改仍需按任务书审批。
+文件数有一处需纠正：基线 §5.3 实际列出 57 个 IOP 文件，非提示中所说的 58 个；四部分分别为 4、4、57、4，合计仍是 69 个。这只证明清单内部计数，尚不能证明清单覆盖了磁盘上全部符合范围的文件。
+17 是 porcelain 的状态记录行数，不能直接等同于 17 个实际变更文件；其中 PS2Recomp 等目录或子模块状态可能包含更多内容。ctest -N 的零项只表明该构建目录未列出已注册测试，不代表测试通过。
+两个 IOP 测试程序已有哈希，但其构建来源和与当前源码的一致性尚未证明；尤其较早构建的程序不能仅凭运行结果证明当前 JALR 源码已通过。复跑时应保留完整输出、退出码、用例数和运行时文件哈希，并核查程序可能产生的写入是否落在允许范围内。
+
+下一步请由 B4 通过指定封装脚本完成或补齐本步两通道原始回执：Gemini 回执须具备规定的模型、完成状态和会话等字段；GPT 须保留可解析的原始 JSON 及规定身份字段。两份回复都须确认收到关键证据并明确裁决。只有两通道均有效且明确放行，才能进入 Step 2。 此回复不能冒充任一指定通道的身份回执，也不能替代双通道门禁。
+
+===== END FILE =====

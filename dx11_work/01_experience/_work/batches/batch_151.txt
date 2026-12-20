@@ -1,0 +1,629 @@
+﻿===== FILE: r9_g2_b1_cmpfix_report.md | Size=10006 | Hash=48A15C17BD2F =====
+# R9-2 COMPARE 四项微补丁报告（tag `r9b1_cmpfix`）
+
+- 作者：B1
+- 时间：2026-12-17（JST）
+- 依据：总指挥 B5 compare2 裁定 `_diag/r9_g2_b5_compare2_reply.md`（判 PASS；Q1 全票批准四项微补丁，~20 行，只动 COMPARE/ref 转发/dump，不跨文件改 `gs_cpu_backend.cpp`）。
+- 唯一改动文件：`ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`
+- 改后大小/时间：**271,705 B，mtime 2026-12-17 20:39:57**（P1 后 267,797 B / 19:53:14，+3,908 B）。
+- 新增注释全部为英文 ASCII（已用字节扫描确认；文件内既有中文/③/§ 注释未动）。
+
+---
+
+## 1. 四项改动（行号以当前磁盘为准）
+
+### ① CPU ref 行步长 640 + meta 记录 stride
+
+根因：CPU 展示后端 `GSCpuBackend::Present` 固定分配 `kHostFrameWidth*kHostFrameHeight*4 = 640*512*4`（`gs_cpu_backend.cpp:5581`），而 `result.width` 是实际可见宽（如 512，`:5579/:5619`）。DX11 侧 `frame` 同样来自 `cpu_->Present`（cpp:2686），两侧缓冲布局一致。旧比较器在 detail 路径用 `W*4`（512）当行步长，第一行之后逐行错位，制造 ~44–50% 假差异。
+
+修复（compareFrames detail 路径，cpp:3062-3076）：由 `a.pixels.size()` 与 `H` 推导真实像素行步长，校验 `derived>=W` 且整除；紧排帧回退 `W`。
+
+```diff
++            // R9-2 cmpfix: the CPU presenter allocates a fixed 640-pixel host
++            // row (kHostFrameWidth) while width is the visible width (e.g. 512),
++            // so the byte pitch is 640*4 rather than W*4. Derive the real pitch
++            // from the buffer size and validate it; tightly packed frames fall
++            // back to W. The same pitch is recorded in the dumped .meta.
++            uint32_t stridePx = W;
++            if (H > 0u && a.pixels.size() % (static_cast<size_t>(H) * 4u) == 0u)
++            {
++                const uint32_t derived = static_cast<uint32_t>(
++                    a.pixels.size() / (static_cast<size_t>(H) * 4u));
++                if (derived >= W)
++                    stridePx = derived;
++            }
++
+             size_t dispBad = 0, dispBytes = 0;
+             for (uint32_t y = ry; y < ry + rh; ++y)
+             {
+-                const size_t rowOff = static_cast<size_t>(y) * W * 4u +
++                const size_t rowOff = static_cast<size_t>(y) * stridePx * 4u +
+                                       static_cast<size_t>(rx) * 4u;
+```
+
+`cmpDumpFrame` 增加 `uint32_t stridePx` 形参（cpp:2949-2952），`.meta` 末尾追加 `stride=%u`（cpp:2978、参数 cpp:2983）：
+
+```diff
+-                    "rect=%u,%u,%u,%u dispBad=%zu dispBytes=%zu refPrims=%llu\n",
++                    "rect=%u,%u,%u,%u dispBad=%zu dispBytes=%zu refPrims=%llu stride=%u\n",
+                     ...
+-                    static_cast<unsigned long long>(cmpRefPrimsFrame_));
++                    static_cast<unsigned long long>(cmpRefPrimsFrame_),
++                    stridePx);
+```
+
+> 说明：`fullDiff` 仍按整缓冲字节统计（含填充列），语义未改；本次只修显示矩形逐行比较的步长。若后续需要，可再把 fullDiff 限制到 `[rx,rx+rw)` 有效列，但不在 Q1 范围内。
+
+### ② ref_ 补齐四个缺失事件转发（同一 `m_` 锁内）
+
+均在 `cpu_->X(...)` 之后、同一 `std::lock_guard<std::mutex> lk(m_)` 作用域内，`if (ref_)` 守卫；ref_ 为空（默认未开 COMPARE/DECOUPLE/DETAIL）时零行为变化。
+
+```diff
+ void LoadClut(...) {
+     std::lock_guard<std::mutex> lk(m_);
+     flushPending();
+     cpu_->LoadClut(tex0, texclut);
++    if (ref_)
++        ref_->LoadClut(tex0, texclut);   // cpp:2585
+     clutChanged_ = true;
+ }
+
+ void BeginTransfer(...) {
+     ...
+     hasXfer_ = true;
+     cpu_->BeginTransfer(command);
++    if (ref_)
++        ref_->BeginTransfer(command);     // cpp:2610
+ }
+
+ void UploadImage(...) {
+     ...
+     cpu_->UploadImage(data, sizeBytes);
++    if (ref_)
++        ref_->UploadImage(data, sizeBytes); // cpp:2624
+     if (hasXfer_) { ... }
+ }
+
+ void Flush() {
+     std::lock_guard<std::mutex> lk(m_);
+     flushPending();
+     cpu_->Flush();
++    if (ref_)
++        ref_->Flush();                    // cpp:2643
+ }
+```
+
+> 顺序：四个方法均先 `flushPending()`（其内部把已提交图元 feed 给 ref_），再转发状态事件，保证 ref_ 收到的图元/CLUT/传输/flush 顺序与 GPU 输入一致。`TextureFlush` 不在裁定清单内，未动。
+
+### ③ CMP_DETAIL 逐帧 gpuPrims / skipEmpty 增量
+
+新增累计计数器基线成员（cpp:4498-4501）：
+
+```cpp
+bool cmpDumpedBig40_ = false; // R9-2 cmpfix: first >40% frame, one-shot
+uint64_t cmpLastGpuPrims_ = 0;
+uint64_t cmpLastSkipEmpty_ = 0;
+```
+
+`compareFrames` 入口（size 校验之前）计算本帧增量并推进基线（cpp:2993-2999）；size-mismatch 的 detail 日志也带增量（cpp:3004-3011），默认分支文本不变：
+
+```cpp
+const uint64_t gpuPrimsDelta = gpuPrims_ - cmpLastGpuPrims_;
+const uint64_t skipEmptyDelta = skipEmpty_ - cmpLastSkipEmpty_;
+cmpLastGpuPrims_ = gpuPrims_;
+cmpLastSkipEmpty_ = skipEmpty_;
+```
+
+detail 路径在算出 `dispPct` 后，**每帧**输出一条紧凑记录（cpp:3108-3118，仅 `CMP_DETAIL=1` 可达）：
+
+```
+[dx11cmp] frame=%llu primsD=%llu skipEmptyD=%llu dispBad=%zu/%zu (%.2f%%) refPrims=%llu
+```
+
+既有 `displayDiff=... fullDiff=...` 行保持原格式（B5 解析兼容），仅在有差异帧打印；新增行用于逐帧关联图元/跳过增量。`CMP_DETAIL=0` 默认路径不打印任何新字段，且增量基线更新不影响渲染。
+
+### ④ 首个 >40% 大差异帧落盘（one-shot 封顶）
+
+新增独立 one-shot 标志 `cmpDumpedBig40_`（cpp:4498），在既有 firstdiff/big10 之后追加（cpp:3140-3147）：
+
+```cpp
+if (!cmpDumpedBig40_ && dispPct > 40.0)
+{
+    cmpDumpedBig40_ = true;
+    cmpDumpFrame(frameNo, "big40", a, b, rx, ry, rw, rh,
+                  dispBad, dispBytes, stridePx);
+}
+```
+
+每个阈值各自 one-shot，单次进程最多落 3 对 raw+meta（`firstdiff`/`big10`/`big40`，共 6 个文件），不会刷盘；同一帧若同时越过 10%/40% 会按三个 tag 各存一份（内容相同，便于脚本按阈值归档）。三处 `cmpDumpFrame` 调用均已传入 `stridePx`（cpp:3130/3137/3145）。
+
+---
+
+## 2. 默认路径零变动核对
+
+- `CMP_DETAIL=0`：`compareFrames` 仍走原 `if (!cmpDetail_)` 分支，日志文本、计数节奏（300 帧）、落盘行为均不变；仅在函数入口多算两个局部增量并更新两个私有基线成员（无输出、无渲染副作用）。
+- `ref_==nullptr`（未开 COMPARE/DECOUPLE/DETAIL/RING）：四个转发全部被 `if (ref_)` 跳过。
+- 未改任何 GPU/CPU 绘制、环上传、RUNBATCH、开关默认值；未改 `gs_cpu_backend.cpp`（单写者边界）。
+
+## 3. 编译证据（单 TU）
+
+命令：
+
+```powershell
+pwsh -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 `
+  -Src C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp `
+  -Tag r9b1_cmpfix
+```
+
+原始退出行：**`exit=0`**（脚本 stdout 首行；外层 `EXIT=0`）。
+
+产物：
+
+- obj：`C:\Users\nb\Desktop\zhz3\_diag\r7_r9b1_cmpfix.obj`，**2,131,301 B**，mtime **2026-12-17 20:40:51**。
+- 日志：`C:\Users\nb\Desktop\zhz3\_diag\r7_r9b1_cmpfix_compile.log`（560 B，脚本自身）；Tee 副本 `r9b1_cmpfix_compile.log`（726 B，含 `exit=0` 与 EXIT 行）。
+- error：**0**（`error C`/`fatal error` 计数 0）。
+- warning：仅 2 条既有 C4819（cpp:1、cpp:2583；代码页 936 提示，源自文件内既有中文/③ 注释；本次新增行经字节扫描均为 ASCII）。
+
+## 4. 未做 / 待复验
+
+- 未整树构建、未跑游戏（遵守约束）；请副总控官整树构建后按 `COMPARE=1 CMP_DECOUPLE=1 CMP_DETAIL=1` 跑 120s 复验（同 r9_g2_compare2 环境），预期 f12 加载条/标题纹理差异大幅收敛。
+- 逐帧 `primsD/skipEmptyD` 为相邻 compare 调用之间的累计计数差（每 Present 一次 compare）；若某帧 size-mismatch 早退，基线仍推进，下一帧不会累计跳变。
+- agx 编译证据上报见 `r9_g2_b1_cmpfix_reply.md`（网络不稳定时按退避重试，失败如实记录，不编造裁定）。
+
+---
+
+## 5. v2 修订（总指挥 agx 打回 Item 1，2026-12-17 20:47 JST）
+
+裁定原文（`r9_g2_b1_cmpfix_reply.md`）：**「判『打回修正 1 处（Item 1 步长公式算术必回退 512）；Item 2/3/4 全部 PASS』」**。问题：缓冲固定 `640×512×4=1,310,720B`，而显示高 `H=448`，`1,310,720/(448×4)` 不整除，旧整除校验必失败并静默回退 W=512，640 错位残留。
+
+按总指挥给定精确修法替换 cpp:3059-3080（变量名沿用下游已引用的 `stridePx`，逻辑与裁定一致）：
+
+```cpp
+uint32_t stridePx = W;
+if (a.pixels.size() == 640u * 512u * 4u && W <= 640u && H <= 512u)
+{
+    stridePx = 640u;
+}
+else if (H > 0u && a.pixels.size() % (static_cast<size_t>(H) * 4u) == 0u)
+{
+    const uint32_t derived = static_cast<uint32_t>(
+        a.pixels.size() / (static_cast<size_t>(H) * 4u));
+    if (derived >= W)
+        stridePx = derived;
+}
+```
+
+- 特殊分支：固定 640×512 缓冲且可见宽高不越界时直接取 640（覆盖 512×448 与 640×448 等）；其它尺寸仍走整除推导，紧排帧回退 W。
+- Item 2（ref_ 四转发）/3（逐帧增量）/4（big40）裁定 PASS，未改动。
+
+### v2 编译证据（tag `r9b1_cmpfix_v2`）
+
+- 命令：`r7_compile_tu.ps1 -Src <cpp> -Tag r9b1_cmpfix_v2`；原始末行 **`exit=0`**（外层 EXIT=0）。
+- obj：`C:\Users\nb\Desktop\zhz3\_diag\r7_r9b1_cmpfix_v2.obj`，**2,131,541 B**，mtime 2026-12-17 20:47:23。
+- 日志：`r7_r9b1_cmpfix_v2_compile.log`（Tee 副本 `r9b1_cmpfix_v2_compile.log`）；error=0，仅 2 条既有 C4819（cpp:1、cpp:2583）。
+- 源码 mtime 2026-12-17 20:46 前后；当前 stride 分支行号 cpp:3067-3078（`stridePx=640u` 在 cpp:3069）。
+
+===== END FILE =====
+===== FILE: r9_g2_b1_m2_design.md | Size=43995 | Hash=E7222E5F6BCA =====
+# R9-1 HW_RT M2 G2a 设计稿（只设计，不改码）
+
+- 作者：B1（副总控官下发）
+- 日期：2026-12-17（JST）
+- 状态：**待总指挥 agx 裁定 + C1 静审；获「对」后仍不直接编码**，须等副总控官另行下发编码指令，且先等 R9-2 的 C1 G2c 静审结论。
+- 唯一可写源码（本轮只读）：`ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`（R9-2 后 265,242B，mtime 2026-12-17 19:14）。
+- 行号均为 **R9-2 改后当前行号**，编码时以符号名重定位（R9-2 已造成整体位移，旧 C1 行号仅作线索）。
+- 依据：
+  - 总指挥 G1.5b 裁定 `_diag/r9_g2_b1_g15b_reply.md`（Q2 白名单 + 唯一原生规则；Q3 退化图元；Q4 两步顺序）。
+  - C1 `_diag/r9_c1_review_g1.md` §8.8 P0 六条（L480-488）、§1.1 坑①-⑤（L29-86）、resolve/脏页（L127-159）。
+  - C1 G2 评审 `_diag/r9_g2_c1_review_g1.md` §8.8（L196-203：resolve 双向/原因计数、`(ate1,atst0,afail1)` 联合命中实测、~99%/≤5 为预测非实测）。
+  - B5 裁定 `_diag/r9_g2_b5_compare_reply.md`（COMPARE 63/63 帧 44–50% 基线差异，冻结默认翻转；Q2 compareFrames 升级；Q4 解耦后一次验 RUNBATCH+HW_RT）。
+  - R9-2 设计/回执：`r9_g2_b1_r92_design.md`、`r9_g2_b1_r92_reply.md`（PASS）、编译 Gate `r9_g2_b1_r92_compile_reply.md`（PASS，交 C1 G2c）。
+
+> 注释语言约束：后续真正编码时，`.cpp` 新增注释一律英文（本设计文档为中文）。
+
+---
+
+## 0. 一句话目标
+
+在**默认全关、不改变既有 UAV 路径任何行为**的前提下，把 HW_RT 从 M1（仅 `zmask=0 && ZTST=ALWAYS`、ATE 全拒、ABE 全拒、bbox 四边形、深度关闭）推进到 M2：落地 G1.5b 批准的 `w2_alpha` 白名单、唯一新增的 `ATE=1 && ATST=NEVER(0) && AFAIL=FB_ONLY(1) → DepthWriteMask=ZERO` 原生规则，补齐 C1 P0-1/2/3/4/5/6 的接口与计数，并用 R9-2 的 COMPARE 解耦 + `CMP_DETAIL` 双帧落盘做 HW↔UAV 逐像素等价验收。**不承诺任何性能数字；~99% 覆盖、≤5 resolve/帧均为 G1.5 预测，须 G3 实测。**
+
+---
+
+## 1. 目标 / 非目标
+
+### 1.1 目标（首版 M2 设计范围）
+
+1. **白名单**：`w2_alpha` 全条件（tri / CT32 / Z24-Z32 干净且高字节为 0 / 无 tex-FB、tex-Z 重叠 / TEX 合法 / ATST OR 规则 / `ABE=0 || alphaKind==1` / FGE、COLCLAMP 放行 / DATE、PABE、FBA、DTHE、FBMSK、scissor、texCfg 禁），并**仅追加**一条原生深度规则（见 §3）。
+2. **深度正确性**：Z24→D32F 归一、ZTST→D3D11 比较函数、ZMSK→写掩码、ZTE 使能；DSV 页初始化与回读；像素中心/12.4/插值精度的 COMPARE 验证方案。
+3. **Alpha 语义**：ATE/ATST/AFAIL 四态、ABE kind1 混合、As/128 饱和、ALPHA 选择器 2/3 与 FIX 尺度、PABE bit7 的处理与回退。
+4. **页交接与脏页**：UAV→HW 的 `pullGpu()` 闭合（P0-1）、深度页初始化、64×32 脏页惰性 resolve 与窗口计数（P0-5 之外的 resolve 项）。
+5. **真实几何**：3 顶点/prim 的 VS 目标形态与分阶段落地；PS 保留 `shade()` 采样与 ATST 判定；退化图元（fillFail/geomFail3）由 `SKIP_EMPTY=4` 跳过且不触发 HW↔UAV resolve。
+6. **环/COMPARE 接口**：R9-2 环内强制 `slotCb`（`forceLegacyInst=true`）与 `StartInstanceLocation` 的 HW 处理；`CMP_DECOUPLE=1` 下 ref 独立喂入、GPU 走 RUNBATCH/HW_RT、Present 仍 `compareFrames`；`CMP_DETAIL=1` 落盘双帧供 `r9_pixdiff.py`。
+7. **开关/回退/计数/风险/未验证项**全部显式化（§9–§12）。
+
+### 1.2 非目标（本轮不做）
+
+- 不改 B2 包末 flush 延迟/run 合并本身（P0-6 仅做接口约束与 COMPARE 验收，B2 是另一工作流）。
+- 不做 AFAIL=ZB_ONLY（W3 实验档）、非 ALWAYS 的 FB_ONLY（GEQUAL/NOTEQUAL）、RGB_ONLY 的硬件实现——一律回退 UAV。
+- 不做加法混合 kind2、PABE、FBA、DTHE、FBMSK、DATE、非 CT32、Z16/Z16S、Z32 高字节非零的硬件路径。
+- 不做整树构建、不跑游戏、不 git、不自行翻转任何默认开关。
+- 不在 C1 G2c 静审结论与副总控官编码指令到达前改码。
+
+---
+
+## 2. 现状代码地图（R9-2 后，符号名为准）
+
+| 主题 | 符号 / 位置（当前行号） | 现状要点 |
+|---|---|---|
+| 顶点 VS（bbox 四边形） | `kVsSrc` cpp:678-725；HW 改写 cpp:1688-1696 | 4 角由 slot 的 X0/Y0/X1/Y1 整数拼出，`z=0,w=1`；HW 追加 `slot` varying，`o.slot=(g_instMode!=0)?slotIdx:(iid+g_slotBase)`（cpp:1696） |
+| HW PS | cpp:1715-1756 | 复用 `psSrc`，vram 移到 u1；`main` 调 `shade()`，`if(!p.writesFb) discard;`，输出 RGBA/255；**不写 SV_Depth** |
+| UAV 着色器 | `shade()` cpp:1204-1376；`rmw()` cpp:1099-1190 | 双精度重心插值 z 并 `+0.5` 截断（cpp:1263-1268）；ATST/AFAIL 分类 cpp:1330-1364；`zmethod=(test>>17)&3` cpp:1366；Z 比较 cpp:1129-1141；混合 cpp:1146-1175；深度写 cpp:1188-1189 |
+| ZTST 编码 | survey 解码 cpp:349；`hwEvaluate` cpp:3481 | 0 NEVER/1 ALWAYS/2 GEQUAL/3 GREATER；UAV `zmethod==2 → zv>=storedZ`、`>=3 → zv>storedZ`（cpp:1136） |
+| 深度资源/状态 | D32F DSV cpp:1923-1939；`hwDepthState` cpp:1950-1954 | `DepthEnable=FALSE / WriteMask=ZERO / Func=ALWAYS`；混合仅 opaque cpp:1941-1944；raster cpp:1956-1962 |
+| HW 资格 | `hwEvaluate()` cpp:3461-3568；`noteHwEligibility()` cpp:3572-3634 | M1：tri/CT32/`!zmask && ztst==ALWAYS`/DATE/ABE/PABE/FBA/ATE/FGE/DTHE/COLCLAMP/FBMSK/scissor/tex；批次仅校验 fbp/fbw/fpsm/scissor 一致（cpp:3593-3618） |
+| 激活/页初始化 | `activateHwTarget()` cpp:3640-3666；`initHwPagesForBatch()` cpp:3672-3704 | FBP 切换时 resolve+push；**只初始化 color 页**（`batchColor_`），无 depth 页；无 UAV→host 的 pull |
+| resolve | `resolveHwRt()` cpp:3709-3766 | 整纹理 `CopyResource` 到 staging，仅 `hwOwned_` 页 64×32 swizzle 回写 host；Map 成功才 `++hwResolve_` 并 `hostNewer_.orWith(hwOwned_)`；**无 depth 回读、无原因/方向窗口计数** |
+| UAV→host | `pullGpu()` cpp:2853-2892 | 先 `resolveHwRt()`（若 HW 激活），再把 `gpuColor_/gpuZ_` 页 CopyResource 回 host 并清空；仅在 cpuDraw/Present/特定 flush 调用 |
+| flush/HW 绘制 | `flushPending()` cpp:3845-4080；HW 决策 cpp:3998-4031；Draw cpp:4045-4050；HW 后记账 cpp:4061-4076 | `hwCandidate=hwRtWanted_&&hwRtReady_&&hwBatchOk_&&!s_noDraw&&probe==0`；HW 激活则 init+bind，否则 resolve+push+UAV；HW 后 `hwOwned_.orWith(batchColor_)`、`hwDirty_=true`，**不**并入 gpuColor_/gpuZ_ |
+| 退化图元 | `gpuDraw()` fill 失败 cpp:4108-4113；`submitOneLocked` SKIP_EMPTY cpp:2305-2321；`noteHwEligibility` 调用 cpp:4152 | fill 失败先 `flushPending()` 再返回 9；失败 prim **不**调 noteHwEligibility；SKIP_EMPTY 位掩码命中才跳过 cpuDraw |
+| 环/slot | `updateSlotBase()` cpp:3381-3435；环内强制 legacy cpp:3880-3893；legacy 恢复 cpp:3922-3936；`StartInstanceLocation` cpp:3874-3900 | 环内 `forceLegacyInst=true`、`ringFirst=ringRunBaseSlot_+batchFirst_`；`g_instMode=0`；Draw 用 `startInstanceLocation`（环内为 0，靠 slotCb 基址） |
+| COMPARE 解耦 | `submitOneLocked(...,feedRef=true)` cpp:2279-2288；SubmitRun 预喂 cpp:2360-2373；5 处 replay `feedRef=!decoupleRef` cpp:2394/2412/2448/2469/2553；Present 比较 cpp:2717 一带；`cmpRefPrimsFrame_` cpp:4403 | `CMP_DECOUPLE=1` 时 run 入口按序整包 `ref_->Submit`，GPU 走快路径；Present 仍 compareFrames |
+| compareFrames | cpp:2952-3065；`cmpDumpFrame` cpp:2914-2947 | `CMP_DETAIL=0` 保持旧逐字节日志；`=1` 仅比显示矩形（默认整帧，`CMP_RECT` 可覆盖），带 `frame=`/首帧 `refPrims`，首个差异帧 `firstdiff` 与首个 >10% 帧 `big10` 各落盘一次 |
+| 开关 | HW_RT cpp:2097-2099；HW_RT_SURVEY cpp:2129-2131；CMP_DECOUPLE cpp:2075-2077；CMP_DETAIL cpp:2082-2084；RING/RUNBATCH cpp:2057-2069 | 全部默认关；env 构造期读一次 |
+| 计数/窗口 | 成员 cpp:4437-4482；survey 窗口复位 cpp:5542-5579；`[dx11:hwrt]` 周期行 cpp:5758-5784 | `hwBatches_/hwPrims_/hwDraws_/hwResolve_/hwFlushUav_/hwReject_[]` 为累计值；无窗口化 resolve 方向/原因计数 |
+| w2 谓词 | `surveyAtstRule` cpp:545-556；`surveySafety` cpp:561-565；`surveyW2` cpp:588-595 | `tri && CT32 && zpsm∈{48,49} && !z32hi && !texFbOvl && !texZOvl && !texCfgBad && ATST_OR && (abe0||alphaKind1) && safety` |
+
+---
+
+## 3. 首版 M2 白名单与唯一新增原生规则
+
+### 3.1 白名单布尔式（编码时落到 `hwEvaluate`，与 survey 谓词同口径）
+
+在 M1 现有硬条件基础上，把 alpha/混合/深度相关判定替换/扩展为：
+
+```
+eligible =
+  tri
+  && fbpsm == 0            // CT32
+  && zpsm ∈ {48,49}        // Z24/Z32
+  && !z32hi                // Z32 高 8 位非零：首版保守拒绝（见 §6.2）
+  && !texFbOvl && !texZOvl // 纹理-目标页重叠（动态 hwOwned_/batchColor_/batchZ_ 仍按 cpp:3552-3565 做运行时页交集）
+  && texCfgOk              // isTexPsm + CLUT/尺寸合法（M1 已有 isTexPsm）
+  && atstOrRule            // 见下
+  && (abe == 0 || alphaKind == 1)
+  && !date && !pabe && !fba && !dthe && !fbmsk
+  && !scissorBad
+  && fge 放行 && colclamp 放行
+  && depthRule             // 见 3.2 / §6
+```
+
+`atstOrRule`（与 `surveyAtstRule` cpp:545-556 逐字一致）：
+
+```
+!ate
+|| atst == 1(ALWAYS)
+|| afail == 0(KEEP)
+|| (ate==1 && atst==0(NEVER) && afail==1(FB_ONLY))   // 唯一新增原生规则（3.2）
+```
+
+> 注意：`surveyW2` 目前**没有**把 `zpsm/z32hi` 之外的 ZTST/ZMSK/ZTE 纳入谓词（cpp:588-595），它是覆盖率预测，不是可执行资格。M2 实际 `hwEvaluate` 必须按 §6 单独实现深度状态机；二者口径差异要在报告里写明，避免把 96.72% 当成“已可 HW 绘制”的比例。
+
+### 3.2 唯一新增原生规则（G1.5b Q2 原文要点）
+
+> `ATE=1 && ATST=NEVER(0) && AFAIL=FB_ONLY(1)` 是游戏用来“开深度测试、关深度写入”的标准技巧：所有像素 alpha 测试必失败、全部写色不写深。D3D11 原生等价于 **`DepthEnable=TRUE`（按 ZTE/ZTST）+ `DepthWriteMask=D3D11_DEPTH_WRITE_MASK_ZERO`**；PS **不做 alpha discard、不做 2-pass**。
+
+精确落地语义（与 UAV `shade/rmw` 对齐，cpp:1348-1359、1129-1141、1188-1189）：
+
+1. `shade()` 对该组合已把 `writeRgb=true, writeAlpha=true, writeDepth=false`（cpp:1352），因此 `writesFb=true`，HW PS 现有 `if(!p.writesFb) discard`（cpp:1748）**不会 discard**，颜色照常输出。
+2. 深度测试仍由硬件执行：`DepthEnable` 取决于 `ZTE`，`DepthFunc` 由 ZTST 映射（§6.3）；`DepthWriteMask=ZERO`（因 AFAIL=FB_ONLY 本就不写 Z，且 ZMSK 在此类像素上不影响“不写深”的结论）。
+3. 深度比较失败的像素不写颜色（与 UAV `zpass==false → return` 一致，cpp:1138-1141）。
+4. **不做** 2-pass、不做“先 discard 再补写”。
+
+**回退矩阵（其余 alpha-fail 组合一律 UAV，不做复杂硬件表达）**：
+
+| ATE | ATST | AFAIL | M2 处理 |
+|---|---|---|---|
+| 0 | 任意 | 任意（AFAIL 不生效） | 按 ABE/深度规则；alpha 测试关闭 |
+| 1 | ALWAYS(1) | 任意 | 测试恒过，AFAIL 不生效；按 ABE/深度规则 |
+| 1 | NEVER(0) | KEEP(0) | HW：PS discard（无写），深度不写；可走 HW（无颜色输出） |
+| 1 | NEVER(0) | **FB_ONLY(1)** | **唯一新增：深度测试开 + 写掩码 ZERO + PS 不 discard** |
+| 1 | NEVER(0) | ZB_ONLY(2) | **回退 UAV**（W3 实验档，首版不做） |
+| 1 | NEVER(0) | RGB_ONLY(3) | **回退 UAV**（C32 写 RGB 不写 alpha，需颜色写掩码/目标 alpha 保留，首版不做） |
+| 1 | 非 ALWAYS（GEQUAL..NOTEQUAL，2-7） | FB_ONLY(1) | **回退 UAV**（G1.5b：非 ALWAYS 的 FB_ONLY 不做） |
+| 1 | 任意非 ALWAYS | ZB_ONLY(2) | **回退 UAV** |
+| 1 | 任意非 ALWAYS | RGB_ONLY(3) | **回退 UAV** |
+
+> 联合命中计数：C1 G2 §8.8 要求在 `hwEvaluate()` 对 `(ate==1,atst==0,afail==1)` 实际命中做**窗口计数**（G1.5 的 78,332/90,898=86% 是 survey 近似，非逐 prim 联合计数，也非 HW 批次命中）。新增 `hwWinNeverFbOnly_`（prim 数）与 `hwWinNeverFbOnlyBatch_`（整批因此规则走 HW 的批次数），并在 `[dx11:hwrt]` 或新 `[dx11:hwrt_m2]` 行输出（§10）。
+
+---
+
+## 4. C1 P0 六条逐条落方案
+
+### P0-1　UAV→HW 页交接 `pullGpu()` 闭合 + 深度页初始化
+
+**问题（C1 §8.8-1、§1.1 坑①）**：HW 激活前若 UAV 刚写过同一 64×32 页，`initHwPagesForBatch()` 从 `host_` 读页（cpp:3697），而 UAV 绘制后 `host_` 不更新（`gpuColor_/gpuZ_` 仅在 `pullGpu()` 拷回，cpp:2883-2891；flush 后只 `gpuColor_.orWith(batchColor_)`，cpp:4074）。现网 `pullGpu()` 只在 cpuDraw/Present/部分 flush 调用，UAV batch 后直接进 HW batch 时会用陈旧 host 初始化 RTV，未覆盖像素 resolve 回写可能覆盖 UAV 结果。深度页初始化完全缺失（`initHwPagesForBatch` 只处理 color，cpp:3672-3704）。
+
+**方案（编码时实现，本轮仅设计）**：
+
+1. 在 HW 首次绘制前（建议位置：`activateHwTarget()` 成功后、`initHwPagesForBatch()` 之前，或 flushPending 的 HW 分支 cpp:4002-4005）增加 **UAV→HW 页交接**：
+   - 计算本批将初始化/触碰的页集 `needPages = batchColor_ | batchZ_`（color 与 depth），并与 `gpuColor_ | gpuZ_` 求交。
+   - 若交集非空（或无法精确求交的保守情形，例如目标切换/整目标），先 `pullGpu()`：它内部会先 `resolveHwRt()`（若旧 HW 仍激活），再把 UAV 脏页拷回 `host_` 并清空 `gpuColor_/gpuZ_`（cpp:2859-2891）。随后 `initHwPagesForBatch()` 读到的就是最新 UAV 结果。
+   - 计数：`hwWinUavToHwPull_`（次数）、`hwWinUavToHwPullPages_`（页/字节，可选）、触发原因枚举（`intersectColor`/`intersectDepth`/`targetSwitch`/`conservative`）。
+2. **深度页初始化**：新增 `initHwDepthPagesForBatch()`（或在现有函数内按 `batchZ_` 循环），对每个未初始化的 Z 页：
+   - 用 `cpu_->ReadVram(0, zbp<<5, fbw, x, y)` 读 Z（与 color 同页几何，64×32，注意 Z 页的 `fbw` 用 frame width、PSM 用 `zpsm`，cpp:4149-4150 已有 `pagesForRect(batchZ_, zbp<<5, fbw, zpsm,...)`）。
+   - Z24：`float(z24)/16777216.0`（§6.1）写入 D32F 的 `UpdateSubresource` box；Z32 按 §6.2 处理。
+   - 用独立 `hwInitZPages_` 位集去重；`hwOwnedZ_` 记录 HW 写过的深度页。
+3. **resolve 回读深度**：`resolveHwRt()` 增加 `hwOwnedZ_` 页的 D32F→Z24/Z32 整数回写（`cpu_->WriteVram(..., zbp<<5, fbw, ...)`），与 color 同构；Map 失败不声称更新（沿用 cpp:3752-3757 的谨慎注释）。
+4. **FBP/ZBP 切换**：`activateHwTarget()` 现有 FBP 切换 `resolveHwRt()+pushGpu()`（cpp:3647-3655）需扩展到 ZBP：切换前把旧 color+depth 都 resolve，再 push，避免新目标采样到旧 Z。
+5. **保守回退**：若 `pullGpu()` 失败（device removed / Map 失败，cpp:2869-2881）或深度页初始化失败，**本批不进 HW**，走既有 UAV 回退并计 `HW_R_TARGET`/新原因码；绝不带着陈旧 host 初始化 RTV/DSV。
+6. 该交接只在 `HW_RT_M2=1`（或深度子开关）时启用；M1 路径保持现状（默认关，零行为变化）。
+
+**未验证**：`gpuColor_/gpuZ_` 与 `batchColor_/batchZ_` 的页粒度是否足以覆盖“同一 64×32 页内 UAV 写半页、HW 写另半页”的合并场景——页级交接是保守正确的（整页 pull/init），但会多拷；G3 用双帧落盘验证无脏页覆盖。
+
+### P0-2　Z24→D32F、`w=1`、noperspective/Q、像素中心与 12.4 定点
+
+**现状（C1 §1.1 坑②，当前行号）**：
+
+- VS 输出 `z=0,w=1`（cpp:722）；顶点 z 以 double 位存 slot，PS 双精度插值后 `+0.5` 取整得 `zv`（cpp:1263-1268），再由 UAV `rmw` 比较/写回。
+- D32F DSV 已建但深度关闭（cpp:1923-1954），HW PS 不写 `SV_Depth`。
+- PS2 颜色/z/fog 为**屏幕空间线性**（`shade()` 用屏幕重心 `w0/w1/w2`，cpp:1252-1258）；UV 非 FST 时 S/T/Q 屏幕线性插值后在 `sampleTexture` 内除 Q（cpp:1301-1305）。
+
+**方案（分两阶段，避免一次性改插值精度）**：
+
+- **阶段 M2-a（推荐首版，正确性优先）**：保留 bbox 四边形 VS 与 PS 内双精度重心/取整（cpp:1252-1268 原样），仅把已取整的 `zv` 归一为 `float` 并通过 **`SV_Depth` 输出**给硬件做深度测试（late-Z）。这样：
+  - z 值与 UAV 完全同源同精度（24-bit 整数 `/2^24` 为精确 fp32，见 §6.1），不引入 fp32 插值 1-ULP 差异；
+  - 不涉及 noperspective/Q/像素中心的 VS 插值改动（这些仍由 PS 现有重心与 `SV_Position` 处理，和 UAV 一致）；
+  - 代价：PS 必须运行（late-Z，无 early-z 收益），但 M2 默认关、目标是等价性而非峰值性能，可接受；G3 实测开销后再决定是否做 M2-b。
+- **阶段 M2-b（性能优化，独立子开关，COMPARE 门禁）**：真实 3 顶点 VS（§7）把 color/z/fog/UV 作为 varying 输出，z 用 `noperspective`（PS2 屏幕空间线性），UV 的 Q 透视修正按 PS2 语义与现有 `sampleTexture` 核对后决定“VS 透视校正插值 + PS 除 Q”还是“屏幕线性 S/T/Q + PS 除 Q”。像素中心/12.4 定点：VS 顶点坐标沿用 fillPrimFields 已转换的像素坐标（cpp:714-722 现网口径），并按 D3D 左上填充规则与 PS2 12.4 边缘规则做半像素/偏移对齐；**任何边缘像素差异都以 `CMP_DETAIL` 双帧定位，不凭印象调偏移**。
+- 无论哪阶段，`w=1`（屏幕空间线性，无透视除法）是 z/color/fog 的前提；UV 透视是否需要 `w` 由 Q 语义单独决定，不能一刀切。
+
+### P0-3　ZTST 方向对照 PS2 手册（已查证，仍需参考帧 COMPARE）
+
+**手册级结论（2026-12-17 联网核对）**：PS2 GS TEST 寄存器 ZTST（bit17-18）：`0=NEVER,1=ALWAYS,2=GEQUAL(像素 Z>=Zbuf 通过),3=GREATER(像素 Z>Zbuf 通过)`；ZTE（bit16）为深度测试使能。来源：
+
+- PS2Tek《GS Tests and Pixel Control》：<https://israpps.github.io/ps2tek/PS2/GS/Test_and_pixel_control.html>（“2=GEQUAL (pixel Z >= zbuffer Z passes)；3=GREATER”）
+- GameDev《PlayStation 2 Game Programming Part 1》：<https://gamedev.net/articles/programming/general-and-gameplay-programming/playstation-2-game-programming-part-1-r1967/>（同义描述）
+
+**代码核对**：UAV `zmethod=(test>>17)&3`（cpp:1366），`zmethod==1→true`、`==2→zv>=storedZ`、`>=3→zv>storedZ`（cpp:1131-1136），与手册一致，**不存在“方向反了”的静态证据**。C1 的疑似反向是相对 D3D 常规 LESS 约定的直觉；PS2 采用“大者更近”的 Z 约定。
+
+**D3D11 映射（M2 编码）**：
+
+| PS2 ZTST | D3D11_COMPARISON_FUNC |
+|---|---|
+| 0 NEVER | `D3D11_COMPARISON_NEVER` |
+| 1 ALWAYS | `D3D11_COMPARISON_ALWAYS` |
+| 2 GEQUAL | `D3D11_COMPARISON_GREATER_EQUAL` |
+| 3 GREATER | `D3D11_COMPARISON_GREATER` |
+
+- 归一化 z 单调（`z24/2^24`），比较方向保持；DSV 用 `DXGI_FORMAT_D32_FLOAT`（cpp:1928）。
+- **ZTE=0**：PS2 语义为关闭深度测试（且通常不写 Z）。M2 仅在 `ZTE=1` 时启用 `DepthEnable`；`ZTE=0` 走 depth-disabled 状态。需在编码时核对 UAV `rmw` 是否也按 ZTE 短路——当前 `rmw` 只看 `zmethod`（cpp:1131-1137），**未见显式 ZTE 判断**；若 ZTE=0 而 ZTST=GEQUAL，UAV 可能仍比较。这是一个**既有疑似差异**，M2 不擅自改 UAV 行为，而是：① 调查 fillPrimFields/状态层是否已保证 ZTE=0 时 ZTST=ALWAYS；② 若否，记录为独立 P1，M2 HW 路径先与 UAV 现状对齐（即不额外加 ZTE 短路），COMPARE 验证后再决定是否统一修正。
+- 即使静态方向正确，仍须 G3 参考帧逐像素 COMPARE（C1 P0-3 硬性要求）；在 B5 既有 44–50% 基线未归因前，验收口径见 §11。
+
+### P0-4　AFAIL/ABE/ALPHA 语义（硬件 discard、As/128、选择器 2/3、FIX、PABE）
+
+**AFAIL 四态（UAV 已实现，cpp:1348-1359）**：
+
+- KEEP(0)：`writeRgb/writeAlpha/writeDepth=false` → HW PS `writesFb=false` → discard（cpp:1748），等价“不写颜色/深度”。
+- FB_ONLY(1)：写色+alpha、不写深 → 唯一新增原生规则（§3.2）。
+- ZB_ONLY(2)：只写深 → 首版回退 UAV（HW 需“不写色但写深”，且要处理 alpha 失败后的深度写，M2 不做）。
+- RGB_ONLY(3)：C32 写 RGB 不写 alpha（cpp:1354-1356）→ 首版回退 UAV（需按像素/批次设置 alpha 颜色写掩码或保留目标 alpha；D3D OM 写掩码是 per-draw，无法在合并批次内逐 prim 切换，见 §8）。
+
+**ABE/ALPHA（关键：D3D 固定混合不能直接复刻 PS2 整数公式）**：
+
+- UAV 公式（cpp:1151-1166）：`cAlpha=(csel==0?a:csel==1?da:fix)`；`A/B/D` 选择器 `0=Cs,1=Cd,else=0`；`o=clampU8(((A-B)*cAlpha>>7)+D)`。
+- 本仓 `alphaKind==1` 对应 `(A,B,C,D)=(0,1,0,1)`，即 `Cd+(Cs-Cd)*a/128`（整数 `>>7`、clamp），**不是** D3D 固定功能 `Cs*a/255+Cd*(1-a/255)`：分母 128 vs 255、整数截断 vs 浮点舍入、clamp 时机都可能产生 1 级差异。
+- **方案（二选一，建议先 A）**：
+  - **A. PS 内精确混合（正确性优先）**：kind1 批次在 HW PS 中读取目标色，复用与 UAV 相同的整数公式。由于 RTV 不能同时作为 SRV 绑定，需要在混合 HW 绘制前把本批将触碰的目标页（或整纹理，G3 测代价）复制到一张只读“目标色”纹理并绑为 SRV；PS 输出不透明结果（`BlendEnable=FALSE`）。目标页复制与 §4 P0-1 的页交接/§5 脏页机制共用页集与计数。
+  - **B. D3D 固定混合（性能优先，COMPARE 门禁）**：用 `SRC_ALPHA/INV_SRC_ALPHA` 近似，**明确标注为非逐位等价**；若 `CMP_DETAIL` 显示系统性 1 级差异，则通过子开关把 `ABE=1` 整体回退 UAV（`PS2X_DX11_HW_RT_BLEND=0`，默认在 M2 下先关 B、用 A；或由总指挥/C1 裁定默认）。
+- **As/128 饱和**：源 alpha 为 8-bit（0..255），`>>7` 后在公式内可能到 2；UAV 靠最终 `clampU8` 收敛（cpp:1165）。PS 内混合必须保留同一整数运算顺序与 clamp，不能提前把 `a` 归一到 [0,1] 再用浮点。
+- **ALPHA 选择器 2/3**：现 UAV 把 asel/bsel/dsel=2 与 3 都映射为常量 0（cpp:1162-1164）；PS2Tek 记载选择器 2=0、3=reserved（<https://israpps.github.io/ps2tek/> Alpha Blending 表）。M2 沿用“2/3→0”的既有行为，**不擅自改语义**；`csel=2` 时 `cAlpha=FIX`（ALPHAFIX，cpp:1153），FIX 为 8-bit、同样走 `>>7`。若 C1 要求修正 reserved=3 的行为，需另开 P1 并 COMPARE，不在 M2 内夹带。
+- **PABE bit7**：`PABE && (a&0x80)==0` 时 UAV 跳过混合（cpp:1149-1171）。w2 已整体排除 PABE（`surveySafety` cpp:563），M2 `hwEvaluate` 继续拒绝 `st.pabe`（cpp:3497-3501），不做特殊路径。
+- **FBA**：`FBA=1` 时 UAV 在写 alpha 前 `a|=0x80`（cpp:1174-1175）；w2 排除 FBA，M2 继续拒绝（cpp:3502-3506）。
+
+### P0-5　ring 回绕/槽位/StartInstanceLocation（R9-2 已闭环，M2 仅适配）
+
+R9-2 已实现并通过编译 Gate（`r9_g2_b1_r92_compile_reply.md` PASS）：环容量默认 32MiB（clamp16–64、320B 对齐）、`ringBaseSlot=writeOffset/320`、DYNAMIC 帧内 `Map(WRITE_DISCARD)`（`ringDiscardPending`）、环内强制 `updateSlotBase(ringFirst, forceLegacyInst=true)`（cpp:3880-3893）、5 处 replay 防双喂、alpha[256] 越界修复。
+
+**M2 适配点（编码时核对，不新造环逻辑）**：
+
+1. 环内 `g_instMode=0`，HW VS 走 `iid+g_slotBase`（cpp:1696），**不**使用 identity VB/SLOTID。`bindHwState()` 当前在 `instSlotActive_ && slotInputLayout && slotInstBuf` 时仍绑定 identity VB（cpp:3801-3808）；M2 需让“实际 inst 模式”判定与 `g_instMode` 一致（环内不绑 identity VB，或绑定但 VS 不读——后者无害但应清理，避免误导）。
+2. HW Draw 与 UAV 共用同一 `DrawInstanced(4,count,0,startInstanceLocation)`（cpp:4045-4050）；环内 `startInstanceLocation=0`、基址在 slotCb，HW 不得另走 `StartInstanceLocation` 非零分支。
+3. 环回绕/帧内 DISCARD 时，HW 批次若因 `updateSlotBase` 失败而放弃（cpp:3886-3893），必须与 UAV 一样不 Draw 错槽，并由 SubmitRun 重放；M2 不改变该失败语义。
+4. 环与 HW 的在途同步：R9-2 已按“帧首 DISCARD + NO_OVERWRITE 追加 + 帧内溢出 DISCARD”处理；M2 不引入新的 GPU 读回（resolve 走独立 staging），但若 G3 出现环覆盖症状，按 R9-2 设计 §121 的预案加 fence/query，不在 M2 内提前实现。
+
+### P0-6　B2 包末 flush/run 合并顺序安全（接口约束，非本文件改码）
+
+- M2 的 HW 批次只能在“同一固定功能状态键”内合并（§8），跨 FRAME/SCISSOR/PRIM 类型/使能翻转必须先 flush；现有 run 在 `m_runSerial!=m_stateSerial` 或 RD geom 类变化时 flush（C1 引 `gs_frontend.cpp:7624-7645`），M2 不绕过。
+- B2 的 `PS2X_GS_ZPKT_DEFER` 包末延迟与 present/host 消费点自 flush 审计是独立 P0（C1 §8.8-6）；M2 假设“Present/host 读回前必 resolve/pull”的既有屏障（cpp:2571/2591/2809/2859 等）成立，并在 COMPARE 中验证。若 B2 静审发现顺序缺口，M2 编码应暂停对接。
+
+---
+
+## 5. 脏页惰性 resolve 与窗口实测计数（G1.5b Q2 / C1 G2 §8.8）
+
+### 5.1 现状与目标
+
+- 现状 `resolveHwRt()`：`CopyResource` 整纹理（2048²）到 staging，再只对 `hwOwned_` 页 CPU swizzle 回写（cpp:3722-3749）；`hwResolve_` 仅 Map 成功 +1（cpp:3751）。无方向、无触发原因、无窗口值、无深度回读。
+- 目标：
+  1. **脏页惰性**：仅在 host 消费（读回/TRX/Present/CPU draw/FBP-ZBP 切换/UAV 回退）时 resolve；页级脏集合 `hwDirtyColor_/hwDirtyZ_`（在 HW 绘制后按 `batchColor_/batchZ_` 置位，cpp:4066-4067 已有 color 版）。
+  2. **页级拷贝（可选优化，子开关）**：`PS2X_DX11_HW_RT_PAGECOPY=1`（默认 0=保留整纹理 CopyResource 以便 A/B）时，对每个脏 64×32 页用 `CopySubresourceRegion` 拷到 staging 对应区域（或页级 staging），减少 GPU 拷贝量；CPU 回写循环仍按页。
+  3. **窗口计数**（在 survey 窗口复位 cpp:5542-5579 处一并清零，或独立 hwrt 窗口；建议挂 survey 窗口以便与覆盖率对齐）：
+     - `hwWinResolve_`（总 resolve 次数）、`hwWinResolvePages_`（回写页数）、`hwWinResolveBytes_`（可选）、`hwWinResolveUs_`（QPC 耗时，可选）。
+     - 按**触发原因**分桶：`resolvePresent` / `resolveReadback` / `resolveTrx` / `resolveCpuDraw` / `resolveFbpZbp` / `resolveUavFallback` / `resolvePullGpu`（与 `pullGpu` 内的 resolve 区分方向）。
+     - **方向**：`hwToUav_`（HW→UAV：UAV 回退/FBP 切换/host 消费）与 `uavToHwPull_`（UAV→HW：P0-1 新增）分别计数；C1 G2 §8.8 明确要求双向 + 原因。
+     - `hwWinDepthInitPages_`、`hwWinDepthResolvePages_`、`hwWinZ32HiReject_`。
+  4. 输出：在 `[dx11:hwrt]` 周期行（cpp:5774-5783）**追加**新键（不改既有键名/顺序，保证 B5 正则兼容），或新增 `[dx11:hwrt_m2]` 行（仅 `HW_RT_M2=1` 时）。具体字段名编码时与 B5 解析器对齐。
+- **不编造**：`resolve≤5/帧`、`~99%` 覆盖是 G1.5 预测（且 swAvg 是双向+帧边界口径），G3 实测前不得写成结论。
+
+### 5.2 触发点清单（编码时逐一核对，避免漏 resolve）
+
+`pullGpu()`（cpp:2859）、cpuDraw（cpp:2899-2901）、Present/读回（cpp:2571/2591/2809/2859 一带）、FBP/ZBP 切换（cpp:3647-3655）、UAV 回退分支（cpp:4014/4022）、host 上传前 `pushGpu`（既有 resolve，cpp:3654 等）。M2 新增的 UAV→HW pull 不产生“HW→UAV resolve”，但要在计数上区分。
+
+---
+
+## 6. 深度通路细节（P0-2/P0-3 汇总）
+
+### 6.1 Z24 归一与像素中心
+
+- Z24 整数来自顶点 Z（fillPrimFields 转 double 存 slot，shade 双精度插值后 `+0.5` 截断，cpp:1263-1268）。M2-a 直接用该整数：`float zNorm = float(zv) / 16777216.0f;`（2^24）。24-bit 整数在 fp32 尾数（24 bit）中精确，除以 2^24 为精确二进制缩放，故比较结果与整数 `>=/>` 一致（前提是 `zv` 未被错误移位/扩展——编码时用源码链核对 EE→GSVertex.z→slot，C1 §1.1 要求的转换链证据仍需补）。
+- 像素中心：PS2 用 12.4 定点、像素中心在 `(x+0.5,y+0.5)`（shade cpp:1255）。M2-a 不改变该计算；若做 M2-b 真实 VS 光栅化，D3D 左上填充规则与 PS2 边缘规则的差异必须用 `CMP_DETAIL` 首差异帧验证，必要时对顶点做半像素偏移（偏移量以实测为准，不预设）。
+
+### 6.2 Z32 高字节
+
+- survey 已记录 `z32hi`（cpp:5564-5565），w2 要求 `!z32hi`（cpp:592）。M2 `hwEvaluate` 对 `zpsm==49(Z32) && 高 8 位非零` **保守拒绝到 UAV** 并计 `HW_R_Z32HI`（新增原因码），直到：① 实跑确认战斗窗口 Z32 高字节是否恒 0；② 若存在非零，按 PS2 手册确认 Z32 布局（高 8 位是保留/模板/有效 Z）并给出正确归一/掩码。Z32 高字节为 0 时按 Z24 同式归一（低 24 位）。
+
+### 6.3 深度状态机（per-draw，受 §8 同态键约束）
+
+对每个 HW 批次，按本批（同态）状态选择 D3D 深度状态（建议预建少量状态对象，避免每批 CreateState）：
+
+- `ZTE=0` 或 `ZTST=ALWAYS(1)` 且无深度写：`DepthEnable=FALSE, WriteMask=ZERO, Func=ALWAYS`（M1 现状）。
+- 普通深度测试/写（`ZTE=1, ZTST∈{2,3}, zmask=0`，alpha 非失败或 KEEP）：`DepthEnable=TRUE, Func=GREATER_EQUAL/GREATER, WriteMask=ALL`；PS 输出 `SV_Depth`（M2-a）。
+- 唯一原生规则（`ATE1/ATST0/AFail1`）：`DepthEnable=TRUE`（按 ZTE；若 ZTE=0 则 FALSE）、`Func` 按 ZTST、`WriteMask=ZERO`；PS 不 discard、不写 SV_Depth（或写了也被 mask 忽略——二选一，建议不写以保持 early/late 语义清晰）。
+- `zmask=1`（ZMSK 屏蔽写）但仍需测试：`DepthEnable=TRUE, Func=映射, WriteMask=ZERO`。
+- 其余 alpha-fail（ZB_ONLY/RGB_ONLY/非 ALWAYS FB_ONLY）：整批回退 UAV（§3.2）。
+
+> 注意：`DepthWriteMask` 是 OM 状态、per-draw；一个合并批次内若不同 prim 的 zmask/ZTST/ATE/ATST/AFAIL 不同，无法用一次 Draw 表达，必须按 §8 拆批/flush 或回退 UAV。
+
+### 6.4 DSV 清除与页初始化
+
+- 不做整 DSV `ClearDepthStencilView`（会清掉未初始化页、破坏“未覆盖像素保留 host 深度”）。仅对本批 `batchZ_` 页在绘制前 `UpdateSubresource` 初始化（§4 P0-1）；未触碰页内容不被采样（被覆盖即属于某 batchZ 页）。
+- FBP/ZBP 切换时旧 DSV 页先 resolve 回 host（§4.3），再初始化新目标。
+
+---
+
+## 7. 真实 3 顶点 VS 与 PS 分工（任务点 3）
+
+### 7.1 目标形态（M2-b，独立子开关 `PS2X_DX11_HW_RT_REALTRI=1`，默认 0）
+
+- 由 `DrawInstanced(3, count, ...)` 绘制真实三角形（每实例 3 顶点，`SV_VertexID=0..2`），VS 从 slot 的 `X0/Y0/Z0`（及颜色/UV/fog，按 `kPrimStride=80` 布局）取本顶点，输出：
+  - `SV_Position`：与现 bbox 路径相同的 NDC 映射（cpp:722），但坐标取真实顶点而非 bbox 角；
+  - 屏幕线性 varying（color/z/fog，必要时 UV 的 S/T/Q），PS2 语义为 noperspective（屏幕空间线性）；
+  - `slot`（每实例相同，沿用 `iid+g_slotBase` / `slotIdx`，cpp:1696）。
+- PS 保留 `shade()` 的纹理采样、combine、FGE、ATST/AFAIL 分类与（可选）精确混合；区别是颜色/z 来自 VS varying 而非 PS 内重心插值。为降低风险，可先让 VS 只负责几何与 `SV_Position`，PS 仍用 `SV_Position`+slot 做现有重心（即“真实三角形光栅化 + PS 重心着色”），作为 M2-a→M2-b 的过渡：此时边缘覆盖由 D3D 决定、着色仍精确。
+- 退化图元（fillFail/geomFail3：tri-degen、bbox-empty 等，cpp:4108-4113、4162-4177）：
+  - 失败 prim **不进入** `batchPrims_`、不调 `noteHwEligibility`（现网已如此，cpp:4152 在成功路径）；
+  - `SKIP_EMPTY=4`（bit3，对应 `FILL_TRI_BBOX_EMPTY`/geomFail4 等，cpp:2309-2316）命中时在 `submitOneLocked` 跳过 `cpuDraw`；
+  - **严禁**因为“空 prim”本身触发 HW↔UAV resolve：fill 失败时的 `flushPending()`（cpp:4110）只冲刷此前已成功的有效 prim（正常批次边界），被跳过的空 prim 不改变 `hwBatchOk_`、不触发 resolve；编码时补一条断言/计数（如 `hwWinSkipEmptyNoResolve_`）并在 G3 日志核对。若 C1 认为“失败时无条件 flush”在 HW 激活态会产生一次可避免的 HW→UAV 切换，应改为：仅当存在待绘制有效 prim 时才 flush，且该 flush 按正常 HW/UAV 决策记账，不把空 prim 记为切换原因。
+
+### 7.2 风险
+
+- D3D 三角形光栅化（左上规则、像素中心、边缘包含）与 PS2 12.4 定点/边缘测试可能在边界像素不同；fp32 varying 插值相对双精度重心可能 1-ULP 差异。二者都必须用 `CMP_DETAIL` 首差异帧 + `r9_pixdiff.py` 定位；若无法在 M2 周期内收敛，`REALTRI` 保持默认 0，M2 以 bbox 四边形 + PS 重心（M2-a）交付等价性。
+
+---
+
+## 8. 批次同态键与状态切换（一个 Draw 一套 OM 状态）
+
+现 `noteHwEligibility` 仅要求 fbp/fbw/fpsm/scissor 一致（cpp:3593-3618）。M2 扩展为 **HW 批次同态键**，任一变化即先 flush 再以新键开新批（或回退 UAV）：
+
+```
+fbp, fbw, fpsm, zbp, zpsm, scissor
+zte, ztst, zmask
+ate, atst, afail
+abe, alphaKind（以及 csel/asel/bsel/dsel 中影响混合的项）
+fge, colclamp, dthe, fbmsk, date, pabe, fba   // 这些已在白名单拒绝，保留在键里仅为防御
+tme/tex 配置（影响 PS 采样，理论上 per-slot 可不同，但纹理绑定是 per-draw；首版要求同批 tex 配置一致，否则拆批）
+```
+
+- RUNBATCH 路径：一次 `SubmitRun` 是同一 `GSDrawState`（run 由状态 serial 变化 flush），同态键天然恒定；M2 主要在 run 内按 `batchColor_/batchZ_` 重叠/满批拆子批，状态不变，可安全 HW。
+- 遗留 per-prim 合并路径（`maxBatch_>1` 且非 run）：不同 prim 可带不同固定状态，M2 必须在键变化时 `flushPending()` 后再累积（类似 bbox 重叠触发，cpp:4120-4126），否则整批回退 UAV（`HW_R_MIXED_STATE` 扩展原因）。
+- 混合状态（kind1）若采用 PS 内目标色拷贝，拷贝页集也按批次同态；跨批混合状态变化同样 flush。
+
+---
+
+## 9. 开关、默认值与回退语义
+
+| 开关（env，构造期读一次） | 默认 | 作用 |
+|---|---|---|
+| `PS2X_DX11_HW_RT` | 0 | 现有总开关；0 时不创建 HW 资源、不走 HW（cpp:2097-2099） |
+| `PS2X_DX11_HW_RT_M2` | 0 | **新增**：启用 w2_alpha 扩展、深度状态机、NEVER/FB_ONLY 原生规则、UAV→HW pull、depth 页初始化/回读。0 时 `hwEvaluate` 严格保持 M1 判定与旧 resolve 行为 |
+| `PS2X_DX11_HW_RT_DEPTH` | 1（仅 M2=1 时生效） | 普通深度测试/写（D2，§6.3）；0 时只保留“深度关闭 + NEVER/FB_ONLY 写掩码 ZERO”的最小深度子集，便于 A/B 定位 |
+| `PS2X_DX11_HW_RT_BLEND` | 1（仅 M2=1） | kind1 精确 PS 混合（目标色拷贝）；0 时 ABE=1 一律回退 UAV（不使用近似固定混合，除非总指挥另批） |
+| `PS2X_DX11_HW_RT_REALTRI` | 0 | 真实 3 顶点 VS（§7）；0 时维持 bbox 四边形 + PS 重心 |
+| `PS2X_DX11_HW_RT_PAGECOPY` | 0 | 64×32 页级 CopySubresourceRegion；0 时维持整纹理 CopyResource |
+| `PS2X_DX11_HW_RT_SURVEY` | 0 | 现有纯观测（cpp:2129-2131），与 HW_RT/M2 独立 |
+| `PS2X_DX11_CMP_DECOUPLE` / `CMP_DETAIL` | 0 | R9-2 已落地（cpp:2075-2084），M2 直接复用 |
+
+- **默认关铁律**：所有新开关默认 0；`HW_RT=1` 但 `M2=0` 时行为与当前 M1 逐字节一致（新增成员/计数不改变绘制）。
+- **回退**：任一 prim 白名单不满足、批次同态键冲突、资源/Map/页初始化失败、pullGpu 失败、DSV 不可用 → 该批走既有 UAV：`resolveHwRt()`（HW→host）+ `pushGpu()`（host→UAV）+ UAV 绘制（cpp:4008-4031），并累计原因码；不允许“半 HW 半 UAV”或带陈旧页绘制。
+- 启动行（cpp:2158-2180 一带）追加 `hwRtM2/depth/blend/realTri/pageCopy` 字段（默认 0，纯增量）。
+
+---
+
+## 10. 计数与日志（窗口化，新增键不破坏 B5 解析）
+
+建议在 survey 窗口复位（cpp:5542-5579）清零，输出到 `[dx11:hwrt]` 追加字段或新 `[dx11:hwrt_m2]` 行（仅 M2=1）：
+
+- 资格：`m2EligiblePrims`、`m2NeverFbOnlyPrims`（联合命中，C1 G2 §8.8）、`m2NeverFbOnlyBatches`、`m2DepthWritePrims`、`m2DepthTestOnlyPrims`、`m2Kind1BlendPrims`、`m2RealTriPrims`。
+- 拒绝原因：在现有 `HW_R_*` 枚举（cpp:4439-4460）追加 `HW_R_Z32HI`、`HW_R_ZBONLY`、`HW_R_RGBONLY`、`HW_R_AFTER_NEVER_FB`（非 ALWAYS FB_ONLY）、`HW_R_DEPTH_INIT`、`HW_R_UAV_PULL`（可选，pull 失败）、`HW_R_STATE_KEY`（同态键冲突，或复用 MIXED_STATE）。
+- 页/resolve：`resolveHwToUav`、`resolveUavToHwPull`、`resolveByReason{present,readback,trx,cpuDraw,fbpzbp,uavFallback,pull}`、`resolvePages`、`depthInitPages`、`depthResolvePages`、`pullPages`。
+- 退化：`skipEmptyNoResolve`（§7.1）。
+- 所有窗口值在窗口末打印；累计值保留在 `[dx11:hwrt]` 周期行。字段名定稿前与 B5 解析器（`r9_parse_summary.ps1`）对齐，新键一律追加、不改旧键。
+
+---
+
+## 11. 与 R9-2 环 / COMPARE 解耦的接口与验收
+
+### 11.1 环内 HW 取槽
+
+- 环内 `updateSlotBase(ringFirst, forceLegacyInst=true)`（cpp:3886）把 `g_instMode=0`、`g_slotBase=ringFirst`；HW VS 用 `iid+g_slotBase`（cpp:1696）。HW 不依赖 identity VB / `StartInstanceLocation`（环内为 0）。编码时确认 `bindHwState()` 的 identity VB 绑定条件（cpp:3801）与 `g_instMode` 一致。
+- 环帧内 DISCARD/溢出/回绕由 R9-2 处理；HW 与 UAV 共用同一 Draw 与失败重放，M2 不新增环状态。
+
+### 11.2 COMPARE 解耦（B5 Q2/Q4 + 副总控官补充指令）
+
+- `CMP_DECOUPLE=1`（默认 0）：SubmitRun 入口按提交顺序整包 `ref_->Submit`（cpp:2360-2370），GPU 走 RUNBATCH/HW_RT 快路径；5 处 replay 以 `feedRef=false` 防双喂（cpp:2394/2412/2448/2469/2553）。**ref_ 与 GPU 喂入顺序一致**的保证：同一把 `m_` 锁、run 内按 `prims` 索引序、入口一次性预喂；任何 replay 都不再喂 ref。默认关时 `submitOneLocked` 行为逐字不变（`feedRef=true` 默认参）。
+- Present 仍调用 `compareFrames`（cpp:2952）；`CMP_DETAIL=1` 时：只比显示矩形（默认整帧，`CMP_RECT` 覆盖）、日志带 `frame=` 与首帧 `refPrims`、首个差异帧 `firstdiff` 与首个 >10% 帧 `big10` 各落盘一次 GPU/CPU 原始 RGBA（cpp:3048-3059），供 `r9_pixdiff.py`。
+- **HW 对 UAV 逐像素等价验收方法**（两跑 A/B，非单跑内切换）：
+  1. 同一确定性场景/同一短窗（建议 60–120s 战斗，B5 Q1 建议），分别 `HW_RT=0`（UAV 基线）与 `HW_RT=1 HW_RT_M2=1`，均带 `CMP_DECOUPLE=1 CMP_DETAIL=1 RUNBATCH=1`；
+  2. 两次都对 CPU ref 比较，用 `firstdiff/big10` 双帧与 `r9_pixdiff.py` 定位；
+  3. 重点核对 `(ate1,atst0,afail1)` 批次、深度测试/写、kind1 混合、Z24/Z32、FBP/ZBP 切换、UAV→HW pull 页；
+  4. 验收口径：**不引入可归因于 HW 的新增系统性差异**（尤其同一像素在 HW/UAV 两跑间的差异模式），首差异帧必须能归因到深度/混合/页交接/插值之一并闭环；在 B5 既有 44–50% 基线差异（B5 已裁定冻结默认翻转、不阻塞性能主线）未完成根因（B5 Q5 怀疑 pullGpu 脏页/UAV 光栅）前，**不得宣称“COMPARE 零差异”或“HW 与 UAV 完全等价”**（C1 G2 §9-Q3）。
+- B5 Q4：解耦后一次 `COMPARE=1 CMP_DECOUPLE=1 RUNBATCH=1 HW_RT=1` 同时验证 RUNBATCH 与 M2，省去 2×240s 截图 A/B；但 RUNBATCH 默认仍 false，是否在 G3 打开由副总控官/总指挥定。
+
+---
+
+## 12. 风险、未验证项与开放问题
+
+### 12.1 风险
+
+1. **深度精度/边缘**：M2-a 用 PS 双精度 z→SV_Depth（late-Z）规避插值 ULP，但真实三角形 M2-b 的光栅化规则/像素中心仍可能产生边缘差异；默认 `REALTRI=0`。
+2. **kind1 混合整数语义**：D3D 固定混合与 PS2 `>>7`/128 分母、截断/clamp 不等价；首版倾向 PS 内目标色拷贝，代价未测；若 G3 代价不可接受且 COMPARE 允许，再评估固定混合近似（须总指挥书面接受偏差）。
+3. **UAV→HW 页交接**：页级保守 pull/init 可能多拷；若页交集判断有漏，会出现陈旧 host 覆盖。G3 用双帧落盘 + 页计数核对。
+4. **Z32 高字节**：语义未用实跑数据证实；首版拒绝（保守），可能损失少量覆盖。
+5. **ZTE=0 与 UAV 现状**：疑似既有不一致（§6.3），M2 不擅自改 UAV，需独立确认。
+6. **B5 基线未归因**：44–50% 差异冻结中，HW 等价性只能做“无新增 HW 归因差异”的相对验收，不能做绝对零差异声明。
+7. **性能未知**：resolve 整纹理拷贝、PS 内混合目标拷贝、late-Z 均可能有开销；**不写任何预测 ms/帧数字**，G3 用 `[dx11:hwrt]`/QPC 实测。~99%/≤5 仅 G1.5 预测。
+8. **环 + HW 叠加**：R9-2 尚待 C1 G2c 静审；若静审打回，M2 编码顺延。
+
+### 12.2 未验证项（编码前/后需补证据）
+
+- EE→`GSVertex.z`（double）→slot 的转换链与 Z24 无移位/扩展（C1 §1.1）。
+- 战斗窗口 `zpsm` 分布与 Z32 高字节非零比例（SURVEY 已有字段，待实跑）。
+- `(ate1,atst0,afail1)` 的**联合** prim/批次命中（C1 G2 §8.8，本设计新增计数）。
+- resolve 双向/原因/页数的真实分布与耗时。
+- 真实 3 顶点 VS 的边缘像素 COMPARE 结果。
+- kind1 混合在目标色拷贝方案下的像素一致性与开销。
+
+### 12.3 待总指挥 / C1 拍板的开放问题
+
+1. **首版编码范围**：是否按“M2-a（bbox 四边形 + PS 精确 z/SV_Depth + NEVER/FB_ONLY + 页交接 + kind1 PS 混合）”先交付，`REALTRI`/`PAGECOPY` 作为默认关的独立子开关？还是要求首版即含真实 3 顶点 VS（M2-b）？
+2. **kind1 混合默认实现**：PS 内目标色拷贝（精确但有拷贝开销） vs D3D 固定混合（快但有 1 级偏差）；默认走哪个、是否允许“偏差可接受”的书面豁免。
+3. **Z32 高字节**：首版拒绝是否认可；后续正确归一/掩码的依据（手册 + 实跑）。
+4. **ZTE=0 疑似 UAV 不一致**：M2 是否保持与 UAV 现状对齐（推荐），还是借 M2 修正并 COMPARE。
+5. **日志字段/标签**：`[dx11:hwrt_m2]` 新行 vs 追加 `[dx11:hwrt]`；字段命名与 B5 解析器对接人。
+6. **验收门槛**：在 B5 基线冻结下，HW↔UAV 相对等价的量化标准（允许差异率/首差异归因闭环要求）由谁定。
+7. **编码时机**：确认须等 C1 对 R9-2 的 G2c 静审结论 + 副总控官编码指令；agx 获「对」不构成编码授权。
+
+---
+
+## 13. 建议编码顺序（获指令后，本轮不执行）
+
+1. 新增 env/成员/原因码/窗口计数与启动行（默认关，编译期零行为变化）。
+2. UAV→HW pull 闭合 + depth 页 init/resolve + FBP/ZBP 切换（P0-1）。
+3. 深度状态机 + Z24 归一 + ZTST 映射 + Z32 拒绝 + ZTE 对齐（P0-2/3）。
+4. NEVER/FB_ONLY 原生规则 + 批次同态键 + kind1 混合（P0-4/§8）。
+5. 退化图元不触发 resolve 的计数/断言；环 slot 适配（P0-5）。
+6. （子开关）真实 3 顶点 VS、页级拷贝。
+7. 单 TU 编译（`r7_compile_tu.ps1`，新 tag）+ 编译 Gate；随后等 C1 静审与 G3 实跑。
+
+> 编码时所有新增 `.cpp` 注释使用英文。
+
+===== END FILE =====

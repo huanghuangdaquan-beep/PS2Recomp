@@ -1,0 +1,163 @@
+﻿===== FILE: adding-a-game.md | Size=2358 | Hash=25BD8252BFF5 =====
+# Adding a game (e.g. God of War II)
+
+The pipeline, disc tools and launcher are game-agnostic: they read `games/<id>/game.toml`. What makes a game run is
+game-specific work that does not exist yet for anything but God of War:
+
+1. **Identify the disc**: `python -I tools/disc/identify.py <iso>` prints the boot ELF, CRC and (once the profile has
+   it) compatibility. Fill `[executable]` (name, serial, crc, text_sha1 — compute the SHA-1 of `.text` with
+   `discfs.text_sha1`).
+2. **Function map**: a CSV of function starts for the recompiler (God of War's came from analysis + Ghidra + manual
+   fixes; PS2Recomp ships `ps2_analyzer` and Waffle565's `find_functions.py` approach). Without it the recompiler
+   misses functions (runtime: "No exact recompiled function").
+3. **Recompiler config**: `recomp.template.toml` with stubs (syscalls, libraries replaced by the runtime), MMIO tables
+   and patches — see God of War's in the runtime (`config/recomp.template.toml`).
+4. **Overrides**: C++ replacing parts of the game that touch hardware or rely on timing the runtime does not model
+   (God of War: `src/gow_overrides.cpp`, ~2,000 lines: IPU/MPEG, pad, memory card, VBlank waits, widescreen data).
+   They are registered for the ELF name (`PS2_REGISTER_GAME_OVERRIDE`).
+5. **Runtime fixes**: each game finds new gaps (VU1 microcode paths, GS features, IOP modules). Add them as
+   `engine/patches/NN-*.patch` — or, if they break the other game, a per-game patch set (extend `game.toml` with a
+   patch list; not needed yet).
+6. **Disc layout**: `[disc]` — TOC/PAK names if the game uses an archive, IOP module folder, text files (for language
+   detection), movie extensions.
+7. **Optimize script**: `[optimize] pad_script` (timed button presses reaching gameplay) for the VU1/IOP recording run.
+8. Set `status = "playable"` only when a scripted run reaches gameplay (`[gow-pad2:test] levelReady=1` or the game's
+   equivalent) and the image is right on AMD and NVIDIA.
+
+## God of War II status
+
+`games/gow2/game.toml` exists with `status = "planned"`; the pipeline refuses it. Nothing of steps 2-5 exists. The
+GoW II engine is an evolution of GoW I's, so the GoW I overrides and runtime fixes are the best starting point, but
+addresses, data layouts and microcode differ: expect weeks of work, starting with step 2.
+
+===== END FILE =====
+===== FILE: AGENTS.md | Size=2567 | Hash=4FE552485124 =====
+# Guía para agentes y colaboradores
+
+Port de *God of War* (PS2, `SCUS-97399`) por recompilación estática con
+[PS2Recomp](https://github.com/ran-j/PS2Recomp), sobre el runtime de
+[Waffle565/God-Of-War-Native-Port](https://github.com/Waffle565/God-Of-War-Native-Port). Este repositorio no contiene
+archivos del juego ni el C++ generado. Estado de la versión: [`docs/ULTIMATE.md`](docs/ULTIMATE.md).
+
+## Dónde va cada cosa
+
+| Cambio | Dónde |
+|---|---|
+| Reemplazos y diagnósticos de funciones del juego | `src/gow_overrides.cpp` (el instalador lo copia a `PS2Recomp/ps2xRuntime/src/runner/`) |
+| Funciones de Tobiichi Port (lanzador, panorámico, trucos, fijar objetivo, combate) | `PS2Recomp/ps2xRuntime/src/lib/gow_*.cpp`, conectadas en `gow_integracion.cpp` |
+| Runtime, IOP, recompilador | `PS2Recomp/` (en el árbol; ya no hay parches aparte) |
+| Funciones, stubs y parches del recompilador | `config/recomp.template.toml`, `config/funcmap.csv` |
+| Lanzador | `launcher/` (Qt 6) |
+| Instalación | `instalar.sh` (Linux), `instalar.ps1` + `instalar.cmd` (Windows) |
+| Documentación | los tres README (deben decir lo mismo), `docs/ULTIMATE.md`, `docs/ESTADO.md` |
+
+## Reglas
+
+- Marca los cambios en el código heredado con un comentario `// GOW-Port:`.
+- No edites a mano los archivos generados (`PS2Recomp/ps2xRuntime/src/runner/*.cpp`, `ps2xIOP/src/native/iopn_*`,
+  `build/*/vu1_generado`, `vu1n_generado`): se regeneran.
+- Cambiar una cabecera incluida por el código generado (`ps2_runtime.h`, `ps2_memory.h`, `ps2_perf.h`...) recompila
+  las ~6.400 unidades: evítalo si un `.cpp` basta.
+- Los overrides llaman a la función original para todo lo que no reemplazan y respetan las reanudaciones tras un
+  checkpoint (`ctx->pc` distinto de la entrada: llamar al original sin más).
+- Diagnósticos opcionales con una variable de entorno (`GOW_*_DIAG`) y una etiqueta `[gow-xxx]` en el registro.
+- Documentación y comentarios en español; los commits pueden ir en español o en inglés.
+
+## Compilar y probar
+
+`./instalar.sh` (o `instalar.cmd`) hace todo; para iterar, desde `PS2Recomp/`: `ninja -C build ps2EntryRunner`.
+Pruebas con el juego: `./run_gow.sh` con `GOW_PAD_TEST=1 GOW_PAD_GUION="5:start,12:x,20:x"` (pulsaciones),
+`GOW_PAD_CAPTURAS=...` (capturas del GS) y `GOW_HOST_SHOT=<cuadro>` (captura de la ventana).
+
+## Legal
+
+Nunca subas archivos del juego (ELF, IRX, ISO, `.PAK`), código generado a partir de él, capturas de RAM/VRAM ni
+el microcódigo de VU1 capturado. `game/`, `capturas_vu1/`, `build-gen/` y `logs/` están en `.gitignore`.
+
+===== END FILE =====
+===== FILE: agx_diary_round8.md | Size=15465 | Hash=6341B4A585FB =====
+# 给 agx 助理的日记 / 日志信息（Gemini 4 Neon 深度分析请求）
+
+## 0. 你的任务
+你是资深 PS2 静态重编译、x86 低预算 CPU 性能优化、GS 图形后端专家。请阅读我（工程总控）给你的“第 7 轮工作日记 + 最新实跑日志”，重点回答用户原话要求搞清楚的问题：**“分析那个代码重编译问题，为什么 2 帧，必须搞清楚那个代码重编译问题”** —— 即：为什么代码重编译/前几轮优化之后仍然只有 2–5 FPS？这到底是“重编译代码有 bug（逻辑停摆/重复出图元/死循环）”，还是渲染提交墙？必须给出可验证的判别方法和下一轮（第 8 轮）任务书的可执行改造清单。
+
+## 1. 机器与工程
+- 机器：Intel Core i3-4170（2 核 4 线程 Haswell 3.7GHz）+ 12GB 内存 + Intel HD Graphics 4400（DX11.1，无 Vulkan，lavapipe 仅兜底）+ Windows 10。单核弱，2C4T。
+- 工程：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（PS2 静态重编译：`recomp_source\` 为 EE 重编译代码，`PS2Recomp\ps2xRuntime` 为运行时，子模块式目录）。目标盘：亚洲版 SCAJ_201.44（《奥特曼格斗进化3》）。
+- 参考圣经：《战神原生PC移植-技术详解.md》（下称 MD），已提炼：§8.4 不能重排、§8.5 顶点环/dynamic buffer、§8.7 primitive run/prelude、§8.9 双墙、§8.10 被证伪七件事、§8.13 成本中心（纹理解码 42–47%）、§13.5 A/B 纪律、§13.9–13.11 ROI、§14.3 诊断税。
+- 当前启动环境（有验证日志）：`PS2X_FRONTEND=sdl PS2X_GS_DX11=1 PS2X_DX11=1 PS2X_GS_ASYNC=1 PS2X_VIF1_ASYNC=1 PS2X_EEDC=1 PS2X_SDL_RD=0`，外加本次 `PS2X_DX11_SKIP_EMPTY=4`（只跳过退化三角形）`PS2X_DX11_RUNBATCH=1` `PS2X_DX11_DYNAMIC_RING=0`。DX11 GS 后端 dumps：`batch=on max=256 statEvery=10 skipEmptyMask=0x4 dynRing=0 runBatch=1 tscHz=3700004042`。
+- 当前 DX11 GS 后端架构（重要）：GS 的像素处理是在 **pixel shader 里用 RWByteAddressBuffer(UAV) 对 4MB VRAM 做 InterlockedAnd/Or 手动 RMW**（`readPsm/writePsm`，支持 RGB565/RGBA8888 等 PS2 格式、z-test/alpha blend/alpha test、scissor）；每个图元一个 `DrawInstanced(4,1)` 或（仅 bbox 两两不相交时才合批）`DrawInstanced(4,N)`；顶点在 VS 里用 `SV_InstanceID` 从 prim 槽位（80 uint32=320B/槽）取。HD4400 无 ROV。`RunPrim` 由 GS 前端按同状态聚成 run（≤512 prims），`SubmitRun` 逐图元调 `gpuDraw`。
+- 重编译/运行时已有优化（历史轮次）：VU1 功能引擎 `PS2X_VU1_FUNC` 默认 ON（`[vfunc] fallback=0`，C++ 功能级跑 VU1 微码，热 handler 1EE0/2440/2900/00A8 已 AVX2 8宽）；VIF1 异步 worker；DX11 GS 光栅 + DX11 present；SPU2 批处理。
+
+## 2. 第 7 轮（今天 09:00–10:20）发生的事情
+6 个子代理（B1–B5 + Critic）完成了：
+- **B2（隐藏入口/重编译注册）**：旧日志发现 `[guest-fallback-interp] entry targetPc=0x0049711c/24/2c/38` 4 个函数指针小函数未注册（`recomp_source\register_functions.cpp` 只有 0x497100），落进 MIPS 解释器后 COP1 指令 `mov.s/mul.s/sub.s/div.s/lwc1/swc1` 全部 `UNIMPLEMENTED`（跳过执行→浮点结果垃圾）。已把 4 个地址加进 `tools\hidden_entries_asia.txt`、用 `tools\fix_hidden_entries.py` 补 `switch case` + 函数表槽（索引 941127/129/131/134），并给 `ps2_runtime.cpp` 的 guest-fallback-interp 补齐 COP1 单精度/ACC + LWC1/SWC1 语义。**修复后所有新日志 `guest-fallback-interp` = 0、COP1 UNIMPLEMENTED = 0，画面正常能进游戏。**
+- **B1（DX11 提交墙）**：`ps2_dx11_gs_backend.cpp` 新增观测 `avgBatch/cycMs{push,upd,bind,draw}/cycRate`，新增 `PS2X_DX11_SKIP_EMPTY`（跳过 fillPrimFields 失败的 4 类零像素图元，原逻辑会 `cpuDraw()->pullGpu()` 做 4MB CopyResource+Map 全量回读）、`PS2X_DX11_RUNBATCH=1`（整个同状态 run 一次锁、phase1 填全部槽位、一次上传 primsBuf、slot-base cbuffer b0 + SV_InstanceID 偏移，按原 bbox 不相交逻辑分小批 DrawInstanced；`PS2X_GS_COMPARE=1` 时回退逐图元）、`PS2X_DX11_DYNAMIC_RING=1`（primsBuf 改 DYNAMIC + Map DISCARD）。Critic 抓到 RUNBATCH 的 slotCb 用 DEFAULT+Map(WRITE_DISCARD) 非法并打回，B1 改成 DYNAMIC+CPU_ACCESS_WRITE+失败日志/回退后放行；另留 2 个仅设备移除路径才触发的低风险缺陷（fill-fail 分支 abortAt 应为 runFailFirst_；legacy 后缀未把 g_slotBase 归零），默认关闭路径不受影响。
+- **B4（同步/统计口径）**：`ps2_memory.cpp` 修 `[wait]` 首窗口把进程生命周期累计值混进短窗口的 bug；确认 VIF1 worker/EE fence 都用条件变量等待无忙等；GS 前端默认热路径已 lean，未改 `gs_frontend.cpp`。
+- **B3（VU1）**：只清了一处诊断死写 `t_seq`（正常模式每微步一次 TLS 读+写，唯一消费者是离线 replay；加 `PS2X_VU1_SEQTRACE` 默认 auto）；审计结论 VU1 主热路径已被前几轮反复优化，无确定的默认可用大收益；候选（未改）：undo log 每 run 拷贝 4N+1 qword 旧值（N≈300 时 1200 qword）、upper 解释器未用操作数无条件归一化。
+- **B5**：`capture_game.ps1` 进程清理/summary 验证；静态扫描；`PS2X_DX11_SKIP_VK` 惰性跳过 Vulkan 初始化（未实测）。
+- **Critic**：B1 首版 FAIL（slotCb），修复轮后放行 RUNBATCH A/B；其余 B2/B3/B4/B5 静态 PASS；确认 `SKIP_EMPTY=4` 在 180s 跑中把 `submit_ms` 端 µs/prim 从 ~55 降到 25.9（但未做同场景严格配对），正确性 COMPARE 终验仍缺。
+- 第 7 轮中途被用户取消（o_000zEqmOKi6 killed），10:19 最后一次组合测试 `r7_ring_all` 只有 4 行启动日志（未跑起来，无结论）。
+
+## 3. 最新实跑日志（核心证据，2026-12-17 10:18:27，`_diag\run_r7b_run_err.log`）
+（跑了约 170s，含开场/菜单/进入游戏；exe 为 10:11 重建的含 B1 v3 + B2 修复版本；`SKIP_EMPTY=4 RUNBATCH=1`）
+
+### 3.1 FPS 阶段分布
+- `[fps]` 全日志分布：`3`×36、`4`×66、`5`×24、`7`×1、`10`×1、`15`×1、`35`×1、`38`×2、`2`×1（共 134 个采样）。
+- 时间线：开头 loading 段 FPS 3–4（`kicks=1`，`[stall:diag] Same scene for 37s: cur=0 FPS=3 Last 5 fns: 0x42e780 0x1dbdcc 0x42e780 0x1dbdcc 0x42e780`，`eePc=0x001db394`）；之后 7→15→38（kicks 17→57→117，vsyncTick 237→346，`[prof] present_ms=98–108ms` 这段可能是片头/影片/菜单，`ee_ms=88–92ms`）；`[ft] n=139 p50=29.0 p95=64.1 p99=536.1 max=672.8ms | over16.7=137 over20=116 over33.4=30`；随后进入游戏段 `kicks=239→602`、FPS 掉到 3–5（唯一一次 2 FPS 在 kicks=489 附近：`[fps] FPS: 2 ... kicks=489, vsyncTick=763`、`[prof] fps=2 ee_ms=651.08 gs_ms=0.00 xfer_ms=0.86 present_ms=2.63`、紧邻 `[fxc] classicFrames=553 fxFlag=0 prevOk=0 rgbaOk=553 composited=0`）。
+- 游戏段 `[stall:diag]`：`Same scene for 50s/60s: cur=0x00000000 (vtable=0x00000000) FPS=3. Last 5 distinct fns: 0x003b2c00 0x003b2ef8 0x003b2ce8 0x003ac9d8 0x003b14f0.`；`[stall:gs] pmode=0000000000008063 dispfb1=0000000000001070 display1=0037f9ff0203328c eePc=004e6e2c eeRa=004e6e2c eeSp=01fffe10`；`[stall:intc] cause3(#3)=549 cause3(#4)=442`。
+
+### 3.2 最新 `[wait]` 稳态（每个窗口 ~3.6–4.3s，共 31 条，这里举末 3 条）
+```
+[wait] window_ms=3603 EE ms: vif1_fence=3436 (n=12) vif1_enqueue=0 gs_fence=0 gs_backpressure=3378 | vif1_worker_busy=3498 vif1_worker_idle=106
+[wait] window_ms=3558 EE ms: vif1_fence=3400 (n=12) vif1_enqueue=0 gs_fence=0 gs_backpressure=3333 | vif1_worker_busy=3452 vif1_worker_idle=106
+[wait] window_ms=3265 EE ms: vif1_fence=3095 (n=11) vif1_enqueue=0 gs_fence=0 gs_backpressure=3039 | vif1_worker_busy=3153 vif1_worker_idle=106
+```
+（对比凌晨旧基线：`window_ms=17854 vif1_fence=24169 gs_backpressure=23987 busy=24411 idle=15797` —— 统计口径已修好，现在 vif1_fence 占窗口 ~95%，VIF1 worker 忙 97%，idle 仅 106ms。EE 95% 时间阻塞在 vif1_fence，worker 95% 时间在干活。）
+
+### 3.3 最新 `[gsq2]` 稳态（`gs_frontend.cpp` 的 `SubmitRun` 计时）
+末 6 条：
+```
+[gsq2] draws=275914 build_ms=0 submit_ms=3157 | vk_lock_wait_ms=0 (n=0) present_hold_ms=0 (n=0)
+[gsq2] draws=276132 build_ms=0 submit_ms=3152
+[gsq2] draws=276500 build_ms=0 submit_ms=3046
+[gsq2] draws=276689 build_ms=0 submit_ms=3298
+[gsq2] draws=253922 build_ms=0 submit_ms=2816
+```
+即每 ~3.6s 窗口送 27 万图元、`submit_ms` 3.0–3.9s（**占窗口 86–93%**），每次图元 `3.2–3.9s / 27.5万 ≈ 11.4–14.2µs/prim`（旧基线 55.6µs/prim，SKIP_EMPTY 前一阶段约 25.9µs）。
+
+### 3.4 最新 `[dx11] presents` 累计统计（presents=270 时的最后一行，逐字）
+```
+[dx11] presents=270 empty=10 gpuPrims=8326506 gpuDraws=7974279 avgBatch=1.044 cpuPrims=0 skipEmpty=24917
+fb1=0 fb2=0 ... fb8=0 fb9=24917 fb9out=0 fb9empty=0 fb9degen=24917 fb9bbox=0
+ovl=7744867 full=0 ext=229412 stDiff=0 push=4106 ppages=67600 pushSkip=7970174
+binds=4258 bindSkip=7970021 unbinds=4258
+cycMs{push=2581.9 upd=13462.6 bind=87.6 draw=78009.3}
+cycRate{push=23.9 upd=119.0 bind=0.7 draw=659.0}ms/s
+sp=3162 tr=8323344 area=2091779745 runCalls=210971 runPrims=8350888 dynMap=0 slotFail=0 dynMapFail=0 slotBroken=0 why=periodic
+```
+（`runCalls=210,971`、`runPrims=8,350,888` → 平均每个 run ≈ 39.6 图元；`runBatch=1` 已生效；`avgBatch` 仍 1.044，说明 bbox 不相交约束使 GPU Draw 仍几乎 1 图元/次；`ovl=7,744,867` 占 97%；`full=0`。`draw` 阶段 CPU 时间 659ms/s，`upd` 119ms/s，`push` 24ms/s，合计 802ms/s 恰好对得上 worker 单核 97% 忙。`area` 累计 20.9 亿像素 / 270 presents ≈ 775 万像素/present（640×448=286,720 px 的 ~27 倍）。）
+
+### 3.5 VU1 / EE 侧
+- `[vfunc] taken` 累计末值 `1603648 fallback=0`（img d6b2281a，全部由 1ee0 起步的 C++ 功能引擎执行）。日志中每隔一段打印一次：256 → 79,744 → 150,848 → 223,296 → … → 1,527,360 → 1,603,648。即整个 run 约 160 万次 VU1 程序调用；游戏段每帧估算几千次（若 6000 次/帧 × 4fps = 24k/s × 70s ≈ 1.7M，与量级吻合）。
+- `[prof] fps=3 ee_ms=931~1406 gs_ms=0.00 xfer_ms=0.54–0.95 present_ms=3.5–8.2 prims=0 pixels=0`；注：`prims/pixels` 是 CPU 光栅后端口径，DX11 下恒 0，非真实值。
+- `[vfunc]` 每次调用固定开销：MD 里 Ryzen 实测 ~1.1µs/call；i3-4170 估计 2–5µs/call。
+
+## 4. 当前关键疑问（请逐条分析）
+1. **算术核对**：按 dx11 数据，游戏段 `gpuDraws≈2.7万–3万/帧`（8.3M prims/270 presents；窗口推算 19k–26k prims/frame），每 draw 约 9.4µs（draw cycRate 659ms/s ÷ ~70k prims/s），于是每帧 ≈ 250–300ms → 3–4 FPS，与实测完全吻合。**是不是可以判定：当前 2–5 FPS 的第一根因已不是上传/回读，而是“每帧 2–3 万个图元 × 每图元一次 DrawInstanced(4,1) 的驱动提交成本”？** `vif1_fence/gs_backpressure` 95% 是因为 `SubmitRun` 在 worker 上同步执行，worker 逐图元 Draw 堵住了 VIF1 队列。请验证/反驳这个推理。
+2. **“代码重编译问题”辨析**：用户坚称要搞清“那个代码重编译问题”。请判断：
+   - 这 2–3 万图元/帧是游戏真实负载，还是重编译/运行时 bug 导致的异常（例如同一帧重复发射/状态机停摆空转/某函数被错误模拟成每帧生成海量图元）？`[stall:diag] Same scene for 50–60s cur=0 FPS=3 Last 5 fns: 0x3b2c00/0x3b2ef8/0x3b2ce8/0x3ac9d8/0x3b14f0; eePc=0x4e6e2c` 是“游戏正常场景里 cur 指针本就不更新（误报）”，还是真的停摆？正常 PS2 游戏 60fps 下 2–3 万三角形/帧（1.2–1.8M tris/s）合理吗？
+   - 给出用现有日志/计数器区分“真实负载” vs “重编译逻辑 bug”的具体办法（例如：看 kicks/vsyncTick 比例、每次 kick 的图元数、`[SG2]/[sg2]` 包数、同一帧场景变化、0x3b2c00/0x4e6e10 反汇编逻辑、帧间 prim hash 是否重复、与 CPU 经典光栅或其它后端对比等）。
+   - 若怀疑重编译代码/隐藏入口仍有残留 bug，列出下一轮要扫的地址/日志/验证脚本。`0x4e6e2c` 位于 `recomp_source\sub_004E6E10_0x4e6e10.cpp`（30KB，多 entry），0x3b2c00 位于 `sub_003B2C00_0x3b2c00.cpp`。
+3. **第 8 轮改造方向（按 ROI 排序，给具体到文件/函数的做法与验收指标）**：
+   - A. 合批：当前 bbox 不相交（闭区间）使相邻三角形 bbox 必重叠，avgBatch=1.044。HD4400 无 ROV、pixel shader 用 UAV 原子 RMW。是否有**正确且可落地**的方案把 2–3 万 Draw 降到几百–几千？例如：(1) pixel shader 实现与 PS2 一致的 top-left 填充规则 + CPU 端精确 coverage/位图判定做像素严格不相交合批（同一 Draw 内任意顺序安全），同 run 39 图元能合多少？(2) 分 tile 桶排序（同一 tile 内保持顺序，tile 间并行 Draw？）(3) 用几何着色/展开顶点一次 Draw + 每像素原子锁序列化（spinlock 风险）；(4) 对 z-test、无 blend 的不透明图元用 InterlockedMin 深度 + order-independent 写色；(5) 还是根本该推翻软件 GS-in-PS 架构，改 DX11 硬件光栅 render target + 硬件 blend/depth（PS2 GS 风格批处理，如何保真处理纹理寻址/swizzle/CLUT/VRAM 内写？）请给出你推荐的路线与理由。
+   - B. 降低每 draw 的驱动开销：每 run 只上传一次已经做了（upd=119ms/s）；能否通过 D3D11 11.1 deferred contexts 并行录制（2 核）、减少每 draw 的状态冗余、改用 Draw(4,1) vs DrawInstanced(4,1)、替代 UAV 读回/write 路径、或把多个小三角形在 CPU 展开成一个大 triangle list 单 Draw（保序问题）？HD4400 上 `DrawInstanced(4,1)` ~9µs 是否正常，能否降到 ~1–2µs？
+   - C. 每帧图元数削减：是否有合法方式跳过被遮挡/零面积/屏幕外（当前仅跳过 degen 24,917/8.3M，太少）、重复 draw、使用 GS 的 CLUT/纹理缓存等；27× 的 area 过绘制说明什么？
+   - D. VU1/EE：按 1.6M 次调用，i3 上 VU1 worker 侧成本多少？GS 墙拆掉后下一堵墙是 VU1 吗？`vfunc` 估计 6000 calls/frame × 2–5µs = 12–30ms/frame，是否值得在 round 8 做 undo log/热点优化？
+   - E. 2C4T 系统级：i3-4170 + HD4400，是否有线程绑核/优先级/关掉 Vulkan/lavapipe/其它后台（`PS2X_DX11_SKIP_VK=1`）等本钱可拿？HD4400 驱动对 D3D11 UAV Interlocked 的吞吐是否就是瓶颈（每帧 775 万像素 × 2–4 次 atomics = 2500 万 atomics/帧 @3fps = 75M atomics/s）？要不要用 CPU 光栅做 A/B？
+4. **关于“为什么 2 帧”单独一次**：`kicks=489, vsyncTick=763` 时出现唯一一次 `FPS: 2`，`[prof] ee_ms=651.08 present_ms=2.63`，紧邻 `[fxc] classicFrames=553 ... composited=0`。这说明什么？是场景瞬间变重，还是某帧在等/重试（如 `classicFrames` 兜底合成）？需要加什么观测能定位？
+
+## 5. 输出要求
+- 用中文；先给 **一句话结论**，再给 **诊断证据/算术**，再给 **第 8 轮任务书可直接粘贴的改造清单**（每条：目标文件/函数、改法要点、验收指标、风险/回退开关），最后给 **不确定项与验证步骤**。
+- 不要泛泛而谈；不要编造没给的数据；若认为证据不足，请明确说明“需要看什么/测什么才能判”。
+===== END FILE =====

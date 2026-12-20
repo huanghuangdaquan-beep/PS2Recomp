@@ -1,0 +1,507 @@
+===== FILE: adding-a-game.md =====
+# Adding a game (e.g. God of War II)
+
+The pipeline, disc tools and launcher are game-agnostic: they read `games/<id>/game.toml`. What makes a game run is
+game-specific work that does not exist yet for anything but God of War:
+
+1. **Identify the disc**: `python -I tools/disc/identify.py <iso>` prints the boot ELF, CRC and (once the profile has
+   it) compatibility. Fill `[executable]` (name, serial, crc, text_sha1 — compute the SHA-1 of `.text` with
+   `discfs.text_sha1`).
+2. **Function map**: a CSV of function starts for the recompiler (God of War's came from analysis + Ghidra + manual
+   fixes; PS2Recomp ships `ps2_analyzer` and Waffle565's `find_functions.py` approach). Without it the recompiler
+   misses functions (runtime: "No exact recompiled function").
+3. **Recompiler config**: `recomp.template.toml` with stubs (syscalls, libraries replaced by the runtime), MMIO tables
+   and patches — see God of War's in the runtime (`config/recomp.template.toml`).
+4. **Overrides**: C++ replacing parts of the game that touch hardware or rely on timing the runtime does not model
+   (God of War: `src/gow_overrides.cpp`, ~2,000 lines: IPU/MPEG, pad, memory card, VBlank waits, widescreen data).
+   They are registered for the ELF name (`PS2_REGISTER_GAME_OVERRIDE`).
+5. **Runtime fixes**: each game finds new gaps (VU1 microcode paths, GS features, IOP modules). Add them as
+   `engine/patches/NN-*.patch` — or, if they break the other game, a per-game patch set (extend `game.toml` with a
+   patch list; not needed yet).
+6. **Disc layout**: `[disc]` — TOC/PAK names if the game uses an archive, IOP module folder, text files (for language
+   detection), movie extensions.
+7. **Optimize script**: `[optimize] pad_script` (timed button presses reaching gameplay) for the VU1/IOP recording run.
+8. Set `status = "playable"` only when a scripted run reaches gameplay (`[gow-pad2:test] levelReady=1` or the game's
+   equivalent) and the image is right on AMD and NVIDIA.
+
+## God of War II status
+
+`games/gow2/game.toml` exists with `status = "planned"`; the pipeline refuses it. Nothing of steps 2-5 exists. The
+GoW II engine is an evolution of GoW I's, so the GoW I overrides and runtime fixes are the best starting point, but
+addresses, data layouts and microcode differ: expect weeks of work, starting with step 2.
+
+===== FILE: vu1-native-flags.md =====
+# VU1 native blocks: flag latency across blocks (character shadows)
+
+Character shadows are drawn by a shadow-volume pass:
+- the game clears G to 127 and inverts Z;
+- it draws the volume twice (front faces G += 255 = -1, back faces G += 1, COLCLAMP=0 wraps);
+- it copies G's top bits to alpha (8 px CT16 strips);
+- it darkens wherever the count is not zero (DATE).
+
+The two halves of the volume differ only by the ADC bits that the VU1 culling loop writes. For example, at 0x3C38
+`FMEQ vi8` tests the sign of the `MSUBy.x` issued exactly 4 pairs earlier, across the loop branch, and `ISW.w` stores
+the ADC word. So the culling is only right if MAC/clip flags become visible exactly 4 cycles (`kFmacLatency`) after
+their writer, across block boundaries too.
+
+## Why the former model had no shadows
+The former model committed, at a block's exit, the newest flag writer of that block. The loop above then read the
+flags of its own last pair, so both halves of the volume were culled the same way:
+- Desert: 332 / 332 triangles;
+- PCSX2: 311 / 381;
+- PCSX2's interpreter in our build: 282 / 370.
+
+Every pixel netted to zero. The exact engine (`GOW_VU1_SIN_COMPILAR=1 GOW_VU1_NATIVE_OFF=1`) draws the shadows.
+
+## The model (the only one; ps2_vu1_native.h / .inl, tools/vu1/vu1n_gen.py)
+**Flags inside a block.** A reader at pair i sees the newest writer of the block issued at least 4 cycles before it,
+on the block's issue cycles `n.cyc`. Flags older than the block come from the flag rings.
+
+**Flag rings** (`VU1FlagRing`, MAC and clip):
+- They hold the last 4 writers. The VU issues at most one FMAC / CLIP per cycle, so 4 writers cover the latency
+  window.
+- A native block pushes only its newest writer. MAC writers are pushed with their unclamped FMAC result and DEST
+  mask, and the flags are computed only when something reads them (`vu1n::macValRt`).
+- The older writers that can still be the visible one after the exit are those whose successor lies in the block's
+  last three pairs. Their values go unconditionally into the block's tail record (`VU1FlagTail` in its history
+  entry), and a static `VU1TailDesc` from the generator says which pairs and masks they are.
+- A reader that meets an invisible ring entry checks that entry's tail record (`tailVisible`).
+- Entry and exit go through the exact engine's flag pipeline (`importFlags / exportFlags`, tail records expanded).
+
+**Entry timing.** A block that reads flags written before it gets its exact issue cycles from the pipeline state at
+entry. Every other block uses its idle-pipeline table.
+- Lane readiness (VF/VI/ACC) is not tracked per block. The last 64 native blocks are kept in `NativeState::hist`, and
+  a lane's ready cycle is derived from its newest writer (`walkHistory`).
+- Only blocks that ended less than `maxLat` cycles ago can still hold a lane in flight.
+- Lanes not written since native entry come from the exact engine's readiness arrays. These are only read while
+  `arraysReadyBy` (cleared at every program start) is in the future.
+- The stall model runs once per distinct in-flight state (cached per block, 16 entries).
+- When the previous block ran for `maxLat` cycles or more and nothing from the exact engine is in flight, the
+  predecessor (block + timing table) alone decides the entry state. Its result is memoized in the dispatch slot; the
+  shadow loop at 0x0d00 hits this every iteration.
+
+**Exit.** When the exact engine takes over, the readiness arrays get the lanes still in flight (`syncInflight`).
+
+**Dispatch.** Everything the loop touches per block is in one 64-byte `Slot` per pc: function, idle table, memo,
+FDIV/EFU starts.
+
+## Cost
+Replay benchmark: 4000 recorded VU1 runs at the end of the Olympus zone walk, 5 warm passes.
+
+| Build | Time | Notes |
+|---|---|---|
+| Former model | 62.7 ms | |
+| First latency version (opt-in, shadows2) | 122 ms | |
+| This model | 77-79 ms | |
+
+In game (`GOW_VU1_STATS`, zone gate port/shadows3/gate): 3.3-3.6 ns per VU1 cycle in slots 1-4 (former model 2.7,
+shadows2 opt-in 4.8); all zones 60 fps, game speed 1.00.
+
+What the remaining cost is: the newest-writer ring push and tail stores per block (≈ 1/3), the history entry per
+block, and the entry-timing walk for flag-reading blocks that miss the memo.
+
+How it was measured:
+- `GOW_VU1N_RECORD=<file> GOW_VU1N_RECORD_SKIP=8000000` records runs from the heavy part of a zone run.
+- `GOW_VU1N_REPLAY=<file> GOW_VU1N_REPLAY_REPS=6` replays them and prints the time (port/shadows3/bench.sh).
+- `tools/sample_prof.py` samples the runner's threads by function, with a /MAP link.
+
+## Verification
+`GOW_VU1N_VERIFY` compares native with the exact engine per run. Integer-like words (GIF data, the ADC bit) are
+compared exactly, and bisection targets ADC mismatches.
+
+Mismatches with this model:
+
+| Zone | Mismatches | Runs | Rate | Shadows2 opt-in |
+|---|---|---|---|---|
+| Olympus | 8527 | 890k | 0.96 % | 0.95 % |
+| Cliffs | 133 | 852k | 0.016 % | 0.016 % |
+| Desert | 3135 | 750k | 0.42 % | 0.34 % |
+
+In Desert almost all mismatches come from one scene late in the walk (5 in the first 400k runs, then ~9 per 1000), so
+the rate depends on how much of it a slow verify run reaches.
+
+The mismatch kinds are the same as before: 1-unit rounding (`0000822e/0000822f`) and the few `ffff/0000` and
+`0400/0000` words on near-degenerate triangles. No reserved instructions.
+
+Diagnostics:
+- `GOW_GS_HW_VOLTRACE=<n>`: triangles per half, and G after the volume.
+- `GOW_VU1_KICKPRIM=<prim>`.
+- `GOW_VU1_FMANDPC=<pc>`: ours and PCSX2's interpreter.
+- `GOW_VU1_STARTMAC=1`.
+- `GOW_VU1N_VERIFY` (`GOW_VU1N_DUMP=1` writes the run's micro memory).
+- `GOW_VU1N_DIAG=1`: native pairs, misses and native entries per 5 s.
+- RT dumps also write alpha (`_a.pgm`).
+
+===== FILE: r5_summary.md =====
+# R5 攻坚小结：EE/boot 停滞与 GS 不 kick 根因修复
+
+## 结论（根因）
+1. **主根因（EE 死等握手）**：亚版 `ae3_version_map.h` 把 US 的 IOP sreg 镜像块地址 0x0076A6C0 映射为 "TENTATIVE" 的 0x006DB8C0。
+   亚版真实镜像块是 **0x718FC0**：游戏 `sub_004311F8(a0)` 就是 `*(u32*)(0x718FC0 + a0*4)` 的 getter
+   （sreg[31]@0x71903C、sreg[30]@0x719038）。HLE `sceSifSendCmd SETSREG/HANDSHAKE` 写的是 0x6DB8C0，
+   游戏在 `sub_001DBF2C` 0x1DC0F8 轮询 `while (getSreg(31)==0)` 永远读到 0 → EE 自旋（ee_ms≈481，FPS=4，
+   kicks=0/prims=0/pixels=0，pmode=0x0）。修：`case 0x0076A6C0u: return 0x00718FC0u;`（保留 PS2X_SREG_MIRROR 覆盖）。
+2. **第二卡点（SG2 RPC 0x11223344）**：通过握手后游戏 `SifBindRpc(0x11223344)`；默认 `PS2X_SG2_LLE=1` 时
+   `sg2iopm1.irx` 的 IOP LLE 加载得到 `handled=1 id=-1 start=-1`，`canBindRpc=false`，HLE SG2_AUDIO 又被
+   `if (!isSg2LleEnabled())` 跳过 → bind 返回 server=0，游戏死循环重试并刷屏 `[rpc:bind] UNIMPLEMENTED / refused`
+   （1GB/100s 日志，ee_ms≈917）。修：`initRpcHleServices(runtime)`，当 LLE 不可绑定时注册 HLE SG2_AUDIO 回退。
+3. 其他本轮修复：
+   - `ps2_memory.cpp write128` 缺 GS 特权寄存器分支（`sq` 写 0x1200xxxx 被静默丢弃）→ 加 isGsPrivReg 分支拆两次 write64。
+   - 探针错页：`probe_ae.cpp` 与 `ps2_runtime.cpp` 共 7 处 `0x12001000+0x70/0x80/...` 改回 `0x12000000` 基址。
+   - 标题锁存恢复：`ps2xRendererFailureRecovered()`（平台侧）+ `gs_cpu_backend.cpp` 显示重新有效时调用 → 成功出帧后标题从
+     `[RENDERER FAILURE: gs-display]` 恢复为 `Ape Escape 3 Recomp - FPS: ..`。
+   - `ps2_runtime.cpp` stall:diag 常开新增 `[stall:lib] [stall:timer] [stall:gs] [stall:intc]` 诊断行；
+     `ee_scheduler.h` 新增 `pendingTimerInterruptsForDiag()`。
+
+## 修复前后对照（实跑）
+- 修复前（19:47 exe，_diag/run_final2_normal_err.log）：ee_ms≈481，FPS=4，kicks=0，prims=0，pmode=0x0 dispfb1=0x1400 display1=0x1bf27f00000000，
+  stall fns = 0x4311f8 0x438da0 0x439100 0x438d90；T31=0。
+- 插桩运行（20:54 exe，_diag/run_stall5_err.log）：eePc=0x001dc0f8 eeRa=0x001dc100，T30=0 T31=0，Timer2 c=80c1 m=0382 p=0000，cause11(#1) fires=21→517。
+- env 验证 1（PS2X_SREG_MIRROR=0x718FC0，_diag/run_sregmir_err_head.txt）：T31=1 T30=0x80，越过握手，开始 CID1 CDVD 读盘（character.pck 等），
+  随后卡在 `[rpc:bind] UNIMPLEMENTED / refused sid=0x11223344` 刷屏（1GB log）→ 二次卡点确认。
+- env 验证 2（+ PS2X_SG2_LLE=0，_diag/run_sregg2_err.log）：kicks=1134，FPS≈30，gpuPrims=4355，pmode=0x8063 dispfb1=0x1070 display1=0x37f9ff0203228c，presents=960 empty=10。
+- 终版默认环境（21:15:50 exe，无任何 env 覆盖，_diag/run_r5fix_err.log + shot_r5fix_*.png，150s）：
+  - 标题恢复/无失败：`Ape Escape 3 Recomp - FPS: 28 (GS 179)` → 30 fps；`[renderer-recovered] display live again (gs-display): cleared latched failure 'gs-display'`(L388)
+  - `[fps] FPS: 30 (GS frames/sec), kicks=3324, vsyncTick=6653`；`[dx11] presents=720 empty=10 gpuPrims=3635`；`[gs-display]` 不再出现
+  - 真实画面：`shot_r5fix_46s.png / _win.png` = “Sony Computer Entertainment Inc. Presents” 白字标题画面（FPS 28, GS 179）
+  - `[frame:dump] Dumped publogo at tick=224 hash=0x903dc03f to frames/frame_publogo.png`
+  - `[stall:gs] pmode=0000000000008063 dispfb1=0000000000001070 display1=0037f9ff0203228c`
+
+## 终版补充（Critic 复核后的 P1 修复）
+- `ps2_runtime.cpp:4637-4655` 的 `stub_sceSifGetSreg` override（0x4388F8）原读硬编码旧地址 `0x0076A6C0 + reg*4` → 改为 `ae3SregMirrorAddr() + reg*4`（同一 SREG 根因，消除双轨）。
+- 终版 exe：173,093,376 B  2026-12-16 21:33:25  SHA256 A33FD56FC9B365B22D9D70942684963EF7A78D1DE23F8A1BE089CC893168461E；build_fix.log warning/error=0。
+- 终版默认环境实跑：_diag\run_r5final2_err.log（95s）：L39 HANDSHAKE sreg[31]=1；L408 `[renderer-recovered] display live again (gs-display): cleared latched failure 'gs-display'`；L411 `Dumped publogo at tick=237 hash=0x47cf2083`；L528 `[CID1:Open] NOT FOUND: 'g/hk/movie/new_dolby_pl2.str'`；末尾 kicks=1062 FPS 29-30。
+- _diag\run_r5final3_err.log（85s，Interval=3）：t=65.9s 标题 `Ape Escape 3 Recomp - FPS: 7 (GS 43)`，meanR=1.80；截图 **shot_r5final3_66s_win.png / shot_r5final3_66s.png** = “Sony Computer Entertainment Inc. Presents”（1600x900 整窗，标题栏无 RENDERER FAILURE），t=70s 起黑屏（movie 缺失阶段）。
+
+## 构建
+- （Critic r5 复核的 21:15:50 版）exe: 173,093,376 B  2026-12-16 21:15:50
+  SHA256 F04E25DF73D48435251AA39DC67E73FA5D07B1A9B4173510C52746F179090C08；_diag\build_fix.log warning/error=0
+- 终版 21:33:25 版见上。
+
+## 遗留
+- 46s 之后屏幕为黑：日志 `[CID1:Open] NOT FOUND: 'g/hk/movie/new_dolby_pl2.str'`（Dolby logo .str 电影未找到），
+  EE 仍在 30fps/kicks 增长但画面黑，疑似等待/跳过该 movie 的路径，属下一阶段问题（不在本轮 EE 停滞范围内）。
+- `[stall:diag]` 的 scene 追踪变量 cur/vtable 始终 0（与出帧无关），指标口径可后续对齐。
+===== FILE: build-and-run.md =====
+# Build and run
+
+## Toolchain (Windows)
+- Visual Studio Build Tools 2026 (MSVC 14.51), Windows SDK 10.0.26100, CMake 4.3 bundled at
+  `C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe`.
+- Generator "Visual Studio 18 2026", x64, build dir `ext/PS2Recomp/out/build`.
+- Python 3.11 (+ `capstone` installed with pip) for the tools.
+- PS2Recomp: github.com/ran-j/PS2Recomp, cloned at commit 2c5fbb9 (2026-10-05) into `ext/PS2Recomp`.
+
+## Recompile pipeline
+1. (once) `ps2_analyzer disc/SCES_531.33 port/gow.toml` — already done; `port/gow.toml` is now hand-maintained.
+2. `python -I tools/find_functions.py disc/SCES_531.33 port/output port/functions.csv` — function map
+   (`gow.toml` → `ghidra_output = "port/functions.csv"`). Needs an existing `port/output` for the known starts.
+3. `rm -rf port/output && ext/PS2Recomp/out/build/ps2xRecomp/Release/ps2_recomp.exe port/gow.toml > port/recomp.log`
+   Expect: 6482 functions, 0 errors, ~2240 control-flow warnings (indirect jumps → runtime dispatch, harmless).
+4. `tools/sync_runner.sh` — copies changed `port/output/*.cpp` + `port/overrides/*.cpp` into
+   `ext/PS2Recomp/ps2xRuntime/src/runner/` and headers into `ps2xRuntime/include/`; deletes stale runner files.
+   Copies only changed files so builds stay incremental. Slow-ish on Windows (~2 min, 6500 cmp calls).
+5. Build: `cmake --build out/build --config RelWithDebInfo --parallel --target ps2EntryRunner > port/build.log`
+   (rebuild the recompiler itself with `--config Release --target ps2_recomp` after changing ps2xRecomp).
+
+## Build cost (important for planning)
+- Use **RelWithDebInfo** for iteration. Release uses /GL + /LTCG, making every relink a full link-time codegen.
+- Changing any header in the runner's precompiled header (`ps2_runtime.h`, `ps2_call_list.h`, `ee_scheduler.h`,
+  `gs_frontend.h`, generated `ps2_recompiled_functions.h`, …) → full rebuild ≈ 20–40 min.
+- `.cpp`-only changes in ps2xRuntime/ps2xIOP → seconds to ~1 min.
+- Never start a second build while one runs: an overlapped build once ended rc=1 and forced a full recompile.
+- `grep " error "` on build.log gives false "Binary file matches"; use `grep -aE 'error C|error LNK'`.
+- The link prints `/FORCE` warning LNK4088; that is a configured option, not an error.
+- Re-run `cmake -S . -B out/build` after adding source files (globs / CMakeLists edits).
+
+## Run
+- Executable: `ext/PS2Recomp/out/build/ps2xRuntime/RelWithDebInfo/ps2EntryRunner.exe <abs path>/disc/SCES_531.33`
+  run with cwd = `disc/`. No second argument: the disc comes from `disc/.disc_layout` (see disc.md).
+  (argv[2] = path to an .iso is still supported but the user does not want ISO reads.)
+- Test runs play sound (user 2026-10-12, "enable the audio"): `tools/zones.py` and `tools/savetest.py` mute only with
+  `--silent` (GOW_AUDIO=0).
+- `play.cmd` plays the movies (cutscenes; docs/fmv.md). The zone and save tests set `GOW_SKIP_FMV=1` to keep runs
+  short; `tools/movies.py` plays every movie of the disc (muted, sound recorded) and judges picture and sound
+  (docs/fmv.md; needs numpy).
+- Game data comes from the extracted disc in `disc-usa/` (docs/disc.md); `play.cmd` and the test tools never read the
+  ISO (`--iso` in zones.py/savetest.py, or `GOW_ISO=<iso>`, for comparisons).
+- `tools/run.sh <seconds> <name> [ENV=VALUE ...]` — runs from disc/, waits, screenshots, kills;
+  log → `port/<name>.log`, screenshot → `port/<name>.png`.
+- `tools/shot.ps1 <process> <out.png>` — PrintWindow capture of the game window (works with overlapping windows).
+- The runtime debug panel (F1) is ImGui; its state is saved in `disc/imgui.ini` (set `Collapsed=1` to hide).
+- Window 640x448; keyboard/gamepad mapping in ps2xRuntime/src/lib/ps2_pad.cpp:
+  arrows/WASD = d-pad, X/Space = ✕, C/Esc = ○, Z = □, V = △, Q/E = L1/R1, LShift/RShift = L2/R2,
+  Enter = Start, Tab = Select; gamepad 0 if present.
+
+## Project tools (`tools/`)
+| Tool | Purpose |
+|---|---|
+| iso_extract.py | List/extract ISO (both layers); `--layout` writes .disc_layout/.disc_meta |
+| find_functions.py | Build function map CSV (see elf-and-recompilation.md) |
+| dis.py ADDR | Print R5900 disassembly of the generated function containing ADDR (from port/output comments) |
+| irxdis.py IRX [--find STR] [--at HEX N] | Disassemble an IRX (R3000, base 0) / find string references |
+| peek.py LOG | Decode heartbeat peek lines into hex + ASCII |
+| run.sh / shot.ps1 | Run + screenshot |
+| key.ps1 | Post a held key to a window without focus (WM_KEYDOWN/UP): `key.ps1 proc delay holdMs vk scan [repeat]` |
+| pine.py | Read EE memory of a running PCSX2 (PINE) |
+| irxfind.py | Locate IRX modules inside an IOP RAM dump (PCSX2 save state) |
+| vramdiff.py | Page map of our GS VRAM vs PCSX2's GS.bin |
+| ppm2png.py | Convert PS2X_FRAME_DUMP output to PNG |
+| sync_runner.sh | Sync generated code + overrides into the runner |
+| switch/ | Switch smoke-link helpers (see switch.md) |
+
+Note: `dis.py` reads comments in port/output; a few delay-slot lines are missing there. For exact bytes use capstone
+on the ELF (file offset = vaddr − 0xFF000). Capstone mis-decodes R5900 128-bit ops (lq/sq/MMI).
+- Pitfall (2026-10-09): editing C++ through a Python heredoc in the Bash tool turned "\n" inside C string
+  literals into real newlines (C2001). Use the Edit tool for lines containing escapes.
+
+===== FILE: translations.md =====
+# Translations and languages
+
+## How a disc is recognised
+
+`tools/disc/identify.py` reads `SYSTEM.CNF` (boot ELF name → game profile), the ELF's PCSX2 CRC (→ a known
+`[[editions]]` entry) and the SHA-1 of the ELF's `.text`. The recompiled program depends only on `.text`, so any disc
+whose code equals the profile's `text_sha1` runs on the same build — the original or a fan translation that changes
+only data. Unknown discs with the right code are accepted; their language is guessed from words in the text files
+(`[language_hints]`).
+
+## Running a translation
+
+| ISOs given | Result (`data/<id>/discs/`) | Quality |
+|---|---|---|
+| translation only | `<edition>/`: the translated disc, normalised (see below) | **standalone**: everything translated; movies as on that disc |
+| original only | `usa/` | original |
+| original + translation | `usa/` and `<edition>-full/`: the original disc with the translation's text files placed past the end of the disc (TOC repointed) and the original executable with the translation's data changes | **full**: translated text, original movies (16:9) |
+
+Normalisation of a standalone disc (`prepare.py normalise`): the IRX modules copied to `IOP_MOD/`; a single-layer
+repack without `PART2.PAK` gets its TOC part-1 entries pointed at their part-0 copies; empty widescreen movies
+(`.PSW` ≤ 1 sector) point at the 4:3 ones (`.PSS`, shown stretched in 16:9).
+
+A Brazilian Portuguese fan translation was tested to gameplay both standalone and full (see `docs/tested-hardware.md`).
+
+When more than one language is prepared, the launcher asks once which one to play; **Other → Game text** changes it.
+All languages share one memory card (`data/<id>/mc0`).
+
+## Known editions (God of War)
+
+| Edition | ELF CRC | Notes |
+|---|---|---|
+| USA original (SCUS-97399) | D6385328 | |
+
+Fan translations are not listed by name: a disc with the original code is accepted as a translation, its language is
+guessed from `[language_hints]` and the launcher shows it as "<language> — fan translation". To give one a fixed label,
+run `identify.py` on the ISO and add an `[[editions]]` entry with its `elf_crc`, `kind = "translation"`, `language`
+(BCP 47, e.g. `es`, `pt-BR`) and `label`.
+
+## Not supported
+
+- Discs of another region whose code differs (e.g. the European SCES-53133): the recompiled program, function map and
+  overrides are built for the USA code. Their languages could be carried over as data (Waffle565's `lang_pack.py`
+  did this for the European text and voices) — not implemented here yet.
+- Translations that patch code (`.text` differs).
+
+===== FILE: gemini-helper.md =====
+# Helper agent (Antigravity `agy` / Gemini) — offload heavy reading
+
+A second AI (Antigravity CLI, Gemini models, user's Google AI Pro account) can do **read-only analysis** so the main
+session keeps its context small. It never edits project code or docs. Folder: `gemini-work/` (see its README.md).
+
+## When to use it
+- Summarize/extract from big files: run logs (`port/*.log`), disassembly dumps, `analysis_sections.txt`, trace output.
+- Search for how other projects solved something (PS2 GS/VU1, shaders, SPU2, Switch limits) and report links + findings.
+- Review a patch or a hypothesis for a bug (second opinion).
+- Write standalone helper scripts into `gemini-work/` (never into `tools/` directly; copy after review).
+
+Do NOT use it for: editing runtime/recompiler code, builds, running the game, anything needing this session's context.
+
+## How to call it (from Bash, cwd = `God Of War/gemini-work`)
+1. Write the task to `gemini-work/requests/<name>.md`: goal, exact files/paths to read, the wanted output format,
+   and "mark anything unverified". Be specific; the helper has no project context beyond `docs/` and what you name.
+2. Run:
+
+       cd "C:/Users/lovas/Claude/God Of War/gemini-work"
+       "$LOCALAPPDATA/agy/bin/agy.exe" --add-dir .. -p "Read ../docs/README.md and ../docs/status.md, then do the task in requests/<name>.md. Print only the answer." --print-timeout 300s > results/<name>.md
+
+   Run it in the background (`run_in_background`) for long jobs and keep working meanwhile.
+3. Read `results/<name>.md`. **Verify** claims against the real files before trusting them (addresses, line numbers).
+   Move confirmed facts into the proper doc here; delete or correct the rest.
+
+## Constraints
+- Headless mode cannot ask permission. `~/.gemini/antigravity-cli/settings.json` allows read on `God Of War/` and write
+  only to `gemini-work/results`. Never use `--dangerously-skip-permissions`.
+- If it prints "no output produced ... permission", check the `--log-file <path>` output for "malformed" (the settings
+  JSON must use forward slashes, no backslashes).
+- Gemini CLI (`gemini`) is dead for personal accounts since 2026-06-18; only `agy` works.
+- Quota on the Pro plan is unmeasured: prefer a few big, well-scoped tasks over many tiny ones.
+- Models: `agy models`. Default is fine; `--model gemini-3.1-pro-high` for harder analysis (**unverified** cost/quota).
+
+## Verified 2026-10-09
+- Smoke test ok: `agy` read `docs/status.md` and answered. A prompt that lets it reach for a shell command fails headless
+  with "tool required the command permission ... auto-denied": tell it explicitly "use read_file only (no shell commands)".
+- Launcher setup: desktop `Avvia Claude.exe` runs `claude` in PowerShell; `$PROFILE` defines `claude` = `caveman wrap claude`.
+  rtk hook is global in `~/.claude/settings.json`. `caveman mcp/hooks install gemini` targets the dead Gemini CLI (harmless, unused);
+  the real helper here is `agy`.
+
+## Launcher / proxy chain (2026-10-09, evening)
+- Gemini CLI (`@google/gemini-cli`) uninstalled, with its caveman hook/MCP. Only `agy` is used.
+- Chain: Claude -> headroom proxy :8788 -> caveman proxy :8787/w/claude -> Anthropic. `~/.claude/settings.json` env
+  `ANTHROPIC_BASE_URL` = `http://127.0.0.1:8788` (backup `settings.json.bak-headroom`). rtk is a Bash PreToolUse hook.
+- `$PROFILE` function `claude` starts headroom (hidden) if :8788 is down, then `caveman wrap claude`.
+- headroom: `pip install --user "headroom-ai[proxy,code]"` (0.40.0), exe in `%APPDATA%\Python\Python311\Scripts` (added to user PATH).
+- Desktop `Avvia Claude.exe` rebuilt from `C:\Users\lovas\Claude\launcher\AvviaClaude.cs` (csc, .NET Framework 4); original kept as
+  `AvviaClaude.original.exe`. Bottom bar = start folder with "Cambia..." (saved in `%APPDATA%\AvviaClaude\folder.txt`).
+- 2026-10-09 late: three code-review tasks (fog-packed-regs, widescreen-ecode-review, gs-shuffle-review) returned
+  **empty** output: "print timeout after 10m0s with turn in progress; returning partial output". Multi-file
+  cross-repo code comparisons are too big for one headless turn: give one file + one function per task.
+
+===== FILE: 2026-12-17.md =====
+亚洲版 SCAJ_201.44 项目：已生成审查结果/项目审查与低帧率诊断.md 和逐文件清单.txt。历史 DX11 重负载日志显示 GS 提交和像素处理形成反压；主循环250毫秒重呈现计入帧率，新画面间隔排除≥1秒样本。
+
+第一轮修复：ps2_runtime.cpp 拆真实新帧/呈现尝试，保留长帧；DX11 BATCH=0 路径 Draw(4,0)；IOP JALR 锁存 rs 再写 rd，补 rd=0/rd=rs=16 及延迟槽测试；r9_pixdiff fallback 统一 RGBA。实测当前源码主程序新帧计数多为0-1/s而尝试4/s，平均批1.046，重叠冲刷424611/435164，核心3FPS未解决。报告尾巴有修复与验证记录。主程序增量构建约9分钟；冒烟日志须 PS2X_LOG_SYNC=1 才能及时看到完整输出，冷启动至统计窗口约53秒。
+===== FILE: detail.md =====
+# Status detail
+
+Generated from `data.toml` by `tools/status_map.py`; do not edit by hand.
+
+## Sony SDK libraries (100.0%, 647 functions)
+
+| Library | Functions | State | Note |
+|---|---:|---|---|
+| libmpeg | 103 | ✅ ok | Movies play at real speed with sound (native libmpeg2 decoder, native sound engine); audio trails picture ~0.1 s, constant |
+| libipu | 5 | ✅ ok | Served by the native decoder |
+| libgraph | 7 | ✅ ok | Display setup is a native override (GS display state, no GS register access) |
+| libdma | 8 | ✅ ok | sceDmaSend feeds VIF/GIF directly; no DMA controller model |
+| libcdvd | 10 | ✅ ok | CD reads served from the extracted game files (disc-usa/); the ISO only with GOW_ISO |
+| libdbc | 11 | ✅ ok | dbcman RPC answered by native pad services |
+| libpad2 | 13 | ✅ ok | Native pad read on the EE (keyboard / gamepad) |
+| libvib | 2 | ✅ ok | DualShock 2 actuators -> host gamepad rumble (Windows: XInput pads, DualShock 4 / DualSense over USB through HID, Bluetooth opt-in; raylib elsewhere); verified by the user on a real DualShock 4 over USB (2026-10-13) |
+| libmc2 | 90 | ✅ ok | Native memory-card service; load and save verified (savetest) |
+| libscf | 14 | ✅ ok |  |
+| libgcc | 32 | ✅ ok |  |
+| C++ EH | 34 | ✅ ok |  |
+| libm | 14 | ✅ ok |  |
+| libc | 150 | ✅ ok |  |
+| libkernel | 101 | ✅ ok | Runs natively; DelayThread on the scheduler, no timer register access |
+| sif | 24 | ✅ ok | RPC as direct native calls |
+| fileio | 15 | ✅ ok |  |
+| loadfile | 14 | ✅ ok |  |
+
+## PS2 hardware (100.0%)
+
+| Group | Component | Weight | State |
+|---|---|---:|---|
+| EE | R5900 CPU: game code statically recompiled to C++ (6.4k functions) | 5 | ✅ ok |
+| EE | Kernel: threads, semaphores, alarms, syscalls (native HLE) | 3 | ✅ ok |
+| EE | FPU (COP1) and MMI instructions | 2 | ✅ ok |
+| EE | INTC: not accessed by game code in gameplay | 2 | ✅ ok |
+| EE | DMA controller: no model, packets go straight to VIF/GIF | 2 | ✅ ok |
+| EE | Timers: native EE clock (game code calls it, counts computed from guest cycles); T2 users (DelayThread) on the scheduler | 1 | ✅ ok |
+| GS / VU | GS: native OpenGL render-target renderer, 2x internal, 16:9; display registers native | 3 | ✅ ok |
+| GS / VU | VIF1 decoded directly; VU1 microprograms compiled ahead of time to C++ | 3 | ✅ ok |
+| GS / VU | Textures and CLUT: native texture store; palettes from render targets read on the GPU | 2 | ✅ ok |
+| GS / VU | GIF (PATH1-3): the game's GIF tags fed to the renderer | 2 | ✅ ok |
+| GS / VU | IPU: replaced by the native MPEG-2 decoder (libmpeg2); movies play at real speed with sound | 2 | ✅ ok |
+| IOP | R3000A CPU: no interpreter on the hot path | 3 | ✅ ok |
+| IOP | SPU2: native sound engine driven by LIBSD's exports | 3 | ✅ ok |
+| IOP | The game's 8 IRX modules compiled ahead of time to C++ | 2 | ✅ ok |
+| IOP | SIF: RPC and DMA as direct native calls | 2 | ✅ ok |
+| IOP | CDVD: the game's reads served from the extracted files (no drive model) | 2 | ✅ ok |
+| IOP | Pad: native service (SIO2 chip model deleted) | 2 | ✅ ok |
+| IOP | Memory card: native service, load/save verified | 2 | ✅ ok |
+
+===== FILE: 01-ideas.md =====
+# 阶段 1 · 想法与思路
+
+> 先别动手。把能想到的路都摊开，包括你不打算走的那条。
+
+## 1. 我第一反应想怎么做
+- （直觉方案，写出来主要是为了后面能推翻它）
+
+## 2. 候选思路（至少 3 条，含至少 1 条明显不可行的）
+| 编号 | 思路 | 大致成本 | 主要风险 | 结论 |
+|---|---|---|---|---|
+| A |  |  |  | 选 / 弃 |
+| B |  |  |  | 选 / 弃 |
+| C |  |  |  | 选 / 弃 |
+
+## 3. 我选定哪条，为什么
+- 选择理由（可验证的判据，不是"感觉更好"）
+- 被放弃的思路里，有什么值得保留的部分
+
+## 4. 我目前的把握度
+- 有把握的部分：
+- 纯属猜测、必须验证的部分：
+
+===== FILE: 03-risks.md =====
+# 阶段 3 · 会遇到的错误与坑
+
+> 事前验尸：假设这件事已经搞砸了，写清楚是怎么搞砸的。
+
+## 1. 环境与工具链类
+| 错误 | 触发条件 | 症状 | 预案 |
+|---|---|---|---|
+|  |  |  |  |
+
+## 2. 需求理解类
+| 错误 | 触发条件 | 症状 | 预案 |
+|---|---|---|---|
+|  |  |  |  |
+
+## 3. 实现细节类（路径 / 编码 / 版本 / 权限 / 并发）
+| 错误 | 触发条件 | 症状 | 预案 |
+|---|---|---|---|
+|  |  |  |  |
+
+## 4. 我自己会犯的错（模型侧的惯性）
+- [ ] 没看清楚就开始写代码
+- [ ] 把猜测当事实写进结论
+- [ ] 中途被新信息带偏，忘了原始目标
+- [ ] 只改了一半，留下不一致的中间态
+- [ ] 汇报"已完成"但没实际验证
+
+## 5. 早期信号（怎么在第一时间发现走歪了）
+- 信号 → 立刻做什么
+
+===== FILE: 04-brief.md =====
+# 阶段 4 · 任务书
+
+> 写给一个对你现在一无所知的人（通常就是三天后的你自己）。
+
+## 0. 一句话目标
+
+## 1. 背景与动机
+
+## 2. 已确认的事实（附证据：文件路径:行号 / 命令回显）
+| 事实 | 证据 | 确认时间 |
+|---|---|---|
+
+## 3. 需求解读（保留了哪些裁决，放弃了什么）
+
+## 4. 方案
+- 选定方案：
+- 关键取舍：
+- 被放弃的候选里有什么值得保留：
+
+## 5. 执行步骤（每步写清在哪改、怎么验收）
+- [ ] 步骤 1：做什么（在哪改）
+  - 验收：
+- [ ] 步骤 2：
+  - 验收：
+
+## 6. 回滚预案（改砸了怎么退回原状）
+- 触发条件：
+- 回滚动作：
+
+## 7. 已知陷阱与错误预案（摘自阶段 3）
+
+## 8. 完成定义 DoD
+- [ ] 
+- [ ] 
+
+## 9. 交接说明（换会话接着做需要知道的一切）
+- 当前进度：
+- 关键文件：
+- 复现命令：
+- 还没验证的假设：
+

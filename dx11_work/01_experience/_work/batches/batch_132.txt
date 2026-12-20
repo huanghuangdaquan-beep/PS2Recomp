@@ -1,0 +1,151 @@
+﻿===== FILE: r8_acceptance_summary.md | Size=15202 | Hash=8FB1859ED81C =====
+# 第 8 轮蜂群性能优化 · 总控验收汇总
+
+日期：2026-12-17（Asia/Shanghai）
+工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`
+任务书：`C:\Users\nb\Desktop\zhz3\第8轮蜂群优化任务书.md`
+依据：`_diag\agx_reply_round9_code_final.md`、`_diag\agx_reply_round8_neon_final.md`、基线 `_diag\run_r7b_run_err.log`
+交付报告：`r8_b1_report.md`、`r8_b2_gs_audit_report.md`、`r8_b3_vu1_report.md`、`r8_b4_dma_report.md`、`r8_b5_report.md`、`r8_critic_report.md`、本文件
+构建脚本：`_diag\r8_build_1.bat`（vcvars64 + `cmake --build ... --target ps2EntryRunner`）
+实跑唯一入口：`_diag\capture_game.ps1`（串行，同一时刻 ≤1 个 `ps2EntryRunner.exe`）
+
+---
+
+## 0. 一句话结论
+
+**什么代码导致慢：不是重编译 bug / 不是重复提交放大，而是“真实的高图元/高像素负载”打在“逐图元 UAV 原子光栅化 + 每批 slotCb Map/每 run UpdateSubresource 上传 + ~4M~8M DrawInstanced/120s”的 DX11 后台上。**
+- 主要墙（占帧时约 60%）：GPU 像素/UAV 原子（`NULL_PS` 让 presents/120s 从 160 → 460，约 2.9×；`cycRate.draw` 608 → 375 ms/s）。
+- 次墙：CPU 侧逐 run 上传（`UpdateSubresource`）+ 逐子批槽位更新（`upd` 在 `PERF_PROBE=2` 下仍 ~350–370 ms/s）；去 slotCb Map（`INST_SLOT`）对无 Draw 的 probe2 有改善（ft p50 44.3→17.7ms），但总线被 per-run 上传主导。
+- `PS2X_DX11_DYNAMIC_RING=1` 目前更差（upd 773 ms/s，presents 120/120s）→ 不建议翻默认。
+- `PS2X_DX11_HW_RT=1`（R8-2 M1）已编译、启动启用、HLSL 运行期编译通过，但当前白名单把战斗场景 3.18M/3.32M 图元以 `zWrite` 拒绝 → HW 批次数 = 0，**M1 本场景无收益**，需要 M2（支持深度写/真实顶点 VS/整页 resolve）才有意义。
+- 4 个隐藏入口 native-hit 计数器在 120–150s 实跑里 **0 命中**（必须跑到对应玩法场景才能验证 B2 修复收益）。
+
+---
+
+## 1. 子代理分工与门禁
+
+| 编号 | 角色 | 唯一写范围 | 报告 | 状态 |
+|---|---|---|---|---|
+| B1 | DX11/gs 后端 | `src\lib\gs\ps2_dx11_gs_backend.cpp` | `_diag\r8_b1_report.md`（§9 2A / §10 2B / §10.12 v7） | 阶段 1+2A+2B 完成 |
+| B2 | GS 负载审计 | `src\lib\gs\gs_frontend.cpp` | `_diag\r8_b2_gs_audit_report.md` | 阶段 1 完成 |
+| B3 | VU1 | `src\lib\vu\vu1_func.inc` | `_diag\r8_b3_vu1_report.md`（§9 实测回填） | 阶段 1 完成 |
+| B4 | EE/DMA/Stall | `src\lib\ps2_memory.cpp`、`src\lib\ps2_runtime.cpp`、`recomp_source\sub_00497100_0x497100.cpp` | `_diag\r8_b4_dma_report.md`（§10 实测回填） | 阶段 1 完成 |
+| B5 | A/B 压测回归 | `_diag\capture_game.ps1`、`_diag\r8_ab_matrix.ps1`、`_diag\r8_parse_summary.ps1` | `_diag\r8_b5_report.md`（§12/§13） | 阶段 1 完成 + 修复 |
+| C1 | 红队 Critic（只读） | `_diag\r8_critic_report.md` | `_diag\r8_critic_report.md`（§10/§11/§12） | 4 轮门禁 |
+
+C1 门禁总判定：
+- 阶段 1（R8-1 五份交付）：**静态 PASS**，运行时 UNVERIFIED → 总控实跑后已回填。
+- 阶段 2A（INST_SLOT + 遗留缺陷）：**主路径 PASS，1 组合缺陷 FAIL**（`BATCH=0 + INST_SLOT=1` 的 run 路径忽略 StartInstanceLocation）→ B1 已修（draw 条件改 `batchEnabled_ || (instSlotActive_ && runMode_)`）。
+- 阶段 2B（HW_RT M1）：首轮 **FAIL**（① HW PS `void main` 却 `return outc` → X3079；② `ReadVram/WriteVram` 传原始 `fbp` 缺 `<<5` 单位；③ fxc 抓到 PS 有 SV_Target0 时 UAV 不能占 u0 → X4509）→ B1 全修（v7）→ C1 第四轮 **静态 PASS**。
+- 阶段 2B 运行时：总控实跑已验证 HW_RT 启用/回退逻辑，不再阻塞；但白名单过严导致 0 批量（见 §3）。
+
+---
+
+## 2. 构建与实跑记录（全部串行）
+
+### 2.1 构建
+| 日志 | 内容 | 结果 |
+|---|---|---|
+| `_diag\r8_build_1.log` | 首次直接 cmake（无 vcvars） | fail（缺 MSVC 环境；改用 `r8_build_1.bat`） |
+| `_diag\r8_build_1.log` | runtime 5 TU（B1/B2/B3 → 仅 runtime 库） | exit=0；exe 缺 native-hit（recomp 是预编译 clang 库） |
+| `_diag\r7_build_clang_2.log` / `r8_build_clang_3.log` | 重建 `build_clang\recomp_source_clang.lib`（含 B4 native-hit） | exit=0 |
+| `_diag\r8_build_2.log` | 重链 exe（含 native-hit 字符串） | exit=0（exe 含 `native-hit`） |
+| `_diag\r8_build_3.log` | 阶段 2A：INST_SLOT + C1 遗留修复 | exit=0 |
+| `_diag\r8_build_4.log` | 阶段 2B 首次（HW_RT M1 含 X3079） | exit=0（仅 C4819） |
+| `_diag\r8_build_5.log` | 阶段 2B v7（PS 签名/u1/fbp<<5/解绑修复） | exit=0（仅 C4819） |
+
+说明：总构建命令 `cmake --build build --target ps2EntryRunner`；recomp 源码改动需额外重建 `build_clang\recomp_source_clang.lib`。
+
+### 2.2 实跑矩阵（全部 `capture_game.ps1`，单进程串行）
+| tag | 时长 | 生效开关 | presents | 关键结果 |
+|---|---|---|---|---|
+| `r8_base` | 120s | SKIP_EMPTY=4 RUNBATCH=1 | 160 | cycRate{push=21.7 upd=107.6 draw=608.1}；[gsq2] submit_ms=4190/5018；steady fps 3.93 |
+| `r8_nullps` | 120s | + PERF_PROBE=1/NULL_PS=1 | 460 | cycRate{draw=374.9 upd=206.4 push=62.9}；[dx11:probe] avgFrameMs=142.362；steady fps 4.71 |
+| `r8_probe2` | 120s | + PERF_PROBE=2 | 570 | cycRate{draw=2.5 upd=369.6 push=111.8}；probe avgFrameMs=112.913；steady fps 5.85；ft p50=44.3 |
+| `r8_obs` | 150s | FRAME_DIAG+PRIM_DIAG+GS_AUDIT+VU1_AUDIT+VIF1_AUDIT+COVERED_PX+STALL_DIAG_FIX | — | 观测数据见 §3（observer 开销使帧变慢，仅做结构/计数证据） |
+| `r8_cpuraster` | 30s | PS2X_GS_DX11=0 | — | [prof] prims=26,994–86,114/窗；pixels=8.3M–41.6M/窗；fps 3–5（CPU 光栅同重负载） |
+| `r8_opt0` | 120s | INST_SLOT=0 | 220 | cycRate{push=16.7 upd=116.9 bind=0.6 draw=669.1}；submit=3608/4001；steady 4.1；ft p50=27 |
+| `r8_opt1` | 120s | INST_SLOT=1 | 190 | cycRate{push=163.4 upd=475.9 bind=1.2 draw=55.2}；submit=1731/1946；steady 4.289；ft p50=50.2 |
+| `r8_inst_probe2` | 120s | INST_SLOT=1 + PERF_PROBE=2 | 740 | cycRate{push=107.5 upd=350.6 draw=2.1}；steady 6.857；ft p50=17.7（对比 r8_probe2 5.85/44.3） |
+| `r8_dynring` | 120s | DYNAMIC_RING=1 | 120 | cycRate{push=14.4 upd=773.3 draw=94.8}；submit=4206/4401；steady 4.0 → **更差，不翻默认** |
+| `r8_hwrt` | 120s | HW_RT=1（v5，含 X3079 bug） | 210 | `HW_RT PS compile failed ... error X3079` → 安全回落 UAV；batches=0 |
+| `r8_hwrt2` | 120s | HW_RT=1（v7） | 170 | `HW_RT M1 enabled`；`[dx11:hwrt] batches=0 prims=0 draws=0 resolve=0 reject{notTri=1860 zWrite=3178412}`；cycRate{draw=653.8 upd=120.2}；steady 3–5 |
+
+### 2.3 截图与窗口抓取
+- B5 修复了 `capture_game.ps1` 抓错控制台窗口的问题（PS5.1 `-AsHashtable` 兼容 + `ConsoleWindowClass` 排除 + PrintWindow 黑帧回退 CopyFromScreen）。
+- `r8_opt0/r8_opt1/r8_hwrt/r8_hwrt2` 后段截图 190–600KB 非黑，画面正常；`r8_base/r8_nullps/r8_obs` 截图因修复前脚本选到控制台全黑（仅有 log 证据，无画面证据）。
+
+---
+
+## 3. 源码级与实测结论（对应任务书 R8-1..R8-5）
+
+### 3.1 负载真实性（B2 `PS2X_GS_AUDIT`，`r8_obs_err.log`）
+- 60 帧窗口 `queued=2,686,280`（≈44.8k prims/帧）。
+- 同帧重复哈希率 `dup=0.45%`（<5% 排除重复提交）；屏外 `off640=6.45%`、`offScissor=8.92%`（<30%）；零面积 `zeroTri=0.28%`；绕序 `pos 49.6% / neg 50.4%`；`prev64hit=2.83%`。
+- GIF 包 `gifPkt n=32210 mean=83.39 med=0 zeroPkt=29987`（93% 包 0 图元）。
+- 结论：图元负载是真实的游戏负载，**不是 recomp 放大/重复提交/裁剪失效**；`area` 是闭区间 bbox 面积，实际估算覆盖像素 `avgCoveredPx=6,894,983/帧`（`covered/area=0.516`，≈24× 640×448 屏），过绘真实存在。
+- CPU 光栅对照 `r8_cpuraster` [prof] prims 26,994–86,114/窗、pixels 8–41M/窗，与 DX11 同量级 → 负载非 DX11 路径特有。
+
+### 3.2 GPU vs CPU 墙（B1 `PERF_PROBE`）
+- T0→T1（去像素/UAV 原子着色）：presents/120s 160→460（≈2.9×）；draw 608→375 ms/s（降至 62%）。
+- T1→T2（再跳过 DrawInstanced 调用）：presents 460→570；draw 375→2.5 ms/s。
+- T2 残墙：upd≈370 ms/s（每 run 一次 `uploadRunSlots` UpdateSubresource 主导；`INST_SLOT` 后为 350.6，几乎未动）。
+- R8-5 的 `DYNAMIC_RING=1`（Map WRITE_DISCARD 替代 UpdateSubresource）实测更差：upd 773 ms/s、presents 120/120s、steady 4.0 → 不翻默认。
+
+### 3.3 R8-3 去 slotCb Map（B1 `PS2X_DX11_INST_SLOT`，默认 0）
+- 启动行：`[dx11] INST_SLOT requested: featureLevel=11.1 optionsHr=0x00000000 constantBufferOffsetting=1 -> enabled (identity VB + StartInstanceLocation)`。
+- `slotFail=0 dynMapFail=0 slotBroken=0`。
+- probe2 对比：`r8_probe2` steady 5.85 / ft p50 44.3ms → `r8_inst_probe2` steady 6.857 / ft p50 17.7ms（有改善）；但 `upd` 仍 350.6 ms/s → 真正大项是每 run 上传，不是 slotCb Map。
+- 正常模式 `opt0` vs `opt1` 差异被场景/启动波动掩盖（steady 4.1 vs 4.289，但 presents 220 vs 190），**不足以证明净收益**，维持默认 0。
+- 2A 红队 FAIL（BATCH=0+INST_SLOT=1）已修（L3319-3324）。
+
+### 3.4 R8-2 HW_RT M1（B1 `PS2X_DX11_HW_RT`，默认 0）
+- 首跑 v5：`[dx11] HW_RT PS compile failed ... gs_hw_ps.hlsl(670,5-16): error X3079: 'main': void functions cannot return a value` → 安全回落 UAV，`[dx11:hwrt] batches=0 reject{none}`（证明降级路径不崩）。
+- 修复 v7：C1 阻断项（fbp `<<5`、u1 UAV 冲突、unbind u0+u1、pushGpu、Map 失败不置 hostNewer_）全部落地；fxc 离线校验 VS/PS 通过。
+- 实跑 `r8_hwrt2`：`[dx11] HW_RT M1 enabled (R8G8B8A8 + D32F, opaque, scissor, depth-masked subset; fallback on any whitelist miss)`；但 **`batches=0 prims=0 draws=0 resolve=0 reject{notTri=1860 zWrite=3178412}`** —— 白名单对 `zWrite` 的排除把 3.18M/3.32M（≈99.9%）战斗图元拒掉 → M1 本场景 0 收益，性能与正常基线持平（steady 3–5 fps）。
+- 结论：M1 是“安全可回退的骨架 + 验证过的启用/降级链路”，要有效需 M2：支持深度写/Z 比较映射（PS2 Z24 vs D32F）、真实顶点 VS、整页 resolve（当前逐像素 Read/WriteVram 开销大），并放宽 `notTri`（非三角/sprite）覆盖。
+
+### 3.5 VU1（B3，`r8_obs_err.log` [vu1:audit]）
+- 51392 次/5s 窗约 ≈10k/s；`ok=51392 fb=0 idle=17136(33.3%)`；`prims/kick=9.04`；`repeatKick=99.27%` 是 10ms 同址窗口在微码缓冲复用下饱和的伪影（低速率窗仅 4.77%），**不是异常重复踢出**。
+- `entryPcTop 0008:94.1% 0040:5.8%`；`handlerTop` 1EE0=13.1%、00A8=4.1%；2440/2900 稳态被 Top-8 截断未进榜；`avxG=86452 avxFb=0`；`fallback=0`。
+- 结论：VU1 不是当前主墙；33% idle 是后续依赖感知优化候选（0008 idle 占 82.3%，且多是有 kick 但 NLOOP=0 的状态包，不能简单跳过）；LAZY_UNDO 仅骨架。
+
+### 3.6 DMA / Stall / native-hit（B4）
+- `[vif1audit] window_ms=5169 chains=12 bytes=29536880 tags=204354 call=19800 ret=19800 callRetBal=0 ref=119690 next=8171 end=12 | cum_call=230576 cum_ret=230576 cum_open=0`（多窗一致，约 5.71MB/s、39.5k tags/s）→ 无重复消费、无 CALL/RET 配平缺口。
+- `0x4e6e2c` = `jal 0x2569D8` 后的普通 `bnel`，无 MMIO 轮询；`0x3b2c00` = 16 字节向量清零，无 COP1 裁剪；`[guest-fallback-interp]` 0 行、`[vfunc] fallback=0` → 无静默 COP1 回退。
+- `[stall:diag] cur=0` 误报来源：AE3 动态 SceneManager 钩子 `0x15A488` 不匹配硬编码 vtable `0x6adfa8`；新增默认关 `PS2X_STALL_DIAG_FIX=1` 修正（r8_obs 仅 1 行纠正日志，默认关仍逐字基线）。
+- **native-hit 全 0**：exe 含全部字符串（二进制已核），clang lib 11:29 / exe 11:39 均新于源码；历史 `run_opt_after_err.log:569-587` 证明这 4 个入口曾被 IndirectCall 命中；但本次 5 个实跑日志里相关调用方 PC（0x496168 等 6 个）均未出现 → 被测场景没跑到；不能判死代码，需跑对应玩法场景再 `rg "\[r8\] native-hit"`。
+- R8-5 里 `0x4e6e2c` 循环化/`0x3b2c00` 常量化**未做**（原因：调用方 PC 0s 命中，当前无优化收益证据）。
+
+### 3.7 脚本（B5）
+- `_diag\capture_game.ps1` 修复 PS5.1 `-AsHashtable`（→ 属性遍历）、`List.ToArray`、`System.Drawing` 加载、控制台窗口排除、PrintWindow 黑帧回退 CopyFromScreen；`-ExtraEnvJson`/`-NoRunPrefix` 等参数兼容。
+- `_diag\r8_ab_matrix.ps1` 10 tag 默认矩阵、DryRun、残留检查；`_diag\r8_parse_summary.ps1` 对 r7b 基线 24 项断言全 PASS（`BASELINE CHECK PASSED`）。
+- 说明：parser 对 `r8_hwrt2` 等新 tag 也能解析（字段缺失标 N/A）；本汇总关键数字取自原始 err 日志原行。
+
+---
+
+## 4. 未完成 / 未验证 / 下一步建议
+
+1. **R8-2 M2（最高优先）**：HW_RT 目前被 zWrite 白名单拒掉 99.9% 图元；需实现 PS2 Z24↔D32F 深度映射/写使能、真实顶点 VS（当前 bbox 四边形 VS）、整页 resolve 拷贝（替代逐像素 Read/WriteVram），并把 sprite/非三角纳入白名单；预期才能把 `cycRate.draw` 从 ~650 压到 <200。
+2. **每 run 上传（upd≈350–370 ms/s）**：`DYNAMIC_RING=1` 实测更差；建议下一轮评估“持久化静态槽缓冲 + 只增量写 dirty prims”“按 run 合并 UpdateSubresource / CopyResource”“把 primsBuf 改成 512 槽常驻 + 双缓冲 ring”。
+3. **INST_SLOT 转正条件**：需在更稳定的场景下做 3× 配对 A/B（当前开/关差异被启动/场景波动淹没）；目前默认 0 不动。
+4. **R8-4 裁空**：GS_AUDIT 显示 offScissor 8.92%，可做 scissor 裁空以省掉这部分图元（未实施）。
+5. **native-hit**：需要跑到 0x496168 等调用方所在玩法场景验证 B2 修复收益（当前 0 命中，无证据）。
+6. **VU1 33% idle / LAZY_UNDO**：仅审计与骨架，未实现优化。
+7. **视觉/COMPARE 回归**：`PS2X_GS_COMPARE=1` 未实跑（时间/耗时原因）；HW_RT=1 的像素一致性只用截图非黑/体积佐证，未做逐像素 diff。
+8. 所有新开关默认均为 0/关，默认行为与 r7b 基线一致（`[dx11]` 主行在默认环境下未改格式）；本汇总未给出“已提升 FPS”的结论——实测显示需 M2 才可能兑现。
+
+---
+
+## 5. 复现命令（PowerShell 5.1 / 7 均可）
+```powershell
+# 构建（含 vcvars）
+cmd /c C:\Users\nb\Desktop\zhz3\_diag\r8_build_1.bat
+# 单跑基线
+powershell -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1 -Root C:\Users\nb\Desktop\zhz3 -Seconds 120 -Tag r8_base -NoRunPrefix -ExtraEnvJson '{"PS2X_DX11_SKIP_EMPTY":"4","PS2X_DX11_RUNBATCH":"1"}'
+# HW_RT
+powershell -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1 -Root C:\Users\nb\Desktop\zhz3 -Seconds 120 -Tag r8_hwrt2 -NoRunPrefix -ExtraEnvJson '{"PS2X_DX11_SKIP_EMPTY":"4","PS2X_DX11_RUNBATCH":"1","PS2X_DX11_HW_RT":"1"}'
+# 解析
+powershell -Command "& 'C:\Users\nb\Desktop\zhz3\_diag\r8_parse_summary.ps1' -DiagDir 'C:\Users\nb\Desktop\zhz3\_diag' -Tags @('r8_base','r8_opt0','r8_opt1','r8_hwrt','r8_hwrt2')"
+```
+===== END FILE =====

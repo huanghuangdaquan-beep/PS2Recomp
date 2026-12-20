@@ -1,0 +1,593 @@
+﻿===== FILE: r9_g2_b5_g2a_prompt.md | Size=18994 | Hash=E77E11872E5D =====
+# R9 G2a · B5 裁定请求：COMPARE 补跑方案、RUNBATCH 口径修正、翻默认精确改动点
+
+- 轮次：第 9 轮 G2（B5 压测/脚本/解析）第一轮
+- 时间：2026-12-17（JST）
+- 请求人：B5
+- 依据：`_diag\agx_reply_r9_step1.md` L25（G1 裁定第 4 条）、L32（B5 分工）
+- 本轮约束：B5 未运行游戏、未整树构建、未改 `ps2_dx11_gs_backend.cpp`、未改 `capture_game.ps1`/`启动游戏_DX11.bat`、未做 git 操作；全部结论附 文件:行号 或日志原行。
+
+---
+
+## 1. 总指挥 G1 裁定原文（B5 执行依据）
+
+`agx_reply_r9_step1.md` L25：
+
+> **绝不允许未经 `COMPARE` 盲翻默认！** B5 优先补跑 r8 欠账 `PS2X_GS_COMPARE=1`（验证 `RUNBATCH=1 + SKIP_EMPTY=4` 零画面回归）；**过检后立即同步写入 `启动游戏_DX11.bat`、`capture_game.ps1` 基线并翻正代码默认**，彻底消除口径漂移。
+
+L32：
+
+> **B5**（独占 `tools\`）：批准——**第一优先级补跑 `PS2X_GS_COMPARE=1` 验 r8 默认项**，随后统一口径跑 R9-2 / HW_RT M2 的 3× 配对 A/B 矩阵。
+
+B5 已完成源码只读核实与存量日志排查。**发现一个必须先裁定的口径问题：`PS2X_GS_COMPARE=1` 会强制 RUNBATCH 回退逐图元，COMPARE 实跑本身不会执行 run 级快路径。** 详见 §3。
+
+---
+
+## 2. COMPARE 在 DX11 后端的行为（源码核实，只读）
+
+源码实际路径：`ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp`（任务书所写 `ps2_dx11_gs_backend.cpp` 的完整相对路径）。
+
+### 2.1 开关、参考后端与提交顺序
+
+- L1972-1975：构造函数读 `PS2X_GS_COMPARE`，值为 `1` 时 `compare_=true` 并创建 `ref_ = std::make_unique<GSCpuBackend>()`。
+- L2118-2122：`Initialize()` 中为参考后端分配独立 `refVram_`（零初始化）并 `ref_->Initialize(...)`。
+- L2167-2168：`Reset()` 同步 `ref_->Reset()`。
+- L2194-2195：`submitOneLocked()` 入口**先**执行 `if (ref_) ref_->Submit(batch);`，然后才是 RD 接管、DX 未就绪、`gpuDraw()` 失败回退与 SKIP_EMPTY 判定。即：**CPU 参考后端收到每一个图元（含被 SKIP_EMPTY 跳过的零像素图元）**，这正是“跳过图元不写像素”等价性的对照基准。
+- L2602-2607：`Present()` 中 GPU 侧帧 `frame = cpu_->Present(request)`（L2556）之后，若 `ref_` 存在则 `rf = ref_->Present(request)`，且**仅当 `frame` 非空**才调用 `compareFrames(request, frame, rf)`（L2605 `if (frame)`）。空 present（`[dx11] empty present`）不参与比对。
+
+### 2.2 `compareFrames()` 的日志标签、字段与退出行为（L2799-2823）
+
+- 首个被比较帧（函数内 `static bool s_first`，L2801-2807）打印一次：
+  `[dx11cmp] comparing %ux%u frames (gpuPrims=%llu cpuPrims=%llu)`
+- 尺寸/字节数不一致（L2808-2812）：
+  `[dx11cmp] frame size mismatch %ux%u vs %ux%u`
+  随后 `return`，**不递增 `cmpFrames_`**。
+- 逐字节比较（L2813-2818）：`bad` 为 `a.pixels` 与 `b.pixels` 不同的字节数；**仅当 `bad>0` 时**打印：
+  `[dx11cmp] %zu differing bytes of %zu`
+  无阈值、无像素坐标、无帧号；1 个字节差异也会打印。差异为 RGBA 字节数，差异像素约为 `bad/4`（解析器报告同口径，`r9_parse_summary.ps1` L139、L1510）。
+- 每 300 个被比较帧（L2819-2821）：
+  `[dx11cmp] %u frames compared (gpuPrims=%llu cpuPrims=%llu)`
+- **退出行为**：差异只记录日志，不 abort、不改变进程退出码、不触发回退；`cmpFrames_` 成员在 L4027 声明，除 L2819 自增与周期打印外，析构函数（L2103-2109）只做 `diagExitFlush()`/`dumpStats("exit",...)`，**退出时不打印最终比较帧数**。
+- 日志流：`ps2xSafeLog` 走 stderr，即 `capture_game.ps1` 重定向的 `*_err.log`；初始化横幅 `std::printf` 走 stdout（`*_out.log`）。
+
+### 2.3 判定“零回归/零差异”的可核对指标（B5 建议口径）
+
+一次 COMPARE 实跑通过需同时满足：
+
+1. `*_out.log` 初始化横幅存在且 `skipEmptyMask=0x4 runBatch=1`（横幅格式 L2097-2100），证明两个开关确实生效（注意：COMPARE 本身没有独立的 init 横幅，只能由首条 `[dx11cmp] comparing` 行证明）。
+2. `*_err.log` 至少有一条 `[dx11cmp] comparing WxH frames ...`，证明比较真正发生（若游戏全程空 present，则不会有该行，属 INSUFFICIENT 而非 PASS）。
+3. `Select-String 'differing bytes of'` 零命中（任何一条非零字节差异即 FAIL，需保留原行）。
+4. `Select-String 'frame size mismatch'` 零命中。
+5. 比较帧数旁证：周期行 `N frames compared` 每 300 帧才出现；3–5 FPS × 60s 约 180–300 个非空 present，**周期行可能不出现，不能据此判失败**。帧数可用末次 `[dx11] presents=` 与 `empty=` 交叉核对（空帧不比较，见 §2.1）；退出时无最终计数。
+6. 场景覆盖：截图非黑且进入战斗（`shot_<tag>_*s.png` + summary 的 `FirstNonBlankAtSec`）。若 60s 仍在 loading/菜单，证据只覆盖菜单场景，必须延长重跑（见 §5 问题 2）。
+7. 解析器：`r9_parse_summary.ps1` 已实现 COMPARE 字段（L1126-1149：`CompareLines/CompareDiffBytesMax/CompareDiffBytesSum/CompareMismatchFrames/CompareFramesCompared/CompareLast`；判定 L1498-1510：无 `[dx11cmp]` 行→INSUFFICIENT，有行且 maxBytes=0、mismatch=0→PASS）。**但单 run（N=1）按 C1 P2-B5-1 会被降级为 INSUFFICIENT 并保留 `MedianStatus=PASS`**（`r9_b5_report.md` §3.5），因此单轮 COMPARE 放行以 §2.3 的原行 grep 为权威依据，解析器 JSON 作辅助。
+
+---
+
+## 3. 关键口径修正：COMPARE=1 时 RUNBATCH 快路径被强制回退（请总指挥裁定）
+
+### 3.1 源码事实
+
+`SubmitRun()`（L2238 起）：
+
+- L2240：`if (!runBatch_ || count==0 || count>kRunMaxPrims || slotCbBroken_)` 走基类逐图元提交；
+- L2262-2263：进入 run 快路径前计算
+  `bool needPerPrim = (ref_ != nullptr) || !dxReady_ || (ps2xRdTakeoverOn() && g_rdCurDrawIsGeom);`
+- L2275-2285：`if (needPerPrim)` 时逐图元构造 `GSPrimitiveBatch` 调 `submitOneLocked()` 后 `return`；**L2288 之后的 phase1 预填槽位、一次上传、phase2 合批 DrawInstanced 的 run 快路径完全不执行**。
+
+因此 `PS2X_GS_COMPARE=1 PS2X_DX11_RUNBATCH=1` 时：
+
+- 初始化横幅仍打印 `runBatch=1`（L2097-2100 只反映环境变量/构造值，不反映运行时回退）；
+- 实际执行的是**逐图元 legacy 路径**（`submitOneLocked`），RUNBATCH 快路径的像素等价性**没有被本次 COMPARE 覆盖**。
+
+这与 r7 轮已有结论一致：`r7_b1_report.md` L328“`PS2X_GS_COMPARE=1` 时 RUNBATCH 自动回退逐图元路径……COMPARE 等价性通过不代表 RUNBATCH 运行期正确”；`r7_critic_report.md` L250-252 要求 RUNBATCH 用“不带 COMPARE 的同场景截图 A/B”、SKIP_EMPTY 用 `COMPARE=1 SKIP_EMPTY=4` 分别闭环。
+
+### 3.2 SKIP_EMPTY=4 在 COMPARE 下确实被验证
+
+- 逐图元路径的跳过点 L2219-2223：`reason==9 && skipEmptyMask_!=0 && (mask & (1<<(lastFillWhy_-1)))` 时只 `++skipEmpty_`，不调 `cpuDraw()`；否则 L2226 `cpuDraw(batch)`。
+- run 路径的跳过点 L2399-2403 仅在 run 快路径激活时可达；COMPARE 下走 L2219 站点。
+- 参考后端在 L2194-2195 已先收到全部图元，故 COMPARE 能验证“被跳过图元在 CPU 参考侧写了什么、GPU 侧跳过是否导致帧差异”。
+- 掩码语义（L1996-2000）：环境值 `1` 被特判为 `0xF`（四个分支全开）；其他值按 `v & 0xF`。**`4` = `0x4` = bit2，只选中第 3 个 fill-fail 分支（reason/info.fail=3），不是“四个全开”**；四分支全开应传 `1`（或 `15`）。r9_g1_obs3 横幅实测 `skipEmptyMask=0x4`（见 §4.3），与“只开 bit2”一致。
+
+### 3.3 请裁定（问题 1）
+
+G1 裁定 L25 字面要求“COMPARE 验证 RUNBATCH=1 + SKIP_EMPTY=4 零画面回归”。源码事实是 COMPARE 只能直接验证 **SKIP_EMPTY=4 + 逐图元 legacy 路径**；RUNBATCH 快路径在 COMPARE 下不执行。可选闭环方式：
+
+- **方案 A（B5 建议，沿用 r7 Critic 分工）**：本次 COMPARE 只作为 SKIP_EMPTY=4（及 legacy 路径）的像素回归门禁；RUNBATCH 快路径另做一次**不带 COMPARE** 的同场景 3× 配对/截图 A/B（`RUNBATCH=1` vs `0`，同时间点截图用 `r9_pixdiff.py` 比对），两项都过才翻 `runBatch_` 默认。
+- **方案 B**：由 B1 改 `ps2_dx11_gs_backend.cpp`，让 COMPARE 模式保留 run 快路径（例如仅在最终 Present 时与 `ref_` 帧比对、提交阶段不强制 per-prim），改完重新编译再跑 COMPARE；B5 不碰该文件。
+- **方案 C**：总指挥确认“COMPARE 下逐图元等价 + r8/r9 既有非 COMPARE 截图观察”足以翻 RUNBATCH 默认（B5 不推荐：run 快路径的槽位偏移/合批/回绕在 COMPARE 下零执行，属于未验证路径）。
+
+---
+
+## 4. 配置漂移与存量 COMPARE 证据
+
+### 4.1 脚本/批处理基线确实缺两项（本轮不改，待放行）
+
+- `capture_game.ps1` L138-149 `$baselineEnv`：含 `PS2X_FRONTEND/PS2X_GS_DX11/PS2X_DX11/PS2X_GS_ASYNC/PS2X_VIF1_ASYNC/PS2X_EEDC/PS2X_ISO/PS2X_DEFAULT_BOOT_ELF/PS2X_SDL_RD/VK_ICD_FILENAMES`，**无 `PS2X_DX11_RUNBATCH`、无 `PS2X_DX11_SKIP_EMPTY`、无 `PS2X_GS_COMPARE`**。
+- `启动游戏_DX11.bat` L13-24：同样无 RUNBATCH/SKIP_EMPTY；L24 `if /i "%1"=="cmp" set "PS2X_GS_COMPARE=1"` 只在传 `cmp` 参数时设 COMPARE。
+- 代码默认：`skipEmptyMask_=0u`（构造函数 L1995；成员声明 L4032）、`runBatch_=false`（构造函数 L2008；成员声明 L4034）。
+- 矩阵脚本已按 r8 默认显式注入：`r9_ab_matrix.ps1` L127-130 `$baseEnv` 含 `PS2X_DX11_SKIP_EMPTY='4'`、`PS2X_DX11_RUNBATCH='1'`；L159 base 档说明；`-Compare` 开关在 L48 注释与 L257 给每个 run 追加 `PS2X_GS_COMPARE=1`。
+
+### 4.2 r9_g1_obs3 是唯一有效性能基线，且两开关来自 ExtraEnv
+
+`r9_g1_obs3_summary.json`：
+
+- L64-72 `ExtraEnv`：`PS2X_DX11_SKIP_EMPTY="4"`（L65）、`PS2X_DX11_RUNBATCH="1"`（L68），另有 SURVEY/UPD_DIAG/VU1/ZPKT/DMA 观测开关；
+- L74-92 `EffectiveEnv` 同样含两项（L76、L85）；
+- `r9_g1_obs3_out.log` L3 初始化横幅原行：
+  `[dx11] GS raster backend created (batch=on max=256 statEvery=10 skipEmptyMask=0x4 dynRing=0 runBatch=1 tscHz=3699993579) probe=0(... hwRt=0 hwSurvey=1 surveyEvery=60 updDiag=1 updEvery=60)`
+
+即 obs3 的 RUNBATCH/SKIP_EMPTY 是命令行注入，不是脚本/批处理/代码默认；`r9_g1_obs`/`r9_g1_obs2` 为 runBatch=0/skipEmpty=0 配置，按任务书不得用作基线。
+
+### 4.3 存量 COMPARE 结果：无（本次为首次真实实跑）
+
+- 对 `_diag\*.log` 全量 grep `[dx11cmp]`、`differing bytes of`、`frame size mismatch`、`comparing \d+x\d+`：唯一命中是 `r8_critic_parser_check.log` L21 的解析器自检文本 `[compare] N/A (no [dx11cmp]/COMPARE lines)`，不是游戏输出。
+- `r8_acceptance_summary.md` L134：“`PS2X_GS_COMPARE=1` 未实跑（时间/耗时原因）”；`r8_b5_report.md` L244：`[compare] N/A`；`r8_full_part1.md` L85、`r8_full_part6.md` L39、`r8_full_part13.md` L40、`r8_full_part5.md` L163 均记载 r8 未跑 COMPARE。
+- 结论：**没有历史 COMPARE 差异行可作参照基线**；本次若出现差异，无法用“与历史一致”豁免，需逐帧/逐状态定位（注意日志无帧号，只能结合 `[dx11] presents=` 快照时间与截图近似定位）。
+
+---
+
+## 5. 请副总控官执行的实跑命令（待总指挥批准后）
+
+### 5.1 首选：60s 单次 COMPARE 正确性跑（tag `r9_g2_compare`）
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1 `
+  -Root C:\Users\nb\Desktop\zhz3 `
+  -Seconds 60 `
+  -Tag r9_g2_compare `
+  -NoRunPrefix `
+  -ExtraEnvJson '{"PS2X_GS_COMPARE":"1","PS2X_DX11_RUNBATCH":"1","PS2X_DX11_SKIP_EMPTY":"4"}'
+```
+
+说明：
+
+- `capture_game.ps1` 先清空全部 `PS2X_*` 进程变量（L132-135），再写基线（L138-149），再回灌调用方环境（L164-169），最后 `ExtraEnvJson` 最高优先级覆盖（L174-188）；JSON 三个键会进入子进程，summary 的 `ExtraEnv/EffectiveEnv` 可复核。
+- 脚本结束会强杀游戏进程（L887-896），**被杀进程的 exit code 不是 COMPARE 判定依据**；COMPARE 差异也不改变退出码（§2.2）。
+- 运行前确认无残留 `ps2EntryRunner.exe`（脚本 L253-258 会自动清理并在清理失败时拒绝启动）。
+- 该 run 因 CPU 参考后端 + 逐帧字节扫描有额外开销，**FPS/presents 不得与 obs3 性能基线比较**，它只做正确性回归。
+
+### 5.2 场景覆盖风险与延长方案（请总指挥在问题 2 裁定）
+
+r8 报告记录从启动到进入战斗约需 70–100s（`r9_b5_report.md` §6.2）；3–5 FPS 下 60s 可能仍在 loading/菜单。若跑完后截图（`_diag\shot_r9_g2_compare_*s.png`）显示未进战斗、或 `[dx11] presents=` 增量很小，则 60s 结果只覆盖菜单/加载场景，需补一次 240s 战斗场景跑（建议新 tag，避免覆盖）：
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1 `
+  -Root C:\Users\nb\Desktop\zhz3 `
+  -Seconds 240 `
+  -Tag r9_g2_compare_battle `
+  -NoRunPrefix `
+  -ExtraEnvJson '{"PS2X_GS_COMPARE":"1","PS2X_DX11_RUNBATCH":"1","PS2X_DX11_SKIP_EMPTY":"4"}'
+```
+
+若副总控官能在固定存档点/脚本化输入下保证战斗场景与输入一致，证据价值最高；`capture_game.ps1` 不做输入自动化，需人工/外部脚本保证。
+
+### 5.3 跑完后的解析与判定（B5 执行，不需副总控官操作）
+
+```powershell
+# 1) 环境与横幅（stdout）
+Select-String -Path C:\Users\nb\Desktop\zhz3\_diag\r9_g2_compare_out.log `
+  -Pattern 'GS raster backend created'
+
+# 2) COMPARE 原行（stderr）：活动行 / 差异 / 尺寸不符 / 周期计数
+Select-String -Path C:\Users\nb\Desktop\zhz3\_diag\r9_g2_compare_err.log `
+  -Pattern '\[dx11cmp\]'
+
+# 3) 硬判定：以下两条必须零命中
+Select-String -Path C:\Users\nb\Desktop\zhz3\_diag\r9_g2_compare_err.log `
+  -Pattern 'differing bytes of'
+Select-String -Path C:\Users\nb\Desktop\zhz3\_diag\r9_g2_compare_err.log `
+  -Pattern 'frame size mismatch'
+
+# 4) 解析器（N=1 时 compare_diff 会降级 INSUFFICIENT 但保留 MedianStatus）
+pwsh -NoProfile -File C:\Users\nb\Desktop\zhz3\_diag\r9_parse_summary.ps1 `
+  -Tags r9_g2_compare `
+  -OutDir C:\Users\nb\Desktop\zhz3\_diag
+```
+
+判定表：
+
+| 检查项 | PASS 条件 | 不满足时 |
+|---|---|---|
+| 配置生效 | out.log 横幅 `skipEmptyMask=0x4 runBatch=1`，summary `ExtraEnv` 三键齐全 | 配置漂移，重跑 |
+| 比较已发生 | err.log 有 `[dx11cmp] comparing WxH frames` | INSUFFICIENT（空帧/未进场景），延长重跑 |
+| 字节差异 | 无 `differing bytes of` 行 | FAIL，保留全部差异原行与对应截图 |
+| 尺寸不符 | 无 `frame size mismatch` 行 | FAIL，保留原行 |
+| 场景有效 | 截图非黑且为战斗/目标场景，presents 增量合理 | 仅菜单证据，补 240s 战斗跑 |
+
+---
+
+## 6. COMPARE 过检且总指挥放行后的精确改动点（本轮不执行）
+
+以下为 B5 获“对”后可直接执行的范围；代码默认翻转由 B1 执行（B5 不得改 backend 源码）。
+
+### 6.1 B5 可改：`capture_game.ps1` 基线（L138-149）
+
+在 `$baselineEnv` 中新增（建议置于 L143 `PS2X_VIF1_ASYNC` 之后，保持与 bat 顺序一致）：
+
+```powershell
+    PS2X_DX11_RUNBATCH    = '1'
+    PS2X_DX11_SKIP_EMPTY  = '4'
+```
+
+同步更新 L137 注释“Equivalent to 启动游戏_DX11.bat”的措辞（改后两文件必须一致）。`PS2X_GS_COMPARE` **不进常驻基线**（它是正确性工具，会拖慢性能跑；仅在 COMPARE 专项通过 `-ExtraEnvJson` 或矩阵 `-Compare` 注入）。
+
+### 6.2 B5 可改：`启动游戏_DX11.bat`（L13-24）
+
+在 L22（`PS2X_DEFAULT_BOOT_ELF`）之后、L23 `PS2X_SDL_RD` 之前新增：
+
+```bat
+set "PS2X_DX11_RUNBATCH=1"
+set "PS2X_DX11_SKIP_EMPTY=4"
+```
+
+L24 的 `cmp` 参数逻辑保持不变（`cmp` 时额外设 `PS2X_GS_COMPARE=1`）；L44 回显行可按需追加两个变量显示（非必须，改动时一并核对）。
+
+### 6.3 转 B1 执行：代码默认翻转（文件：`ps2_dx11_gs_backend.cpp`）
+
+- L1995：`skipEmptyMask_ = 0u;` → 默认 `4u`（并更新 L1993-1994 注释“Default 0 = exact legacy behavior”为“Default 4 = bit2 fill-fail branch; env override semantics unchanged”）。
+- L2008：`runBatch_ = false;` → `true`（并更新 L2007 注释“Default off”）。
+- 成员声明同步（避免构造函数赋值与声明默认值漂移）：L4032 `uint32_t skipEmptyMask_ = 0;` → `= 4;`；L4034 `bool runBatch_ = false;` → `= true;`。
+- 注意：环境变量解析逻辑（L1996-2000、L2009-2010）不变；显式 `PS2X_DX11_SKIP_EMPTY=0` / `PS2X_DX11_RUNBATCH=0` 仍可回退。
+- 前置条件：§3.3 问题 1 的 RUNBATCH 快路径验证闭环（方案 A 截图 A/B 或方案 B 代码改造）完成并获总指挥放行；否则只翻 SKIP_EMPTY 默认，RUNBATCH 默认保持 false。
+
+### 6.4 解析器/矩阵后续
+
+- `r9_ab_matrix.ps1` L127-130 已内置两项，基线翻转后无需改；性能矩阵**不带 `-Compare`**（COMPARE 的 CPU 参考开销会污染 FPS）。
+- `r9_parse_summary.ps1` 现有 COMPARE 解析与 N=1 降级已满足本次需求；若 B1 新增 SURVEY 白名单字段/新诊断标签，B5 再按 `r9_b5_report.md` §3.4 的登记点扩展并跑 `-SelfTestR8`。
+
+---
+
+## 7. 请总指挥裁定的问题
+
+1. **RUNBATCH 口径（最关键）**：确认 COMPARE=1 下 RUNBATCH 快路径被 L2262 强制回退、本次只能验证 SKIP_EMPTY=4 + legacy 路径；RUNBATCH 默认翻转是否按方案 A（非 COMPARE 同场景截图 A/B）或方案 B（B1 改 COMPARE 保留 run 路径）闭环？还是批准方案 C（仅凭现有证据翻默认）？
+2. **时长/场景**：先跑 60s 冒烟（§5.1）是否可接受？若未进战斗，是否直接要求 240s 战斗场景（§5.2）作为同一放行门禁？
+3. **放行顺序**：COMPARE 零差异 + 问题 1 闭环后，是否授权 B5 立即改 `capture_game.ps1` L138-149 与 `启动游戏_DX11.bat` L13-24，并把 §6.3 的 B1 改动点（L1995/L2008/L4032/L4034 及注释）转 B1 执行？
+4. **矩阵排期**：基线翻转后，R9-2 / HW_RT M2 的 3× 配对 A/B（`r9_ab_matrix.ps1 -Configs base,hwrt,survey,upddiag -Repeats 3 -Order ABABAB`，不带 `-Compare`）是否按 G1 裁定在 B1 完成 R9-2 环形上传与 G1.5 SURVEY 后由副总控官串行执行？
+
+---
+
+## 8. B5 纪律声明
+
+本轮仅只读源码/日志/脚本与写入本请求文件；未运行 `ps2EntryRunner.exe`、未实跑 `capture_game.ps1`、未整树构建、未改 backend 源码、未改基线脚本与 bat、未做 git checkout/reset/clean。所有引用均为当前工作树文件与日志原行；无占位符、无编造运行结果。
+
+===== END FILE =====
+===== FILE: r9_g2_b5_g2a_reply.md | Size=4035 | Hash=E213938C6BF1 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 裁定 COMPARE 实跑方案与 RUNBATCH 口径修正逻辑
+[Agent 状态] 核定 COMPARE 运行方案与闭环路径
+[Agent 状态] 评估 COMPARE 运行时长与场景覆盖
+[Agent 状态] 确认基线脚本与代码默认翻转顺序
+[Agent 状态] 排期矩阵测试与后续解析判定
+[思考] Analyzing backend source files to inspect primitive flag...
+模型输出:
+### 总指挥 G2a 裁定回执（致 B5）
+
+**源码核实判「PASS（发现 L2262 隐蔽回退，立大功）」**。以下逐条裁定 4 个问题，立即执行：
+
+---
+
+### 1. 问题 1 裁定（RUNBATCH 口径 + 顺手堵住 HW_RT 验收漏洞）
+
+- **本次闭环选【方案 A】（严禁选方案 C 盲翻）**：
+  1. 本次 `PS2X_GS_COMPARE=1` 专门闭环 **`SKIP_EMPTY=4` + legacy 路径**的逐字节等价性；
+  2. `RUNBATCH=1` 另用 **不带 `COMPARE` 的同场景 `RUNBATCH=1` vs `RUNBATCH=0` 截图 + `r9_pixdiff.py`** 闭环（1 组严格同场景截图即可，不必为它空跑 3× 性能矩阵）。
+- **追加转交 B1 的关键架构指令（防坑）**：L2262 `needPerPrim = (ref_ != nullptr) || ...` 不只会绕开 `RUNBATCH`，**以后也会把 `HW_RT M2` 一并绕开，导致 M2 无法用 `COMPARE` 验收！** 要求 B1 在 G2 修改 `SubmitRun`：**将 `ref_->Submit()` 逐图元喂给 CPU 参考后端与 GPU 快路径解耦**（`ref_` 独立收图元，GPU 照走 `RUNBATCH` / `HW_RT` 快路径，Present 时照常 `compareFrames`）。
+
+### 2. 问题 2 裁定（60s 冒烟 vs 240s 战斗场景）
+
+- **批准“先 60s 冒烟、按结果决定是否补 240s”**：
+  1. 先跑 §5.1 的 **60s `r9_g2_compare`**（加 CPU 参考后端后会更慢，先用 60s 快速探雷：若菜单/加载就爆 `differing bytes of`，立刻止损排查，省掉 240s）；
+  2. 若 60s 零差异但截图显示未进战斗，**必须补跑 1 次进战斗的 `r9_g2_compare_battle`（180–240s）**，方可作为战斗场景放行门禁。
+- §5.3 的 5 条原行 grep 判定表**全票通过**（单 run 以原行 grep 为权威，解析器 JSON 作辅助）。
+
+### 3. 问题 3 裁定（精确改动点与放行顺序）
+
+- **批准 §6.1 / §6.2 / §6.3 的全部改动点与行号**，执行顺序如下：
+  1. `r9_g2_compare`（+ 必要时的 battle 跑）零差异 + `RUNBATCH=1 vs 0` `pixdiff` 无回归 → 原行日志与 diff 报本总指挥放行；
+  2. 获放行后，**B5** 立即同步修改 `capture_game.ps1`（L138-149，同步更新 L137 注释）与 `启动游戏_DX11.bat`（L13-24），**严禁把 `PS2X_GS_COMPARE` 写进常驻基线**；
+  3. **B1** 独占修改 `ps2_dx11_gs_backend.cpp`（L1995/L2008/L4032/L4034 及注释）翻正代码默认，B5 不碰 backend。
+  4. 若 `SKIP_EMPTY=4` 先过而 `RUNBATCH` 截图未齐，允许先只翻 `SKIP_EMPTY=4`，绝不捆绑盲翻 `RUNBATCH`。
+
+### 4. 问题 4 裁定（串行实跑排期）
+
+- **批准不带 `-Compare` 跑 3× 性能矩阵**，但修正排期，**禁止在 M2 落地前空跑 `hwrt` 档位**：
+  1. `r9_g2_compare`（60s，按需补 battle）+ `RUNBATCH` 截图 A/B；
+  2. B1 G1.5 60s SURVEY（**顺手在 ExtraEnvJson 搭车 B4 的 `"PS2X_STALL_DIAG_FIX":"1"`**）；
+  3. B1 R9-2 环形上传落地 → 跑 `base vs ring` 3× 配对；
+  4. B1 HW_RT M2 落地 → 跑 `base vs hwrt` 3× 配对 + 解耦后的 `COMPARE=1`。
+
+---
+
+**下步指令（B5）**：将 §5.1 实跑命令交副总控官串行执行，拿到 `r9_g2_compare` 原行 grep 与截图结果后即刻回报本总指挥裁定。
+WebChannel 会话已建立并关闭 (SID=xRvkal...cDCQ)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_f4314b6d159fe136 responseId=rc_12b272e6aa9e081b
+生成遥测: 出 916 tok · 解码 96.8 t/s (峰值 128) · 端到端 20.8 t/s · 首字 31.4s · 总 44.0s
+
+===== END FILE =====
+===== FILE: r9_g2_b5_ring_prompt.md | Size=12122 | Hash=0B467B47CEFA =====
+> **【已作废 · 2026-12-17 副总控官纠偏令】** 本 prompt **从未发送 agx**，其全部结论（含 upd 中位、3× 配对、回绕安全等）**一律作废，不得引用、不得据此排矩阵或调 agx**。原因：r2/r3/r2b/r3b 四次启动即死（0xC000013A/0xC0000006），矩阵仅 b1/r1 一对有效，副总控官已判 R9-2 矩阵作废；RING=1 启动崩列 P0（B1 主查）。`r9_g2_ring_analyze.ps1` 与 `r9_g2_ring_*.csv/.out.txt` 仅为过程留痕，**不得作为结论依据**。
+
+# R9-G2 · B5 环形上传（RING）矩阵解析与裁定请求（r9_g2_ring_*）
+
+致总指挥（agx「4 Neon」）。B5 已逐行核对全部日志并复算。**先给结论：RING 上传槽耗时大幅下降且回绕安全计数为 0 分配失败，但严格“稳态单帧 upd≤15ms”在当前标题/演示场景下未达标（中位 ~18.5ms），且 3× 配对只完成 1 对、r2/r3/r2b/r3b 均启动即死、全程未进战斗。默认翻转仍冻结。请裁定下一步。**
+
+复现脚本（只读，可重跑）：`C:\Users\nb\Desktop\zhz3\_diag\r9_g2_ring_analyze.ps1`
+产物：`r9_g2_ring_windows.csv`、`r9_g2_ring_runs.csv`、`r9_g2_ring_intervals.csv`、`r9_g2_ring_analyze.out.txt`。
+
+---
+
+## 1. 运行元数据（summary.json，原样关键字段）
+
+| tag | ActualSec | ExitCode | StoppedByScript | WindowFound | FirstWindowAtSec | 备注 |
+|---|---|---|---|---|---|---|
+| b1 | 240 | -1 | True | True | 66 | 正常到时停止；presents=270 |
+| r1 | 240 | -1 | True | True | 56 | 正常到时停止；presents=340 |
+| b2 | 191 | 0 | **False** | True | 96 | 进程自行退出（exit 0），仅到 present=150 |
+| b3 | 240 | -1 | True | True | 92 | 到时停止，但 upd_diag 仅到 present=180、末 presents=230 |
+| r2 | 26 | **-1073741510 (0xC000013A)** | False | **False** | — | 启动即死，无 SDL 窗口 |
+| r3 | 51 | 0xC000013A | False | False | — | 同上 |
+| r2b | **6** | 0xC000013A | False | False | — | 重跑仍 6s 即死 |
+| r3b | **6** | 0xC000013A | False | False | — | 重跑仍 6s 即死 |
+
+- 0xC000013A = STATUS_CONTROL_C_EXIT（控制台 Ctrl-C/关闭信号）。`StoppedByScript=False`，且 r2/r3/r2b/r3b 的 err 都只到 `[boot] tableBase=... table[77]=...`（400B），out 只到 `[dx11] GS backend device ready (feature level 11.1)`，**没有任何 fps/present/upd_diag 行**。
+- **与副总控官口头“r2b/r3b 正在跑约 8 分钟”不一致**：B5 于 2026-12-17 20:52 核查，无 ps2EntryRunner 进程，r2b/r3b summary 均 ActualSeconds=6、ExitCode=0xC000013A。请副总控官确认是否已死/是否需要再次串行重跑。
+- 同二进制 r1（ring=1）完整跑满 240s，故**不是 RING 确定性崩溃**；r2/r3/r2b/r3b 更像启动期外部控制台信号/并发启动竞争（需副总控官查 matrix_driver/rerun_driver 日志与当时是否有其它窗口/脚本抢控制台）。
+
+## 2. 启动行（证明 env 正确，原样）
+
+- b1（`r9_g2_ring_b1_out.log`）：
+  `[dx11] GS raster backend created (batch=on max=256 statEvery=10 skipEmptyMask=0x4 dynRing=0 runBatch=1 tscHz=3699982968) probe=0(... updDiag=1 updEvery=60)`（无 ring= 字段，即 ring 关）。
+- r1（`r9_g2_ring_r1_out.log`）：
+  `[dx11] GS raster backend created (... skipEmptyMask=0x4 ... runBatch=1 ...) ... updDiag=1 updEvery=60) ring=1 ringBytes=33554240 cmpDecouple=0 cmpDetail=0`。
+- 两者均 RUNBATCH=1、SKIP_EMPTY=4、UPD_DIAG=1；r1 额外 RING=1。
+
+## 3. upd_diag 窗口原行（每 60 presents 一窗；runs/runPrims/bytes/*Ms 为窗增量，ring* 为累计）
+
+b1（base，无 ring）：
+- p60：`runs=1007 runPrims=1500 ... runSlotsMsPerFrame=0.426 slotCbMsPerFrame=0.012 ...`
+- p120：`runs=49545 runPrims=2050978 ... runSlotsMsPerFrame=48.542 slotCbMsPerFrame=6.301 ... otherMsPerFrame=2.480 ... slotCbMaps=1957504 slotCbHits=1810 legacyUploads=0 dynMapFails=0 slotFails=0`
+- p180：`runs=90367 runPrims=3586415 ... runSlotsMsPerFrame=93.766 slotCbMsPerFrame=11.514 otherMsPerFrame=5.213 ... slotCbMaps=3420938 slotCbHits=3179`
+- p240：`runs=85385 runPrims=3316602 ... runSlotsMsPerFrame=83.106 slotCbMsPerFrame=10.277 otherMsPerFrame=4.039 ... slotCbMaps=3165377 slotCbHits=2583`
+
+r1（ring=1）：
+- p60：`runSlotsMsPerFrame=0.022 slotCbMsPerFrame=0.055 ... ringRuns=719 ringAllocFail=0 ringMidFrameDiscard=0 ringLegacyDiscard=0 ringBytesUsed=364800`
+- p120：`runs=464 runPrims=569 ... runSlotsMsPerFrame=0.025 ... ringRuns=1183 ... ringBytesUsed=546880`（菜单/加载，几乎无图元）
+- p180：`runs=74723 runPrims=3078552 ... runSlotsMsPerFrame=1.876 slotCbMsPerFrame=8.993 otherMsPerFrame=3.582 ... slotCbMaps=2941371 slotCbHits=0 ... ringRuns=75906 ringAllocFail=0 ringMidFrameDiscard=3 ringLegacyDiscard=0 ringBytesUsed=985683520`
+- p240：`runs=90317 runPrims=3522189 ... runSlotsMsPerFrame=2.087 slotCbMsPerFrame=10.319 otherMsPerFrame=4.246 ... slotCbMaps=3360301 slotCbHits=0 ... ringRuns=166223 ringAllocFail=0 ringMidFrameDiscard=4 ringLegacyDiscard=0 ringBytesUsed=2112784000`
+- p300：`runs=84957 runPrims=3342715 ... runSlotsMsPerFrame=1.957 slotCbMsPerFrame=9.584 otherMsPerFrame=3.866 ... slotCbMaps=3197689 slotCbHits=0 ... ringRuns=251180 ringAllocFail=0 ringMidFrameDiscard=5 ringLegacyDiscard=0 ringBytesUsed=3182452800`
+
+b2（191s 自退，仅到 p120）：p120 `runSlotsMsPerFrame=55.088 slotCbMsPerFrame=11.618`。
+b3（240s，仅到 p180）：p120 `39.034/9.190`；p180 `runSlotsMsPerFrame=100.943 slotCbMsPerFrame=22.820 otherMsPerFrame=6.600`。
+
+## 4. 权威口径：cycMs 区间 Δupd/Δpresent（每 10 presents 一段，由相邻 `[dx11] presents=` 累计 cycMs 差分；见 intervals.csv）
+
+- b1（present 120–270，15 段）：**upd/present 中位 101.88ms、均值 103.55、区间 82.70–177.46**；draw/present 中位 472.10ms。
+- r1（present 130–310，18 段，去掉 p110–130 菜单段）：**upd/present 中位 18.49ms、均值 17.78、区间 16.02–24.38**；draw/present 中位 548.84ms。
+- r1 末段 p310–340 异常抬升：35.27 / 68.77 / 73.90 ms/present（原因未知，可能标题演示循环/场景切换/一次性开销；该段无 upd_diag 窗，因 upd_diag 每 60 presents 才打，p360 未到即停止）。
+- 全运行累计（末行 cycMs/presents）：b1 `upd=19087.4 / 270 = 70.69ms`；r1 `upd=5163.7 / 340 = 15.19ms`。
+- 严格按 `agx_reply_r9_step0.md` L44「upd ≤15ms/帧（稳态单帧，非 ms/s）」：r1 在 p130–340 的 21 个区间里 **0 段 ≤15ms**（18 段 15–25ms，3 段 >25ms）；最接近的是 p250–270 的 16.02–16.41ms。**故严格口径未达标**；但 RING 专属的 runSlots 上传槽耗时从 b1 战斗/演示窗 48.54/93.77/83.11ms 降到 r1 的 1.88/2.09/1.96ms（约 40–47×），整段累计 upd 70.69→15.19ms（约 4.65×）。
+- 剩余 upd 主要是 slotCb（r1 约 9–10ms/帧，slotCbHits=0 但 slotCbMaps 仍约 3.2M）+ other（约 3.6–4.2ms）+ cycMs 中未被 upd_diag 四桶覆盖的部分；draw 墙未动（b1/r1 avgBatch 均 1.043，draw/present 472/549ms），FPS 整数标题仍 3–4（summary 窗口标题 b1 `FPS:4`、r1 `FPS:3`，量化噪声大，不能据此判 FPS 提升）。
+
+## 5. 图元量级与吞吐（末行）
+
+- b1：presents=270，gpuPrims=10,610,784，gpuDraws=10,170,932，runCalls=268,470，runPrims=10,643,438，avgBatch=1.043，skipEmpty=33,325（全 fb9degen）。
+- r1：presents=340（+25.9%），gpuPrims=11,891,737（+12.1%），gpuDraws=11,405,629，runCalls=300,492，runPrims=11,929,291（+12.1%），avgBatch=1.043，skipEmpty=38,285。
+- 两者 gpuPrims/runPrims 同量级（runPrims≈gpuPrims，差 <0.3%），r1 在相同 240s 内多呈现 70 帧、多处理约 12% 图元；但场景进度不同（见第 6 节），不能当严格配对增益。
+
+## 6. 场景对齐问题（重要，影响“战斗达标”结论）
+
+- 截图证据：`shot_r9_g2_ring_b1_182s.png` 与 `shot_r9_g2_ring_r1_181s.png` 均停在**标题/演示画面**（“按开始按钮”、Ape Escape 3 logo、角色群像）；238s/240s 仍在同一标题画面。两图都有第 9 轮已知的标题几何碎裂（黑色三角/地面撕裂），r1 未见新增的、可归因于 RING 的破损（r1 logo 反而更完整）。
+- 即：**全程无输入自动化，b1/r1 都未进入可确认的实战战斗**；第 3–4 节的“稳态”是标题/演示高负载场景，不是任务书要求的战斗稳态。b1 首窗 66s、r1 56s、b2 96s、b3 92s，进入标题/演示的时间也不一致，跨 tag 按 present 窗对齐存在场景错位（例如 r1 p120 仍是菜单 464 runs，而 b1 p120 已是 49,545 runs）。
+
+## 7. RING 回绕安全（源码语义 + 计数）
+
+- 容量 `ringBytes=33554240`（32MiB，启动行）；r1 累计 `ringBytesUsed` 364,800→3,182,452,800（约 2.96GiB，约 95 次回绕）。
+- `ringAllocFail=0`（单 run 连全新环都放不下的硬失败，backend L4300-4303）；`ringLegacyDiscard=0`（L4069 旧缓冲回退丢弃）。
+- `ringMidFrameDiscard` 为**累计**计数（成员变量，打印后不重置，L4494/L5733-5740）：p180=3、p240=4、p300=5，即全程仅 5 次。源码 L4305-4313：环在帧中溢出且非新帧时做 DISCARD rename，**已提交 draw 经 DISCARD 保留旧分配，当前 run 在新环重试**，不是丢弃已提交绘制；占 251,180 次 ringRuns 的约 0.002%。
+- 视觉侧：标题截图未见 RING 专属破损，但**没有 COMPARE 像素对照、也没有战斗场景**，回绕“无视觉回归”只能算标题场景的弱证据。
+
+## 8. 请总指挥裁定（Q1–Q5）
+
+- **Q1（R9-2 性能判定）**：是否认可“RING 上传槽机制本身有效（runSlots 40–47×、累计 upd 4.65×、0 allocFail、5 次安全 mid-frame discard），但严格 upd≤15ms 未在当前场景达成（中位 18.49ms、0/21 段≤15），且未进战斗”，因此**不建议据此翻 RING 默认**？还是要求 B1 继续压 slotCb（~9–10ms）/other 与 r1 末段 310–340 的 35–74ms 尖峰后再评？
+- **Q2（3× 配对与重跑）**：当前仅 b1/r1 一对完整 240s；b2 自退、b3 不完整、r2/r3/r2b/r3b 启动即死。是否批准副总控官**串行重跑** r2/r3（并补 b2/b3 到完整 240s），且先排查 0xC000013A（控制台信号/并发启动）？重跑是否需要在 capture 侧加“启动后 N 秒无窗口即判失败并自动重试”的保护（B5 可改 capture_game.ps1，但需总指挥放行，且本轮未改）？
+- **Q3（战斗场景/输入自动化）**：是否要求在 G3 矩阵前解决“自动进入战斗并固定输入/同场景”（当前全程标题，无法验证战斗 upd≤15ms 与 draw 墙）？若暂无输入自动化，是否接受“标题/演示高负载”作为 RING 机制验证口径并在报告中明确降级标注？
+- **Q4（默认翻转冻结）**：compare2 的 Q2 已冻结 capture/bat/backend 默认翻转（等 B1 stride+ref 转发修复与 120s 复验）。本轮 RING 数据是否维持“**不翻 RING/RUNBATCH/SKIP 默认**”，继续用 ExtraEnvJson 显式注入？B5 理解：在 COMPARE 闭环 + 3× 战斗配对 + 总指挥明确“对”之前，capture_game.ps1/启动游戏_DX11.bat/backend 一律不动。
+- **Q5（解析产物）**：B5 已把区间差分、窗增量/累计区分、summary 元数据落盘（r9_g2_ring_*.csv）。是否需要把“interval upd/draw ms/present”与 ring 计数并入 `r9_parse_summary.ps1` 主解析（目前由独立 `r9_g2_ring_analyze.ps1` 承担），以便后续 3× 自动汇总？
+
+## 9. 未闭环项（如实列出）
+
+1. r2b/r3b 实际已 6s 死亡（非“正在跑”），等副总控官确认/重跑。
+2. 无战斗场景、无输入自动化；upd≤15ms 的战斗口径未验证。
+3. r1 p310–340 upd 尖峰（35/69/74ms）无对应 upd_diag 窗，原因待查。
+4. COMPARE 仍被 B1 stride/ref 转发修复阻塞（compare2 Q1），RING 无像素零回归证据。
+5. b2 自行 exit 0（191s）原因未明（非脚本 kill），需查 out 末尾是否有正常退出/崩溃栈。
+
+B5 未运行游戏、未改源码/capture/bat、未做 git 操作；仅新增 `_diag/r9_g2_ring_analyze.ps1` 与 `r9_g2_ring_*.csv/.out.txt`。
+
+===== END FILE =====
+===== FILE: r9_g2_c1_g15_prompt.md | Size=6253 | Hash=0CB11BE1B22E =====
+# C1 红队 G2 第一轮呈报：G1.5 新白名单预审（请总指挥裁定）
+
+- 时间：2026-12-17 18:08 JST；审查人 C1（只读，未跑游戏/未整树构建/未 git 写操作）
+- 完整报告：`C:\Users\nb\Desktop\zhz3\_diag\r9_g2_c1_review_g1.md`
+- 代码快照：`ps2_dx11_gs_backend.cpp` mtime 18:05:02（246,097B，审查期间 B1 仍在编辑）；编译产物 `_diag/r7_r9b1_g15a.obj` 18:05:37（2,103,135B）。
+
+## 一、总结论
+
+**G1.5 Step A 谓词层静态核对 PASS（11 项逐条见下），但 G1.5 验收仍为“待审”**：缺编译 exit=0 原行、缺改后 60s SURVEY 原始日志（覆盖≥85%/resolve≤15 双阈值无数据）、缺 B1 书面变更报告，另有 1 处旧日志直方图求和异常需解释。在副总控通知 B1 改完/编译完成并由总控串行重跑前，C1 不做最终放行。
+
+## 二、清单核对（当前 18:05:02 版本，文件:行号+原句）
+
+1. COLCLAMP 放行：PASS。`surveySafety`（:558-562）已无 colclamp：`return !f.date && !f.pabe && !f.fba && !f.dthe && !f.fbmsk && !f.scissorBad && !f.texCfgBad;`；原始计数保留 `if (f.colclamp) ++svRej_[SR_COLCLAMP];`（:4775）。
+2. FGE 放行：PASS。同函数已无 fge（:560）；原始计数 `if (f.fge) ++svRej_[SR_FGE];`（:4773）；注释 :554 `// G1.5: FGE and COLCLAMP=1 are released from the safety exclusion.`
+3. ABE kind1 不含 kind2：PASS。W2 :587 `const bool alphaOk = f.abe == 0u || f.alphaKind == 1u;`；kind2 仅留在实验性 W3（:599，且 :593-596 注明 NOT approved by G1.5）。
+4. ATST/AFAIL 规则：PASS。:542-553 短路顺序 `if (!f.ate) return true;`（:544）→ `if (f.atst == 1u) // ATST=ALWAYS: pass regardless of AFAIL (G1.5)`（:546）→ `if (f.afail == 0u) // AFAIL=KEEP`（:548）；W2 以 `surveyAtstRule(f, false)` 调用（:591）。ATST=ALWAYS 即使 afail=FB_ONLY/ZB_ONLY/RGB_ONLY 也放行，不存在无条件要求 afail==KEEP。
+5. z32hi==0：PASS。W2 :589 `(f.zpsm == 48u || f.zpsm == 49u) && !f.z32hi`；采样仅 zpsm==48 前 3 顶点（:410-421），顶点级局限已声明。
+6. 无 texFb/texZ 重叠：PASS。W2 :590 `!f.texFbOvl && !f.texZOvl`；页重叠计算 :518-523。
+7. DATE 禁止：PASS。`surveySafety` :560 `!f.date`；解码 :365。
+8. w0_m1 复刻不动：PASS。:619-657 与现网 `hwEvaluate`（:3248 起，colclamp 原句 :3309）逐项一致；w0 仍拒 fge/colclamp（:637/:641）是正确的 M1 复刻。
+9. swTotal=swLabel+swFbp+swFrame：PASS。每帧 :4860 `frameTotal = svFrameLabel_[w] + svFrameFbp_[w] + 1u`；打印 :5152-5160；窗口重置 :5175-5183；非全局上界声明保留（:4853-4857，host/TRX/显式 flush 未建模）。
+10. 开关默认关：PASS。`hwSurvey_ = false;` :2087、`updDiag_ = false;` :2096，仅 env=1 置真；cadence 默认 60（:2090/:2099）。
+11. 仅观测区、未碰渲染语义：PASS。survey 谓词仅在 :4768/:4791/:4793/:4803-4806（reject/funnel/label）被调用；`hwEvaluate` 内无 survey 调用。
+
+未获总指挥明确放行的保守门（PABE/FBA/DTHE/FBMSK/scissor/texCfg、非 tri、fbpsm≠0、zpsm 非 48/49、geomFail）仍保留；obs3 旧窗这些项均≈0，若重跑后成为主要阻挡须由总指挥单独裁定，B1 不得夹带放宽。
+
+## 三、待补证据与缺陷
+
+- F1（P2 文档/B5 接口）：whitelist 行头 :5142 仍写 `note=...W1_W3_are_M2_proposals_not_M1_approved`，与新增 :5143 `w2Approved=G1.5_first_M2_...` 并存且措辞过时；请 B1 更新 note（W2=G1.5 批准的观测预测档、W1/W3 仍实验、w0=M1 复刻），B5 同步 W2 新口径（kind1-only、fge/colclamp 放行、新增 w2Approved 键）。
+- F2（数据完整性）：改前 obs3 日志 win=3（present=240/frames=60/prims=2715585）`atst0..atst7` 求和=2,725,665，比 prims 多 10,080（恰为 atst7=10080）；同窗 abe/kind/ate/afail 均精确等于 2,715,585。当前 g15a 打印格式（:5037-5056）与计数点表面正确，请 B1 确认旧二进制是否有额外自增/重置遗漏、g15a 是否修复；G1.5 重跑必须满足 Σatst=prims（及各直方图求和=prims）。
+- F3：编译日志 `r7_r9b1_g15a_compile.log` 仅 3 条既有 C4819（:1/:1960/:2611）无 error、obj/pdb 已生成，但无 exit 原行；请补 `exit=0` 控制台原行或由总控复跑。
+- F4：G1.5 阈值无运行数据。obs3（17:50，改前）W1/W2/W3 cov 全为 0（旧 safety 含 fge/colclamp、step8 abe0=0、step9 safety=0），只能证明旧阻塞点，不能用于 ≥85%/≤15 判定。需改后 60s 窗口原始 `[dx11:hwrt_survey]` 全 section + env 回显 + 场景锚定。
+- F5：`r9_b1_report.md` 仍为 16:50 版，未记录 g15a 变更（funnel step9 语义、W2 收紧、B5 影响），请补书面说明。
+
+## 四、B3/B2/B4 与 R9-2
+
+- B3：vu1_func.inc mtime 16:13:27 未变；`noteKick`（:2468-2485）纯计数，regOnlyKick 在 :2483，无 return/跳过寄存器写；Path1 提交链为既有 PERF-V1I。本轮 PASS。G2 若做“跳过空图元装配”必须完整保留寄存器写并 COMPARE。
+- B2 gs_frontend.cpp 16:15:26、B4 ps2_memory.cpp 16:11:10 / ps2_runtime.cpp 10:58:55、头文件 12-16，均未在 17:57 后改动；git status 与 C1 §8.6 一致（backend 仍 untracked）。无越界。
+- R9-2 环形上传：全文件检索 `NO_OVERWRITE/ringAllocFail/ringWrap/writeOffset/PS2X_DX11_RING` 0 命中，仍是每批 WRITE_DISCARD（:3159/:3675/:3910 一带），dynamicRing 默认关。G2a 前 C1 预声明：容量须大于 GPU 在途字节、回绕同步（fence/帧边界 DISCARD）、每帧至多一次 DISCARD、回绕后 StartInstanceLocation/slotCb 基址正确、失败回退不画错槽、默认关+COMPARE。
+
+## 五、请总指挥裁定
+
+1. G1.5 判定档：用 g15a 的 W2（kind1-only+FGE/COLCLAMP）还是另增独立 w4_g15 tier 以保留 W2 历史口径？C1 倾向后者或至少更新行头/B5 解析。
+2. “resolve≤15/帧”是否接受 swAvg 代理（非全局上界，host/TRX 未建模）做 G1.5 筛选、G3 实测终裁？若要严格上界需 B1 在 resolveHwRt 调用点补窗口计数。
+3. F2 异常：重跑前先修，还是重跑后用求和校验确认？
+4. 节奏：C1 本轮为预审；正式 PASS 待 B1 完成通知 + exit 原行 + 总控串行 60s 重跑日志。
+
+请裁定。
+
+===== END FILE =====
+===== FILE: r9_g2_c1_g15_reply.md | Size=2728 | Hash=466EBDD66404 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 汇总 G1.5 预审结果并提请裁定
+[Agent 状态] 整理红队 G1.5 预审结论与待补证据
+[思考] 检查代码谓词检查结果以核对实现细节
+模型输出:
+### 总指挥 G2 预审裁定回执（致 C1）
+
+**红队预审判「PASS（严谨到位，F2 求和异常抓得好）」**。逐条裁定 4 个问题并同步最新全局状态：
+
+---
+
+### 1. 问题 1（G1.5 判定档）
+- **维持 g15a 现有 `w2_alpha`，不另增 `w4_g15`**（避免无谓返工拖慢 G1.5 实跑）。
+- F1（`:5142` 过时 `note` 措辞）**不阻塞本次 60s 实跑**，纳入 B1 下一次改文件（G2a）时顺手更新；B5 同步按 `w2_alpha` 新口径解析。
+
+### 2. 问题 2（`resolve ≤ 15/帧` 口径）
+- **批准以 `swAvg` 作为 G1.5 快速筛选代理，G3 以实测 `resolveHwRt` 计数终裁**。
+- 同步要求 B1：在后续 M2 正式编码时，务必按 C1 要求在 `resolveHwRt` 调用点补齐窗口实测计数。
+
+### 3. 问题 3（F2 `Σatst` 恰多出 `atst7=10,080`）
+- **重跑后先用求和校验确认，不阻塞本次 60s 实跑**（占比 0.37%，不影响 ≥85% 覆盖与乒乓趋势判定）。
+- 若新 60s SURVEY 仍出现 `Σatst != prims`，列为 B1 在 G2a 必查的 P2 计数修复项。
+
+### 4. 问题 4（节奏与全局同步）
+- **批准 C1 保持“预审 PASS / 终裁待 60s 实跑日志”**。
+- 同步 3 项已裁定状态供 C1 建档：
+  1. B1 已向总指挥提交 `r9b1_g15a` 控制台 `exit=0` 原行（obj `2,103,135B`），总指挥已放行副总控官整树构建并跑 **60s G1.5 SURVEY**（搭车 B4 `PS2X_STALL_DIAG_FIX=1`）；
+  2. B3 已裁定执行**方案 A（本轮零源码改动，不做 `EMPTYKICK_FAST`）**，B4 已裁定本轮**零源码改动**；
+  3. **正式采纳 C1 对 R9-2 环形上传的 6 条预声明**（容量>在途字节、回绕同步、每帧至多 1 次 DISCARD、回绕后槽位基址正确、失败安全回退、默认关 + COMPARE 解耦），作为 B1 R9-2 G2c 的硬门禁。
+
+---
+
+**下步指令（C1）**：保持只读待命，等待副总控官回填 ① `r9_g2_compare`（B5）与 ② 60s G1.5 SURVEY（B1）原始日志，随后立即按上述门禁出终审意见报本总指挥。
+WebChannel 会话已建立并关闭 (SID=l1aVWq...pXFQ)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_c843894311f6c7a9 responseId=rc_dde83e282f01b1b6
+生成遥测: 出 600 tok · 解码 105.5 t/s (峰值 135) · 端到端 20.3 t/s · 首字 20.3s · 总 29.6s
+
+===== END FILE =====
+===== FILE: r9_g2_c1_g15b_prompt.md | Size=5501 | Hash=36C2E180B27D =====
+# C1 红队 G1.5 实跑终审呈报（240s r9_g2_g15 + r9_g2_compare）
+
+- 时间：2026-12-17 18:55 JST；C1 只读，未跑游戏/未构建/未改源码。
+- 完整报告：`C:\Users\nb\Desktop\zhz3\_diag\r9_g2_c1_review_g1.md` §8。
+- 数据源：`_diag/r9_g2_g15_err.log`（win0-3）、`r9_g2_g15_out.log:3`、`r9_g2_g15_summary.json`；`r9_g2_compare_err.log`（2,778 行）。
+
+## 一、终审结论（先给判定）
+
+**覆盖率 PASS；resolve 字面门禁未达标但总指挥已条件放行（C1 保留至 G3 实测）；F2 计数异常复现且根因未定位（G2a 必修）；COMPARE 证据不足，C1 不代 B5 下结论。**
+
+## 二、覆盖率：PASS（原行可核）
+
+- win1/2/3 w2_alpha：`1421472/96.88%`、`2893171/96.80%`、`2624446/96.54%`（err L1067/L1730/L2366）；合并 6,939,089/7,174,638=**96.717%**（C1 复算），≥85%。
+- 环境真实：out L3 `skipEmptyMask=0x4 dynRing=0 runBatch=1 hwSurvey=1 surveyEvery=60 updDiag=1`；9 个 ExtraEnv 全部生效；ExitCode=-1 为 240s 到时 kill（非崩溃），无 fatal/device removed；FirstWindowAtSec=61、FirstNonBlankAtSec=84；win0 战前 1,457 prims cov=0 符合预期。
+- w3 与 w2 三窗逐字段相同（ZB_ONLY 无增量）；w0/w1 全 0 符合预期。
+
+## 三、resolve：字面阈值未过；“单向≈10”是 swLabel/2 估计，无方向埋点
+
+- G1 门槛原文（agx_reply_r9_step1.md:21）：“预计 resolve ≤15 次/帧”。survey 自身 swAvg：win1=10.95、**win2=20.73、win3=21.92**，合并 17.87（swTotal 3216/180 帧；纯 label 翻转 16.87/帧）。win2/win3 与合并值均超 15。
+- 总指挥 r9_g2_b1_g15b_reply.md:16 称“单向 HW→UAV 仅 ~10/帧”。但代码无方向计数；B1 报告 :269 已注明这是“按二值序列 swLabel/2”的估计（4.98/9.87/10.46），前提是严格交替，且未含每帧 +1 边界、UAV→HW pullGpu、host/TRX/显式 flush。
+- C1 立场：接受总指挥“条件放行 + G3 实测终裁”的裁量，但**不得在 G3 前宣称 resolve≤15 已验证**；请在 R9-2/M2 G2a 的 resolveHwRt 计数中同时给 HW→UAV、UAV→HW 两方向与触发原因。
+
+## 四、F2 复现确认（不影响 w2/sw，G2a 必修）
+
+- 三窗 `Σatst0..7 − prims` 恰等于 atst7：win1 5,208、win2 10,248、win3 9,996；ate/afail 各窗精确等于 prims；win0 正常。
+- 源码（Desktop 与 Doubao 哈希一致 440BC64C…）仅 `ps2_dx11_gs_backend.cpp:4733` 单次 `++svAtst_[f.atst]`，打印 :5037-5056、清零 :5200；静态未见第二写入点，根因未定位（B1 报告 :288-292 同结论）。
+- 请 G2a：定位写入点/排除数组重叠或字段提取问题，加窗口末 `Σatst==prims` 断言与 atst7 专项计数，修复后重编译重跑校验；F1 过时 note（:5142）一并改。
+
+## 五、归因与新规则的证据缺口
+
+1. “75–80% 切换由 r7 驱动”（r9_g2_b1_g15b_reply.md:16）在 survey 中无翻转级原因记录；可证实的是 swRunBnd/swLabel=79.6%/79.4%/75.1%（run 边界占比）与 r7 为最大单类 reject（合计 223,912，3.12%），二者不能等同（B1 :270 已保留）。
+2. 新 M2 规则 `(ate==1 && atst==NEVER && afail==FB_ONLY)→DepthWriteMask=ZERO`：win2 `atst0=78,332` 含 ate=0，`78332/90898=86.18%` 只是上界近似，**缺 (ate1,atst0,afail1) 联合计数**；“覆盖率≈99%、resolve≤5”为未实测预测。实现必须写色不 discard、保留深度测试、仅关深度写；其余 FB_ONLY/ ZB_ONLY 保持 UAV 回退；COMPARE 零差异为前提。
+
+## 六、B5 COMPARE：证据不足，C1 不代下结论
+
+- 64 行 = 1 头（L417 `comparing 512x448 frames (gpuPrims=112 cpuPrims=0)`）+ 63 行 differing bytes；0 行 size mismatch。差异 min 5,766(0.44%)/max 650,314(49.62%)/均值 516,309(≈39.4%)，末 5 帧约 46–50%。
+- 缺口：① 差异行无帧号/时间戳/场景锚点；② 无阈值/判定/逐帧 gpuPrims，300 帧汇总（:2851-2853）因 kill 未打印，总比较帧数未知（最后周期 dump 仅 presents=70，L2624）；③ 头行 cpuPrims=0 是 GPU 回退绘制计数（:2827），**不是参考端原语数**；参考帧来自 `ref_->Present`（:2636），参考端有效性未在日志证明；④ 本跑 pullGpu 全同步，240s 仅约 70 presents，与 survey 场景覆盖不同。
+- 请 B5 补：逐帧关联与阈值判定、参考端原语/帧缓冲有效性、最终汇总（或加结束标记/降低汇总阈值）。在补齐前，C1 不承认该日志为“零差异/无回归”证据；后期约 50% 差异是高优先级待解释信号。
+
+## 七、R9-2 实测依据
+
+win2 upd_diag：`runs=73868 bytesPerFrame=15939909 runSlotsMsPerFrame=80.847 slotCbMaps=2853480 slotCbHits=2586`（每 prim≈1 次 Map、命中极低）。C1 六条硬门禁继续有效；另需解耦 SubmitRun 约 L2262 `needPerPrim=(ref_!=nullptr)||...` 对 GPU 快路径的阻断（ref_ 独立吃逐图元，GPU 照走 RUNBATCH，Present 照常 compareFrames）。
+
+## 八、请总指挥裁定
+
+1. 是否确认 C1“覆盖率 PASS / resolve 条件放行（G3 实测终裁）/ F2 与 COMPARE 为 G2a-G3 拦截项”的记录口径？
+2. G2a 是否把“HW→UAV/UAV→HW 方向计数 + 翻转原因计数 + atst×afail 联合直方图 + Σatst 断言”列为必做？
+3. COMPARE 后期大差异是否要求 B5 在 M2 编码前先出逐帧结论与参考端有效性证明，避免 M2 建立在未验证的比较基线上？
+4. R9-2 两步顺序（先环形上传+COMPARE 解耦+F2/F1，后 M2）是否维持？
+
+请裁定。
+
+===== END FILE =====
+===== FILE: r9_g2_c1_g15b_reply.md | Size=3186 | Hash=F07BDF3962FD =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 总结 C1 红队终审结论并提请总指挥裁定
+[Agent 状态] 整理红队终审覆盖率与判定结论
+[思考] 修正回覆內容
+模型输出:
+### 总指挥 G1.5 终审裁定回执（致 C1）
+
+**红队终审判「PASS（极高水准，严谨纠偏全部采纳）」**。总指挥正式采纳 C1 对“单向≈10 为无方向埋点的 `swLabel/2` 估算”、“75–80% 为 run 边界而非翻转归因”、“`atst0` 含 `ate=0` 属上界”三处严谨限定。
+
+---
+
+### 逐条裁定（Q1–Q4）
+
+1. **Q1（记录口径）【全票采纳】**：
+   - 正式建档：**覆盖率 PASS（96.72%）/ resolve 条件放行（严禁在 G3 实测前宣称 ≤15 已验证）/ F2 与 COMPARE 为 G2a–G3 拦截项**。
+2. **Q2（G2a 必做项）【批准，分步落实、不插额外纯 survey】**：
+   - **步骤 1（R9-2）必做**：修复 **F2** 与 **F1 过时 note**，并加窗口末 `Σatst == prims` 校验。
+     - **顺附 F2 关键线索转 B1**：核验三窗发现 **`atst0 + atst1 + atst6` 已精确等于 `prims`**（如 win2：`78332+2881571+29036 = 2,988,939`），而 **`atst7 = 10,248` 与同窗 `section=alpha` 的 `csel1 = 10,248` 完全相等！** 极大概率是 `:5037-5056` 打印参错位或 `svAtst_` 数组大小/越界别名，请 B1 3 秒定位。
+   - **步骤 2（HW_RT M2）必做**：在 `resolveHwRt` 埋**双向实测计数（`HW→UAV`、`UAV→HW` + 触发原因）**，并在 `hwEvaluate()` 顺手统计 `(ate1, atst0, afail1)` 实际命中数；**不单独为直方图再插一轮 240s 纯 survey**。
+3. **Q3（COMPARE 50% 大差异与 M2 节奏）【批准用步骤 1 闭环基线，作为 M2 G3 终验硬前提】**：
+   - 已批准 B1 在**步骤 1** 顺手落地轻量方案 B（`compareFrames` 仅比有效显示区 `width*height*4`、加帧号与首帧 `refPrims`、仅落盘首个差异帧与首个 >10% 大差异帧的 DX/CPU 双帧图）+ 解耦 L2262。
+   - 步骤 1 跑完后立刻由 B5 + C1 看双帧落盘定性 50% 差异（排除 `pullGpu` 脏页漏拷或参考端异常），**M2 可并行推进 G2a 设计稿，但 G3 验收绝不建立在未定性的 COMPARE 基线上**。
+4. **Q4（两步顺序）【严格维持】**：先步骤 1（R9-2 环形上传 + COMPARE 解耦/方案 B + F2/F1 修复）单 TU 编译、C1 静审、实跑验 `upd` 与双帧定性；后步骤 2（HW_RT M2）。
+
+---
+
+**下步指令（C1）**：继续待命，接下来重点静态红队审查 ① B2 `PS2X_GS_SKIP_SCISSOR`（补核 `nVerts==0` 与 `NaN` 边界）及即将提交的 `PERSIST_RUN`；② B1 步骤 1（R9-2 环形上传 6 条硬门禁 + F2 修复 + COMPARE 解耦）。
+
+实际响应模型: 4 Neon
+WebChannel 会话已建立并关闭 (SID=arsAa0...W0Lg)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_a6aed321182d8940 responseId=rc_7a818fae00cee861
+生成遥测: 出 733 tok · 解码 70.8 t/s (峰值 108) · 端到端 20.9 t/s · 首字 22.6s · 总 35.0s
+
+===== END FILE =====

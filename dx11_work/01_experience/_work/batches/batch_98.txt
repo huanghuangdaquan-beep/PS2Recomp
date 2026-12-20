@@ -1,0 +1,598 @@
+﻿===== FILE: r10_b4r_g2-0-hw_report.md | Size=30860 | Hash=E4E05FED6EC2 =====
+# B4R · G2-0-HW 硬件静态审计报告（EE 调度/内存/DMA/IOP 硬件路径）
+
+- 子代理：B4R　步骤：G2-0-HW　日期：2026-12-18
+- 通道纪律：Gemini 4 Neon 单通道；未调用 chatgpt-web-mcp、未等待 GPT 回执、未传 `-IncludeGpt`。
+- 方法：纯静态只读。未运行任何 exe/测试程序，未编译、未写临时文件/探针，未改源码/CMake/脚本/测试/配置，未做 git 写操作；本步仅在 `_diag\r10_b4r_*` 落盘。
+- 分区：`ps2xRuntime/src/lib/Kernel/EeScheduler.cpp`、`ps2xRuntime/src/lib/ps2_memory.cpp`、`ps2xRuntime/src/lib/ps2_runtime.cpp`、`ps2xIOP/**`（排除 tests）、`ps2xRuntime/src/lib/platform/**`（任务书 `platform/**` 实际落盘路径）、`scripts/run.ps1`、根 .bat、`_diag/capture_game.ps1`。
+- 口径：未实测项一律标「未证/待复现」；每条缺陷给文件:行号、原文摘录、证据推导、影响、风险等级、建议修法、是否需复现、与 28 条台账重复与否。
+
+## 一、基线取证（只读，哈希/行数本轮复核）
+
+| 文件（相对仓根 `ApeEscape3_Recomp\`） | 行数 | 字节 | SHA256 |
+|---|---|---|---|
+| `PS2Recomp\ps2xRuntime\src\lib\Kernel\EeScheduler.cpp` | 3897 | 151693 | `C1653803888355848BD108222B1A02A22CB5CD09C3039DE78CE17F6D44FF2B1A` |
+| `PS2Recomp\ps2xRuntime\src\lib\ps2_memory.cpp` | 5424 | 245068 | `5DC747D8C50574BD1E3C227E80372AD4AF7F1CEE647065599B2C62197DC91D0B` |
+| `PS2Recomp\ps2xRuntime\src\lib\ps2_runtime.cpp` | 11687 | 506777 | `F5389A24DB2BA8E64B741B7EBFDC7662DD9CCF25D0D13C50DF01BB605C16C191` |
+| `PS2Recomp\ps2xIOP\src\emulator\core\iop_cpu.cpp` | 500 | 17764 | `8A03BD41D16DC6CCF2B82B0B37FE974F2410EC0F96CBF54BA4FD14A5ECB3BF68` |
+| `PS2Recomp\ps2xIOP\src\emulator\core\iop_memory.cpp` | 371 | 13240 | `0AB74B4572079E4B6A9AD062AF91729737E0E9F98468C82C61179EDB7AC5A055` |
+| `PS2Recomp\ps2xIOP\src\emulator\iop_emulator.cpp` | 1183 | 50251 | `A4C40D502D7494FD12C0B03E2F53CAF35D1F03C242424B031F2D7FE25C75D44F` |
+| `PS2Recomp\ps2xIOP\src\emulator\imports\iop_intrman.cpp` | 113 | 3659 | `F5B156FACE8973B7C1B425EEAC2A385A84C15252CC9C03E78F1AD2739C19F3C4` |
+| `PS2Recomp\ps2xIOP\src\emulator\imports\iop_timrman.cpp` | 476 | 17200 | `4499AD213FA6661D967BE82F12AC1D84620BCA4A31621DD5E86776C3AA0D8928` |
+| `PS2Recomp\ps2xIOP\src\emulator\imports\iop_vblank.cpp` | 154 | 5509 | `A37844A907A89AC239281667ED1C2BD89F69A73ADBCCCFAD36999A9204617504` |
+| `PS2Recomp\ps2xRuntime\src\lib\platform\ps2_sdl_platform.cpp` | 3922 | 157674 | `FA5F4EB2141AB7D60E58DEE3ACCD609DF831FDF6B9B68346708495B143A513D0` |
+| `PS2Recomp\ps2xRuntime\src\lib\platform\ps2_dx11_present.cpp` | 769 | 30637 | `B1B30BCEA03D56FE3AAD6D9B79FBBF3B7E14E3E55B0D1353F9CFCF0316D2AFA4` |
+| `scripts\run.ps1` | 153 | 5704 | `36019AE27A0F918134370D1E135D403FD5EBD66F5F49D6ABEEAA26A449A69845` |
+| `启动游戏.bat`（仓外根目录 `zhz3\`） | 38 | 1220 | `158ED05E2E6E0228FDFE986DB41C3EAAB6DD04A3C194AE8631194B871A8DD222` |
+| `启动游戏_DX11.bat`（仓外根目录 `zhz3\`） | 46 | 1796 | `04F62554A9AD922BEC54BC8BFCE7415331BF9F436BBCFDBB9DA7C33EA1FCCEE5` |
+| `_diag\capture_game.ps1` | 983 | 33714 | `D2DA777CB6043E3F4F529A00E61F3962EF821F3833F0D2DF13DD89E17BD30040` |
+
+与 G1 基线快照一致项：EeScheduler.cpp、ps2_memory.cpp、ps2_runtime.cpp、iop_cpu.cpp、run.ps1、两个 .bat、capture_game.ps1 哈希未变。
+
+## 二、硬件静态审计发现（HW-B4R-NN）
+
+### HW-B4R-01　PresentLatchWorker 静态裸指针 + detached 线程，reset/析构不排空、不 join（关联台账 #03，非新增重复）
+
+- 文件:行号：`ps2xRuntime/src/lib/Kernel/EeScheduler.cpp:2796-2841`；析构 `443-447`；reset `449-528`；runtime 析构 `ps2_runtime.cpp:2596-2647`；GameThread 生命周期 `ps2_runtime.cpp:9232-9265`、join `11033-11036`。
+- 原文摘录：
+  - `2798: static PresentLatchWorker *w = new PresentLatchWorker(); // leaked on purpose: detached worker outlives static destruction`
+  - `2816: std::thread([w = w]() { ... 2819: for (;;) { 2821: w->cv.wait(lk2, [&] { return w->pending; }); ... 2834: w->pending = false; } 2836: }).detach();`
+  - `443: EeScheduler::~EeScheduler() { ... 446: requestStop(); }`（仅请求停止，无 join/排空）
+  - reset `485-509`：清 `m_insideInterrupt/m_pendingEeTimerInterrupts/stopRequested`、`resetEeTimers()`，未触碰 `w`。
+- 证据/推导：worker 为函数内 static 单例，线程 detached；`w->gs` 为外部 `GS*` 裸指针（2787/2805/2825）。`EeScheduler::reset()` 在二次启动路径（`ps2_runtime.cpp:9251`）被调用，但不停止/排空/join 旧 worker；`~EeScheduler` 只 `requestStop()`。若旧线程仍在 `ps2_gs_async_wait_ticket`/`latchHostPresentationFrame` 上阻塞，析构/重置后存在悬空引用；二轮启动 `started==true` 线程已退出或仍持旧 `GS*`。
+- 影响：退出/重置/二次启动路径下的悬空 GS 引用、跨实例状态串扰、线程泄漏；最坏情况崩溃或帧闩存到已释放对象。
+- 风险等级：中（生命周期条件风险，G1 Gate 已列携带复核项；竞态复现尚未完成）。
+- 建议修法（仅设计，待批准）：将 worker 纳入 `PS2Runtime`/`EeScheduler` 实例所有权；worker 增加 `stop` 标志 + 条件变量；reset/析构顺序：置 stop → `cv.notify_one()` → `join()` → 清空 `GS*`；支持干净重建，避免 static 泄漏；补启动→重置→退出多轮压力测试规格（见 §三 #03）。
+- 是否需复现：是。复现方式（待批准后调度）：N 轮 `run()→reset()→run()→退出` 压力循环，观测线程数、GS 引用计数、析构后无访问；本轮静态未跑。
+- 与 28 条重复：**关联 #03**（台账第 9 行，EeScheduler.cpp:2798-2836 同一根因）；本条为 G2 复核补充的行号与析构/reset 路径证据，不另立重复项。
+
+### HW-B4R-02　IOP INTC_STAT 状态位全链路未置位，CPU 中断挂起条件永不满足（新发现）
+
+- 文件:行号：`ps2xIOP/src/emulator/core/iop_memory.cpp:219-244`；`ps2xIOP/src/emulator/iop_emulator.cpp:329-342`；`ps2xIOP/src/emulator/imports/iop_intrman.cpp:95-111`；`iop_vblank.cpp:101-133`；`iop_timrman.cpp:417-465`。
+- 原文摘录：
+  - `iop_memory.cpp:221: case 0x1F801070u: return m_interruptStatus;`（INTC_STAT 读回）
+  - `236: case 0x1F801070u: m_interruptStatus &= value;`（写 1 清，全仓未见任何置位 OR 操作）
+  - `iop_emulator.cpp:336: const bool pending = memory.interruptControl() != 0u && (memory.interruptStatus() & memory.interruptMask()) != 0u;`
+  - `intrman.cpp:104: (void)executor.executeGuestFunctionWithBudget(handler->second.function, ...)`（handler 经 direct call 派发，不经 COP0 异常）
+- 证据/推导：全 IOP 目录 grep `setInterruptStatus` 仅出现于头文件声明/内联（`iop_memory.h:66`）、reset 清零（`iop_memory.cpp:36`）与写清除（237）；vblank/timrman/intrman/DMA 完成均未向 `m_interruptStatus` 置位。SPU DMA 完成只写 SPU2 状态 `0x1F900344/0x1F900744`（`iop_memory.cpp:256-263`），不是 INTC_STAT。因此 `checkInterrupt` 的 `pending` 恒为 false，R3000 COP0 IRQ 异常路径（`iop_emulator.cpp:339-340`）永不触发；handler 由服务循环直接 guest 调用绕过。
+- 影响：若 IRX/游戏代码轮询 INTC_STAT 判断中断挂起、或依赖 COP0 异常入口保存上下文，会读到恒 0 并走错等待分支；当前 direct-dispatch 模型下已注册 handler 仍被调用，但 STAT 寄存器语义与硬件不符。
+- 风险等级：中（覆盖/语义缺口；未实测标题是否轮询 STAT，标「未证」）。
+- 建议修法（仅设计）：在 IRQ 源（vblank start/end、timer compare/overflow、DMA 完成、CDVD/SIF 事件）派发时按位 OR 入 `m_interruptStatus`；guest 写 1 清保持；核对 intrman 直接派发与 COP0 异常两条路径的一致性；补 INTC_STAT 读写单测。
+- 是否需复现：是。复现方式：既有 IOP 测试程序/标题日志观察 IRX 是否等待 STAT 位；本轮按禁令未运行测试 exe。
+- 与 28 条重复：不重复。台账 #02 为 JALR 指令语义，本条为中断控制器寄存器模型缺口。
+
+### HW-B4R-03　IOP 调度循环 `catch (...)` 静默吞掉所有异常，无日志、无失效标记（新发现）
+
+- 文件:行号：`ps2xIOP/src/emulator/iop_emulator.cpp:749-817`。
+- 原文摘录：`814: catch (...) { // Runtime scheduling must never throw through EeScheduler::accountCycles(). }`
+- 证据/推导：`runCycles` 整段 try 包住 DMA/回调/定时器/线程切片执行；异常被无条件吞掉，循环继续。`servicingDmaInterrupts`/`servicePendingGuestCallbacks` 内部在重抛前复位 servicing 标志（663-667、704-708），但顶层 `catch(...)` 不记录异常类型/PC/指令/寄存器，也不标记 IOP 失效。
+- 影响：IOP 非法指令、越界访存、guest 回调异常被静默；后续周期可能在损坏状态上继续执行，故障定位困难，错误被推迟到表现为画面/音频异常。
+- 风险等级：中。
+- 建议修法（仅设计）：顶层 catch 至少记录一次异常类型/当前 PC/指令字/线程 id；设置 IOP 失效标志，停止后续 guest 调度并向上层报告；区分可恢复的 guest 异常与宿主异常。
+- 是否需复现：是（注入非法指令/越界写观察行为；本轮未做）。
+- 与 28 条重复：不重复。
+
+### HW-B4R-04　idle 跳过提示 `idleSkipUntil` 未被内存写包装清空，与注释声称的清除口径不符（新发现）
+
+- 文件:行号：`ps2xIOP/src/emulator/iop_emulator.cpp:270-292`、`749-806`、`938`、`963/969/975/1003/1092`。
+- 原文摘录：
+  - 写包装：`270: void write8(...) { memory.write8(...); schedulePendingDma(); }`（276 write16、282 write32 同构；均未置 `idleSkipUntil=0`）
+  - 跳过：`755: if (idleSkipUntil != 0u && totalCycles + cycles < idleSkipUntil) { totalCycles += cycles; return; }`
+  - 注释：`753: // until `idleSkipUntil` (...), nothing can happen before`；`754: // Every external entry point (RPC, SIF, module load, memory write, reset) clears the hint.`
+  - 已清入口：reset 239、loadModule 963/969、stopModule 975、RPC 1003、`onSifTransfer` 1092。
+- 证据/推导：注释声称「memory write 清空 hint」，但 emulator 宿主内存写包装 270-286 只调 `schedulePendingDma()`，未清 `idleSkipUntil`。若 IOP 处于 idle 跳过窗口，此后经该路径写入触发的 DMA/回调会被挂到 `pendingDmaInterrupts`/`pendingGuestCallbacks`，但要等到旧 `idleSkipUntil` horizon 才被服务（789-801 的 horizon 重算只在非 idle 迭代发生）。
+- 影响：idle 期间新到达的外部事件响应延迟到旧唤醒点；是否真实命中取决于写路径是否都经过已清 hint 的 `onSifTransfer`/RPC 入口。
+- 风险等级：中低（待复现；需确认是否存在绕过 SIF/RPC 的 MMIO 写触发路径）。
+- 建议修法（仅设计）：在 `write8/write16/write32` 包装内一并 `idleSkipUntil = 0`，或让 `schedulePendingDma`/回调入队路径无条件失效 idle hint；补 idle 窗口内事件到达的时序单测。
+- 是否需复现：是。
+- 与 28 条重复：不重复。
+
+### HW-B4R-05　IOP DMA 仅 SPU0/SPU1 通道建模，其余 IOP DMA 通道无传输模型（新发现/覆盖缺口）
+
+- 文件:行号：`ps2xIOP/src/emulator/core/iop_memory.cpp:10-14、250-276`；`iop_emulator.cpp:713-747`（SPU2 autoDMA 半缓冲）。
+- 原文摘录：
+  - `10: constexpr uint32_t kDmaSpu0Chcr = 0x1F8010C8u; 11: kDmaSpu1Chcr = 0x1F801508u;`
+  - `250: if ((address != kDmaSpu0Chcr && address != kDmaSpu1Chcr) || (value & kDmaStart) == 0u) return;`
+  - `272: m_dmaStart = DmaStart{ secondCore ? kDmaSpu1Irq : kDmaSpu0Irq, std::max<uint64_t>(transferWords * 2u, 64u) };`（只排 IRQ，无实际搬运）
+- 证据/推导：IOP DMA 通道中只有 SPU0/SPU1 的 CHCR 被识别；完成后按估算周期挂起 IRQ，不执行内存↔SPU 数据搬运。CDVD、DEV9、SIF0/SIF1/SIF2、SPU2 常规通道未在 `iop_memory` 建模；SPU2 `sceSdBlockTrans` autoDMA 半缓冲由 `serviceBlockTrans` 单独轮询读 RAM 喂 mixer（713-747）。
+- 影响：走其他 IOP DMA 的 IRX 数据搬运不会发生；若标题/IRX 依赖该路径，表现为音频/存档/光盘数据缺失。当前是否被上层 HLE stub 覆盖需逐条核对。
+- 风险等级：中（覆盖缺口；未实测，标「未证」）。
+- 建议修法（仅设计）：先梳理标题实际使用的 IOP DMA 通道清单，按通道补齐 CHCR/BCR/MADR/TADR 与搬运语义；SIF 通道与 EE 侧 SIF/RPC 对齐；未覆盖通道在诊断中显式告警而非静默。
+- 是否需复现：是（通道使用清单 + 标题实测）。
+- 与 28 条重复：不重复。
+
+### HW-B4R-06　EE 侧 IPU 通道仅探针日志不拷贝；SIF 通道在 ps2_memory 无直接传输路径（新发现/覆盖缺口）
+
+- 文件:行号：`ps2xRuntime/src/lib/ps2_memory.cpp:3039-3089`（IPU 探针）、`3115-3135`（仅 VIF0/VIF1/GIF 入队）、`4085-4234`（SPR normal/chain）。
+- 原文摘录：
+  - `3039: if (ipuProbeOn() && (channelBase == 0x1000B000u || channelBase == 0x1000B400u)) // PROBE-IP1` 块内只构造 hex 日志（3056-3086），不写目标缓冲。
+  - `3115: if ((channelBase == 0x1000A000u || channelBase == 0x10009000u || channelBase == 0x10008000u) && ...)` 入队 GIF/VIF1/VIF0；其余通道（SIF0 0x1000C000、SIF1 0x1000D000、SIF2 0x1000E000 段）在本文件无直接 DMA 传输分支。
+- 证据/推导：IPU-DMA 3/4 通道当前为诊断探针；MPEG/IPU 解码若未在 EE stub/GS 层 HLE 覆盖，解出的数据不会落地。SIF 通信依赖 `ps2_stubs`/RPC 层（`ps2_runtime.cpp:9182` `resetSifState` 等），本文件不承载其 DMA 搬运。
+- 影响：MPEG 播放场景画面可能缺失；SIF 传输正确性依赖 stub 层完备性，跨层错误不易在 DMA 层定位。
+- 风险等级：中低（覆盖缺口；未实测）。
+- 建议修法（仅设计）：核对 IPU MPEG 是否已有 HLE stub；若无，记录 IPU DMA 未建模事实与影响面；SIF 通道补充 DMA 描述符跟踪与诊断告警。
+- 是否需复现：是。
+- 与 28 条重复：不重复。
+
+### HW-B4R-07　Vulkan 后端 acquire/present 未识别 DEVICE_LOST 等致命错误，无锁存/重建/通知（新发现，与 DX11 不对称）
+
+- 文件:行号：`ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp:2678-2707、2895-2907`；对照 `ps2_dx11_present.cpp:189-207`。
+- 原文摘录：
+  - `2699: if (acqRes == VK_ERROR_OUT_OF_DATE_KHR) { g_sdl.framebufferResized = true; return; }`
+  - `2704: if (acqRes != VK_SUCCESS && acqRes != VK_SUBOPTIMAL_KHR) { return; }`（其余致命错误直接返回，不判 DEVICE_LOST）
+  - `2902: if (presRes == VK_ERROR_OUT_OF_DATE_KHR || presRes == VK_SUBOPTIMAL_KHR || acqRes == VK_SUBOPTIMAL_KHR) { g_sdl.framebufferResized = true; }`
+  - DX11 对照：`190: void markDeviceLost(const char *where, HRESULT hr) { ... 199: releaseAll(); 200: g_p.state = InitState::TransientFail; ... 206: ps2xRendererFailureNotice(...) }`
+- 证据/推导：Vulkan 路径只处理 OUT_OF_DATE/SUBOPTIMAL；`VK_ERROR_DEVICE_LOST`、`VK_ERROR_OUT_OF_DEVICE_MEMORY` 等致命结果落入 2704-2706 直接 `return`，不置失败锁存、不重建交换链、不通知上层。且 2694 已 `vkWaitForFences`，2713 才 `vkResetFences`；提前 return 路径 fence 未复位，下一帧等待同一 fence。DX11 侧有 `markDeviceLost` 有界重建 + 失败通知，两条后端设备丢失处理不对称。
+- 影响：GPU 掉设备/驱动 TDR/重置后，Vulkan 路径静默丢帧、不告警、不恢复；fence 状态残留可能导致后续帧等待超时或画面卡死。
+- 风险等级：中。
+- 建议修法（仅设计）：acquire/present 结果分类：OUT_OF_DATE/SUBOPTIMAL → 重建；DEVICE_LOST/OUT_OF_DEVICE_MEMORY → 走 `RecreateSwapchain` + `ps2xRendererFailureNotice`；提前 return 路径保证 fence 复位或在重建路径统一复位；与 DX11 失败锁存口径对齐。
+- 是否需复现：是（驱动 TDR/拔设备/强制 device lost 场景，本轮未做）。
+- 与 28 条重复：不重复。
+
+### HW-B4R-08　EE 中断无匹配 handler 时静默丢弃，未见未决挂起位保持（新发现）
+
+- 文件:行号：`ps2xRuntime/src/lib/Kernel/EeScheduler.cpp:2021-2075`。
+- 原文摘录：
+  - `2029: const auto &handlers = dmac ? m_dmacHandlers : m_intcHandlers;`
+  - `2031-2040: for (...) { if (handler.enabled && handler.cause == cause && handler.handler != 0u && m_runtime.hasFunction(handler.handler)) matching.push_back(handler); }`
+  - `2064: for (const EeIrqHandler &handler : matching) { ... queueInvocation(...) }`
+- 证据/推导：`matching` 为空时函数直接返回，中断不排队；代码路径未见将 cause 锁存为「未决待派发」位，供后续注册 handler 后补发。若 EE 内核注册 handler 晚于一次中断到达，该中断丢失。
+- 影响：晚注册的中断处理可能错过早期 IRQ；具体是否命中取决于 EE 内核初始化顺序，需核对 INTC/DMAC cause/status 寄存器在 `ps2_memory` 的保持语义（本轮未展开寄存器位保持审计）。
+- 风险等级：低-中。
+- 建议修法（仅设计）：核对硬件 INTC/DMAC 挂起位语义；无 handler 时保持 cause 位，handler 注册后补发；补中断晚注册单测。
+- 是否需复现：是。
+- 与 28 条重复：不重复。
+
+### HW-B4R-09　IOP vblank 错过多场折叠为单次回调，不逐场补投（新发现，低风险）
+
+- 文件:行号：`ps2xIOP/src/emulator/imports/iop_vblank.cpp:106-118、120-132`。
+- 原文摘录：`116: const uint64_t missed = (currentCycle - m_nextStartCycle) / kVblankPeriodCycles + 1u; 117: m_nextStartCycle += missed * kVblankPeriodCycles;`（end 场 130-131 同构）；循环内每个 handler 仅 `push_back` 一次。
+- 证据/推导：调度循环若一段时间未跑（idle 跳过/被接管），恢复后错过 N 场 vblank，时间轴一次跳到 `m_next`，但回调只投一轮，不按错过场数补发。
+- 影响：依赖 vblank 次数计数的 IRX 可能少计；通常一帧内多场缺失不致命，低风险。
+- 风险等级：低。
+- 建议修法（仅设计）：评估标题 IRX 是否按 vblank 计数；必要时按 `missed` 逐场投回调，或在诊断中记录错过场数。
+- 是否需复现：是（可选）。
+- 与 28 条重复：不重复。
+
+### HW-B4R-10　`run.ps1` 死代码、终止方法兼容与超时退出码不回传（关联台账 #19，补充行号）
+
+- 文件:行号：`scripts/run.ps1:25-29、74-89、117-128`。
+- 原文摘录：
+  - `26: [string]$ElfPath = "SCUS_975.01"`（默认美版 ELF，与亚洲版配置不一致）
+  - `74: $psi = [System.Diagnostics.ProcessStartInfo]::new()` … `84: $psi.Arguments = ...`（`$psi` 构造后未使用；实际 `89: Start-Process -FilePath $runnerExe ...`）
+  - `117: if (-not $process.HasExited) { ... 120: $process.Kill($true) ... }`；`127: Write-Host "... with exit code: $($process.ExitCode)."`
+- 证据/推导：`$psi` 为死代码；`Kill(bool)` 为 .NET Core/PS7 重载，Windows PowerShell 5.1 `Kill()` 无布尔参，存在重载兼容风险；超时被杀路径只打印不回传非零退出码，脚本结束状态可能误报成功；默认 ELF 与仓内亚洲版 `SCAJ_201.44` 不一致（`SCAJ_201.44` 存在 6,157,436 B；`SCUS_975.01` 不存在）。
+- 影响：脚本终止兼容性、失败退出码丢失、默认配置错配（台账 #19 已建档）。
+- 风险等级：中。
+- 建议修法（仅设计，待批准；脚本改动单独报批）：移除死代码 `$psi`；终止方法用 `HasExited` 探测 + 兼容层（PS5.1 无参 Kill / PS7 整树 Kill）；超时/异常路径以非零退出码回传；ELF 默认值与配置源对齐。
+- 是否需复现：是（PS5.1/PS7 两环境实跑验证退出码与终止）。
+- 与 28 条重复：**关联 #19**；本条补充 74-84 死代码与 117-128 退出码行号证据。
+
+### HW-B4R-11　启动 .bat 环境未隔离、比较开关可继承；capture_game 三层注入回滚覆盖待核（关联台账 #27/#28，补充行号）
+
+- 文件:行号：`启动游戏.bat:9-22`；`启动游戏_DX11.bat:13-29、44`；`_diag/capture_game.ps1:130-197、768、922-932`。
+- 原文摘录：
+  - `启动游戏.bat:9-16`：`PS2X_FRONTEND=sdl / PS2X_SDL_RD=1 / PS2X_GS_VULKAN=1 / PS2X_GS_ASYNC=1 / PS2X_VIF1_ASYNC=1 / PS2X_EEDC=1 / PS2X_ISO=... / PS2X_DEFAULT_BOOT_ELF=...`；`19: VK_ICD_FILENAMES=C:\Tools\mesa\x64\lvp_icd.x86_64.json`；`22: PATH=C:\Tools\vulkan-sdk\Bin;%PATH%`；脚本无 `setlocal`。
+  - `启动游戏_DX11.bat:22: PS2X_SDL_RD=0`；`23: if /i "%1"=="rd" set PS2X_SDL_RD=1`；`24: if /i "%1"=="cmp" set PS2X_GS_COMPARE=1`；无 `setlocal`。
+  - `capture_game.ps1:138-149` 基线表；`165-169` 继承环境覆盖基线；`174-188` ExtraEnv 最高优先；`191-197` 落盘 effectiveEnv。
+- 证据/推导：两个 .bat 未 `setlocal`，进程环境在批处理结束后按 Windows 规则不回写父进程，但同一会话内 `cmp`/`rd` 开关与 VK/PATH 注入在调用链上可继承；DX11 正常模式未显式初始化比较诊断开关。capture_game 采用「基线 < 继承进程 env < ExtraEnv」三层 precedence（161-163 注释）；回滚段 922-932 是否完整恢复 PATH/VK_ICD_FILENAMES 与全部 PS2X_* 需逐条核对（本轮未展开）。
+- 影响：比较/诊断开关污染基准后端；环境变量实效值未留痕时无法复现（台账 #27/#28 已建档，G1 Gate 列「19/27/28 环境变量进程实效值核验」为未验证项）。
+- 风险等级：中。
+- 建议修法（仅设计，待批准；不改用户原始数据/构建缓存）：.bat 加 `setlocal/endlocal`；正常模式显式初始化比较诊断开关；后端/镜像路径校验；记录生效环境与退出码；capture_game 回滚段核对 PATH/VK_ICD 恢复并落盘前后对比。
+- 是否需复现：是（实跑核验实效 env 与回滚）。
+- 与 28 条重复：**关联 #27、#28**；本条补充行号与三层 precedence 证据。
+
+### HW-B4R-12　IOP COP0 指令集覆盖与中断门控待实测（新发现，低风险）
+
+- 文件:行号：`ps2xIOP/src/emulator/core/iop_cpu.cpp:31-53、319-334`；`iop_emulator.cpp:329-342`。
+- 原文摘录：
+  - `321: if (copRs == 0x00) load(rt, cpu.cop0[rd]); 324: else if (copRs == 0x04) cpu.cop0[rd] = cpu.gpr[rt]; 326: else if (copRs == 0x10 && funct == 0x10) { ... RFE ... } 332: else raiseException(cpu, 10u, ...)`
+  - `331: const uint32_t status = cpu.cop0[12]; 332: if ((status & 1u) == 0u) return false; 334: if ((status & 0x2u) != 0u) return false;`
+- 证据/推导：COP0 仅实现 MFC0/MTC0/RFE；CFC0/CTC0（copRs 0x02/0x03）及其他 COP0 操作落入非法指令异常 10（R3000A COP0 无控制寄存器，预期可接受，但需指令表核对）。`checkInterrupt` 只查 IE(bit0)/EXL(bit1)，未检查 Status IM(bit15-8) 中断掩码高位；异常入口按 BEV(bit22) 选 0xBFC00180/0x80000080（49）。load 互锁 pendingLoad 在延迟槽中的覆盖（473-484）需单测核对。
+- 影响：边缘指令/中断掩码场景下语义可能偏差；当前未发现标题命中证据。
+- 风险等级：低（待实测）。
+- 建议修法（仅设计）：补 R3000A 指令集覆盖对照表；COP0 Status IM 位纳入中断门控；JALR/分支延迟槽/load 互锁边界单测（与 #02 合并）。
+- 是否需复现：是。
+- 与 28 条重复：不重复（#02 为 JALR 单项，本条为 COP0/门控/互锁周边）。
+
+## 三、台账携带项 G2 实施要点（只设计，不改文件；编码改动待批准后另行调度）
+
+### #03　EeScheduler / PresentLatchWorker 停单-排空-join / 实例所有权方案与压力测试规格
+
+1. 所有权：`PresentLatchWorker` 由 `PS2Runtime`（或 `EeScheduler`）持有为成员，去除函数内 static `new` 裸指针；`GS*` 引用由宿主生命周期绑定，worker 内不长期持有裸指针跨重置。
+2. 停单顺序：`requestStop()` 后置 worker `stop=true` → `cv.notify_one()` → 主线程 join；join 返回后清空 ticket/GS 引用；析构中不得 detach 遗留线程。
+3. 二次启动：reset 路径重置 worker 状态（pending/dirty/started/ticket/gs）；线程对象可重建，避免 `started==true` 但线程已退出的死状态。
+4. 压力测试规格（待批准后由 B5/受控环境落地）：N=50 轮 `run→reset→run→退出`；断言：无残留 GameThread/PresentLatch 线程；GS 对象析构后无 worker 访问；两轮间 ticket 单调；无死锁/无挂起；日志无悬空引用告警。
+5. 与 HW-B4R-01 同根因，合并实施。
+
+### #11　内存等待口径拆分（`ps2_memory.cpp` fence/gsq/gsq2）
+
+1. 按线程与等待源拆分计时：EE fence 等待、VIF1 worker busy、GS 生产者等待、present 等待分别计数；`g_waitTicks[8]` 图例与日志标签一一对应。
+2. `ps2_vif1_fence()`（1526-1552）等待条件 `q.empty() && !busy && copierQ.empty() && !copierBusy` 标注为「EE 等 VIF1 worker 排空」，不与图形生产者等待混标。
+3. gsq/gsq2 口径区分「图元提交等待」与「驱动绘制等待」；重叠时间不可加总，日志注明。
+4. 未采集项显示 N/A，不写 0。
+
+### #04　DiagSampler 帧计数窗口与未测指标（`DiagSampler.h:294-361`）
+
+1. 窗口帧数除以真实窗口秒数（`now - s_lastStatsTime` 实际毫秒），不再直接标「每秒帧率」；首样本间隔特殊处理。
+2. `xgkick/mpg/unk_op/unsupp_gs` 四指标未采集时输出 N/A，不恒写 0；采集路径接入前保持显式未标记。
+3. 核对采样本身对帧节奏的扰动（锁/日志/统计调用点）。
+
+### #12 / #13 / #14　帧计数窗口、首样本、长帧过滤与交换链文案（`ps2_runtime.cpp:9697-9768、10781-10834`）
+
+1. 新帧计数（`hasNewFrame` → `s_fpsCounter`，9767-9768）与呈现尝试（`s_presentAttempts`，9766）分离；日志分列 `new_fps` / `present_attempts` / `window_ms`（10784-10786 已见字段，保留口径核对）。
+2. 首帧间隔跳过样本（`hadPreviousFrame` 守卫 9742-9750）；≥1000ms 停顿保留不被过滤。
+3. `[gt]` 交换链文案（10803）按真实后端/平台打印：host_present 类型、present_mode、image_count、target_fps；异步后端 `gs_ms=0` 标注「非空闲/未采集」而非 0；窗口长度与异步线程标注。
+
+### #02　IOP JALR 细项与越界实测（`iop_cpu.cpp:144-151`）
+
+1. 现状复核：`branchTarget = gpr[rs]` 先存，`write(rd, pc+8)` 后写；`writeRegister` 丢弃 rd=0；`gpr[0]` 在 469/485 强制清零。
+2. 单测矩阵（待批准后落地，本轮不跑 exe）：rd ∈ {0, 1, 16, 31, rs, 其他}；rs=0；target=0 / 非法地址 / 非对齐；rd=rs 时 link 写入不破坏目标；延迟槽内 load 互锁与写回顺序。
+3. 合并 HW-B4R-12 的 COP0/门控核对项。
+
+### #19　`run.ps1` 版本异常、终止方法、退出码回传（见 HW-B4R-10）
+
+1. 共用配置源：ELF/镜像/后端默认值从同一配置读取，消除美版默认与亚洲版错配。
+2. 终止兼容：`HasExited` 探测后按 PS 版本选择终止方法；超时路径非零退出码回传调用方。
+3. 移除未使用的 `$psi` 死代码；异常不吞，记录原因与退出码。
+
+### #27 / #28　启动脚本环境隔离与基线留痕（见 HW-B4R-11）
+
+1. `.bat` 加 `setlocal/endlocal`；正常模式显式初始化比较诊断开关；后端/镜像路径存在性校验。
+2. 记录子进程实际继承的 PS2X_*/VK_ICD_FILENAMES/PATH 实效值与退出码；capture_game 回滚段核对 PATH/VK_ICD 恢复。
+3. 不改用户原始数据与构建缓存；脚本改动单独报批。
+
+## 四、未验证项（实测闭合前不得写成已证）
+
+- 所有 HW-B4R 条目的运行时命中均未实测；未运行 `ps2EntryRunner.exe`、既有 IOP/JALR 测试 exe（`.workbuddy\iop-build\ps2_iop_emulator_tests.exe`、`.workbuddy\jalr-tests\iop_emulator_tests.exe`）与任何编译脚本。
+- 基线 exe `build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`（173,209,600 B，SHA256 `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`）与当前源码快照一致性未独立核实；`ctest -N` 仍为 `Total Tests: 0`（退出码 0，零注册≠通过≠失败）。
+- EE INTC/DMAC 挂起位保持语义、SIF 通道 stub 覆盖完备性、IPU MPEG HLE 覆盖、标题实际使用的 IOP DMA 通道清单，本轮未展开。
+- 子模块 `PS2Recomp` 内部 23 处修改来源/与 G0 基线一致性未做 diff，保持「原因待核实」口径。
+
+## 五、B4 违规事实附件（留档，不可改写为合规）
+
+- 附件：`_diag\test_frame_accounting.py`（1847 B，2026-12-17 23:43:50，SHA256 `AF89F85EC2612EA748A3A713263BAC189A49B8A39006F3D5C7493132F5866097`）。
+- 事实：36-40 行在 `.workbuddy\frame_probe_*` 写 `probe.cpp` 并经 `vcvars64.bat && cl /nologo /EHsc /std:c++17 probe.cpp /Fe:probe.exe && probe.exe` 调 MSVC 编译运行，违反 G1 严禁编译红线。禁令持续生效：本轮及后续编码前确认 `.workbuddy\frame_probe_*` 无残留污染；本审计未运行该脚本与任何既有测试 exe。
+
+## 六、回执身份字段与裁决原句（本轮未取得有效裁决，如实留档）
+
+- 回执文件：`_diag\r10_b4r_g2-0-hw_reply_gemini.md`
+- 提交记录：
+  1. 18:27:34 起，封装脚本 `r10_b4r_launch_g2-0-hw.ps1` 提交（复用 B4R 会话 `c_73def4a3f1adb2aa`）；wrapper 内 3 次 attempt 全部失败。
+  2. 18:31 起，带 `-NewGeminiConversation` 新会话重提；wrapper 内 3 次 attempt 全部失败。
+- 回执原始内容（逐字）：
+  ```
+  生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+  WebChannel 会话已建立并关闭 (SID=estr6G...2YeQ)
+  执行阶段: FAILED
+  服务端错误:
+    - code=1060 message=Precondition check failed.
+  ```
+- 四项有效判据核验：**未通过**。`实际响应模型: 4 Neon` 仅见于配置头；`执行阶段: FAILED`（非 `ROUTED -> STREAMING -> COMPLETED`）；`模型输出:` 为空；无 `conversationId/requestId/responseId`。
+- 通道健康旁证：对 `agx.cmd` 发送最小 ping（「reply OK only」）同样返回 `code=1060 Precondition check failed`、退出码 1；判定为**通道/账号侧预检故障**，与本审计正文/prompt 内容无关。
+- 裁决原句：**无**（服务端未产出模型输出，未形成【通过/放行】或【打回/补证】结论）。
+- 核验结论：本轮 G2-0-HW 审计**未获 Gemini 裁决**；§二 12 条发现与 §三 实施要点为静态审计产物，裁决状态保持「待通道恢复后重提」，不得记为已通过。
+- 待办：通道恢复后，用 `r10_b4r_launch_g2-0-hw.ps1`（或新会话参数）重提；回执需本人逐字读回并核验 4 项判据后再回填本节。
+
+===== END FILE =====
+===== FILE: r10_b4r_g2-1_report.md | Size=19869 | Hash=8BC9B4EE5F89 =====
+# B4R · G2-1 静态深挖 + 补丁 diff 草案（未落地，待批准后另行调度）
+
+- 子代理：B4R　日期：2026-12-18　步骤：G2-1（承接 G2-0-HW）
+- 纪律：纯静态只读。未运行任何 exe/测试程序/编译脚本，未改源码/CMake/脚本/测试/配置，未做 git 写操作；本报告只写 `_diag\r10_b4r_*`。
+- 状态：G2-0-HW 报告（`r10_b4r_g2-0-hw_report.md`）12 条发现已落盘待裁决；Gemini 通道 1060 限流期间不重试刷屏、不换号、不改 agx 配置。本报告为不依赖通道的静态深挖与草案设计。
+- 口径：草案 diff 仅为方案文本，不构成已落地修改；所有运行时命中项均标「未证/待复现」。
+
+## 一、待裁决队列（G2-0-HW 已提交，等待通道恢复后重提）
+
+| 编号 | 严重度 | 文件:行号（锚点） | 台账关联 | 一句话结论 |
+|---|---|---|---|---|
+| HW-B4R-01 | 中 | `EeScheduler.cpp:2798/2816-2836/443-447/449-528`；`ps2_runtime.cpp:2596-2647/11033-11036` | #03 | PresentLatchWorker 静态裸指针 + detached 线程，reset/析构不排空不 join |
+| HW-B4R-02 | 中 | `iop_memory.cpp:221/237`；`iop_emulator.cpp:336`；`iop_intrman.cpp:104` | 新 | IOP INTC_STAT 状态位全链路未置位，CPU 挂起条件永不满足 |
+| HW-B4R-03 | 中 | `iop_emulator.cpp:814-817` | 新 | IOP 调度循环 `catch(...)` 静默吞异常，无日志/失效标记 |
+| HW-B4R-04 | 中低 | `iop_emulator.cpp:270-286/755-759` | 新 | idleSkipUntil 未被内存写包装清空，与注释口径不符 |
+| HW-B4R-05 | 中 | `iop_memory.cpp:10-14/250-275`；`iop_emulator.cpp:713-747` | 新/覆盖缺口 | IOP DMA 仅 SPU0/SPU1 建模，其余通道无传输 |
+| HW-B4R-06 | 中低 | `ps2_memory.cpp:3039-3089/3115-3135` | 新/覆盖缺口 | EE IPU 通道仅探针日志；SIF 无直接 DMA 路径 |
+| HW-B4R-07 | 中 | `ps2_sdl_platform.cpp:2694-2706/2902`；`ps2_dx11_present.cpp:190-207` | 新 | Vulkan 未识别 DEVICE_LOST，设备丢失处理与 DX11 不对称 |
+| HW-B4R-08 | 低-中 | `EeScheduler.cpp:2029-2075` | 新 | EE 中断无匹配 handler 静默丢弃，未见未决挂起位保持 |
+| HW-B4R-09 | 低 | `iop_vblank.cpp:116-117/130-131` | 新 | IOP vblank 错过多场折叠为单次回调 |
+| HW-B4R-10 | 中 | `run.ps1:26/74-89/117-128` | #19 | 死代码 $psi、终止重载兼容、超时退出码不回传、默认 ELF 错配 |
+| HW-B4R-11 | 中 | `启动游戏.bat:9-22`；`启动游戏_DX11.bat:22-24`；`capture_game.ps1:138-197/922-932` | #27/#28 | bat 无 setlocal、cmp 开关可继承；三层注入回滚覆盖待核 |
+| HW-B4R-12 | 低 | `iop_cpu.cpp:319-334`；`iop_emulator.cpp:331-335` | 新/待实测 | COP0 覆盖有限；中断门控未查 IM 高位；load 互锁待单测 |
+
+## 二、本轮补查新增发现（HW-B4R-13..17）
+
+### HW-B4R-13　DMA/VIF 链路 TLB/越界异常被 `catch(...)` 静默丢弃，无日志无标记（低-中，新发现）
+
+- 文件:行号：`ps2_memory.cpp:3394、3407、3429、3453、3827、3854、4133、4174、4225、4323、4388、4453、4488、4849、5061`。
+- 原文摘录：`3394: try { src = translateAddress(dataAddr); } catch (...) {} // PROBE-E6b`；`4133: catch (const std::exception &) { break; }`；`4225: catch (const std::exception &) { return false; }`。
+- 证据/推导：DMA 源/目的标签地址触发 TLB miss 或越界时，异常被吞，拷贝循环静默 break/返回 false；无地址、通道、标签 ID、QWC 记录，也不置 DMA 失败/失效标志。无效传输被当作「正常完成」路径继续。
+- 影响：无效描述符导致的丢数据/黑屏难以定位；故障被推迟到下游表现。
+- 风险等级：低-中。
+- 修法草案：
+  ```
+  // 草案（未落地）：catch 内先记录通道基址/标签地址/标签 ID/QWC，再置 DMA 失败计数/标志；
+  // 仅在诊断开启时 printf，避免热路径开销；失败标志汇入现有诊断日志（g_dmaAudit*）。
+  catch (const std::exception &e) {
+      if (dmaAuditEnabled())
+          ps2xSafeLog("[dma:err] ch=%08X tag=%08X id=%u qwc=%u translate failed: %s\n",
+                      channelBase, tagAddr, tagId, tagQwc, e.what());
+      ++g_dmaAuditTranslateFail;
+      break;
+  }
+  ```
+- 复现/验收：构造含非法标签地址/越界 MADR 的 DMA 描述符（测试框架落地后执行），断言错误计数与日志出现；本轮未跑。
+- 与台账重复：不重复（#05 是通道覆盖缺口，本条是异常处理静默问题）。
+
+### HW-B4R-14　kCkptBatch 批量核算使定时器/截止期/抢占最迟晚一个批次周期（低，观察项/已知 PERF 折中）
+
+- 文件:行号：`EeScheduler.cpp:863-880`。
+- 原文摘录：`864: timers, deadlines and preemption fire up to kBatch cycles (~3.5 us at 1024) late.`；`869: return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 1024u;`；`874: ... !m_checkpointPending.load(...) && !m_stopRequested.load(...)`。
+- 证据/推导：默认 1024 周期批量核算；跨线程事件与 stop 走立即路径（874/886 已见）；定时器/截止期/优先级抢占可晚最多 kBatch。env `PS2X_CKPT_BATCH` 在首次调用后静态缓存，运行中改环境不生效。
+- 影响：高精度时序敏感场景（定时器节拍、线程截止期）存在亚毫秒级延迟；总周期核算不变。
+- 风险等级：低。
+- 修法草案：文档/头文件注释注明最大延迟与默认批次；提供受控配置对照（batch=0 旧行为）；高优中断路径保持立即派发。无需代码改动亦可接受。
+- 复现/验收：对照 batch=0 与 1024 跑同一节拍测试，核对定时器触发延迟分布。
+- 与台账重复：不重复。
+
+### HW-B4R-15　`Vif1AsyncState` 函数内 static `new` 泄漏，与 PresentLatchWorker 同属所有权缺口（低，新发现，并入 #03 范围）
+
+- 文件:行号：`ps2_memory.cpp:801-805`。
+- 原文摘录：`803: static Vif1AsyncState *s = new Vif1AsyncState(); return *s;`。
+- 证据/推导：与 `EeScheduler.cpp:2798` 同型的函数内静态堆分配；进程退出/重置不回收，无析构释放。
+- 影响：进程级小泄漏；若状态内含线程/锁/句柄，跨重置复用存在与 #03 同类的陈旧状态风险。
+- 风险等级：低。
+- 修法草案：并入 #03 所有权改造：改为实例成员或静态值对象（`static Vif1AsyncState s; return s;`），去除裸指针 `new`。
+- 复现/验收：内存检测（受控环境）核对退出/重置后无残留分配；本轮未跑。
+- 与台账重复：关联 #03，不单列重复项。
+
+### HW-B4R-16　SPR chain tag 中 call/ret 类型回落 cnt 语义，未按 EE 标签定义建模（低，覆盖缺口/待实测）
+
+- 文件:行号：`ps2_memory.cpp:4159-4168`。
+- 原文摘录：`4167: default: mainAddr = tadr + 16u; nextTadr = mainAddr + bytes; break; // call/ret unsupported: treat as cnt`。
+- 证据/推导：toSPR 链标签 ID 分支只显式处理 refe/cnt/next/ref/refs/end；未识别 ID 回落 cnt。若标题使用 call/ret 标签（子链跳转），行为与硬件不符。
+- 影响：特定链场景下数据搬运地址错误；当前无标题命中证据。
+- 风险等级：低。
+- 修法草案：补全 EE DMA tag ID 定义表；call/ret 按子链返回/跳转语义建模；未建模 ID 在诊断中告警而非静默回落。
+- 复现/验收：标题实测 + 标签覆盖单测；本轮未跑。
+- 与台账重复：不重复。
+
+### HW-B4R-17　D_STAT 高位掩码写语义与硬件 spec 待核对（待核实项，未判缺陷）
+
+- 文件:行号：`ps2_memory.cpp:2883-2898`。
+- 原文摘录：`2891: mask ^= ((value >> 16) & 0x3FFu);`；注释 `2889: D_STAT low bits are W1C status, high bits [16..25] toggle masks on write-one.`。
+- 证据/推导：本实现把掩码位并入 `0x1000E010` 高位并按 XOR toggle 处理；标准 EE DMAC 中状态与掩码分属 D_STAT/D_MASK 寄存器。两者口径是否一致需对照 EE 硬件手册核实；在核实前不判为缺陷。
+- 风险等级：待核实。
+- 修法草案：对照手册确认 D_MASK 寄存器地址与读写语义；若不一致则拆分为独立掩码寄存器并修正写路径。
+- 复现/验收：寄存器读写单测（写 1/写 0/掩码翻转）对照 spec 表。
+- 与台账重复：不重复。
+
+## 三、G2-0-HW 12 条逐条修法草案 + 复现/验收
+
+> 以下 diff 均为草案文本，未落地；编码改动待 G2 分项方案获批后由副总控官另行调度。
+
+### HW-B4R-01（#03）专项：停单-排空-join / 实例所有权 / 压力测试规格
+
+**现状锚点**：`EeScheduler.cpp:2796-2841` worker 定义与 detached 线程；`443-447` 析构仅 `requestStop()`；`449-528` reset 不触碰 worker。
+
+**草案 A：worker 结构体改造（EeScheduler.cpp 头/内联）**
+```
+struct PresentLatchWorker {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::atomic<bool> stop{false};
+    std::atomic<bool> pending{false};
+    std::thread worker;
+    uint64_t ticket = 0;
+    GS *gs = nullptr;
+
+    void run() {
+        for (;;) {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv.wait(lk, [&] { return pending.load() || stop.load(); });
+            if (stop.load()) break;                 // 停单退出
+            const GS *g = gs; const uint64_t t = ticket;
+            lk.unlock();
+            if (g) ps2_gs_async_wait_ticket(g, t);   // 现有等待逻辑
+            if (g) latchHostPresentationFrame(*g, t);
+            lk.lock(); pending = false;
+        }
+    }
+};
+```
+
+**草案 B：所有权归属（建议 PS2Runtime 持有，EeScheduler 不跨重置持有裸 GS*）**
+```
+// EeScheduler 成员（头文件草案）
+// std::unique_ptr<PresentLatchWorker> m_presentWorker;
+
+// 构造：创建并启动线程
+m_presentWorker = std::make_unique<PresentLatchWorker>();
+m_presentWorker->worker = std::thread([this] { m_presentWorker->run(); });
+
+// shutdown（析构/重置前调用）
+void shutdownPresentWorker() {
+    if (!m_presentWorker) return;
+    {
+        std::lock_guard<std::mutex> lk(m_presentWorker->mtx);
+        m_presentWorker->stop.store(true);
+    }
+    m_presentWorker->cv.notify_one();
+    if (m_presentWorker->worker.joinable()) m_presentWorker->worker.join();
+    m_presentWorker->gs = nullptr;
+}
+```
+
+**草案 C：postPresentLatch 去除静态裸指针**
+```
+bool postPresentLatch(GS &gs) {
+    PresentLatchWorker *w = m_presentWorker.get();
+    if (!w || w->stop.load()) return false;
+    const uint64_t ticket = ps2_gs_async_ticket();
+    {
+        std::lock_guard<std::mutex> lk(w->mtx);
+        if (w->stop.load()) return false;
+        w->pending = true; w->gs = &gs; w->ticket = ticket;
+    }
+    w->cv.notify_one();
+    return true;
+}
+```
+
+**草案 D：reset / 析构顺序**
+```
+// reset()：先停旧 worker，再重建干净实例
+shutdownPresentWorker();
+m_presentWorker = std::make_unique<PresentLatchWorker>();
+m_presentWorker->worker = std::thread([this] { m_presentWorker->run(); });
+// 其余现有 reset 清表逻辑保持
+
+// ~EeScheduler()：兜底 join，禁止遗留 detached 线程
+shutdownPresentWorker();
+requestStop();
+```
+
+**压力测试规格（待批准后在受控环境落地）**
+1. 序列：`run() → reset() → run() → 退出`，N=50 轮；每轮后快照线程数、worker 状态、ticket 单调。
+2. 中断场景：运行中直接 stop/退出（不等排空），断言 join 不挂死、无 worker 访问已释放 GS。
+3. 断言清单：无残留 worker 线程；GS 析构后无回调访问；两轮间 ticket 不回退；无死锁/无未 join 线程；内存检测无 worker/GS 残留分配。
+4. 观测点：`[sched:trace]`/present latch 日志、worker pending/stop 状态、GS 引用计数。
+
+### HW-B4R-02　IOP INTC_STAT 置位链路
+
+- 草案：在 IRQ 源派发时按位 OR 入 `m_interruptStatus`（vblank start/end、timer compare/overflow、DMA 完成、CDVD/SIF 事件）；guest 写 1 清保持；`checkInterrupt` 门控与 direct dispatch 两条路径对齐。
+- 伪码：
+  ```
+  // iop_memory.cpp 新增
+  void setInterruptStatus(uint32_t bits) { m_interruptStatus |= bits; }
+  // 各源派发前：memory.setInterruptStatus(1u << irqLine);
+  ```
+- 复现/验收：INTC_STAT 读写单测；IRX 等待 STAT 位的场景跑通；核对 direct dispatch 与 COP0 异常不重复触发。
+
+### HW-B4R-03　IOP 异常不再静默吞掉
+
+- 草案：顶层 catch 记录异常类型/PC/指令字/线程；置 IOP 失效标志，停止后续 guest 调度并向上层报告；区分可恢复 guest 异常与宿主异常。
+- 伪码：
+  ```
+  catch (const std::exception &e) {
+      if (!m_iopFailed) {
+          m_iopFailed = true;
+          ps2xSafeLog("[iop:fatal] pc=%08X instr=%08X err=%s\n",
+                      cpu.pc, cpu.lastInstruction, e.what());
+      }
+  }
+  ```
+- 复现/验收：注入非法指令/越界写，断言日志、失效标志、停止调度；本轮未跑。
+
+### HW-B4R-04　idle 提示在写路径清空
+
+- 草案：`write8/write16/write32` 包装内一并 `idleSkipUntil = 0`，或由 `schedulePendingDma`/回调入队路径无条件失效 idle hint；核对注释与实现一致。
+- 复现/验收：idle 窗口内外部事件到达，断言在下一个调度周期内被服务，而非等到旧 horizon。
+
+### HW-B4R-05　IOP DMA 通道覆盖
+
+- 草案：先梳理标题实际使用的 IOP DMA 通道清单；按通道补 CHCR/BCR/MADR/TADR 与搬运；SIF 通道与 EE 侧 SIF/RPC 对齐；未覆盖通道诊断显式告警。
+- 复现/验收：各通道描述符搬运与 IRQ 时序单测；标题实测音频/存档/光盘路径。
+
+### HW-B4R-06　EE IPU / SIF 覆盖
+
+- 草案：核对 IPU MPEG 是否已有 HLE stub；若无，记录未建模事实与影响面；SIF 补 DMA 描述符跟踪与诊断告警。
+- 复现/验收：MPEG 播放场景画面/日志；SIF 往返一致性对照。
+
+### HW-B4R-07　Vulkan 设备丢失处理对齐 DX11
+
+- 草案：
+  ```
+  // acquire/present 结果分类
+  // OUT_OF_DATE / SUBOPTIMAL -> RecreateSwapchain
+  // DEVICE_LOST / OUT_OF_DEVICE_MEMORY -> 失败锁存 + RecreateSwapchain + ps2xRendererFailureNotice
+  // 提前 return 路径保证 fence 复位（或在重建路径统一复位）
+  ```
+- 复现/验收：模拟 device lost（受控驱动/插桩），断言失败通知出现、交换链重建、fence 无残留等待；与 DX11 路径口径对齐。
+
+### HW-B4R-08　EE 中断未决挂起
+
+- 草案：核对 INTC/DMAC 挂起位语义；无 handler 时保持 cause 位，handler 注册后补发；补晚注册中断单测。
+- 复现/验收：晚注册场景中断不丢；重复派发不重入。
+
+### HW-B4R-09　IOP vblank 错过场数
+
+- 草案：评估标题是否按 vblank 计数；需要时按 `missed` 逐场投回调，或在诊断记录错过场数。
+- 复现/验收：人为拉长调度间隙，核对回调次数与错过场数一致。
+
+### HW-B4R-10　`run.ps1` 脚本草案（不落盘）
+
+- 草案要点：
+  1. 删除未使用的 `$psi` 死代码（74-84），`Start-Process` 统一传参。
+  2. 终止兼容：先 `HasExited` 探测；PS5.1 用无参 `Kill()`，PS7 用整树 `Kill($true)`，避免重载缺失。
+  3. 超时/异常路径以非零退出码回传调用方；记录终止原因。
+  4. ELF/镜像/后端默认值与共用配置源对齐，消除美版默认与亚洲版错配。
+- 复现/验收：PS5.1 与 PS7 两环境实跑；正常/超时/异常三条路径退出码符合预期；默认 ELF 指向仓内存在的镜像。
+
+### HW-B4R-11　启动脚本隔离草案（不落盘）
+
+- 草案要点：
+  1. 两个 .bat 加 `setlocal`/`endlocal`，避免开关与 VK/PATH 注入在调用链继承。
+  2. 正常模式显式初始化比较诊断开关（不显式依赖默认 0）。
+  3. 后端/镜像路径存在性校验；记录子进程实际继承的 PS2X_*/VK_ICD_FILENAMES/PATH 实效值与退出码。
+  4. capture_game 回滚段核对 PATH/VK_ICD 恢复并落盘前后对比。
+- 复现/验收：启动后读子进程环境变量快照；回滚后父进程环境无残留。
+
+### HW-B4R-12　IOP COP0 / 门控 / 互锁
+
+- 草案：补 R3000A 指令集覆盖对照表；COP0 Status IM 高位纳入中断门控；JALR/分支延迟槽/load 互锁边界并入 #02 单测矩阵。
+- 复现/验收：指令覆盖表逐条核对；门控位组合单测。
+
+## 四、台账携带项 G2 实施要点（设计口径汇总）
+
+### #11　内存等待按线程/源拆分（`ps2_memory.cpp` fence/gsq/gsq2）
+
+1. `g_waitTicks[8]` 图例与日志标签一一对应：建议 0=EE→VIF1 drain fence、1=GS 生产者等待、2=present 等待、3=DMA1 worker copy 等待、4-7 预留。
+2. `ps2_vif1_fence()`（1526-1552）等待条件标注「EE 等 VIF1 worker 排空」，不与图形生产者等待混标。
+3. gsq/gsq2 区分图元提交等待与驱动绘制等待；重叠时间不可加总，日志注明。
+4. 未采集项输出 N/A，不写 0。
+
+### #04　DiagSampler 窗口口径（`DiagSampler.h:294-361`）
+
+1. 窗口帧数除以真实窗口秒数（`now - s_lastStatsTime` 实际毫秒），不直接标「每秒帧率」。
+2. 首样本间隔特殊处理（跳过）。
+3. `xgkick/mpg/unk_op/unsupp_gs` 未采集时输出 N/A；接入前保持显式未标记。
+4. 核对采样本身对帧节奏的扰动（锁/日志/统计调用点）。
+
+### #12/#13/#14　帧计数窗口、首样本、长帧与交换链文案（`ps2_runtime.cpp:9697-9768/10781-10834`）
+
+1. 新帧计数（`hasNewFrame`→`s_fpsCounter`）与呈现尝试（`s_presentAttempts`）分离，日志分列。
+2. 首帧间隔跳过样本；≥1000ms 停顿保留不被过滤。
+3. `[gt]` 交换链文案按真实后端/平台打印 host_present 类型、present_mode、image_count、target_fps；异步后端 `gs_ms=0` 标注「非空闲/未采集」而非 0；窗口长度与异步线程标注。
+
+### #02　IOP JALR 测试规格（`iop_cpu.cpp:144-151`）
+
+**测试矩阵（待测试框架落地后执行）**
+
+| 用例 | rd | rs | target | 断言 |
+|---|---|---|---|---|
+| 1 | 0 | 5 | 0x1000 | gpr[0] 恒 0；link 不写；跳转目标=rs |
+| 2 | 1 | 5 | 0x1000 | gpr[1]=pc+8；跳转=rs |
+| 3 | 16 | 5 | 0x1000 | gpr[16]=pc+8；跳转=rs |
+| 4 | 31 | 5 | 0x1000 | gpr[31]=pc+8；跳转=rs |
+| 5 | rs=5 | 5 | 0x1000 | target 先存，link 覆盖不破坏目标 |
+| 6 | 3 | 0 | 0x1000 | rs=0 → target=0；行为按硬件核对 |
+| 7 | 3 | 5 | 0（非法/非对齐） | 越界/非对齐异常路径与 EPC/BD |
+| 8 | 延迟槽 | — | — | load 互锁写回顺序与延迟槽指令写同一寄存器的优先级 |
+
+- 现状已核：`branchTarget = gpr[rs]` 先存；`write(rd, pc+8)` 后写；`writeRegister` 丢弃 rd=0；`gpr[0]` 在 469/485 强制清零。
+- 合并 HW-B4R-12 的 COP0/门控核对项。
+
+## 五、未验证项（实测闭合前不得写成已证）
+
+- 全部 HW-B4R-13..17 的运行时命中未实测；未运行 runner、既有 IOP/JALR 测试 exe、编译脚本。
+- TLB miss 到 EE 异常（EEXC/AdEL/AdES）的转换链路、INTC/DMAC 挂起位保持语义、SIF stub 完备性、IPU MPEG HLE 覆盖、标题实际 IOP DMA 通道清单，本轮未展开。
+- `ps2EntryRunner.exe` 与当前源码快照一致性未独立核实；`ctest -N` 仍 0 注册；子模块 23 处修改来源未 diff，保持「原因待核实」。
+- HW-B4R-17 为待核实项，未对照 EE 手册前不判缺陷。
+
+## 六、回执状态（本轮未提交裁决）
+
+- G2-0-HW 回执：`_diag\r10_b4r_g2-0-hw_reply_gemini.md`（1060 错误记录，4 项判据未通过，无裁决原句）。
+- 待办：通道恢复（`r10_gemini_watch.log` 出现 READY 且副总控官通知）后，本人重跑 `r10_b4r_launch_g2-0-hw.ps1`（Gemini-only），逐字读回核验 4 项判据（`实际响应模型: 4 Neon` / `ROUTED -> STREAMING -> COMPLETED` / `模型输出:` 非空 / `conversationId`），通过后回填 G2-0-HW 报告 §六；G2-1 本报告随下一批次一并送审。
+
+===== END FILE =====

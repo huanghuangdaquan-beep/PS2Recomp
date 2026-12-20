@@ -1,0 +1,485 @@
+﻿===== FILE: r9_b5_report.md | Size=42426 | Hash=01A8E1CECE8C =====
+# R9 G1 · B5 压测/回归/解析器 交付报告
+
+- 轮次：第 9 轮蜂群 G1（只读观测 + 脚本/解析器）
+- 执行者：B5
+- 时间：2026-12-17（JST）；**返修版同日**：按 C1 红队复审 `_diag\r9_c1_review_g1.md` B 段 B5 条目（P1×4 / P2×1）与 B1 返修版 r9b1_v2（`r9_b1_report.md` §3.1–3.14、§5.1）对接。
+- 约束遵守：**未运行 `ps2EntryRunner.exe`、未实跑 `capture_game.ps1`、未整树构建、未改 `tools\`、未做 git checkout/reset/clean**；本轮只改 `_diag\r9_parse_summary.ps1` 与本报告（`r9_ab_matrix.ps1`、`r9_pixdiff.*` 本轮未改）。
+- 复用只读资产：`capture_game.ps1`、`r8_ab_matrix.ps1`、`r8_parse_summary.ps1`、`r8_b5_report.md`、全部 `r8_*_err.log`、B1–B4 报告与 C1 审查报告。
+
+> **返修摘要（C1 P1-B5-1..5 / P2-B5-1）**
+> 1. P1-B5-1：SURVEY 由通用 kv 预留升级为按 `win=` 分组、14 section 全量解析；每窗表 + 跨窗中位/最差；新增 survey_coverage/resolve/completeness/m1_replica；无 SURVEY 行 INSUFFICIENT。
+> 2. P1-B5-2：新增 gs:zpkt / gs:splitdiag / gs:skipdiag / vu1:hist / dmaaudit（及 upd_diag）窗口解析，原始行保留 + 结构化 kv 进 JSON 与控制台。
+> 3. P1-B5-3：SURVEY 预测档（G1）与 hwrt 实测档（G3）分列；实测仅在有 hwrt 行且对齐时判。
+> 4. P1-B5-4：hwrt 行数与 presents 总数/稳态段不一致 → 实测三项 INSUFFICIENT，禁止静默错配。
+> 5. P1-B5-5：运行时无 `[ft]`（仅 FPU 寄存器 f[ft]），降为外部工具备选；FrameMsMedian 改 integer-FPS 反推并标 ±0.5 量化带。
+> 6. P2-B5-1：N<3 全部 PASS/FAIL 降 INSUFFICIENT（保留 MedianStatus/RepCount/Degraded）；缺 rep 显式 INSUFFICIENT。
+
+---
+
+## 1. 交付清单
+
+| 文件 | 作用 | 语法自检 |
+|---|---|---|
+| `_diag\r9_ab_matrix.ps1` | 固定 60s 稳态、3× 配对 A/B 串行矩阵（ABABAB/AAABBB），基线/HW_RT/SURVEY/upd_diag 档位，残留进程前后校验，`-DryRun` | pwsh AST OK；PS5.1 ParseFile exit 0 |
+| `_diag\r9_parse_summary.ps1` | 稳态解析 + 3× 统计/配对差值/NOISY + 硬指标 PASS/FAIL/INSUFFICIENT；**SURVEY 14-section 窗口解析、B2/B3/B4 新标签、hwrt 对齐门控、N<3 降级、整数 FPS 量化带**；JSON/CSV/控制台报告；`-SelfTestR8` | pwsh AST 0 错；PS5.1 ParseFile 0 错；UTF-8 BOM；`-SelfTestR8` exit 0（49 PASS/0 FAIL） |
+| `_diag\r9_pixdiff.py` | 截图/COMPARE 像素 diff（PIL+numpy，主用 `py -3.12`） | `py -3.12 -m py_compile` exit 0 |
+| `_diag\r9_pixdiff.ps1` | 无 Python/PIL 时的纯 .NET `System.Drawing` 回退 | pwsh AST OK；PS5.1 ParseFile exit 0 |
+| `_diag\r9_b5_report.md` | 本报告 | — |
+
+> 运行期产物（`r9_matrix_summary.json`、`r9_parse_summary.json/.csv`、`r9_<tag>_keylines` 等）由总控实跑时生成；B5 自测全部输出到 `%TEMP%`，未在 `_diag` 留下数据文件。
+
+---
+
+## 2. 矩阵脚本 `r9_ab_matrix.ps1`
+
+### 2.1 用法
+
+```powershell
+# 默认：60s、3 重复、ABABAB 交替、前缀 r9_、基线+hwrt+survey+upddiag 四档
+pwsh -NoProfile -File C:\Users\nb\Desktop\zhz3\_diag\r9_ab_matrix.ps1
+
+# 只跑基线与 HW_RT，AAABBB 分块顺序（等价 -Order Blocked）
+pwsh -NoProfile -File ...\r9_ab_matrix.ps1 -Configs base,hwrt -Repeats 3 -Order AAABBB
+
+# 只打印将执行的命令/env/序列，不启动游戏、不杀进程
+pwsh -NoProfile -File ...\r9_ab_matrix.ps1 -DryRun -Seconds 60
+
+# 每档额外注入环境（例如 COMPARE 补跑，等价 -Compare）
+pwsh -NoProfile -File ...\r9_ab_matrix.ps1 -Compare
+pwsh -NoProfile -File ...\r9_ab_matrix.ps1 -ExtraEnv @{ PS2X_GS_COMPARE='1' }
+
+# 覆盖/扩展某档 env（JSON；null 值表示删除该键）
+pwsh -NoProfile -File ...\r9_ab_matrix.ps1 `
+  -ConfigEnvJson '{"survey":{"PS2X_DX11_HW_RT":"1","PS2X_DX11_HW_RT_SURVEY":"1"}}'
+
+# 完全自定义档位表（JSON，可新增 config）
+pwsh -NoProfile -File ...\r9_ab_matrix.ps1 -ConfigDefsJson '{"mycfg":{"env":{"PS2X_X":"1"}}}'
+
+# 记录同场景/同输入说明（仅写入 summary，自动化输入由总控/人工保证）
+pwsh -NoProfile -File ...\r9_ab_matrix.ps1 -SceneNote "固定存档点+脚本化输入，战斗 60s"
+```
+
+主要参数：`-Root -Seconds(60) -Configs/-Tags -Repeats(3) -Order(Alternating|Blocked|ABABAB|AAABBB) -TagPrefix(r9_) -IntervalSeconds(5) -TagGapSeconds(2) -DryRun -NoStop -NoKillResidual -ContinueOnResidual -Compare -ExtraEnv -ConfigEnvJson -ConfigDefsJson -SceneNote -CaptureScript -DiagDir -MatrixSummaryName`。
+
+### 2.2 行为要点
+
+- **严格串行**：每个 run 是独立子 `pwsh` 调 `capture_game.ps1`（`-Root/-Seconds/-Tag/-NoRunPrefix/-IntervalSeconds/-ExtraEnvJson`），子进程环境不串档；矩阵启动前清空 `PS2X_DX11_/PS2X_GS_/PS2X_VU1_/PS2X_VIF1_/PS2X_STALL_/PS2X_EEDC` 进程级变量。
+- **标签**：`<前缀><config>_r<rep>`，如 `r9_base_r1`、`r9_hwrt_r3`；日志为 `<tag>_err.log/_out.log/_summary.json`。
+- **残留校验（任务硬性要求）**：每个 run **前**与**后**都检查 `ps2EntryRunner.exe`；默认先尝试 `Stop-Process` 清理，500ms 后复查；仍有残留则**抛错中止矩阵**（可用 `-ContinueOnResidual` 改为记录后继续，`-NoKillResidual` 只报告不清理）。
+- **基线保持第 8 轮默认**：`PS2X_DX11_SKIP_EMPTY=4`、`PS2X_DX11_RUNBATCH=1`，所有档位在此之上叠加。
+- **内置档位**：
+
+  | config | 叠加 env | 说明 |
+  |---|---|---|
+  | `base` | （仅基线两项） | 第 8 轮默认 |
+  | `hwrt` | `PS2X_DX11_HW_RT=1` | R9-1 HW_RT M2（B1） |
+  | `survey` | `PS2X_DX11_HW_RT_SURVEY=1` | G1 纯观测、默认关、不改路由。**B1 v2 §5.1 已确认 SURVEY 与 `PS2X_DX11_HW_RT` 互不依赖**（只统计，HW_RT 关闭也能产出全部覆盖率/切换预测），无需叠加 `HW_RT=1`；如需同时看上传分解再加 `PS2X_DX11_UPD_DIAG=1` |
+  | `upddiag` | `PS2X_DX11_UPD_DIAG=1` | B1 v2 §5.1 定名；`dynMapFails/slotFails` 为窗口增量（见 §3.4） |
+
+- **配对顺序**：`Alternating`（默认；2 档即 ABABAB，多档为每轮 A→B→C…）；`Blocked`（AAABBB）。
+- **汇总**：增量写 `<DiagDir>\r9_matrix_summary.json`（序列、每 run 的 exit/duration/字节数/前后残留/子 summary/env），结束写最终版并打印表。
+- **DryRun 实测**（TEMP，未启动游戏）：ABABAB 序列 `base_r1/hwrt_r1/base_r2/hwrt_r2/...`，env JSON 正确；AAABBB 序列 `base_r1..r3` 后 `hwrt_r1..r3`，exit 0、summary JSON 正常。
+
+> 同场景/同输入：`capture_game.ps1` 不做输入自动化，矩阵只保证命令/env/时长一致；固定战斗场景与输入由总控串行编排并通过 `-SceneNote` 记录。
+
+---
+
+## 3. 解析器 `r9_parse_summary.ps1`
+
+### 3.1 用法
+
+```powershell
+# 自动发现 _diag\r9_*_rN_err.log（3× 矩阵约定），取最后 60s 稳态
+pwsh -NoProfile -File ...\r9_parse_summary.ps1 -OutDir C:\Users\nb\Desktop\zhz3\_diag
+
+# 显式标签（逗号分隔；r9_/r8_ 前缀自动补全）
+pwsh -NoProfile -File ...\r9_parse_summary.ps1 -Tags r9_base_r1,r9_base_r2,r9_base_r3
+
+# 直接读矩阵 summary（Results[].ErrLog/Tag）
+pwsh -NoProfile -File ...\r9_parse_summary.ps1 -MatrixJson ...\r9_matrix_summary.json
+
+# 单文件；0=整段日志（含 loading，仅用于回归核对，不是主口径）
+pwsh -NoProfile -File ...\r9_parse_summary.ps1 -ErrLog ...\r9_base_r1_err.log -SteadyWindowSec 0
+
+# 自定义阈值 / 噪声 CV / 额外标签正则
+pwsh -NoProfile -File ...\r9_parse_summary.ps1 -CoverageMin 0.8 -ResolveMaxPerFrame 10 `
+  -AvgBatchMin 20 -GpuDrawsMaxPerFrame 1500 -UpdMaxMsFrame 15 -Gsq2MaxMsFrame 45 `
+  -NoiseCvThreshold 0.30 -ExtraTagPatterns '\[dx11:future\]'
+
+# r8 回归 + B1 v2 SURVEY/diag 合成断言（49 项，exit 0）
+pwsh -NoProfile -File ...\r9_parse_summary.ps1 -Tags r8_base,r8_hwrt2,r8_dynring -SelfTestR8
+```
+
+输出：控制台报告（每 run 原始关键行 + 派生值 + SURVEY 每窗紧凑表 + 3× 表 + 配对差值 + 判定表）；`-OutDir` 下 `r9_parse_summary.json`（全量）、`r9_parse_runs.csv`（每重复一行）、`r9_parse_configs.csv`（每档 median/mean/std + `RepCount/Degraded/DegradeReason`）。`-OutFile` 另存文本报告。
+
+### 3.2 主口径（G0 裁定 + C1 P1-B5-5 修订）
+
+- **稳态 ms/帧（整数 FPS 反推，带量化误差）**：`FrameMsIntFpsEst = 1000 / median(稳态段每秒 [fps] FPS)`。`[fps]` 为整数秒窗计数，真值落在显示值 ±0.5 内，故同时输出量化带 `[1000/(n+0.5), 1000/(n-0.5)]` ms（字段 `FrameMsIntFpsLow/High`；`FrameMsIntFpsMean` 为按均值 FPS 的同式点估）。旧名 `FrameMsMedian` 由 `FrameMsIntFpsEst` 取代；它不是精确帧时测量，判定表 `frame_time_evidence` 恒为 INSUFFICIENT（仅给量化带）。
+- **`[ft]` 降级（C1 P1-B5-5）**：C1 核实运行时源码不打印 `[ft]`（仅 FPU 寄存器 `f[ft]`）。解析器仍保留“外部工具若产出 `[ft]` 行则解析”的能力（`FtP50Median/FtP50Last/FtSteadyN`，`-FtLastWindows` 可调），但 `FtSourceNote` 明确标注运行时不产出、非主指标，不再与整数 FPS 口径并列。
+- 稳态段选择：`[fps]`/`[gsq2]` 为 1s 窗，取最后 N 个（`-SteadyWindowSec 60`，0=整日志）；`[dx11] presents` 为每 10 帧的累计快照，按“末段 presents 增量 ≥ 稳态帧数估计（Σfps）”反选后缀，再用**相邻快照差值**算每帧指标。fps/present/hwrt 均记录首末行号（`FpsFirstLine/FpsLastLine`、`PresentFirstLine/LastLine`、`HwrtFirstLine/HwrtLastLine`）。
+- **120s/presents 算术不作为主口径**：解析器不输出“总时长/presents”作为性能结论；累计 `presents/gpuDraws/...` 仅作为原始字段保留在 JSON（`PresentLast*`），判定一律用稳态增量/中位数。
+
+### 3.3 字段映射表
+
+| 日志原始行（正则要点） | 解析字段 | 口径 / 备注 |
+|---|---|---|
+| `[fps] FPS=N (GS frames/sec), kicks=K, vsyncTick=V` | `FpsLast/FpsMedian/FpsMean/FpsMin/FpsMax/FpsCv`、`FrameMsIntFpsEst/Mean/Low/High`、`FpsSteadyFramesEst=Σfps`、`FpsFirstLine/FpsLastLine` | **主口径（整数 FPS 反推，±0.5 量化带）**；`FpsCv` 为稳态段内变异系数（辅助噪声） |
+| `[ft] n=.. p50=.. p95=.. p99=.. max=..ms .. over16.7=..` | `FtP50Median/FtP50Last/FtSteadyN`、`FtSourceNote` | **运行时不产出（C1 P1-B5-5）**；仅外部工具写行时解析，非主口径 |
+| `[dx11] presents=P gpuPrims=.. gpuDraws=.. avgBatch=.. cycMs{push upd bind draw} cycRate{push upd bind draw}ms/s dynMap=.. slotFail=.. dynMapFail=..` | 末次累计 `PresentLast.*`、`CycRate*Last`、`SlotFailLast/DynMapFailLast/DynMapLast`；稳态增量 `SegPresents/SegGpuDraws/SegGpuPrims/SegRunCalls/SegCycPushMs/UpdMs/...`；派生 `GpuDrawsPerFrame=ΔgpuDraws/Δpresents`、`GpuPrimsPerFrame`、`UpdMsPerFrame=ΔcycMs_upd/Δpresents`、`AvgBatchSeg=ΔgpuPrims/ΔgpuDraws` | `cycMs` 为累计 TSC 毫秒，`cycRate` 为速率；单帧成本用稳态 Δ 而非累计均值。本行 `dynMapFail/slotFail` 为进程累计快照；**窗口增量口径在 `[dx11:upd_diag]`（§3.4）** |
+| `[gsq2] draws=.. build_ms=.. submit_ms=.. \| vk_lock_wait_ms=.. (n=..) present_hold_ms=.. (n=..)` | `Gsq2SubmitSumMs/Gsq2SubmitMedianWindow/Gsq2FramesEst/Gsq2SubmitMsPerFrame/Gsq2DrawsSum` | 源码 `ps2_memory.cpp` 中该窗每 1s `exchange(0)` 重置；`draws` 为提交图元数（`g_gqDraws`），`submit_ms` 为 `SubmitRun` TSC 时间（`g_gqSubmit`，**可能跨线程累加**）。/帧 = 稳态 submit 之和 / Σfps（帧数估计）。阈值 45ms/帧口径见 §6 |
+| `[dx11:hwrt] batches=.. prims=.. draws=.. resolve=.. flushUav=.. active=.. reject{notTri=.. zWrite=..}` | `HwrtBatchesLast/HwrtPrimsLast/HwrtDrawsLast/HwrtResolveLast/HwrtFlushUavLast/HwrtActiveLast/HwrtRejectLast`（嵌套 `reject{}` 展开为 `reject_notTri/reject_zWrite`）；稳态增量 `HwrtSegPrims/HwrtSegResolve/HwrtSegDraws`；`HwrtCoverage=ΔhwPrims/ΔgpuPrims`、`HwrtResolvePerFrame=Δresolve/Δpresents`、`HwrtAvgBatchSeg=ΔhwPrims/ΔhwDraws`；**对齐门控** `HwrtAlignStatus/HwrtPresentCount/HwrtSegCount/HwrtFirstLine/HwrtLastLine` | 仅 HW_RT 开启时有行；基线档判 INSUFFICIENT（预期）。**hwrt 行数与 presents 总数或稳态段数不一致时 `HwrtAlignStatus=MISMATCH...`，coverage/resolve/avg_batch 全部 INSUFFICIENT，不做序号配对（C1 P1-B5-4）**。与 SURVEY 预测分列（§3.6） |
+| `[dx11:hwrt_survey] ...` | 专用窗口解析 `SurveyWindows/SurveySummary` + run 标量 `SurveyBestCoveragePct/SurveyBestResolveSwAvg/SurveyM1*/SurveyFillFailAttemptsMedian/...`；原始行另存 `ExtraTags.hwrt_survey` | **B1 v2 已对接，见 §3.4** |
+| `[dx11:upd_diag] ...` | `DiagTags.upd_diag.{Count,Windows,Last,LastByKind,Sums,Note}`；兼容槽 `UpdDiagCount/UpdDiagLast/UpdDiagFields` | **B1 v2 §5.1，见 §3.4** |
+| `[gs:zpkt]` / `[gs:splitdiag]` / `[gs:skipdiag]` | `DiagTags.gs_zpkt/gs_splitdiag/gs_skipdiag` | **B2，见 §3.4** |
+| `[vu1:hist]` | `DiagTags.vu1_hist`（五类行，`Kind` 区分） | **B3，见 §3.4** |
+| `[dmaaudit]` | `DiagTags.dmaaudit`（`emptyChain(v0=,v1=,gif=)` 等括号组展开） | **B4，见 §3.4** |
+| `[prof] fps=.. ee_ms=.. gs_ms=.. xfer_ms=.. present_ms=.. prims=.. pixels=..` | `ProfFpsLast/ProfLast` | 辅助 |
+| `[wait] window_ms=.. EE ms: ...` | `WaitWindowMsLast/WaitLast` | 辅助 |
+| `[vfunc] taken=.. fallback=.. fb_pcs: ...` | `VfuncTakenLast/VfuncFallbackLast` | 行尾附加文本不影响正则 |
+| `[dx11cmp] N differing bytes of M` / `frame size mismatch` / `N frames compared` | `CompareLines/CompareDiffBytesMax/CompareDiffBytesSum/CompareMismatchFrames/CompareFramesCompared/CompareLast` | 差异为 **RGBA 字节数**，差异像素约 `bytes/4`；截图级用 `r9_pixdiff` |
+
+### 3.4 B1 v2 SURVEY / UPD_DIAG 与 B2/B3/B4 新标签解析
+
+#### 3.4.1 通用 kv 解析器（Parse-KvLine）
+
+- 键允许数字开头与连字符（B3 十六进制键 `1EE0=`、B2 桶名 `2-4`）；值允许逗号/冒号/分号（直方图 `v:n,...`、`a,b,c,d:n;...`）。
+- 括号组展开：`name(k=v,...)` 生成 `name_k` 子键（如 `runSizeB{...}`、`emptyChain(v0=2,v1=3,gif=4)`、`gif(submit=3,...)`）；`idle=123(4.5%)` 这类“值带百分比括号”不会被误判为组（仅当括号内是 k=v 列表才展开）。
+- 直方图专用 Parse-Histogram：`fbpsm/zpsm/texpsm/hiHist` 解析为桶计数；`comboTop` 以分号分隔。
+- 每条记录保留原始行 `Raw`（SURVEY 另存窗口 `RawLines`），JSON 全量可追溯。
+
+#### 3.4.2 SURVEY 14 section 窗口归组（Parse-SurveyWindows，B1 v2 §3.1–3.14）
+
+- 以 `win=<n>` 归组（字符串键，避免 OrderedDictionary 整数键被当 IList 索引），`section=<name>` 分节；无 section 的行归入 meta。
+- 每窗口解析全部 14 个 section：
+
+| section | 关键字段（B1 v2 最终名） | 结构化派生 |
+|---|---|---|
+| meta | present/frames/prims/submitPrims/fillFailAttempts | fillFailAttempts 为 fill 尝试次数（非去重 prim，replay 可重复累加）；prims 是 fill 成功前入口分母，与 gpuPrims_ 不同口径（B1 §3.1） |
+| type | t0..t6 | tri 族 = t3/t4/t5 |
+| z | zte0/1、ztst0..3、zmask0/1 | — |
+| fb | fbpsm=v:n,...、fbmsk | FbpsmMap 直方图 |
+| zpsm | zpsm=v:n,... | ZpsmMap；PsmZ24（49）/PsmZ32（48）计数（B1 §3.5：48=Z32、49=Z24、50=Z16、58=Z16S） |
+| z32 | z32prims/hiNz/hiMax/hiHist | HiHistMap；hiNz 为高字节非零 prim 数 |
+| tex | tme0/1、texpsm、texCfgBad | TexpsmMap |
+| alpha | abe0/1、csel0..3、fixNz、srcAgt128、kind0..3、comboTop | ComboTopMap（a,b,c,d:n，分号分隔） |
+| atest | ate0/1、atst0..7、afail0..3 | afail0..3 = KEEP/FB_ONLY/ZB_ONLY/RGB_ONLY 四态分布 |
+| overlap | texFb/texZ/fbzPage/fbzSameBase | 单 prim bbox 级静态下界（B1 §3.10 局限） |
+| other | date/pabe/fba/fge/dthe/colclamp/scissorBad/geomFail0..4 | — |
+| reject | r0_notTri … r18_blendOther（19 个独立计数，非互斥） | 逐键保留，不做互斥归一 |
+| funnel | step0_all … step9_safety，每步 count(pct%) | Steps.step.Count/Pct |
+| whitelist | 行头 m1Replica/m2Candidates/boundaryModel/note；候选块 cov/pct/swLabel/swFbp/swFrame/swTotal/swAvg/swMin/swMax/swRunBnd | Tiers.<name>；跨窗 TierStats（pct/swAvg/cov/swLabel/swFbp/swFrame/swTotal 的 median/min/max/worst + 窗口数） |
+
+- **候选块自动发现（不写死档名）**：正则 `w\d+_[A-Za-z0-9_]+(?=\s+cov=)` 定位每个候选块起点，切到下一档名前的片段做通用 kv 解析；cov/swLabel/swFbp/swFrame/swTotal/swMin/swMax/swRunBnd 转整数，pct/swAvg 转浮点。将来新增 w4_* 档或新字段无需改主流程；仅新增固定 section 名时才需加入 SurveyKnownSections（未知 section 记入 UnknownSections 并在控制台提示，不丢数据）。
+- **身份分类（B1 v2 §3.14 / C1 P1-B1-2）**：行头 `m1Replica=w0_m1`、`m2Candidates=w1_base,w2_alpha,w3_afailZbOnly`、`boundaryModel=label+hwFbpZbp+frame`、`note=...`（无空格）。w0_m1 标为当前 M1 hwEvaluate() 纯预测复刻（仅交叉校验，INFO）；w1/w2/w3 标为 M2 拟议候选（SurveyM2CandidateTiers）。行头缺失时回退为“w0_* 即 M1、其余为 M2”。
+- **跨窗口汇总**：SurveySummary 含 WindowCount/CompleteWindows/IncompleteWindows/UnknownSections/PrimsMedian/FillFailAttemptsMedian/FramesMedian/Step9PctMedian/M1ReplicaTier/M2CandidateTiers/BoundaryModel/ModelNote/TierStats/Windows[]；每窗口 Missing[] 列缺失 section。控制台每 run 打印紧凑表（窗口、prims、fillFail、各档 pct/swAvg/swL/swF/swFr、缺失 section）。
+- **run 级聚合标量**：SurveyBestCoveragePct、SurveyBestResolveSwAvg（**仅取 M2 候选最佳档**）、SurveyM1Tier/SurveyM1CoveragePct/SurveyM1SwAvg、SurveyFillFailAttemptsMedian、SurveyCompleteWindows/SurveyTotalWindows/SurveyMissingSections。
+
+#### 3.4.3 upd_diag（B1 v2 §5.1）
+
+- DiagTags.upd_diag：每行为一条 record（LineNo/Win/Kind/Fields/Raw）；Sums 对**窗口增量**字段跨窗求和：runs/runPrims/bytes/slotCbMaps/slotCbHits/legacyUploads/dynMapFails/slotFails。
+- dynMapFails/slotFails 已由 B1 v2 明确为窗口增量（首窗为启动以来累计），可求和；bytesPerFrame、各 MsPerFrame、UsPerRun 等均值字段不做跨窗求和。Last 为最后一窗全字段，LastByKind 预留。
+
+#### 3.4.4 B2/B3/B4 标签（DiagWindowDefs）
+
+| 标签 | 来源 | 解析要点 | 求和字段（窗口增量/计数） |
+|---|---|---|---|
+| gs:zpkt | B2 §3.3 | runSizeB{...} 桶展开为 runSizeB_<bucket>；idle=123(4.5%) 不误判为组 | pkts/zero/nloop0/image/vreg/skipped/deferred/queued/runOpen/serialDiff/flush/flushPrims/outsideFlush/outsidePrims |
+| gs:splitdiag | B2 §4.3 | flushGroups/bumpGroups/runSizeB 嵌套组展开 | runs/runPrims/serialFlush/capFlush/geomSplit/mergeableFlush/mergeablePrims/redundantBump |
+| gs:skipdiag | B2 §5.2 | 四类 skip 候选计数（只统计、不提前退出） | draws/scissorEmpty/atstNever/atstNeverKeep/fullMaskNoDepth/alpha0/alpha0Safe |
+| vu1:hist | B3 §3.2 | 五类行 overview/handlers/entryPc/emptyKickPc/joint；子行无 win= 时继承最近 win=，Kind 取标签后首个 token；十六进制键（1EE0=）正确解析 | kicks/emptyKick/imageKick/regOnlyKick/prims/ok/idle |
+| dmaaudit | B4 §3.3 | 实际行形如 `[dmaaudit] window_ms=.. kicks=.. zeroQwc=.. emptyChain(v0=,v1=,gif=) prescan(...) gif(submit=,bytes=,qw1=,reject=) emptyFlush=.. | cum_*`；括号组展开；cum_* 为累计值不参与求和 | zeroQwc/emptyChain_v0/emptyChain_v1/emptyChain_gif/gif_submit/gif_bytes/gif_qw1/gif_reject/emptyFlush |
+
+每条记录保留行号/窗口/原始行；控制台在 run 报告末尾打印各标签记录数、末行关键字段与求和值；JSON 全量在 Runs[].DiagTags.<tag>。用户自定义标签仍走 -ExtraTagPatterns → ExtraTags.custom_N。
+
+### 3.5 3× 配对统计与噪声
+
+- 按标签后缀 `_r<N>` 分组（无后缀则单组 rep=1）；每档对每个数值指标输出 **median/mean/std（样本标准差 n−1）/min/max/CV**。
+- 配对差值：以第一档（通常 `base`）为参考，按相同 rep 对齐，输出 `B−A` 的 median/mean/std 与每 rep 差值（`PairedDiffs`）；新增配对键 `FrameMsIntFpsEst`、`SurveyBestCoveragePct`、`SurveyBestResolveSwAvg`。
+- **NOISY**：关键指标（`FrameMsIntFpsEst/UpdMsPerFrame/GpuDrawsPerFrame/Gsq2SubmitMsPerFrame/HwrtCoverage/HwrtResolvePerFrame/SurveyBestCoveragePct/SurveyBestResolveSwAvg`）跨 3 重复 CV > `-NoiseCvThreshold`（默认 0.30）时，在配置表 `NOISY` 列与 JSON `NoisyMetrics` 标注；run 内 fps CV 另存 `FpsCv`。
+- **重复数不足降级（C1 P2-B5-1）**：配置级输出 `RepCount=N`、`Degraded=(N<3)`、`DegradeReason`（如 “only 1 replicate(s); 3x paired statistics not claimed”）。N<3 时所有原本 PASS/FAIL 的判定**降级为 INSUFFICIENT**，同时保留 `MedianStatus`（降级前结论）与 `RepCount/Degraded`，CSV 同步；缺 rep（某档无任何日志）同样显式 INSUFFICIENT，不静默按 0 处理。
+
+### 3.6 硬指标自动判定（G1/G3 分列 + 代理声明）
+
+每档（3 重复聚合）输出 `PASS / FAIL / INSUFFICIENT`，并附每 rep 证据、原始行、`Stage`（G3-measured / G1-survey-predicted / G1-derived）、`ProxyOnly`、`RepCount`、`Degraded`、`MedianStatus`、`Note`：
+
+| ID | 阶段 | 阈值（可参数覆盖） | 判定口径 |
+|---|---|---|---|
+| `hwrt_batches` | G3 实测 | `>0` | 有 hwrt 行且**每个重复**都 >0 才 PASS；任一为 0 FAIL；无行 INSUFFICIENT |
+| `hwrt_coverage` | G3 实测 | `≥0.80`（-CoverageMin） | 稳态 ΔhwPrims/ΔgpuPrims 中位数。**对齐门控**：任一 rep 的 HwrtAlignStatus≠aligned-1:1（总数或稳态段失配）→ INSUFFICIENT，不做序号配对；无 hwrt 行 INSUFFICIENT。**不得用 SURVEY pct 替代**（分母不同，见 §6-5） |
+| `hwrt_resolve` | G3 实测 | `≤10`（-ResolveMaxPerFrame） | 稳态 Δresolve/Δpresents；同样受对齐门控；无行 INSUFFICIENT |
+| `hwrt_avg_batch` | G3 实测 | `≥20`（-AvgBatchMin） | 稳态 ΔgpuPrims/ΔgpuDraws（hwrt 段另有 HwrtAvgBatchSeg）；对齐门控同上 |
+| `gpu_draws_frame` | G3 实测 | `≤1500`（-GpuDrawsMaxPerFrame） | 稳态 ΔgpuDraws/Δpresents |
+| `upd_ms_frame` | G3 实测 | `≤15`（-UpdMaxMsFrame） | 稳态 ΔcycMs_upd/Δpresents（另可对照 cycRate_upd/fps） |
+| `gsq2_submit_frame` | G3 实测 | `≤45`（-Gsq2MaxMsFrame） | 稳态 submit 之和 / Σfps（口径见 §6-4） |
+| `slot_fail` | G3 实测 | `=0` | 末次累计，所有重复为 0 |
+| `dynmap_fail` | G3 实测 | `=0` | 末次累计，所有重复为 0（窗口增量另见 upd_diag Sums.dynMapFails） |
+| `compare_diff` | G3 实测 | 0 差异字节 / 0 尺寸不符帧 | 无 `[dx11cmp]` 行 → INSUFFICIENT（**不得判 PASS**） |
+| `survey_coverage` | G1 预测 | M2 最佳档 pct 中位 **≥80%** | 仅取 w1_base/w2_alpha/w3_afailZbOnly（行头 m2Candidates，自动发现）的每窗 pct，跨窗/跨 rep 取最佳档中位；**无任何 SURVEY 行 → INSUFFICIENT（不是 PASS）**；N<3 降级 |
+| `survey_resolve` | G1 预测（代理） | M2 最佳档 swAvg 中位 **≤10/帧** | ProxyOnly=true。**C1 P1-B1-1：swTotal=swLabel+swFbp+swFrame 只是已建模触发源的保守计数，host 上传/TRX/显式 flush、脏页合并、M1 动态页集等未建模，不是全系统 resolve 次数的严格全局上界**；仅用于 G1 候选相对比较与筛查，**不得写成“已达标”的 G1 硬结论，G3 实测 hwrt_resolve 才是裁决**。无 SURVEY 行 INSUFFICIENT |
+| `survey_completeness` | G1 预测 | 每窗口 14/14 section | 任一窗口缺 section → FAIL（证据列缺失名）；无 SURVEY 行 INSUFFICIENT |
+| `survey_m1_replica` | G1 预测（交叉校验） | **INFO，不设阈值** | w0_m1 的 cov/pct/swAvg 中位；仅与 G3 `[dx11:hwrt]` 实测交叉校验（B1 v2 §3.14），不参与 PASS/FAIL，不与 M2 候选混列 |
+| `frame_time_evidence` | G1 派生 | 量化带 | 恒 INSUFFICIENT：整数 FPS 反推的 FrameMsIntFpsEst 带 ±0.5 量化区间，不能作精确帧时硬证据；`[ft]` 运行时不存在（§3.2） |
+
+> 基线档的 HW_RT 三项为 INSUFFICIENT 属预期（未开 HW_RT），不是 FAIL；判定表同时给出 Evidence（每 rep 派生值 + 最后一条原始行）。
+> **SURVEY 与实测严格分列**：survey_* 只在存在 `[dx11:hwrt_survey]` 行时计算；hwrt_* 只在存在 `[dx11:hwrt]` 行且对齐时计算。两者互不替代、互不门控（SURVEY 不依赖 HW_RT=1，B1 v2 §5.1）。
+
+### 3.7 JSON / CSV 输出要点
+
+- `Runs[]`：原始计数、稳态增量、FrameMsIntFps*、FtSourceNote、HwrtAlign*、SurveyWindows/SurveySummary/SurveyBest*/SurveyM1*/SurveyFillFailAttemptsMedian/SurveyCompleteWindows/SurveyTotalWindows/SurveyMissingSections、DiagTags.*、ExtraTags.*、行号等。
+- `Configs[]`：每档 median/mean/std/min/max/cv、RepCount/Degraded/DegradeReason、SurveyBestCoveragePct/SurveyBestResolveSwAvg/SurveyM1*/SurveyFillFailAttemptsMedian。
+- `Criteria[]`：Config/Id/Status/Value/Threshold/Stage/ProxyOnly/RepCount/Degraded/MedianStatus/Evidence/Note。
+- `r9_parse_runs.csv` / `r9_parse_configs.csv`：新增 RepCount/Degraded/DegradeReason、SURVEY/M1/整数 FPS 列；控制台判定表含 stage/proxy/rep/degraded/note 列。
+
+---
+
+## 4. r8 日志自测（只读，未跑游戏）
+
+### 4.1 可用日志清单（`_diag\r8_*_err.log`，共 12 个）
+
+`r8_base`、`r8_capfix`、`r8_cpuraster`、`r8_dynring`、`r8_hwrt`、`r8_hwrt2`、`r8_inst_probe2`、`r8_nullps`、`r8_obs`、`r8_opt0`、`r8_opt1`、`r8_probe2`。
+
+### 4.2 内置 `-SelfTestR8`：49 项断言全部 PASS，exit 0
+
+命令（最终复跑）：
+
+```powershell
+pwsh -NoProfile -File r9_parse_summary.ps1 -Tags r8_base,r8_hwrt2,r8_dynring -SelfTestR8
+# EXIT=0；PASS=49 FAIL=0；末行 "R8 SELF-TEST PASSED"
+```
+
+24 项 r8 原始值回归（节选，完整 24 项均 PASS）：
+
+```
+PASS r8_base.FpsLast=5            PASS r8_base.PresentLast_presents=160
+PASS r8_base.PresentLast_gpuDraws=2333811
+PASS r8_base.PresentLast_gpuPrims=2436223
+PASS r8_base.PresentLast_avgBatch=1.044
+PASS r8_base.CycRateUpd=107.6      PASS r8_base.CycRateDraw=608.1
+PASS r8_base.SlotFail=0           PASS r8_base.DynMapFail=0
+PASS r8_base.Gsq2SubmitLast=4190 PASS r8_base.VfuncTaken=532992
+PASS r8_base.WaitWindow=5018       PASS r8_base.ProfFps=5
+PASS r8_hwrt2.FpsLast=3            PASS r8_hwrt2.PresentLast_presents=170
+PASS r8_hwrt2.HwrtBatches=0        PASS r8_hwrt2.HwrtPrims=0
+PASS r8_hwrt2.HwrtResolve=0       PASS r8_hwrt2.HwrtRejectZWrite=3178412
+PASS r8_hwrt2.CycRateUpd=120.2
+PASS r8_dynring.PresentLast_presents=120
+PASS r8_dynring.DynMap=33890       PASS r8_dynring.CycRateUpd=773.3
+R8 SELF-TEST PASSED
+```
+
+25 项 B1 v2 SURVEY / B2/B3/B4 diag 合成断言（`%TEMP%` 内构造，不污染 `_diag`；原始输出节选）：
+
+```
+===== synthetic survey/diag parser assertions (B1 v2 format) =====
+PASS synth.survey window count: got=2 want=2
+PASS synth.survey complete windows: got=1 want=1
+PASS synth.survey incomplete windows: got=1 want=1
+PASS synth.survey prims median: got=1500 want=1500
+PASS synth.survey fillFail median: got=12 want=12
+PASS synth.survey m1 replica: got=w0_m1 want=w0_m1
+PASS synth.survey m2 count: got=3 want=3
+PASS synth.survey w1 pct median: got=85 want=85
+PASS synth.survey w1 swAvg median: got=6.5 want=6.5
+PASS synth.survey w1 swFrame median: got=60 want=60
+PASS synth.survey w0 swTotal median: got=90 want=90
+PASS synth.survey zpsm z24: got=800 want=800
+PASS synth.survey zpsm z32: got=200 want=200
+PASS synth.survey funnel step9: got=65 want=65
+PASS synth.survey win1 missing reject: got=True want=True
+PASS synth.zpkt count: got=1 want=1
+PASS synth.zpkt zero sum: got=90 want=90
+PASS synth.zpkt flush last: got=9 want=9
+PASS synth.dma v0: got=2 want=2
+PASS synth.dma gif reject: got=6 want=6
+PASS synth.dma zeroQwc sum: got=1 want=1
+PASS synth.vu1 records: got=2 want=2
+PASS synth.vu1 kind: got=handlers want=handlers
+PASS synth.vu1 hex key: got=10 want=10
+PASS synth.vu1 emptyKick sum: got=5 want=5
+```
+
+> 合成样例 win1 故意缺 reject section，验证缺 section 检测与完整窗计数；fillFailAttempts、swFrame、swTotal=label+fbp+frame、Z24/Z32 直方图、funnel 百分比、vu1 十六进制键与括号组均按 B1 v2 最终格式断言。
+
+### 4.3 方法 B：独立正则交叉核对全部 12 个日志（73 项，0 mismatch）
+
+用**独立于解析器的另一组正则**从原始日志取最后一条 fps/presents/gsq2/hwrt/vfunc/wait/prof，与解析器 JSON 逐字段比对（`-SteadyWindowSec 0`，整段末次值）：
+
+```
+r8_base        fps=5 pres=160 upd=107.6 gsq2=4190 hwrt=-        OK
+r8_capfix      fps=3 pres=    upd=       gsq2=      hwrt=-        OK（无 presents/gsq2 行，解析器优雅留空）
+r8_cpuraster   fps=5 pres=    upd=       gsq2=3316 hwrt=-        OK
+r8_dynring     fps=3 pres=120 upd=773.3 gsq2=4206 hwrt=-        OK
+r8_hwrt        fps=5 pres=210 upd=110.3 gsq2=3518 hwrt=b=0 r=0  OK
+r8_hwrt2       fps=3 pres=170 upd=120.2 gsq2=3748 hwrt=b=0 r=0  OK
+r8_inst_probe2 fps=5 pres=740 upd=350.6 gsq2=1467 hwrt=-        OK
+r8_nullps      fps=5 pres=460 upd=206.4 gsq2=1218 hwrt=-        OK
+r8_obs         fps=4 pres=160 upd=97.1  gsq2=4905 hwrt=-        OK
+r8_opt0        fps=4 pres=220 upd=116.9 gsq2=3608 hwrt=-        OK
+r8_opt1        fps=3 pres=190 upd=475.9 gsq2=1731 hwrt=-        OK
+r8_probe2      fps=7 pres=570 upd=369.6 gsq2=1406 hwrt=-        OK
+TOTAL checks=73 mismatches=0
+```
+
+### 4.4 代表性原始行 ↔ 解析值
+
+**r8_base**
+
+```
+[fps] FPS: 5 (GS frames/sec), kicks=358, vsyncTick=653
+[dx11] presents=160 empty=10 gpuPrims=2436223 gpuDraws=2333811 avgBatch=1.044 ... cycMs{push=947.4 upd=4359.0 bind=32.9 draw=25203.2} cycRate{push=21.7 upd=107.6 bind=1.0 draw=608.1}ms/s ... dynMap=0 slotFail=0 dynMapFail=0 ... why=periodic
+[gsq2] draws=293529 build_ms=0 submit_ms=4190 | vk_lock_wait_ms=0 (n=0) present_hold_ms=0 (n=0)
+[vfunc] taken=532992 fallback=0 ...
+[wait] window_ms=5018 ...
+[prof] fps=5 ee_ms=832.40 ... present_ms=187.84 ...
+```
+
+解析：`FpsLast=5`、`FrameMsIntFpsEst=200`（量化带 [181.82,222.22]ms）、`PresentLast.presents=160/gpuDraws=2333811/gpuPrims=2436223/avgBatch=1.044`、`CycRateUpdLast=107.6/CycRateDrawLast=608.1`、`SlotFailLast=0/DynMapFailLast=0`、`Gsq2Last.SubmitMs=4190`、`VfuncTakenLast=532992`、`WaitWindowMsLast=5018`、`ProfFpsLast=5`。
+
+**r8_hwrt2**
+
+```
+[fps] FPS: 3 (GS frames/sec), kicks=394, vsyncTick=678
+[dx11] presents=170 ... gpuPrims=3319422 gpuDraws=3180272 avgBatch=1.044 ... cycRate{push=18.3 upd=120.2 bind=1.1 draw=653.8} ... slotFail=0 dynMapFail=0 ...
+[gsq2] draws=295424 build_ms=0 submit_ms=3748 | ...
+[dx11:hwrt] batches=0 prims=0 draws=0 resolve=0 flushUav=0 active=0 reject{notTri=1860 zWrite=3178412 }
+```
+
+解析：`FpsLast=3`、`FrameMsIntFpsEst=333.33`（[285.71,400]ms）、`presents=170`、`CycRateUpdLast=120.2`、`Gsq2Submit=3748`、`HwrtBatchesLast=0/HwrtPrimsLast=0/HwrtResolveLast=0`、`HwrtRejectLast="notTri=1860 zWrite=3178412"`。r8 日志无 presents/hwrt 对齐场景（整段末次快照；无 presents 时 HwrtAlignStatus=MISMATCH: no [dx11] presents to align），故 r8 回归只断言末次值、不判覆盖率。
+
+**r8_dynring**
+
+```
+[dx11] presents=120 ... gpuPrims=1376192 gpuDraws=1318068 avgBatch=1.044 ... cycRate{push=14.4 upd=773.3 bind=1.7 draw=94.8} ... dynMap=33890 slotFail=0 dynMapFail=0 ...
+[gsq2] draws=290076 build_ms=0 submit_ms=4206 | ...
+```
+
+解析：`presents=120`、`CycRateUpdLast=773.3`、`DynMapLast=33890`、`SlotFail/DynMapFail=0`、`Gsq2Submit=4206`。
+
+### 4.5 合成 3× 矩阵端到端验证（TEMP，非游戏；本轮新增）
+
+在 `%TEMP%\r9e2e` 构造 2 档 ×3 重复（每 rep 5 个 fps + 5 个 presents 快照 + gsq2）：
+
+- `r9_syn_base_r1..3`：hwrt 5 行（与 presents 1:1 对齐），无 SURVEY。
+- `r9_syn_hwrt_r1..3`：hwrt 仅 3 行（总数失配），含完整 14 section SURVEY（M2 最佳档 w3：pct=87、swAvg=2.0；w0_m1：pct=90、swAvg=1.6；fillFailAttempts=100）。
+
+解析器 exit 0，JSON/CSV 正常，判定表实际结果（节选）：
+
+```
+Configs: r9_syn_base N=3 degraded=False repCount=3
+         r9_syn_hwrt N=3 degraded=False repCount=3
+
+[r9_syn_base] hwrt_coverage FAIL val=0.5 stage=G3-measured
+[r9_syn_base] hwrt_resolve PASS val=0.2 stage=G3-measured
+[r9_syn_base] survey_coverage INSUFFICIENT stage=G1-survey-predicted   # 无 SURVEY 行
+[r9_syn_base] survey_resolve INSUFFICIENT proxy=True
+[r9_syn_base] survey_completeness INSUFFICIENT
+[r9_syn_base] frame_time_evidence INSUFFICIENT val=250ms [222.22,285.71]ms
+
+[r9_syn_hwrt] hwrt_coverage INSUFFICIENT   # 3 vs 5 失配门控
+[r9_syn_hwrt] hwrt_resolve INSUFFICIENT
+[r9_syn_hwrt] survey_coverage PASS val=87 stage=G1-survey-predicted
+[r9_syn_hwrt] survey_resolve PASS val=2 proxy=True
+[r9_syn_hwrt] survey_completeness PASS val=windows=1,1,1
+[r9_syn_hwrt] survey_m1_replica INFO val=cov=90% swAvg=1.6
+
+run scalar: bestM2cov=87 bestM2sw=2 m1cov=90 m1sw=1.6 fillFail=100
+            complete=1/1 align=MISMATCH total: hwrt=3 presents=5
+            (first hwrt line 11, first present line 8)
+```
+
+> survey_resolve 的 PASS 仅为代理筛查通过（ProxyOnly=true，Note 声明 C1 P1-B1-1 非合法上界），不是 G1 硬达标；G3 实测档因失配为 INSUFFICIENT，二者未混。
+
+**N=1 降级验证**（`%TEMP%\r9e2e1`，仅保留 base_r1）：
+
+```
+Config=r9_syn_base N=1 Degraded=True
+Reason=only 1 replicate(s); 3x paired statistics not claimed (C1 P2-B5-1)
+hwrt_coverage: INSUFFICIENT medianStatus=FAIL rep=1 deg=True
+gsq2_submit_frame: INSUFFICIENT medianStatus=PASS rep=1 deg=True
+```
+
+即降级为 INSUFFICIENT 的同时保留 MedianStatus（FAIL/PASS），不丢原始结论。
+
+### 4.6 像素 diff 工具自测（TEMP）
+
+环境探测：`python`=3.13 **无 PIL**；`py -3.12`=Python 3.12 + Pillow 13.0.0 + numpy 2.5.4。
+
+- 64×48 黑图 vs 10 个像素改红：Python(numpy) 与 PS(System.Drawing) 结果一致：`diff_pixels=10`、`diff_ratio=0.00325521`、`diff_bytes=10`、`max_channel_diff=255`、`mean_channel_diff=0.20752`，并生成放大差分图。
+- 相同图：`diff_pixels=0/identical=true`；尺寸不符：exit 3；`--strict` 有差异时 exit 1（默认仅报告 exit 0）。
+- `r9_pixdiff.py` `py_compile` exit 0；`r9_pixdiff.ps1` PS5.1 解析 exit 0。
+
+---
+
+## 5. 语法自检汇总
+
+| 文件 | pwsh AST | Windows PowerShell 5.1 ParseFile | 其他 |
+|---|---|---|---|
+| `r9_ab_matrix.ps1` | OK | exit 0 | DryRun ABABAB/AAABBB 均 exit 0 |
+| `r9_parse_summary.ps1` | **0 错** | **0 错** | UTF-8 BOM（EF BB BF）；`-SelfTestR8` exit 0，49 PASS/0 FAIL；12 日志 73 项交叉核对 0 mismatch；3× 端到端 + N=1 降级合成验证通过 |
+| `r9_pixdiff.ps1` | OK | exit 0 | 合成图双引擎一致 |
+| `r9_pixdiff.py` | — | — | `py -3.12 -m py_compile` exit 0 |
+
+> 三个 `.ps1` 均保存为 **UTF-8 with BOM**（PS5.1 无 BOM 会按 GBK 误读中文注释导致解析错误，已实测并修复）。
+
+---
+
+## 6. 未验证项 / 风险（需总控与 B1/B2/B3/B4 确认）
+
+1. **未实跑游戏（G1 禁令）**：矩阵的真实子进程启动、`capture_game.ps1` 衔接、60s 战斗稳态、残留进程清理与中止逻辑仅做了 DryRun/静态验证；真实串行执行由总控负责。
+2. **冷启动/到达战斗时间**：`capture_game.ps1` 无延迟启动参数，矩阵 `-Seconds` 是 capture 总时长。若启动到战斗需 ~70–100s（r8 报告记录），建议总控在进入固定战斗场景后再启动 capture，或加大 `-Seconds` 并由解析器 `-SteadyWindowSec 60` 取尾段；尾段映射依赖“fps/gsq2 为 1s 窗、presents 每 10 帧”的源码事实，若 B1 改打印周期需同步调整。
+3. **B1 v2 字段已对接，仍待真实日志复核**：SURVEY 14 section、fillFailAttempts、whitelist 行头与 4 候选块、swLabel/swFbp/swFrame/swTotal/swAvg/swMin/swMax/swRunBnd、upd_diag 窗口增量均按 r9b1_v2（§3.1–3.14、§5.1）实现并通过合成断言；真实 r9 日志的字段顺序、缺省值、note 文本长度、源码 `\` 续行拼接（运行时为物理单行）需首跑后用 JSON 全量核对。SURVEY 与 HW_RT **互不依赖**（B1 §5.1），矩阵 survey 档无需叠加 HW_RT=1。
+4. **gsq2 `submit_ms≤45ms/帧` 口径**：源码确认其为 1s 窗内 `SubmitRun` 的 TSC 时间（`g_gqSubmit`，多线程可能累加，故窗值可 >1000ms），解析器用“稳态 submit 之和 / Σfps”折算每帧。r8 全段（含 loading、3–5fps）折算为 86–127ms/帧，**不能外推到 60s 战斗稳态**；45ms/帧阈值是否按此 CPU 时间口径判定，请 B2/总控在稳态数据上确认（必要时改 `-Gsq2MaxMsFrame` 或改按 draws 归一）。
+5. **覆盖率分母不一致（B1 §3.1 / C1 P2-B1-2）**：SURVEY `prims` 在 fill 成功判定前累加（含 fill 失败、RD takeover、replay 重复尝试），与前端 `[gs:audit] appended`、后端 `gpuPrims_`（fill 成功后累加）不是同一分母；**禁止直接用 ΔhwPrims/ΔgpuPrims 与 SURVEY pct 相除或互相替代**。fillFailAttempts 是尝试次数（replay 可重复），不能用 prims-fillFailAttempts 当成功 fill 数。需要“成功 fill 分母”时应另采 gpuPrims_ 窗口增量并列。
+6. **COMPARE 字节 vs 像素**：`[dx11cmp]` 计 RGBA 差异字节（差异像素约 bytes/4）；截图级像素统计/差分图用 `r9_pixdiff.py/.ps1`。r8 日志中无 COMPARE 行，判定为 INSUFFICIENT，需总控补跑 `PS2X_GS_COMPARE=1`（矩阵 `-Compare`）。
+7. **`[ft]` 运行时不存在（C1 P1-B5-5）**：C1 核实运行时源码不打印 `[ft]`（仅 FPU 寄存器 f[ft]）；解析器仅在外部工具产出该标签时保留解析（5s 周期、默认最后 12 窗，`-FtLastWindows` 可调），`FtSourceNote` 已标注非主指标。整数 FPS 反推的 FrameMsIntFpsEst 带 ±0.5 量化带，frame_time_evidence 恒 INSUFFICIENT；精确帧时需另采 PresentMon 等外部工具。
+8. **配对输入一致性**：矩阵无法自动保证“同一场景同一输入”，依赖总控/固定存档/脚本化输入；`-SceneNote` 仅记录。
+9. **r8 自测为整段末次值**：`-SelfTestR8` 与 73 项交叉核对使用整段日志（r8 日志均短于 60s，默认稳态窗等价全段），目的是验证字段解析正确性；60s 稳态选择、SURVEY 窗口归组与 hwrt 失配门控用合成数据验证，真实 r9 战斗日志需总控跑完后复核。
+10. **swAvg 不是全局 resolve 上界（C1 P1-B1-1）**：swTotal 只统计 label 翻转、HW-HW 目标键变化、帧边界三类已建模触发源，不做同页/批合并（只降不升），且未建模 host 上传/pushGpu 前 resolve、host 读回/TRX/显式 flush、M1 动态 hwOwned_ 页集导致的跨 prim 碰撞、运行时激活失败/Map 失败/设备移除回退。survey_resolve≤10 仅为 G1 候选筛查（ProxyOnly），G3 裁决以实测 `[dx11:hwrt] resolve=` 窗口增量与 resolve 耗时为准；若总控要求严格全局上界，需 G2 增加 host/TRX/flush 触发点窗口计数。
+11. **w0_m1 与 M2 候选身份隔离（C1 P1-B1-2）**：w0_m1 是当前线上 M1 hwEvaluate() 的纯预测复刻，不是新白名单、不代表运行时已接受；w1/w2/w3 是 M2 拟议候选（W3 的 AFAIL=ZB_ONLY 首版不实现，B1 §3.14 坑3），M2 实现并 COMPARE 验证前不得当作现网覆盖率。survey_m1_replica 仅 INFO 交叉校验。
+12. **hwrt/presents 对齐是启发式门控**：按“总数相等 + 稳态段快照数相等”判 1:1；若 B1 改变 hwrt 打印周期、丢行或窗口边界错位，会 MISMATCH 并使实测三项 INSUFFICIENT（有意防静默错配）。首跑后核对 HwrtAlignStatus 与首末行号；若确认是打印周期差异而非数据缺失，再调整对齐算法，不得直接关闭门控。
+13. **B2/B3/B4 标签为通用解析 + 已知求和字段**：DiagWindowDefs 的 SumFields 仅对报告中明确为窗口增量/计数的字段求和；cum_*、均值/比率字段不跨窗求和。未登记新字段原样进 Fields/JSON 但不进 Sums；新增可求和字段只需在对应 SumFields 加名。
+14. **N<3 降级**：3× 未跑齐前配置级结论均为 INSUFFICIENT（保留 MedianStatus）；不得把单/双 rep 的 PASS/FAIL 当作 3× 统计结论。
+
+---
+
+## 7. `git diff --name-only` 核对
+
+- `C:\Users\nb\Desktop\zhz3` **不是 git 仓库**（`fatal: not a git repository`）。
+- `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp` 是 git 仓库；`git diff --name-only` 输出（**B5 未修改其中任何文件**，以下为 B1–B4/其他工作的既有改动）：
+
+```
+CMakeLists.txt
+PS2Recomp
+config.toml
+tools/clang_recomp/CMakeLists.txt
+tools/fix_hidden_entries.py
+tools/split_returns.txt
+```
+
+- `_diag\` 在该仓库工作树之外（`git status -- _diag` 无输出），B5 新增/修改的脚本与本报告均为未跟踪的本地文件；未执行任何 `git checkout/reset/clean`，未改 `tools\` 下任何文件。本轮仅修改 `_diag\r9_parse_summary.ps1` 与 `_diag\r9_b5_report.md`。
+
+---
+
+## 8. 给总控的最小执行建议
+
+```powershell
+# 1) 进入固定战斗场景后，串行跑 3 档 ×3 重复（默认 60s、ABABAB）
+#    survey 档只开 HW_RT_SURVEY=1 即可（B1 v2：不依赖 HW_RT）；
+#    若要同时看上传分解，在 survey 档 env 加 PS2X_DX11_UPD_DIAG=1。
+pwsh -NoProfile -File C:\Users\nb\Desktop\zhz3\_diag\r9_ab_matrix.ps1 `
+  -Configs base,hwrt,survey,upddiag -Repeats 3 -Order ABABAB -Compare
+
+# 2) 解析（自动发现 r9_*_rN），输出 JSON/CSV/报告；
+#    重点核对 Degraded/RepCount、HwrtAlignStatus、survey_* 与 hwrt_* 分列、
+#    survey_m1_replica 仅 INFO、frame_time_evidence=INSUFFICIENT。
+pwsh -NoProfile -File C:\Users\nb\Desktop\zhz3\_diag\r9_parse_summary.ps1 `
+  -OutDir C:\Users\nb\Desktop\zhz3\_diag -OutFile C:\Users\nb\Desktop\zhz3\_diag\r9_parse_report.txt
+
+# 3) 截图像素 diff（py -3.12 有 PIL；无 PIL 用 r9_pixdiff.ps1）
+py -3.12 C:\Users\nb\Desktop\zhz3\_diag\r9_pixdiff.py ref.png cand.png -o diff.png --json diff.json
+```
+
+若 B1 后续再增删 SURVEY 候选档/字段：候选块按 `w\d+_...` 自动发现、通用 kv 全量保留，通常无需改代码；仅当新增固定 section 名或需要跨窗求和的新增量字段时，分别在 SurveyKnownSections 与 DiagWindowDefs 对应 SumFields 登记。
+
+===== END FILE =====

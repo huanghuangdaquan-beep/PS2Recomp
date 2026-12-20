@@ -1,0 +1,350 @@
+﻿===== FILE: r8_b3_vu1_report.md | Size=34028 | Hash=D1F0B2E477DC =====
+# R8-B3 VU1 引擎审计 + entryPc 直方图 + LAZY_UNDO 预备报告
+
+- 轮次：第 8 轮阶段 1（B3）
+- 日期：2026-12-17
+- 唯一改动源码：`ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/vu/vu1_func.inc`（子模块 `PS2Recomp`，HEAD `4a2cbbb`；工作区另有 B1/B2/B4 等未提交改动，**非本轮所改**）
+- 诊断/测试产物：`C:\Users\nb\Desktop\zhz3\_diag\r8b3_*`
+- 结论先行：
+  1. **新增 `PS2X_VU1_AUDIT`（默认关）**：周期输出 `[vu1:audit]`，含 entryPc/handler 直方图、`(entryPc,itop,prims,kicks,idle)` 聚合、0 图元空转率、同址短窗重复 XGKICK/重复 VU 调用、3 处 AVX2→标量回退计数。关闭时热路径仅多一个静态 bool 读取，不改任何语义/数值/PC/回退决策。
+  2. **裁剪一致性独立测试 `r8b3_clip_check.exe` 实跑 `TOTAL_DIFF=0`、exit 0**：clipBitsV vs 原生 lbClipBits vs 独立 oracle（2,000,014 组）、rigid 平凡拒绝掩码穷举 262,144 组、fxFcor6/4Z 穷举 4,096 组、AVX2 `fv8N` vs 标量 `nrm1` 16,000,000 lane、`fv8OutWin` 2,000,000 组，全部 0 差异。
+  3. **`PS2X_VU1_LAZY_UNDO` 仅骨架（默认关）**：未实现快照/恢复，`if(lazyUndoOn()){}` 空分支，等总控通知再做（理由见 §6）。
+  4. **单 TU 编译 exit 0**：`ps2_vu1_core.cpp`（唯一 include 该 inc 的 TU，`ps2_vu1_core.cpp:3582`），日志 `_diag/r8b3_r8b3_v4_compile.log`。
+  5. 对“5,940 次/帧、5.19 图元/次、同址重复踢出、空转”的判断：**算术已证实；r8_obs 实跑后空转率/同址指标/entryPc 已有真实数据，结论见 §9（阶段 1 实测回填）**：99% 重复率为 10ms 窗口饱和伪影，33% idle 中 17.7% 是设计内 0040 初始化、82.3% 为 0008 零图元循环包；载荷级重复与每帧归一化仍待下一轮。
+
+---
+
+## 1. 改动清单（文件:行号，最终 v4 行号）
+
+文件：`PS2Recomp/ps2xRuntime/src/lib/vu/vu1_func.inc`（`git diff --numstat`：**313 insertions, 4 deletions**；其中含 R7-B3 既有未提交的 `seqTraceActive` 等 hunk，非本轮新增，见 §8 说明）。
+
+### 1.1 LAZY_UNDO 骨架（默认关，未实现）
+- `vu1_func.inc:594-617`：`lazyUndoOn()`，读 `PS2X_VU1_LAZY_UNDO`（仅 `=1` 开），含 5 条等价性前提注释。
+- `vu1_func.inc:6543-6547`：`vu1FuncRun` 内 `if (lazyUndoOn()) { /* 未实现，仍走旧 undo log */ }`，每 run 一次的空分支。
+
+### 1.2 AUDIT 前置声明（解决“00A8 先用后定义”的编译顺序）
+- `vu1_func.inc:618-628`：`namespace vu1audit` 前置声明 + `static thread_local uint64_t t_runPrims` 唯一定义（`vu1_func.inc:622`）。
+
+### 1.3 AUDIT 完整实现（默认关）
+- `vu1_func.inc:2163-2380`：`namespace vu1audit`
+  - `on()` 读 `PS2X_VU1_AUDIT`（`vu1_func.inc:2173-2180`）。
+  - 窗口计数：`s_calls/s_ok/s_fb/s_idle/s_kicks/s_prims/s_repeatKick/s_repeatCall/s_avxGroups/s_avxFallback/s_hSteps`（2184-2190）。
+  - handler 直方图：`s_hits[0x4000]`（h 为 14 位）+ touched 列表（2191-2193）。
+  - `(entryPc,itop)` 聚合：`s_pcAgg`，key=`(startPC<<32)|itop`，值 `{runs,prims,kicks,idle}`（2194、2258-2289）。
+  - 同址重复环：32 项 × 2（kick/call），窗口常量 `kRepeatWindowMs=10`（2196-2205、2237-2256、2276-2287）。
+  - `noteH`（2218）、`noteAvxGroup`（2228）、`noteKick`（2237）、`recordRun`（2258）、`reportMaybe`（2292-2379）。
+  - 周期：每 64 次 stats 调用且距上次 ≥5000 ms 输出一组 4 行（主行 + entryPcTop + handlerTop + pcItopTop；窗口有数据时均输出），窗口结束清零；重复环跨窗口保留。
+
+### 1.4 埋点（全部 `if(on)`/缓存开关保护）
+| 位置 | 行号 | 作用 |
+|---|---|---|
+| `kick()` 顶部 | 2387 | `auditKick=on()`；关闭时标签解析循环零新增指令 |
+| `kick()` lean 分支 | 2397-2402 | 记录被清零前的原始 NLOOP（flg 0/1） |
+| `kick()` 普通标签循环 | 2428-2429 | 累加每个 PACKED/REGLIST 标签 NLOOP（flg=2 IMAGE 不计） |
+| `kick()` 提交后 | 2476-2477 | `noteKick(q0,nloopSum)`：kick 数、图元数、同址重复 |
+| `clipPolygon()` 入口 | 3419-3420 | `noteH(0x2900)`（2900 是 2440 内部裁剪标签，非独立 dispatch case） |
+| `rigid2440()` 入口 | 3752 | `noteH(0x2440)`（2440 是 1EE0 内部 rigid 标签） |
+| `handler00A8()` AVX2 组 | 2083-2085 | `noteAvxGroup`：8 顶点组尝试数 / 回退标量数 |
+| `buildLeanSkinVertsImpl()` AVX2 组 | 3969-3971 | 同上（含零分母导致的标量路径，报告中明确口径） |
+| `handler1EE0()` 皮肤主循环 AVX2 组 | 4480-4482 | 同上 |
+| `vu1FuncRunInner()` 缓存开关 | 5630 | 每 run 一次 `auditOn` |
+| 微指令分派处 | 5654-5656 | `noteH(h)`：逐微指令 PC 直方图（h=0 也计） |
+| `vu1FuncRun()` 开头 | 6483 | 每 run 清零 `t_runPrims` |
+| `vu1FuncExec()` stats 块 | 6769-6772 | `recordRun(startPC,itop,ok,kicks.size(),prims)` + `vu1audit::reportMaybe()`；仅 `!capture`（VNC 自检 capture 路径不污染统计） |
+
+### 1.5 开关默认值
+| 开关 | 默认 | 读取位置 | 语义 |
+|---|---|---|---|
+| `PS2X_VU1_AUDIT` | **关**（未设置/非 `1` 即关） | `vu1_func.inc:2175-2179` | 仅观测，零语义变化 |
+| `PS2X_VU1_LAZY_UNDO` | **关**（未设置/非 `1` 即关） | `vu1_func.inc:610-614` | 仅解析+空分支，**未实现**懒撤销 |
+
+复用既有开关的说明：现有 `PS2X_VU1_FUNC`（`vu1_func.inc:6584`，默认开）、`PS2X_VU1_FUNC_NEW`（5624，默认开）、`PS2X_VU1_FUNC_MEMO`（6521，默认关）、`PS2X_VU1_SEQTRACE`（R7-B3，5602 附近）、`PS2X_VU1_REPLAY_FUNC`、`PS2X_SPIKE_WATCH`、`PS2X_CLIPBAD_DUMP`、`PS2X_SCENE` 均不提供“entryPc/itop/outPrims/空转/重复踢出/AVX 回退”的周期聚合；`[vfunc]` 只给累计 taken/fallback/fb_pcs/start_pcs/1ee0_why/img。故新增独立 `PS2X_VU1_AUDIT`，不改动任何既有开关默认值。
+
+---
+
+## 2. 源码审计（附 文件:行号）
+
+### 2.1 四个热入口与 `PS2X_VU1_FUNC` 分派
+
+- 微指令分派主循环在 `vu1FuncRunInner()`：`h=(vi1<<3)&0x3FFF`（`vu1_func.inc:5647` 附近），switch 从 `case 0x0050/0x0060/.../0x1EE0/0x1EF0/0x00A8` 等展开。
+  - `case 0x1EE0`：`vu1_func.inc:5753`，调用 `handler1EE0<false>`（定义 `4039`）。
+  - `case 0x1EF0`：`5761`，`handler1EE0<true>`。
+  - `case 0x00A8`：`5780-5781`，调用 `handler00A8`（定义 `2024`）。
+  - `case 0x0050`（XGKICK 1023）：`5680`；`case 0x0088`（XGKICK vi13）：`5689`。
+- **2440 / 2900 不是独立 dispatch case**：
+  - `0x2440` 是 `handler1EE0` 内 rigid 路径标签（`rigid2440()` 定义 `3749`；入口判定注释 `3747`：“epilogue 25B8..2200 (1023 swap, XGKICK vi7, XTOP)”）。
+  - `0x2900` 是 rigid 内真实裁剪函数 `clipPolygon()`（定义 `3416`）的内部标签；`clipPolygon` 也被皮肤路径调用。
+  - 因此仅在 dispatch 层做 h 直方图会漏掉 2440/2900；本轮在两函数入口额外 `noteH`（3752、3420），输出中可直接看到 `2440`/`2900` 计数。
+- 程序级入口（MSCAL startPC）：`vu1FuncRun` 只支持 `0x0008` 主入口、`0x0040` 一次性、以及图像特殊程序 `0x0000/0x04A0/0x0A18`（`vu1_func.inc:6475` 注释、`6484` 分支；调用侧白名单 `ps2_vu1_core.cpp:3642`）。其他 startPC 走 `0xF001` 回退并记 `s_startPcs`（`vu1_func.inc:6509`）。
+- `PS2X_VU1_FUNC` 总开关在 `vu1FuncExec` 内（`vu1_func.inc:6584`，`!(e && e[0]=='0')`，即默认开；文件头第 1 行“default OFF”为**陈旧注释**，与实际默认值不符，本轮未改该注释以免扩大 diff，仅在此纠正）。
+
+### 2.2 XGKICK / ITOP / 缓冲翻转与提交路径
+
+- 唯一 GIF 提交原语是 `kick()`（`vu1_func.inc:2382-2483`）：
+  - 普通路径按 GIF tag 遍历（2401-2433），校验 `flg`（0 PACKED / 1 REGLIST / 2 IMAGE）、对齐与 64KB 上限；`EOP` 结束。
+  - `leanTag` 路径（2388-2398、2456-2463）：调用方已校验单 tag，只拷 16 字节并把副本 NLOOP 清零（`tagLo &= ~0x7FFF`，2461）。**注意：lean 副本的 NLOOP=0 不代表原始 tag 无图元**；本轮 audit 在清零前读取原始 NLOOP（2397-2402）。
+  - 输出 `kicks: (start,total)`，GIF 字节追加到 `gif`；`vu1FuncExec` 在成功后统一提交（`vu1_func.inc:6781` 起的 contiguous 合并/批量提交）。
+- XGKICK 地址来源：`vi7`（rigid epilogue，`3872-3875`）、`vi13`（0088，5689）、`vi6`（JR 延迟槽，`4534`）、1023 槽（0050，5680）。
+- **“双缓冲翻转”在本引擎里的真实对应物是 VU 内存 1023 槽交换 + XTOP**：rigid epilogue `ILW vi6/vi7 from 1023` → `stqi(1023,...)` 写回 → `kick(vi7)` → `R.vi[12]=top`（XTOP），见 `vu1_func.inc:3871-3889`。这是 VU 微码层面的顶点缓冲/top 翻转，不是 GIF 双缓冲。
+- **ITOP 在功能引擎中被显式忽略**：`vu1_func.inc:6475` 注释“TOP is read by XTOP at 0010; ITOP is not used by the supported handlers”，`vu1FuncRun` 内 `(void)itop;`（`vu1_func.inc:6478`）。`itop` 是 VIF1 的输入顶寄存器，其真实更新/双缓冲语义在 `ps2_vif1_interpreter.cpp`（B4 负责，本轮只读未改）。因此“XGKICK/ITOP 双缓冲翻转异常”**无法在 vu1_func.inc 内证实或证伪**；audit 仅记录每次 run 传入的 `itop` 值（`(entryPc,itop)` 聚合），若实测 itop 恒为 0，即说明该引擎路径不消费它。
+
+### 2.3 CLIP / MAC：AVX2 与标量的代码差异点
+
+- **CLIP 位计算只有一套标量 SSE 实现**：`clipBitsV`（`vu1_func.inc:2542-2560`），与原生解释器 `lbClipBits`（`vu1_native_hand.inc:1893-1907`）逐行同构：`limit = (w[3]&0x7F800000)!=0 ? w[3]&0x7FFFFFFF : 0x007FFFFF`，对 x/y/z 分别做有符号比较 `w[k]>limit` 与 `(w[k]^0x80000000)>limit`，输出 6 位。
+  - 唯一差异：func 版多了 FIX-WS1 宽屏宽高比修正（`ps2xRdActive() && g_rdAspectK>1 && g_ps2xWsMode!=1` 时 x/y 乘 `1/g_rdAspectK`，2544-2546）；基线 `ps2xRdActive()` 为 false 时该分支不执行，与原生完全一致。
+- **平凡拒绝掩码**：rigid 三顶点 `vis=(cl0<<12)|(cl1<<6)|cl2`，6 个掩码 `kMasks[6]={FDF7DF,FEFBEF,FF7DF7,FFBEFB,FFDF7D,FFEFBE}`（`vu1_func.inc:3804`），与原生 `vu1_native_hand.inc:2028` 完全相同。掩码零位对应三顶点同一平面同侧：m0=z-、m1=z+、m2=y-、m3=y+、m4=x-、m5=x+（本轮测试穷举验证，见 §4）。
+- **fx 粒子/线段路径**：`fxFcor6`（`vu1_func.inc:6011`）与 `fxFcor4Z`（6017），是两顶点 12 位 clipFlags 的同侧成对判定（0x041/0x082/0x104/0x208/0x410/0x820；4Z 额外 `0x0C30` z 位）。
+- **AVX2 不计算 CLIP 标志**：8 顶点链 `fv8Op/fv8N/fv8OutWin`（`vu1_func.inc:607-660` 一带）中的 `bad` 是**指数窗口精确性守卫**（操作数/结果指数落在 [2,253] 之外或零操作数时回退标量 `fmacV` 双精度重分类，`fmacV` 在 438-506），不是 PS2 MAC 标志。
+- **MAC/STATUS 标志在功能引擎中被有意丢弃**：`vu1_func.inc:3747` 注释“flags / STATUS / cycles / exit registers dropped”；原生侧 MAC 环/STATUS 由 `macP`、`st.acc` 等维护（`vu1_native_hand.inc:1954-1955、1973、2003-2006、2048` 等）。因此**不存在“AVX2 版 MAC 标志 vs 标量 MAC 标志”的成对代码**；本轮新增的 `avxG/avxFb` 统计的是“8 顶点组进入 AVX2 后因 `bad`/零分母走标量”的组数，不是 MAC 标志差异。
+- 三个 AVX2→标量回退点：`handler00A8`（2083）、`buildLeanSkinVertsImpl`（3969，含零分母）、`handler1EE0` 皮肤主循环（4480）。
+
+### 2.4 `[vfunc]` 日志字段与 `1ee0_why` 口径
+
+基线原行（`_diag/run_r7b_run_err.log:2325`）：
+
+```
+[vfunc] taken=1603648 fallback=0 fb_pcs: start_pcs: 1ee0_why: img: d6b2281a:1603648/1603648/0/8
+```
+
+- `taken`：成功完成的功能 VU1 run 累计数（`s_taken`，`vu1_func.inc:6756` 自增；打印在 6608）。
+- `fallback`：失败并由 undo log 恢复、回退解释器的 run 数（6761；6608）。
+- `fb_pcs:`：回退 PC Top-N（`s_fbPcs`，6609-6620）；基线为空。
+- `start_pcs:`：仅统计 `0xF001`（不支持的 MSCAL 入口）的 startPC 直方图（`s_startPcs`，6509；打印 6613-6621）；基线为空，说明 1,603,648 次全部走白名单入口（8/40/0/4A0/A18）。
+- `1ee0_why:`：1EE0 专属回退原因计数（`s_fb1EE0[kFbCount]`，2154；原因名 `kFb1EE0Names`，打印 6623-6627）。基线该段为空 = 没有任何 1EE0 回退原因触发（注意：`fallback=0` 时本就不会写这些计数）。
+- `img:`：每个微码镜像 `hash高32:runs/taken/fb/offbits`（6637-6645）。`d6b2281a:1603648/1603648/0/8` = 镜像高 32 位 `d6b2281a`、1,603,648 次 run、1,603,648 次成功、0 回退；`offbits=8` 是**静态能力掩码**中低 36 位未支持操作码槽的 popcount（6640-6642），不是运行时回退次数，也不代表这些操作码在热路径被执行。
+
+---
+
+## 3. 新增 `[vu1:audit]` 输出格式（默认关，周期行）
+
+每 64 次 stats 调用且 ≥5s 输出一组（`vu1audit::reportMaybe`，2292-2379），共 3-4 行：
+
+```
+[vu1:audit] win=<窗口run数> ok=<成功> fb=<回退> idle=<0图元成功run>(x.x%) kicks=<kick总数> prims=<GIF NLOOP总和> prims/kick=<均值> repeatKick=<10ms内同址重复kick>(x.x%) repeatCall=<10ms内同startPC重复run>(x.x%) avxG=<AVX2组数> avxFb=<其中走标量组数>(x.x%)
+[vu1:audit] entryPcTop: 0008:<n>(pct%) ...            # MSCAL 入口直方图（占窗口 run）
+[vu1:audit] handlerTop hSteps=<微指令步数>: 1EE0:<n>(pct%) 2440:... 2900:... 00A8:...
+[vu1:audit] pcItopTop: pc=0008 itop=0 runs=.. prims=.. kicks=.. idle=..   # (entryPc,itop,outPrims) 聚合 Top8
+```
+
+口径说明（避免误读）：
+- `prims` = 本次 run 内所有 XGKICK 的 GIF tag NLOOP 之和（PACKED/REGLIST；IMAGE 不计），是“GIF 循环数”，**不是 GS 最终三角形数**（后者还受 GS 展开/退化剔除/后端合并影响，见 §7）。
+- `idle` = 成功（ok）且 NLOOP 总和为 0 的 run；`idle%` 分母为 ok run。0 NLOOP 不等于“白跑”：可能只更新 VU 寄存器/状态，或 lean 路径原始 NLOOP 已被审计还原（2397-2402）。
+- `repeatKick/repeatCall` 是 10ms 固定窗（`kRepeatWindowMs`，2205）内同地址/同入口的**原始重复计数**，用于发现候选，不证明重复提交（同缓冲复用、批量顶点分批本就会产生连续同址 kick）。
+- 线程模型：与既有 `s_startPcs/s_fbPcs` 相同的普通静态变量（功能引擎在单一 VIF1 worker 线程执行）；若未来多线程并发需改原子/加锁。
+- 开销：关闭时每次 run 仅 `on()` 静态 bool 读取 + 既有分支；`kick()` 标签解析循环在关闭时不新增任何算术（2387、2397、2428、2476 均由 `auditKick` 门控）。
+
+---
+
+## 4. 标量 vs AVX2 裁剪/标志一致性测试（实跑证据）
+
+测试程序：`_diag/r8b3_clip_check.cpp`（15.7KB，独立 MSVC `/O2 /arch:AVX2` 编译）；构建脚本 `r8b3_clip_check.bat`；日志：
+- 编译：`_diag/r8b3_clip_check_build.log`（`build_exit=0`，无 warning/error）
+- 运行：`_diag/r8b3_clip_check_run.log`（`run_exit=0`）
+
+运行原行（2026-12-17 本机实跑）：
+
+```
+==== r8b3_clip_check result ====
+clipBitsV vs native/oracle: n=2000014 diff=0
+rigid reject exhaustive:     n=262144 diff=0
+fxFcor6/4Z exhaustive:        n=4096 diff6=0 diff4Z=0
+fv8N vs nrm1:                 n=16000000 diff=0
+fv8OutWin vs scalar:          n=2000000 diff=0
+TOTAL_DIFF=0
+```
+
+覆盖与方法：
+1. `clipBitsV`（逐字复制 `vu1_func.inc:2542-2560`，RD 分支用桩函数使其可独立编译）vs `lbClipBits`（逐字复制 `vu1_native_hand.inc:1893-1907`）vs 独立符号/幅值 oracle：14 组边界（0/-0/最小规格数/规格数边界/1.0/FLT_MAX/inf/NaN/全 1 位模式等）+ 2,000,000 组随机位模式（含 w 指数偏置）。
+2. rigid 平凡拒绝：对 3 顶点 ×6 bit 的全部 2^18=262,144 组合，比较 `(vis|kMasks[m])==0xFFFFFF` 与暴力“每平面同侧全 1”oracle；同时验证了掩码零位到平面/侧的映射（m0 z-、m1 z+、m2 y-、m3 y+、m4 x-、m5 x+）。**首轮 oracle 平面顺序表写错（误把 m1 当 y+）导致 86,191 个索引不一致，修正映射后 0 差异**；该过程保留在本报告中，未掩盖。
+3. `fxFcor6/fxFcor4Z`：2^12=4096 全枚举 vs 逐位成对 oracle。
+4. AVX2 `fv8N`（`vu1_func.inc:607` 一带）vs 标量 `nrm1`（2225 一带）：2,000,000 组 ×8 lane=16,000,000，位级比较（含 denorm/inf/NaN/指数 253/254 边界）。
+5. `fv8OutWin` vs 标量指数窗判定：2,000,000 组。
+
+**未验证项（如实声明，禁止外推为“整个 1EE0/2440/2900/00A8 已验证”）**：
+- 完整顶点链（FMAC/MADD 融合舍入、`fmacV` 双精度重分类、内存别名、GIF 发射、寄存器/状态副作用）依赖 `Regs/PS2Memory/GS` 等整个 TU，无法摘出独立编译；本轮只覆盖其共享的裁剪/归一化/窗口原语。
+- 没有 AVX2 版 CLIP 标志（CLIP 本身只有 SSE 标量），也没有 AVX2 MAC 标志（功能引擎丢弃 MAC/STATUS，见 §2.3）；“AVX2 与标量 MAC 一致性”在本引擎无对应代码可测。
+- 测试为宿主 x86-64 MSVC 结果；目标机若为不同微架构，`_mm256_*` 语义仍由 ISA 保证，但未在游戏实机/PS2 模拟器上对照。
+
+---
+
+## 5. LAZY_UNDO 预备（默认关，仅骨架）
+
+- 设计：把“每次写 VU 前记录旧 qword”（`stq` 574-579、`logRange` 581-590、`undoLog` 531-572）替换为“run 入口一次性 16KB 快照 + 失败时整段恢复”。
+- 接入点：`vu1FuncRun` 开头 `undoLog().clear()`（`vu1_func.inc:6541-6547`）；调用侧恢复假设见 `ps2_vu1_core.cpp:3639` 注释“vuData is restored by the undo log”。
+- **本轮不实现**，原因（与 r7_b3_report C1 一致并补充）：
+  1. 必须保证快照在该 run 第一次 VU 写之前（含特殊图像程序 0000/04A0/0A18、0x0040 一次性、memo 跳过路径）；
+  2. 必须确认 run 期间无其他线程写同一 16KB（VIF1 worker 串行化/DMA 顺序）；
+  3. 调用方 `ps2_vu1_core.cpp` 的恢复/998 槽缩放回写（3629-3632）等旁路必须与整段恢复兼容；
+  4. 基线 `fallback=0`，懒恢复路径在现网**零覆盖**，无法靠游戏实跑验证，必须先做强制 fallback + replay 对照（R8-5 第 6 条）。
+- 当前状态：`PS2X_VU1_LAZY_UNDO` 解析后仅进入一个空 `if`（6543-6547），**语义零变化**；等总控通知并具备强制回退测试手段后再落地。
+
+---
+
+## 6. 单 TU 编译验证
+
+- TU：`PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp`（`#include "vu1_func.inc"` 在 `ps2_vu1_core.cpp:3582`；全仓仅该 TU 包含）。
+- 命令（复用 r7 脚本写法，仅前缀改 r8b3；compile_commands 记录的旧 chat 路径经目录 junction 映射回当前工作树）：
+
+```
+powershell -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r8b3_compile_tu.ps1 `
+  -Src C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\vu\ps2_vu1_core.cpp `
+  -Tag r8b3_v4
+```
+
+- 结果：**exit=0**；目标文件 `_diag/r8b3_r8b3_v4.obj`（10,064,551 字节），日志 `_diag/r8b3_r8b3_v4_compile.log`。
+- 日志中仅有两条 `C4819` 代码页警告（`vu1_func.inc(1)` 与 `(2156)`，文件为无 BOM UTF-8/含非 ASCII 字符；第 1 行警告在改动前就存在，2156 为本轮注释中的破折号，不影响编译），无 error/fatal。
+- 过程透明：v1 曾因 audit 命名空间定义在 `handler00A8` 之后报 `C2653/C3861`（`r8b3_r8b3_v1_compile.log`），已用前置声明修复；v2/v3/v4 均 exit 0。
+- 未执行全量 `cmake --build`，未启动 `ps2EntryRunner.exe`/`capture_game.ps1`（按任务约束，游戏实跑由总控串行执行）。
+
+---
+
+## 7. 审计结论：三个待判定问题（已证实 vs 待实测）
+
+### 7.1 “5,940 次 VU1 调用/帧、平均 5.19 图元/次”是否异常？
+- **已证实的算术**：`1,603,648 / 270 = 5,939.4`（`run_r7b_run_err.log:2325` 的 taken 与 `:2310` 的 `presents=270`）；`8,326,506 / 1,603,648 = 5.192`（同日志 `gpuPrims=8326506`）。该比值在 `agx_reply_round8_neon_final.md:52`、`r8_b2_gs_audit_report.md:178` 已引用。
+- **不能据此判定异常**：
+  1. 分子 `gpuPrims` 是 DX11 后端累计图元（含后端展开/合并，且该窗 `skipEmpty=24917`、`fb9degen=24917`，即 24,917 个退化图元被跳过，`run_r7b_run_err.log:2310`），分母是功能 VU1 run 数；两者**跨层、跨帧、口径不同**，不是“每次 VU 调用产出的 GS 图元数”。
+  2. 270 个 present 中有 10 个 empty（`:18` 等），且当时仅 3-4 FPS，“每帧”是按 present 摊算，VU1 调用与 present 并非严格同帧配对。
+  3. 格斗游戏单帧大量小批量 VU1 程序（顶点批次/粒子/UI）在 PS2 上并不反常；是否存在 DMA 重复提交需同帧 GS 统计 + PCSX2 对照（R8-1）。
+- **待实测**：`PS2X_VU1_AUDIT=1` 后用 `prims/kick`、`pcItopTop`（每入口 runs/prims/kicks/idle）与 `[dx11]`/`[vfunc]` 同窗对齐，才能得到引擎内口径的“每 run GIF 循环数”和空转率。
+
+### 7.2 是否存在同址重复 XGKICK / 重复 VU 调用？
+- **静态事实**：kick 地址来自 vi7/vi13/vi6/1023（§2.2），rigid epilogue 每次顶点批结束都会 `kick(vi7)` 并做 1023 交换；连续批次使用同一缓冲地址在双缓冲/流水线设计下是**预期行为**，不能仅凭“同址”判定重复提交。
+- **待实测**：audit 的 `repeatKick`（10ms 同址环）与 `repeatCall`（10ms 同 startPC 环）给出原始占比；若占比异常高，再由 B2/B5 在 GS/DMA 侧核对是否同一 GIF 链被重复提交（本代理不改 `gs_frontend.cpp`/`ps2_memory.cpp`/`tools/`）。
+
+### 7.3 0 图元空转占比？
+- **现有基线无法回答**：`[vfunc]` 只区分 taken/fallback，不记录是否产出 GIF；`fallback=0` 不代表没有空 kick。
+- **待实测**：audit `idle`（成功 run 且 NLOOP=0）与 `kicks=0` 的 run 数；注意 idle 可能是只更新 VU 状态的合法程序（如 00A8 变换），需结合 `handlerTop` 与 `pcItopTop` 解读，不能直接等同于浪费。
+
+### 7.4 裁剪/标志是否有 bug？
+- 本轮在可独立验证的范围内**未发现差异**（§4，0 diff）；但完整顶点链与 MAC/STATUS 语义未覆盖，且基线 `fallback=0` 意味着功能引擎的回退/裁剪异常路径在该次运行中没有被触发，不能外推“全链路无 bug”。
+
+---
+
+## 8. 给总控的实跑建议
+
+1. 串行实跑时设置 `PS2X_VU1_AUDIT=1`（建议同时保留 `PS2X_VU1_FUNC=1` 默认），覆盖一个战斗场景 60-120s；stderr 中每 5s 一组 `[vu1:audit]`，与同窗 `[vfunc]`、`[dx11]` 对齐。
+2. 重点看：`idle%`、`prims/kick`、`repeatKick%/repeatCall%`、`avxFb%`、`entryPcTop`（预期 0008 主导；若出现 0040/0000/04A0/0A18 之外的入口需结合 `fb_pcs/start_pcs`）、`pcItopTop` 的 itop 分布（预期恒 0；若非 0 再由 B4 查 VIF1 ITOP）。
+3. 若 `repeatKick` 高且 `prims/kick` 低，优先怀疑“小批量/重复 DMA 链”，转 B2（GS 前端）/B5（tools 脚本）做同帧 GIF tag hash 去重；B3 侧可再补“kick 地址序列 + GIF 首 tag hash”的周期直方图（本轮未做，避免扩大改动）。
+4. `PS2X_VU1_LAZY_UNDO` 保持 0；在 R8-5 第 6 条的强制 fallback + replay 对照环境就绪前不要开启。
+5. 本轮 diff 中 `seqTraceActive`/`t_seq` 门控等 hunk 是 **R7-B3 既有未提交改动**（`git diff` 相对子模块 HEAD `4a2cbbb`），非本轮新增；本轮新增仅 §1 所列 R8-B3 标记行。
+
+## 9. 阶段 1 实测回填（r8_obs 150s，总控提供，2026-12-17）
+
+数据源：`_diag/r8_obs_err.log`（15 个 audit 窗口；末行 `[vfunc] taken=802368 fallback=0`，`:1832`；末条 `[dx11] presents=160`，`:1762`）。总控节选的稳态窗（`:1524-1527`）：
+
+```
+[vu1:audit] win=51392 ok=51392 fb=0 idle=17136(33.3%) kicks=48206 prims=435942 prims/kick=9.04 repeatKick=47857(99.27%) repeatCall=50967(99.17%) avxG=86452 avxFb=0(0.0%)
+[vu1:audit] entryPcTop: 0008:48361(94.1%) 0040:3031(5.8%)
+[vu1:audit] handlerTop hSteps=179153: 0000:48361(26.9%) 0C80:47047(26.2%) 1EE0:23643(13.1%) 0070:20980(11.7%) 0088:10580(5.9%) 0050:10580(5.9%) 00A8:7437(4.1%) 15E0:3950(2.2%)
+[vu1:audit] pcItopTop: pc=0008 itop=0 runs=48361 prims=435942 kicks=48206 idle=14105 pc=0040 itop=0 runs=3031 prims=0 kicks=0 idle=3031
+```
+
+其余 13 个稳态窗（`:758-1836`）形态一致：idle 31.9-33.3%、repeatKick 99.25-99.34%、repeatCall 99.14-99.19%、avxFb=0、0008 占 93.5-94.1%、0040 占 5.8-6.4%。全日志 `fb=[1-9]` 与 `avxFb=[1-9]` 匹配数均为 **0**（802,368 次 run 全部成功，AVX2 指数守卫零回退）。
+
+### 9.1 问题 1：repeatKick/repeatCall 99% 是“地址固定复用”的指标饱和，不是异常重复踢出
+
+**结论：在当前 10ms/32 项环的定义下，99.27%/99.17% 是速率与地址集合共同造成的饱和伪影，不能作为重复提交证据；本轮审计没有记录具体 kick 地址/载荷哈希，因此无法也不应指出“某个异常地址”。**
+
+判据（均来自日志/代码）：
+
+1. **速率远超窗口容量**：该窗 kicks=48,206，按 5s 计约 9,641 次/s，平均间隔约 104µs；10ms 窗内约 96 次 kick，而重复环只保留 32 项。kick 地址来自固定的 vi7/vi13/vi6/1023（`vu1_func.inc:3872-3875、4534、5680、5689`），地址集合很小，高速率下“10ms 内出现过同址”概率趋近 1。
+2. **低速率启动窗反证**：首个窗口 `win=256`（`:626`）repeatKick 仅 4.77%、repeatCall 7.81%；进入稳态高速后跳到 99.3%/99.2%。同一套代码、同一指标，仅速率变化就导致占比剧变，说明它度量的是“时间窗内地址复用密度”，不是“重复提交率”。
+3. **0050/0088 严格 1:1**：每个稳态窗 `0050`（XGKICK 1023）与 `0088`（XGKICK vi13）计数完全相等（如节选窗 10,580/10,580；`:759` 窗 14,618/14,618；`:869` 窗 11,901/11,901），与 rigid epilogue“1023 交换 + XGKICK vi7 + XTOP”的成对缓冲翻转设计（`vu1_func.inc:3871-3889`）一致，是正常双缓冲行为，而非同一链被重复踢出。
+4. **真正的重复提交判据应是载荷级**：相邻两次 kick 的 `(addr, NLOOP, GIF tag 载荷哈希)` 完全相同、且跨帧/跨缓冲重复，并在 GS 侧对应同一批图元被重复绘制。当前 `[vu1:audit]` 只有计数，没有地址直方图和 GIF 哈希，**无法从本日志定位异常地址**；若总控需要，下一轮可在同一默认关开关内增加：①每地址 kick 直方图 Top-N；②相邻 `(addr,nloop,首 tag hash)` 完全相同的连续对计数；③按 present 边界分窗（见 9.4）。该补丁需改 `vu1_func.inc` 并重新单 TU 编译+实跑，本轮未改代码（避免与已实测二进制不一致）。
+
+### 9.2 问题 2：33% idle 的构成与是否正常
+
+节选窗 idle=17,136，按 entryPc 拆分（`pcItopTop` 原行）：
+
+| entryPc | runs | idle | idle 率（占该入口 run） | 占全部 idle | kicks | prims |
+|---|---|---|---|---|---|---|
+| 0008 | 48,361 | 14,105 | **29.2%** | **82.3%** | 48,206 | 435,942 |
+| 0040 | 3,031 | 3,031 | **100%** | **17.7%** | 0 | 0 |
+
+- **0040 的 100% idle 是设计使然**：`vu1_func.inc:6507` 注释“0040: vi15 := 0, then entry at 0010; one handler, then END”，即一次性初始化程序（置 vi15=0 后走 0010/XTOP 类处理即结束），本身不产出 GIF 图元。它占全部 idle 的 17.7%，属正常。
+- **0008 的 29.2% idle 不等于“空跑”**：0008 共 48,361 次 run、48,206 次 kick，即只有 **155 次 run 完全没有 kick**；其余约 13,950 次 idle run 仍发生了 kick，只是 GIF NLOOP 总和为 0（寄存器/IMAGE 类包，或零循环 tag）。审计的 `idle` 定义是“成功且 NLOOP 总和=0”，**不是“没有 GIF 提交”，更不是“没有 VU 状态写入”**。这些 run 可能在更新 VU 寄存器/内存供后续 run 读取，因此不能仅凭 NLOOP=0 直接跳过（与 LAZY_UNDO 同一类依赖风险，见 §5）。
+- 0008 idle 的进一步归因（完全裁剪 / 纯状态 / 零 NLOOP 包）需要新增“裁剪拒绝顶点数、VU 写 qword 数、kick tag 类型”等字段，当前数据无法区分。
+
+### 9.3 问题 3：1EE0/2440/2900/00A8 占比与“VU1 是否主墙”
+
+- 节选窗 `hSteps=179,153`（注意：这是**微指令分派迭代数**，每个闭合形式 handler 只占一次分派，不是耗时）：`1EE0=23,643（13.2%）`、`00A8=7,437（4.2%）`。
+- **2440/2900 在稳态窗被 Top-8 截断**：稳态第 8 名 15E0=3,950，2440/2900 的函数入口计数低于该阈值或为 0，日志不打印。全文件仅启动窗（`:628`，win=256）出现 `2440:5(0.3%)`（与当时 1EE0=5 一一对应，即全部走 rigid）；`2900` 在所有窗口均未出现（启动窗也为 0，说明该次启动未进入真实裁剪函数）。**因此无法从现有日志给出稳态 2440/2900 的精确占比**；且它们是“函数入口事件”，与 hSteps 的“分派迭代”分母不同，百分比不能解释为时间占比。下一轮建议把 1EE0/2440/2900/00A8 改为**固定打印的独立入口计数器**（不参与 Top-N 截断、分母单独标注）。
+- 量化结论（口径见 9.4）：稳态约 51–59k run/5s ≈ **1.0–1.2 万次 VU1 run/s**，`prims/kick≈9.0`，`fallback=0`、`avxFb=0`。功能引擎零回退、AVX2 指数守卫零触发，说明 VU1 侧没有解释器救援/标量回退开销；结合 B1/B2 报告的 DX11 软件光栅/绘制墙（`r8_b1_report.md`、`r8_b2_gs_audit_report.md`，draw 占帧时间约 88%），**VU1 不是当前主墙**。33% idle（其中 17.7% 是设计内的 0040 初始化、82.3% 是 0008 零图元循环包）可作为后续“依赖感知的跳过/合并”优化候选，但在证明 VU 状态写无后续依赖前不应直接跳过。
+- 与旧“5,940 次/帧”的关系：旧值 `1,603,648/270≈5,939` 是整段运行（含菜单/加载）的累计均值（`run_r7b_run_err.log:2310/2325`）；本次 150s 末累计 `802,368` 次 taken、`presents≈160`（`:1762/:1832`），累计约 5.0k/present，但本次全程 observer 开启、场景与帧率不同，**两个每帧均值不可直接比较**；稳态窗的每帧归一化还受 9.4 的帧计数口径限制。
+
+### 9.4 问题 4：observer 口径与帧计数限制
+
+- 本次为全部 observer 开启的实测：日志末尾 `[prof] fps=3-4`、`ee_ms≈800-1430`（`:1840` 附近），帧时间被观测开销显著放大；总控所述“约 880ms/帧、5s 约 12 帧”与日志 fps=3-4（约 250-330ms 间隔）并不完全一致，且 audit 行**不带时间戳/present 增量**，无法把某个 5s 窗口精确对齐到帧数。
+- 因此本报告只采用**不依赖帧数的口径**：run/s、kick/s、prims/s、占比、fallback/avxFb 计数；“每帧 X 次”在下次实跑前不应由 5s 窗直接除帧数得出。建议下一轮在 `[vu1:audit]` 主行追加 `presents=<窗口内 dx11 presents 增量>` 与 `frameMs`（或直接用 steady_clock 记录窗口实际毫秒数，当前窗口已用 5s 门控但未打印实际跨度），以便精确归一化。
+
+### 9.5 对 §7 待实测项的状态更新
+
+- §7.1（5,940/帧是否异常）：**部分回填**——本次稳态速率约 1.0-1.2 万 run/s、fallback=0、prims/kick≈9.0；但跨场景/跨 observer 的每帧对比仍需帧对齐与 PCSX2 基线，不能判定“异常放大”。
+- §7.2（同址重复踢出）：**已证伪“99%=重复提交”的解读**——属窗口饱和伪影；是否存在载荷级重复仍待地址+哈希审计（9.1）。
+- §7.3（空转占比）：**已实测**——33.3%，其中 0040 占 17.7%（设计内）、0008 占 82.3%（多为零 NLOOP 的 GIF/状态包，非无工作）；能否安全优化待依赖分析。
+
+## 10. 未验证项 / 风险
+
+- 未做游戏实跑（约束禁止启动 runner/capture）；audit 计数的运行时数值、线程安全假设、日志量均待实测。
+- 未实现 LAZY_UNDO（设计与接入点见 §5）。
+- 未摘出完整 1EE0/2440/2900/00A8 顶点链做数值对照；MAC/STATUS 标志在功能引擎中本就丢弃，无 AVX2 MAC 对照。
+- ITOP/VIF1 双缓冲语义在 `ps2_vif1_interpreter.cpp`（B4 所有），本轮只读未改。
+- `git diff --name-only` 含其他子代理未提交文件（见 §10），核对时以 `vu1_func.inc` 内 `R8-B3` 标记与本报告 §1 为准。
+
+---
+
+## 11. `git diff --name-only` 输出
+
+外层仓库 `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（HEAD `cb0e586`，含用户/其他代理既有改动，**非本轮产生**）：
+
+```
+CMakeLists.txt
+PS2Recomp
+config.toml
+tools/clang_recomp/CMakeLists.txt
+tools/fix_hidden_entries.py
+tools/split_returns.txt
+```
+
+子模块 `PS2Recomp`（HEAD `4a2cbbb`；`git diff --name-only`，含 B1/B2/B4 等并行改动与 R7-B3 既有改动）：
+
+```
+ps2xIOP/src/spu2/spu2_mixer.cpp
+ps2xIOP/src/spu2/spu2_state.cpp
+ps2xRecomp/include/ps2recomp/code_generator.h
+ps2xRecomp/src/lib/code_generator.cpp
+ps2xRecomp/src/lib/function_emitter.cpp
+ps2xRecomp/src/lib/ps2_recompiler.cpp
+ps2xRuntime/CMakeLists.txt
+ps2xRuntime/include/ps2_runtime.h
+ps2xRuntime/include/runtime/ee_scheduler.h
+ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+ps2xRuntime/src/lib/gs/gs_frontend.cpp
+ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp
+ps2xRuntime/src/lib/probe_ae.cpp
+ps2xRuntime/src/lib/ps2_memory.cpp
+ps2xRuntime/src/lib/ps2_runtime.cpp
+ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+ps2xRuntime/src/lib/vu/vu1_func.inc
+ps2xRuntime/src/main.cpp
+```
+
+本轮 B3 实际修改文件仅：
+
+```
+ps2xRuntime/src/lib/vu/vu1_func.inc
+```
+
+`git diff --numstat -- ps2xRuntime/src/lib/vu/vu1_func.inc`：
+
+```
+313	4	ps2xRuntime/src/lib/vu/vu1_func.inc
+```
+
+（`_diag/r8b3_*` 为未跟踪的诊断/测试产物，不在 git diff 内。）
+
+===== END FILE =====

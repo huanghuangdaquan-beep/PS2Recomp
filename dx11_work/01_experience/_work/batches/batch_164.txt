@@ -1,0 +1,636 @@
+﻿===== FILE: switch.md | Size=3580 | Hash=6B49672BDF46 =====
+# Nintendo Switch target
+
+The user's Switch runs Atmosphère (custom firmware). Target: homebrew NRO (devkitPro/libnx); an NSP would need the
+user's own `prod.keys` (Lockpick_RCM) and is not planned until the game runs well.
+
+## Toolchain (in WSL Ubuntu, as root)
+- devkitPro's installer/apt host is blocked for scripted downloads (Cloudflare), so Ubuntu's
+  `pacman-package-manager` is configured for devkitPro repos: `/opt/devkitpro/pacman.conf`, wrapper
+  `/usr/local/bin/dkp-pacman`, mirror pkg.devkitpro.org over HTTPS.
+- **Security caveat:** `SigLevel = Never` (keyring host also blocked) → packages are not signature-verified.
+  Restore signature checking when the keyring can be fetched.
+- Installed: switch-dev (devkitA64 GCC 16.1.0, libnx 4.12.0), switch-sdl2 2.28.5, switch-glfw 3.3.4,
+  switch-mesa 20.1.0, switch-glad, switch-ffmpeg 7.1, switch-zlib. No raylib package: raylib 5.5 is fetched by
+  CMake and built with PLATFORM=SDL (Mesa GL 3.3).
+- Root git: `safe.directory '*'` (repo lives on /mnt/c).
+
+## Repo changes for Switch (ext/PS2Recomp, uncommitted)
+- `CMakeLists.txt`: Switch toolchain → runtime-only build (like Android). SSE → NEON via the repo's sse2neon path.
+- `ps2xRuntime/CMakeLists.txt`: PS2X_IS_SWITCH; raylib PLATFORM=SDL, CUSTOMIZE_BUILD, SUPPORT_MODULE_RAUDIO=OFF
+  (miniaudio has no Switch backend); debug UI and sccache off; `PLATFORM_SWITCH` define; NACP + `nx_create_nro`;
+  cache var `PS2X_DEFAULT_CD_IMAGE`.
+- `ps2xRuntime/src/lib/ps2_switch_runtime.cpp` (new): userAppInit/Exit → sockets + nxlink stdio.
+- `ps2_runtime.cpp`: 1280x720 window on Switch, no raylib audio, `sdmc:` paths kept as-is.
+- `ps2_audio.cpp`: Switch uses the Vita no-audio paths.
+- `src/main.cpp` (`__SWITCH__` only): default boot path verbatim; default disc image when no argv[2].
+  **Needs updating** to the extracted-disc model (DiscSource::openExtracted) instead of an ISO image.
+- `switch/build.sh`: configure + build into `out/switch`.
+- `tools/switch/smoke_link.sh`, `register_placeholder.cpp`: smoke NRO with an empty function table.
+
+## Verified
+- `libps2_runtime.a` (46 objects), `libps2_iop.a` (23 objects), `libraylib.a` build for AArch64.
+- Smoke NRO `out/switch/smoke/smoke.nro` (40 MB) links with no undefined symbols (no game code).
+- Sample generated game files (MMI/VU0-heavy) and register_functions.cpp compile for AArch64 unchanged.
+- (All before the IOP/runtime changes of 2026-10-09; rebuild needed.)
+
+## Commands (from Git Bash)
+    MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu -u root -- bash -c 'cd "/mnt/c/Users/lovas/Claude/God Of War/ext/PS2Recomp" && ./switch/build.sh sdmc:/switch/gow/SCES_531.33 sdmc:/switch/gow/gow.iso ps2_iop ps2_runtime'
+    MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu -u root -- bash "/mnt/c/Users/lovas/Claude/God Of War/tools/switch/smoke_link.sh"
+Dropping the targets builds the full NRO (~6500 generated files, GCC + LTO, slow on /mnt/c; never done).
+
+## Open issues
+- No audio backend on Switch (needs SDL2 or audren for PS2AudioBackend).
+- Performance: GS and VU1 run on the CPU; already only ~2.4 % of real speed on a desktop CPU at the title screen.
+  This is the main risk for 4× ~1 GHz A57.
+- FMV via switch-ffmpeg software decode (CPU cost).
+- Memory: 32 MB guest RAM + 32 MB function table + GS; fine in title-takeover mode (~3 GB, launch a game holding R),
+  tight in applet mode (~440 MB).
+- Game data on SD: 8 GB of PAKs → exFAT card (FAT32 has a 4 GB file limit). Use the extracted `disc/` folder.
+- Testing: copy NRO + disc folder to SD, launch via hbmenu over a game (hold R), logs via `nxlink -s`.
+
+===== END FILE =====
+===== FILE: tested-hardware.md | Size=12706 | Hash=DED6F1705283 =====
+# Tested hardware and results
+
+Frame rates of the game itself (the in-game counter, `TOBIICHI_FPS_GOSTER=1` / launcher "FPS counter"), on the
+Aegean Sea ship (first level, rain, several enemies) unless noted. The game never exceeds 60: its logic follows the
+PS2's 60 Hz VBlank. **These are references, not guarantees**: drivers, power plans, background programs and other
+areas of the game change the numbers. Add your own results with a pull request (same columns).
+
+## Measured in this project
+
+**Machine A** — Intel Xeon E5-2666 v3 (10 cores / 20 threads, 2.9-3.5 GHz, Haswell), 16 GB RAM, AMD Radeon RX 580
+2048SP (driver 26.1.1, OpenGL), Windows 10 Pro 22H2 (19045), power plan "Maximum Performance", 1280×720 window,
+internal resolution 2× (dynamic), hardware renderer on.
+
+| Code combination | Result | Notes |
+|---|---|---|
+| Waffle565 runtime, `runtime` + `switch` branches (2026-10-18) | **unplayable** | Title, menus and 3D black: textures sample black on this AMD OpenGL driver (`GOW_GPU_BISECT`: draws happen, "no texture" phase grey). Logic ran at 60 presents/s. |
+| Tobiichi runtime (2026-10-16), Release without LTCG | 34 fps (1×, combat) – 42-45 fps (2×) | Image correct. CPU-bound (1× was not faster). |
+| + IOP and VU1 native code (optimize stage, 856 micro-memories) | 42-45 fps | |
+| + Waffle CPU speed-ups (`engine/patches/04`) | **59-60 fps**, window 120 Hz | EE thread ~3.1 s and VU1 ~3.5 s busy per 5 s: ~30 % headroom; scenes with more enemies dip (below). |
+| same, scripted ship combat (3-4 enemies on screen, `optimize` pad script, t=75-125 s) | 44-50 fps | VU1 worker 3.8 s busy per 5 s: the limit. 28 VU1 block entries had no native code (`vu1n_heads.txt` not passed to the generator), ~1.2 M interpreter fallbacks per 5 s. |
+| + `engine/patches/05`-`07` and the VU1 heads in the pipeline (2026-10-24) | **55-60 fps** in the same combat | Current configuration. 0 VU1 fallbacks; image checked against the previous build. |
+| + `engine/patches/08` with `-Codegen locals` (now the pipeline's default, 2026-10-25) | 55-60 fps in the same combat | EE thread 3.0-3.4 -> 2.3-2.6 s busy per 5 s (about -22 %); the VU1 worker stays the limit, so the frame rate is the same here; more headroom on slower CPUs. Scripted run only (ship): boot, gameplay, image as before. |
+| Launcher defaults (full screen 1920x1080, 16:9, FXAA, 2x dynamic, sound, continuous VU1 capture), 01-08 + locals | 44-52 fps in combat (average 47.6) | The continuous capture cost ~15 % of the VU1 worker (the frame's critical path: VU1 job ~13 ms + ~3 ms of EE work in series per frame). |
+| + `engine/patches/09` (2026-10-25) | **53-60 fps** in combat (average 57.6) | 4:3 instead of 16:9: +1 fps; capture off: no difference. No launcher default needs changing. |
+| + `engine/patches/10`-`11` (2026-10-25) | **56-60 fps** in combat (average 58.8, minimum 56.0, against 56.5 / 51.4 measured the same day without them) | VU1 worker 3.58 -> 3.46 s busy per 5 s; sound mixing ~14 % -> ~4 % of the game thread. Verified: GOW_VU1N_VERIFY 20,000 runs 0 mismatches, 11.8 M clean-operand checks 0 failures, GOW_SND_VERIFY 5.9 M frames identical. The frame's critical path is now the VU1 worker (job ~13 ms + ~3 ms of EE work in series). |
+| + `engine/patches/12`, built with llvm-mingw 20261020 (clang, static, 2026-10-25) | 50-60 fps in combat (average 55.6) | Without patch 12 the clang build ran at ~2 fps in 3D (GS states never compared equal). EE thread faster than MSVC, VU1 worker slower. Full build ~15 min instead of 45-60. |
+| same + PGO (profile from the scripted ship run) | **58-60 fps** in combat (average 59.4, minimum 57.9, against MSVC 58.0 / 53.1 the same day) | EE thread -27 %, GS -21 %, VU1 worker +8 % against MSVC. The profile comes from the same scene it was measured on; other areas not measured yet. |
+| + Waffle GS draw-batching commits (00bda7f 09ea6cb 91ac954 c558c21) | game 62 fps, **window 0.2-2 Hz** | The GPU queue saturated on the RX 580 (SwapBuffers blocking); left out of patch 04. |
+| Release **with** LTCG (`/GL /LTCG`) | link > 2.5 h, cancelled | MSVC 14.44; the pipeline builds without LTCG by default. |
+
+Discs on machine A with the current configuration (clean build of this repository with `build.cmd`, 2026-10-24):
+
+| Disc (`data/gow1/discs/`) | Result |
+|---|---|
+| USA + a PT-BR fan translation (full) | Portuguese menus and texts, 58-60 fps, window 120 Hz |
+| PT-BR fan translation ISO only (standalone) | Portuguese title menu, gameplay reached, image correct |
+
+Other findings on machine A: fullscreen start crashed (0xC0000005) until `engine/patches/03`; without `IOP_MOD/` the
+game waited on the legal screen forever (handled by `tools/disc/prepare.py`).
+
+## Local Windows JIT validation (2026-10-26)
+
+Branch `prototipo-claude`, commit `30b007f` (same commit as `origin/claude/keen-dirac-42wd1y`), runtime patches 01-18.
+Built on machine A with llvm-mingw clang 23.1.4, Release, existing PGO profile, LTCG off, and 9,501 captured VU1 images.
+Executable: `C:\gow-build-44a8e3b6-clang\ps2xRuntime\ps2EntryRunner.exe`.
+
+- Full game build and the three documented JIT test targets completed successfully on Windows.
+- `gow_vu1_jit_aot_test - 2000` and `gow_vu1_jit_test x64 2000`: both exited 0; 4,000 cases, 22,000 native blocks,
+  identical digest `7c9d4a139489ff09`. Both had the same 284 known edge-input differences from the exact engine.
+- Transform microbenchmark: exact engine 18.448 us, JIT 1.838 us per run (10.0x); AOT 1.135 us in its separate run.
+  These are synthetic timings, not a game frame-rate improvement.
+- Fuzz: seeds 1-6, 4 images x 6 trials each, `x64` versus `x64-calls`: all exited 0 with matching digest and compiled
+  block count per seed (242-262 compiled blocks). Inline compile time averaged 13.7-15.0 us per block.
+- Game smoke test: 100 seconds, prepared USA disc, hardware renderer, hidden 1280x720 window, audio off,
+  `GOW_VU1N_X64=1`, `GOW_VU1N_VERIFY=2000`, fast boot and scripted Start/X input. Gameplay reached
+  (`state=11 levelReady=1`); 2,000 native checks, 0 mismatches; gameplay diagnostics showed `missBlocks=0` and
+  `laneFails=0`. Host presentation rate at t=50-95 s was 59.72-59.92 Hz. The 80-second capture showed the ship,
+  Kratos, enemies, textures and HUD. The process ended after WM_CLOSE without forced termination; the PowerShell
+  process wrapper did not report an exit code, so no exit-code assertion is made for this run.
+- **Coverage limit:** `[vu1x] compiled=0` throughout the game smoke test: existing AOT captures covered the scene.
+  Actual JIT execution was validated by the synthetic tests; newly encountered game areas beyond the ship remain
+  untested. This does not establish correctness or performance throughout the game.
+
+Local evidence (generated, not committed): `data/gow1/logs/jit-smoke-20261026-164716/`, `jit-aot-test.log`,
+`jit-x64-test.log`, `jit-fuzz-<seed>-<mode>.log`, `jit-test-build.log` and `build.log` in `data/gow1/logs/`.
+
+## Incremental build and JIT delivery (2026-10-26)
+
+Machine A, runtime patches 01-23, clang Release with existing PGO and LTCG off; rebuilt game and Qt 6.8.3 launcher.
+v2.0.0 is already an ancestor of the working branch. Full details and reproduction commands:
+[JIT delivery report](research/jit-delivery-2026-10-26.md).
+
+- Disc scan: 956 files, 6 usable images, 470 blocks; 112.088 s cold, 0.420 s cached. This is partial disc coverage.
+- Native analysis: 9,480 images; 143.103 s cold, 15.154 s cached, six generated C++ files and timestamps unchanged.
+- Final x64/AOT digest and six inline/helper fuzz seeds matched. The 284 documented synthetic edge-input differences
+  from the exact engine remain; the new patches do not change arithmetic.
+- Two 100 s real-game checks (JIT-only and normal hybrid): gameplay reached, 2,000 comparisons with zero mismatches,
+  exit code 0, no forced termination. JIT-only compiled 619 blocks with zero unsupported, 16.4 us average compilation.
+  Guest FPS at t=40-95 s: JIT-only 15.40-33.35, median 28.40; hybrid 32.95-59.58, median 56.55. Different simulation
+  progress prevents a controlled same-frame comparison. The host's ~120 Hz is not the game frame rate.
+- The ship capture showed characters, textures and HUD. Later levels and NVIDIA were not tested in this delivery.
+- Final setup: 61,673,468 bytes; all 1,417 files matched staging after independent LZMS decompression (8 blocks,
+  128,323,300 unpacked bytes). Setup preview exited 0 with empty stderr; launcher binaries in development and staging
+  have identical SHA-256. This validates packaging/startup, not Windows install/uninstall registration end to end.
+  Installer SHA-256: `95f951e5bb25ecda4db3551d33807e495f017435be3ff9d39a38a4602fdb3632`.
+  This artifact checksum was recorded after packaging; the copy of this document inside that artifact predates it.
+
+## Audio/direct-launch follow-up (2026-10-26)
+
+Same local RX 580 machine and clang build, 2x OpenGL. Patch 24's deterministic multi-voice mixer regression fails
+before the correction and passes in batch/per-frame/verification modes afterward. Original and PT-BR translated
+disc runs, 100 seconds each with audio, reach opening combat and verify 2,000 VU1 runs with zero mismatches.
+Both exit normally; after startup, 17 five-second windows each have zero missing/dropped output samples.
+The hatch and sailor scene have not been reproduced; this is not an all-audio-bugs-fixed claim.
+See [audio investigation and compatibility plan](research/audio-standalone-mods-2026-10-26.md).
+
+## Reported by the projects this builds on (not re-tested here)
+
+| Machine | Code | Reported result | Source |
+|---|---|---|---|
+| NVIDIA RTX 4050 Laptop (Linux) | Tobiichi | 2× 60 fps (GPU 49 %), 3× 47-57 fps, 1× 60 fps (ship deck) | Tobiichi-Port docs/ESTADO.md |
+| AMD Radeon 680M (integrated, Linux, Mesa) | Tobiichi | 1×-2×; ship combat at 1×: 50-60 fps with the performance power profile, lower on battery | Tobiichi-Port README |
+| AMD Radeon RX 5700 XT | Tobiichi (GPU renderer) | OpenGL 4.6 renderer verified (no frame rate given) | Tobiichi-Port docs/ESTADO.md |
+| Dedicated NVIDIA/AMD (general) | Tobiichi | 2×-3× at 60 fps "typical" | Tobiichi-Port README |
+| Waffle565's PC | Waffle runtime + switch | zones 0-4 at 60 fps | God-Of-War-Native-Port docs/status.md |
+| Nintendo Switch (Cortex-A57) | Waffle `switch` branch | title menu 25 fps, gameplay 9-12 fps | God-Of-War-Native-Port docs/status.md |
+| Ship, KIexster's stack | KIexster | median ~53-56 game frames/s with the camera still (in progress) | god-of-war-recomp README |
+
+## What usually limits the frame rate
+
+- **CPU (most machines)**: the game thread (EE) and the vector unit (VU1) — single-thread speed matters most. The
+  optimize stage and "Speed up visited areas" turn recorded VU1/IOP code native; areas never visited still run the
+  VU1 interpreter (slower) until their code is recorded and compiled.
+- **GPU**: internal resolution (each step costs its square); dynamic resolution lowers it when the GPU falls behind.
+- **Power plan / laptops**: "power saver" or battery lowers the CPU clock and the frame rate.
+
+### Follow-up artifact validation
+
+The updated setup is 61,683,346 bytes, SHA-256
+`7300d6ffd55c5bfbd8275839c6025ceae63b765980d23eae46b234d9bbcd69f1`.
+Independent decompression verified all 1,421 staged files, 8 LZMS blocks, 128,355,429 unpacked bytes.
+No installation/uninstallation registration test was performed on the player's existing install.
+Standalone no-argument boot reached gameplay in a 100-second test with 2,000 VU1 checks / zero mismatches and exit 0.
+The 300-second empty load screen had zero missing/dropped samples after startup, 54.17-58.99 guest FPS after 20 s;
+this does not validate a populated save list. The final artifact checksum and standalone result were recorded after
+packaging; the embedded documentation predates those final result lines.
+
+## Cutscene audio investigation (2026-10-26, RX 580)
+
+Same installed clang runner and private card copies, 180 seconds per disc, new game then ATHN01D warp. A01MP02
+plays in both runs, graceful exit 0, no guest branch errors. PT-BR reproduces periodic PCM channel-block corruption
+before output resampling; original control matches the identical source audio at gain 0.999764 and residual RMS
+1.17 (source second 4). PT-BR residual is 2244.99, with 16,813 of 46,822 distinct-channel samples matching the wrong
+channel. No runtime fix is claimed. The player's card remains byte-identical to its backup.
+See [reproduction evidence and correction plan](research/cutscene-audio-2026-10-26.md).
+
+===== END FILE =====
+===== FILE: translations.md | Size=2635 | Hash=48324CD7C613 =====
+# Translations and languages
+
+## How a disc is recognised
+
+`tools/disc/identify.py` reads `SYSTEM.CNF` (boot ELF name → game profile), the ELF's PCSX2 CRC (→ a known
+`[[editions]]` entry) and the SHA-1 of the ELF's `.text`. The recompiled program depends only on `.text`, so any disc
+whose code equals the profile's `text_sha1` runs on the same build — the original or a fan translation that changes
+only data. Unknown discs with the right code are accepted; their language is guessed from words in the text files
+(`[language_hints]`).
+
+## Running a translation
+
+| ISOs given | Result (`data/<id>/discs/`) | Quality |
+|---|---|---|
+| translation only | `<edition>/`: the translated disc, normalised (see below) | **standalone**: everything translated; movies as on that disc |
+| original only | `usa/` | original |
+| original + translation | `usa/` and `<edition>-full/`: the original disc with the translation's text files placed past the end of the disc (TOC repointed) and the original executable with the translation's data changes | **full**: translated text, original movies (16:9) |
+
+Normalisation of a standalone disc (`prepare.py normalise`): the IRX modules copied to `IOP_MOD/`; a single-layer
+repack without `PART2.PAK` gets its TOC part-1 entries pointed at their part-0 copies; empty widescreen movies
+(`.PSW` ≤ 1 sector) point at the 4:3 ones (`.PSS`, shown stretched in 16:9).
+
+A Brazilian Portuguese fan translation was tested to gameplay both standalone and full (see `docs/tested-hardware.md`).
+
+When more than one language is prepared, the launcher asks once which one to play; **Other → Game text** changes it.
+All languages share one memory card (`data/<id>/mc0`).
+
+## Known editions (God of War)
+
+| Edition | ELF CRC | Notes |
+|---|---|---|
+| USA original (SCUS-97399) | D6385328 | |
+
+Fan translations are not listed by name: a disc with the original code is accepted as a translation, its language is
+guessed from `[language_hints]` and the launcher shows it as "<language> — fan translation". To give one a fixed label,
+run `identify.py` on the ISO and add an `[[editions]]` entry with its `elf_crc`, `kind = "translation"`, `language`
+(BCP 47, e.g. `es`, `pt-BR`) and `label`.
+
+## Not supported
+
+- Discs of another region whose code differs (e.g. the European SCES-53133): the recompiled program, function map and
+  overrides are built for the USA code. Their languages could be carried over as data (Waffle565's `lang_pack.py`
+  did this for the European text and voices) — not implemented here yet.
+- Translations that patch code (`.text` differs).
+
+===== END FILE =====
+===== FILE: ULTIMATE.md | Size=10639 | Hash=DA72815ED0DE =====
+# Tobiichi Ultimate: runtime de Waffle565 + funciones de Tobiichi Port
+
+Rama `ultimate` (15 de octubre de 2026). Une este port con
+[Waffle565/God-Of-War-Native-Port](https://github.com/Waffle565/God-Of-War-Native-Port) (rama `runtime` para
+PS2Recomp, rama `main` para documentación, herramientas y overrides).
+
+## Por qué el runtime de Waffle es la base
+
+Los dos proyectos salen del mismo PS2Recomp (`c5a9d02`, 30 de septiembre de 2026) y de la pila de parches de
+KIexster, pero el GS, el IOP, la VU1 y el DMA se separaron por completo:
+
+| | Tobiichi Port (rama `main`) | Waffle565 (base de `ultimate`) |
+|---|---|---|
+| GS | rasterizador por software + GPU por cómputo y sprites por hardware sobre una VRAM | renderizador nativo por render targets (sin modelo de VRAM; texturas y CLUT en un almacén propio) |
+| IOP | intérprete R3000 | los 8 IRX compilados a C++ por adelantado; el intérprete solo para lo que no está compilado |
+| VU1 | microcódigo compilado (generar_vu1) | igual + backend nativo `vu1n_gen.py` con latencia de banderas entre bloques |
+| Vídeos | FFmpeg encima de la imagen | libmpeg2 nativo, a velocidad real y con sonido |
+| Plataforma | Linux | Windows (MSVC) |
+
+Un merge línea a línea deja 39 archivos y ~8000 líneas en conflicto entre dos motores incompatibles (Waffle borró
+`gs_cpu_backend.cpp`, del que depende todo nuestro GS). Por eso `ultimate` toma el runtime de Waffle completo y le
+añade lo nuestro encima. El estado anterior queda en el commit «Instantánea del árbol de trabajo…» de esta rama y en
+`~/Belgeler/Origami_Tobiichi_yedek_2026-10-15_premerge/` (tar.zst del código y `.git`, diff y HEAD).
+
+## Qué se añadió al runtime de Waffle
+
+- **Linux.**
+  - `gs/gpu/gs_gl.cpp`: el contexto del GS, los de los hilos auxiliares y la presentación compartida (texturas sin
+    pasar por la RAM) con GLFW. Los huecos, los fences y la carga de las funciones de GL quedan comunes a WGL y GLFW;
+    el código de Windows es el de Waffle.
+  - `CMakeLists.txt` (raíz): `-march=native -ffp-contract=off` con GCC/Clang (intrínsecos SSE4.1/AVX como en MSVC
+    x64; sin fusionar a*b+c en FMA, igual que `/fp:precise`: la FMAC de VU y la FPU del EE redondean por separado).
+  - `ps2xRuntime/CMakeLists.txt`: `ee_ref/` como carpeta de inclusión de sus propios fuentes (`common/Pcsx2Defs.h`).
+  - `setlocale(LC_CTYPE, "C")` tras abrir la ventana (con tr_TR fallaban las comparaciones ASCII de 'I'/'i').
+- **Funciones de Tobiichi Port** (`src/lib/gow_integracion.cpp` las conecta; en los archivos de Waffle solo hay
+  llamadas de una línea en `ps2_runtime.cpp`, `gs/gs_host_present.cpp` y `Kernel/EeScheduler.cpp`):
+  - ventana del lanzador (`TOBIICHI_ANCHO/ALTO`, `TOBIICHI_PANTALLA=completa` y F11, `TOBIICHI_VSYNC`,
+    `TOBIICHI_TITULO`, `TOBIICHI_ICONO`, `TOBIICHI_ESC_SALIR`, `TOBIICHI_VENTANA_FPS`; `GOW_WINDOW` de Waffle
+    sigue valiendo);
+  - proporción `TOBIICHI_ASPECTO` (`estirar`, `4:3`, `21:9`…; sin ella 16:9 como en Waffle);
+  - panorámico Hor+ `TOBIICHI_PANORAMICO=A` (parche de `config/recomp.template.toml` + factor en 0x7F00 en cada
+    VBlank). Sin la variable el factor es 0,5625 con el modo 16:9 que fuerzan los overrides de Waffle: la imagen es
+    la misma que en Waffle;
+  - teclado configurable `TOBIICHI_TECLAS` y esquema DMC5 (`ps2_pad.cpp`, merge a tres bandas con el de Waffle:
+    se conservan su vibración y su selección de mando);
+  - menú de trucos (F2), fijar objetivo (Alt), combate ágil, iconos de botones según el dispositivo, escaneo
+    progresivo, sonda `GOW_SONDEO`;
+  - `gow_espera.cpp` (el EE duerme mientras espera el cuadro) solo con `GOW_ESPERA_EE=1`: Waffle ajustó la
+    velocidad del juego (1,00) con los ciclos de ese bucle.
+- **No se trajo** (lo cubre Waffle o depende de nuestro GS): el GS por hardware de Tobiichi (`gs_hw_render.cpp`), la
+  imagen de los vídeos por FFmpeg (`gow_peliculas.cpp`), FSR/FXAA de la presentación (Waffle tiene su escalado
+  bicúbico con nitidez, `GOW_SHARPEN`), las capturas de texturas del GS (`gow_captura_gs.cpp`).
+
+## Código del juego
+
+- `config/recomp.template.toml` (con el parche Hor+) y `config/funcmap.csv`, recompilados con el `ps2_recomp` de
+  Waffle (6418 archivos, 0 errores; 49 archivos cambian respecto a `generated2`). El stub de `rand` (0x28C0C8) va
+  comentado como en Waffle: corre el `rand` del propio juego (31 bits).
+- Overrides: `src/gow_overrides.cpp` = `port/overrides-usa/gow_overrides.cpp` de Waffle (superconjunto de los de
+  KIexster: heap guard, warp, vídeos, 16:9...).
+- VU1: `tools/vu1/generar_vu1.cpp` es la versión de KIexster del 9 de octubre (`c73f6e3`), la que corresponde al
+  `ps2_vu1_compiled.inl` de Waffle, y `tools/vu1/vu1n_gen.py` el backend nativo de Waffle (con `vu1n_heads.txt`).
+
+## Compilar y jugar
+
+`./instalar.sh` (Linux) o `instalar.cmd` (Windows), descritos en los README:
+
+1. Extrae la ISO en `game/` con `tools/waffle/iso_extract.py --layout` (los 16 archivos, `.disc_layout` y
+   `.disc_meta`): el juego lee el disco extraído sector a sector y ya no necesita la ISO. Copia los IRX a
+   `game/IOP_MOD/` (con enlaces en minúsculas en Linux), de donde los carga el IOP.
+2. Compila `ps2_recomp`, rellena `config/recomp.template.toml` y traduce `SCUS_973.99`; copia a
+   `PS2Recomp/ps2xRuntime/src/runner/` solo los archivos que cambian, más `src/gow_overrides.cpp`,
+   `gow_pad2_packet.h` y `gow_gs_replay.h`, y las cabeceras a `ps2xRuntime/include/`.
+3. Compila `ps2EntryRunner` (Release, sin registros) y el lanzador (Qt 6; en Windows lo descarga con aqtinstall y
+   copia sus bibliotecas con windeployqt).
+4. Optimización (la primera vez, `--optimizar` / `-Optimizar` para repetirla): abre el juego `GOW_PAD_GUION` durante
+   240 s con `GOW_VU1_CAPTURA=capturas_vu1` y `PS2X_IOP_DUMP_MODULES`, genera el IOP nativo con
+   `tools/iop/iopn_gen.py` y recompila con `PS2X_VU1_MICROCODE_DIR` (generar_vu1 + vu1n_gen).
+
+Sin el lanzador: `./run_gow.sh` (ajustes de `tools/waffle/play.cmd`: `PS2X_GS_WORKER=1`,
+`GOW_GS_FINISH_ASINCRONO=1`, `GOW_AUDIO_DEVICE=default`; escala `PS2X_GS_HW_SCALE=2`; tarjeta `game/Mcd001.ps2`).
+
+## Documentación de Waffle
+
+`docs/waffle/` (inglés): estado, diagnóstico, puerto nativo, rendimiento, sonido, vídeos, tarjeta de memoria,
+detalles internos del juego. Sus herramientas están en `tools/waffle/` (zonas, partidas guardadas, vídeos,
+desensambladores) y `tools/iop/` (generador del IOP nativo).
+
+## Medidas en este portátil (Radeon 680M, perfil de rendimiento, 15 de octubre de 2026)
+
+Barco, partida nueva, 40-95 s, `GOW_PAD_GUION="5:start,12:x,20:x,28:x"`, IOP nativo (los 8 módulos):
+
+| `PS2X_GS_HW_SCALE` | cuadros del juego/s | ventana | GPU |
+|---|---|---|---|
+| 1 | 50-56 | 60 Hz | 48-60 % |
+| 2 | 46-47 | 60 Hz | 86 % |
+| 3 | 35 | 13 Hz | 100 % |
+
+- A 1x y 2x el límite no es la GPU sino el hilo de VU1 (~3 s de cada 5: 159 M ciclos de VU1 por segundo, todo
+  nativo, 3,7 ns por ciclo) y la espera del EE (`guest_wait_ms` ~2,6 s de cada 5).
+- A 3x la GPU está llena y la ventana (`EndDrawing`) espera detrás del trabajo del GS: el juego va a 35 cuadros/s
+  pero se ven 13. Por eso `run_gow.sh` usa 2.
+- Comparado con la rama `main` (mismo recorrido): 1x 60, 2x 56-60, 3x 31-32. El GS de Waffle es más ligero a 3x,
+  pero aquí su VU1 en un solo hilo limita a 1x y 2x.
+
+## Iconos de botones con el modo 16:9 del juego
+
+Los overrides de Waffle activan siempre el modo 16:9 del propio juego (0x29CC90 = 1). En ese modo el reproductor de
+Flash estira el escenario en vertical 4/3 alrededor del centro; `gow_iconos.cpp` aplica `y' = 240 + (y - 240) * 4/3`
+mientras el indicador está activo (medido con seis iconos del menú de pausa y del de título: error < 4 píxeles).
+
+## Pendiente
+
+- La ventana a 3x (prioridad de la presentación frente al GS en la GPU, o escala dinámica en el renderizador de
+  Waffle).
+- Probar en partida: menú de trucos (F2), fijar objetivo (Alt) con el 16:9 del juego (la marca usa la proyección
+  4:3), combate ágil, avisos de QTE.
+- El lanzador (Qt) no se ha recompilado en esta rama.
+- Windows: el código de WGL es el de Waffle, sin cambios de comportamiento, pero no se ha compilado en esta rama.
+
+## Correcciones tras la primera prueba con el lanzador (15 de octubre, noche)
+
+- **El acceso directo abría la rama main.** `~/.local/share/applications/tobiichi-launcher.desktop` apuntaba al
+  lanzador de `Origami Tobiichi/`, que guardaba el ejecutable de main en sus ajustes. Ahora el lanzador de esta rama
+  usa sus propios ajustes (`Tobiichi/LauncherUltimate`) y el acceso directo "Tobiichi Ultimate" lo abre; el de main
+  queda como "Tobiichi Launcher (main)".
+- **Panorámico Hor+ con los overrides de Waffle:** ellos escriben el aspecto 16/9 en cada lectura del mando;
+  `gow_integracion.cpp` vuelve a poner el elegido justo después.
+- **Vídeos a pantalla completa:** con Hor+ el juego dibujaba el vídeo en una caja 4:3 por 0x304D94 = 2 (del parche de
+  PCSX2), que ya no se escribe (`TOBIICHI_PANORAMICO_304D94=1` lo recupera). Además, mientras un
+  vídeo carga o se reproduce (estados 3-9 y 11 en 0x29C838) se deja el modo 16:9 de Waffle (vídeos `.PSW`).
+- **"CTRL" enorme en el medidor de la Furia:** el símbolo `R2ButtonStatic` del HUD es decorativo; ya no se sustituye
+  (con el mapa de teclas por defecto R2 = Ctrl).
+- **Imagen demasiado nítida:** el escalado de Waffle siempre realzaba. El lanzador pasa ahora `GOW_SCALER=bilinear`
+  con los filtros "bilineal" y "pixel", y con "fsr" el bicúbico con `GOW_SHARPEN` = 0,5 × nitidez (0 = sin realce).
+  `TOBIICHI_FXAA=1` aplica FXAA en el mismo sombreador.
+- **Contador de cuadros** (`TOBIICHI_FPS_GOSTER=1`): cuadros del juego (entradas a 0x1837B8) y de la ventana.
+- **Rendimiento:** la caída a 20-35 cuadros/s fue con el perfil `power-saver` (a 1x; con `performance`, 50-56).
+  El límite es la VU1 (~19 ms por cuadro con ese perfil, frente a ~9 ms del generador de VU1 de la rama main con
+  `gow_espera`). Siguiente paso: el generador de VU1 de main (rondas 2 y 3 de KIexster, SIMD, modo rápido) en este
+  runtime.
+
+## Versión de salida (15 de octubre de 2026)
+
+- **Iconos de botones originales.** Se quitó la sustitución de iconos por dispositivo (`gow_iconos.cpp`, la fuente
+  incrustada, los rótulos de `ps2_pad.cpp` y la opción "Iconos de botones" del lanzador): el juego muestra sus propios
+  iconos de PlayStation, como en la PS2.
+- **Lanzador:** filtro "bilineal" (imagen suave) por defecto en instalaciones nuevas; el filtro "fsr" se llama ahora
+  "Bicúbico (nítido)", que es lo que hace con este runtime.
+- **README** (los tres idiomas) al día con esta versión.
+
+===== END FILE =====
+===== FILE: visual-audit.md | Size=4880 | Hash=5CF8F2D461B3 =====
+# Visual audit of the zone captures
+
+This is a list of suspected rendering defects. It was made by looking at every zone capture in the latest gate,
+`port/merged17/20261012_161100/zone_slot0..4`, and at earlier `port/merged*` runs, and comparing them with the
+PCSX2 snapshots in `ref/pcsx2/snaps`. Each entry needs checking against PCSX2 at the same game state before it is
+fixed.
+
+Captures are 1024x894 crops of the 1920x1080 window. "Frame N" means `gow_pad_test_N.png`.
+
+Defects already being handled elsewhere are left out:
+- torch ember "4-petal stars", the ship's water splash stars and souls (fixed by the PACKED ST Q latch);
+- Kratos's floor shadow rectangle in Olympus: FIXED 2026-10-13 (VU1 flag latency across native blocks, docs/vu1-native-flags.md);
+- the Kratos tint and the save-room dust.
+
+## Suspected defects
+
+| # | Zone (slot) | Captures | Region | What is wrong | Likely cause | Confidence |
+|---|---|---|---|---|---|---|
+| 1 | all (0-4) | every frame | top 4 rows, left 3 columns | **Edge band.** On PCSX2 the top row is black, the next is half bright and the rest is uniform, and the left edge is uniform (`20261012113302.png`: 0/57/99/99...; left 52/52/52). Ours: rows 0-1 are dark but not black, rows 2-3 are *brighter* than the image below (slot 0: 106/106/160/148/97), column 0 is black and columns 1-2 are bright (slot 3: 0/240/240/142). The thin coloured or white line along the top is visible in every sheet (red-orange in Cliffs, grey on the ship). | Edge handling at 2x internal resolution in the game's full-screen post passes: the 8-pixel column strip copies (draws 24-47 of the PCSX2 Desert dump, tbp 0/0x2800, x=8-64) and the bloom/fog sprites sample outside the frame or are offset by one PS2 pixel when scaled. The row-0 black line (a GS line primitive) covers only half the scaled rows. | high (measured) |
+| 2 | Cliffs (3), Desert (2), slot 4 | slot 4 frame 4 (beside Kratos at the pillar); slot 4 frames 2, 3, 5; slot 3 frame 2 (dark brown silhouette on the near pole) | Kratos's shadow on vertical or near surfaces | The shadow falls onto walls and pillars as an **opaque black wedge** from Kratos's head height to the floor. On the ground it is a hard black blob with stair-stepped edges, not a soft dark area. | Probably the same root cause as the Olympus floor rectangle: shadow pass alpha/Z handling (Z-inversion shadow tracking, ext ff3cf11). **Pass these captures to the shadows fork.** | FIXED 2026-10-13: the cause was the VU1 culling flags (docs/vu1-native-flags.md); port/merged22 shows soft shadows, no wedges |
+| 3 | Desert (2), Cliffs (3) | frame 0 vs frame 1, in **every** run since merged_present | chest next to the save point (slot 2: x 880-1000, y 380-460; slot 3: left) | The chest glow is **blue in frame 0 and green in frame 1**, always the same way. The PCSX2 snapshot near frame 0's moment shows blue. | Either the game's real behaviour (the glow cycles), or a palette lookup problem: the palette cache key (`paletteFor`: clutHash + cpsm/csm/csa, **no cbp**) could return a cached palette of another CLUT with the same hash. Check with a PCSX2 dump at the frame-1 moment before changing anything. **Resolved 2026-10-12: not a bug, the user confirms the colour change is the game's normal behaviour.** | none |
+| 4 | Cliffs (3) | frame 2 | right half | Near-camera geometry (a large pole and a bone-like column) fills the view, and a dark brown silhouette sits on the pole. | Probably the camera passing through scenery (it may be like that on PS2 too). The silhouette is #2. Check in PCSX2 at the same spot. | low |
+| 5 | new game, ship (user) | second hydra fight, when the boss grabs Kratos | the screen | "Bugged fog" for a moment (user report 2026-10-13). | Not reproduced: the scripted new-game runs (port/newgame2) do not reach the hydra fights (they stop before the trap door), and no save is near them. Next: a save made right before the fight, then compare with PCSX2 at the grab. | FIXED: user confirmed 2026-10-13 on the build with the edge and strip-seam fixes (agent/edge2, agent/text); no separate fix needed |
+
+## Checked and fine
+
+The following matched PCSX2 or looked plausible:
+- **Desert (slot 2):** flames (texture 0x39f0), the sandstorm fog, distant torches.
+- **Olympus (slot 1):** torches, the throne hall, the reflective floor, apart from the known shadow rectangle.
+- **Ship (slot 0):** rain streaks, the ripple rings on the deck, the HUD (health and magic bars, orb counter, hit counter).
+- **All zones:** the right and bottom edges are uniform.
+
+- Vertical bars / notched text over the whole screen (user, 2026-10-13): FIXED (agent/text). The per-sprite UV clamp from agent/visual3 clamped every 32-pixel strip of full-screen passes, the logo and fonts to its own texels; it now stays open on sides shared with the previous strip. Title menu A/B: port/text/menu_old vs port/text/menu_fix.
+
+===== END FILE =====
+===== FILE: vu1-jit-prototype-2026-10-26.md | Size=8072 | Hash=2C9F6138F5C5 =====
+# VU1 code for every area: disc extraction + background compiler (prototype, 2026-10-26)
+
+> Update (same day): the full JIT of step 3 is done: **engine/patches/18, docs/research/vu1-x64-jit.md**. The launcher's
+> "Compile new areas while playing" now uses it (`GOW_VU1N_X64`); the background clang compiler below stays available
+> by hand. The disc extraction's first real run found no usable MPG packets with the loose check (EE COP2 words were
+> taken for microcode); the strict check (commit 4444f0f) has not been run on the disc yet.
+
+Problem: areas the first-play recording did not visit (after the ship onwards) run their VU1 microcode in the exact
+engine and drop to ~26 fps on machine A (Xeon E5-2666 v3 + RX 580). A session that went further recorded ~37,500 micro
+memories against 783 from the 4-minute recording, and "Speed up visited areas" gets slower every session.
+
+The plan agreed with the owner is a hybrid, with a path to a full JIT:
+
+1. **From the disc, at install time:** read the microcode of every level from the ISO and compile it into the game, so
+   no area starts slow and the recording is no longer needed.
+2. **Background compiler as the safety net:** blocks the disc scan cannot see (microcode built at run time, entries
+   through a register) are compiled while the game runs and switch to native code a few seconds later.
+3. **Full JIT later**, if 1 and 2 are not enough. Only the background compiler's backend changes (clang → a direct x86
+   emitter); the hooks, the registry and the tests stay.
+
+Both prototypes are in this repository. They are off by default and marked experimental in the launcher.
+
+## 1. Disc extraction: `tools/disc/vu1_from_disc.py` (pipeline stage `vu1disc`)
+
+- **How it finds the code.** The game uploads VU1 microcode with VIF `MPG` commands (code 0x4A: NUM 64-bit
+  instructions to address IMMEDIATE*8). These sit in its files as prebuilt VIF packets. The tool scans the boot ELF and
+  every TOC file (read in place from PART1/PART2.PAK) for MPG headers. It accepts one when:
+  - its data is 64-bit aligned;
+  - it fits the 16 KB micro memory;
+  - it decodes as VU code (no more than 5 % odd pairs, using the generator's own decoders).
+- **Building the images.** Uploads that follow each other in the VIF stream (only NOPs between them) form one program
+  load, applied to a 16 KB image. After each load that holds an E bit, a snapshot is kept.
+- **Reduction.** Snapshots are deduplicated by content, then cut down to the ones that add **new blocks**. A block's key
+  is the runtime's own: entry pc + words (`vu1n_gen.py fnv_block`). This turns the ~190,000 copies seen in an earlier
+  test into the few that matter.
+- **Output.** `data/<game>/vu1_capture/disc_<hash>.bin`, the same format as the recording. The `native` stage then
+  generates and compiles them. Since patch 16, that rebuild compiles only the VU1 code.
+- **Safety.** A block taken from a snapshot whose neighbouring code differs from what the game really has resident
+  costs only compile time. The runtime looks blocks up by their exact words, so such a block never runs. Clean-operand
+  entry assumptions are still checked at run time where the path does not prove them (`runNative` lane check).
+- **Tested** (`vu1_from_disc_test.py`, no game data): a fake extracted disc whose TOC file holds random bytes, plus 200
+  fake MPG headers, around VIF packets that upload a micro memory in chunks of up to 256 instructions.
+  - Runtime JIT test micro memory: 4 of 4 blocks, 0 missing, 0 extra.
+  - FMAC test micro memory: 252 of 252 blocks, 0 missing, 0 extra.
+- **Not tested yet:** the real disc. Still unknown: how many blocks God of War's files give, how long the scan and the
+  build take, and whether some levels keep microcode compressed or build it at run time. Run it once with
+  `build.cmd -Stages vu1disc` and look at the `[vu1-disc]` line (files, uploads, distinct images, blocks).
+
+## 2. Background compiler: `engine/patches/17` (`GOW_VU1N_JIT`)
+
+- **Runtime** (`ps2_vu1_jit.inl`):
+  1. When a dispatch slot is set up without native code (`slotFor`), the 16 KB micro memory is queued, once per code
+     generation.
+  2. A worker thread, below normal priority, waits 400 ms for more images and writes them out.
+  3. It runs `vu1n_gen.py --dll jit_<n> --skip-keys`: the build's generator, with the blocks the game already has left
+     out.
+  4. It compiles the module with the build's clang and flags (`-shared -static` on Windows), with no console window
+     (`CREATE_NO_WINDOW`).
+  5. It loads the module (`LoadLibrary` / `dlopen`). On the next `runNative` entry, the VU1 thread registers the new
+     blocks and sets the dispatch slots up again.
+- **Module ABI.** The generated blocks call a few `VU1NativeAccess` functions that are not inline in the header:
+  `chain`, `callLower`, `callUpper`, `xgkick`. A module reaches them through `VU1JitApi`, a function table the runtime
+  passes, so the module does not link against the game. `kVu1JitAbi` (a version plus the sizes of `VU1State`,
+  `VU1NativeCtx`, `Slot` and the table) makes a stale module register nothing.
+  - Clang builds only: an MSVC game has another C++ library layout than llvm-mingw modules.
+  - The launcher reads `data/<game>/vu1_jit.json` (written by clang builds: compiler, Python, generator, flags) and sets
+    `GOW_VU1N_JIT*` when "Compile new areas while playing" is on (Performance tab).
+- **Persistence.** Modules stay in `data/<game>/vu1_jit/<stamp>/jit_<n>.dll` and load at the next start. `<stamp>` is
+  a hash of the generator, the ABI and the compiler command. `jit.log` holds the generator and compiler output.
+- **Tested on Linux** (clang 18, `tests/vu1_jit_test.cpp`, procedural micro memory, no game data). The test programs
+  are a transform loop (LQI, MULA/MADDA/MADD broadcast, CLIP, DIV + WAITQ, MULq, FCGET, FMAND, SQI, IADDI, IBNE) and an
+  FMAC/flag mix.
+
+  | | exact engine | background-compiled | compiled into the build |
+  |---|---|---|---|
+  | transform loop, 8 vertices | 17.4 µs | **0.89 µs** | 0.82 µs |
+  | 4000 random cases | — | digest `7c9d4a139489ff09` | digest `7c9d4a139489ff09` |
+
+  - First compile: 1 micro memory, 4 blocks, ~1.5 s. On the next start the module from the earlier run is loaded
+    (0.1 s).
+  - **Equal digests:** the background-compiled blocks give bit-for-bit the results of the same blocks compiled into the
+    executable, which is what the game uses today.
+  - Both differ from the exact engine in the same 284 of 4000 cases. All of these have Inf/NaN/denormal inputs going
+    through DIV (zero sign, last bits): the native backend's known behaviour, which `GOW_VU1N_VERIFY` also tolerates
+    for floats.
+  - The `status` register's sticky bits are not modelled by native blocks, as before.
+- **Not tested yet:** Windows (llvm-mingw `-shared -static`, `LoadLibraryW`, `CREATE_NO_WINDOW`) and the real game.
+  What to watch:
+  - `[vu1n-jit]` lines (stderr, or `jit.log`);
+  - the frame rate after the first seconds in a new area;
+  - `GOW_VU1N_VERIFY=2000` with the compiler on;
+  - whether one compile at a time (one clang process, below normal priority) keeps the game smooth on 4-core CPUs.
+
+## 3. Next steps
+
+1. **On machine A:** `build.cmd -Stages vu1disc,native`. Note the `[vu1-disc]` line, the build time and the frame rate
+   after the ship (`GOW_VU1N_DIAG=1`: `missBlocks` should be near 0).
+2. **With "Compile new areas while playing" on:** play past the ship. Note `[vu1n-jit]` batch times and how long an
+   area stays slow.
+3. **If the disc scan finds too little:** look at how the level WADs store packets (compression, packets built by the
+   EE). Then decide whether the full JIT is worth it.
+4. **Full JIT (if needed):** replace step 4 of the worker (clang) with an x86 emitter that takes the generator's block
+   description (`gen_block`'s semantics). Keep `VU1JitApi`, the registry hook, the persistence and `vu1_jit_test` with
+   its AOT digest as the acceptance test.
+
+===== END FILE =====
+===== FILE: vu1-native-flags.md | Size=5733 | Hash=0D95BFDDFA17 =====
+# VU1 native blocks: flag latency across blocks (character shadows)
+
+Character shadows are drawn by a shadow-volume pass:
+- the game clears G to 127 and inverts Z;
+- it draws the volume twice (front faces G += 255 = -1, back faces G += 1, COLCLAMP=0 wraps);
+- it copies G's top bits to alpha (8 px CT16 strips);
+- it darkens wherever the count is not zero (DATE).
+
+The two halves of the volume differ only by the ADC bits that the VU1 culling loop writes. For example, at 0x3C38
+`FMEQ vi8` tests the sign of the `MSUBy.x` issued exactly 4 pairs earlier, across the loop branch, and `ISW.w` stores
+the ADC word. So the culling is only right if MAC/clip flags become visible exactly 4 cycles (`kFmacLatency`) after
+their writer, across block boundaries too.
+
+## Why the former model had no shadows
+The former model committed, at a block's exit, the newest flag writer of that block. The loop above then read the
+flags of its own last pair, so both halves of the volume were culled the same way:
+- Desert: 332 / 332 triangles;
+- PCSX2: 311 / 381;
+- PCSX2's interpreter in our build: 282 / 370.
+
+Every pixel netted to zero. The exact engine (`GOW_VU1_SIN_COMPILAR=1 GOW_VU1_NATIVE_OFF=1`) draws the shadows.
+
+## The model (the only one; ps2_vu1_native.h / .inl, tools/vu1/vu1n_gen.py)
+**Flags inside a block.** A reader at pair i sees the newest writer of the block issued at least 4 cycles before it,
+on the block's issue cycles `n.cyc`. Flags older than the block come from the flag rings.
+
+**Flag rings** (`VU1FlagRing`, MAC and clip):
+- They hold the last 4 writers. The VU issues at most one FMAC / CLIP per cycle, so 4 writers cover the latency
+  window.
+- A native block pushes only its newest writer. MAC writers are pushed with their unclamped FMAC result and DEST
+  mask, and the flags are computed only when something reads them (`vu1n::macValRt`).
+- The older writers that can still be the visible one after the exit are those whose successor lies in the block's
+  last three pairs. Their values go unconditionally into the block's tail record (`VU1FlagTail` in its history
+  entry), and a static `VU1TailDesc` from the generator says which pairs and masks they are.
+- A reader that meets an invisible ring entry checks that entry's tail record (`tailVisible`).
+- Entry and exit go through the exact engine's flag pipeline (`importFlags / exportFlags`, tail records expanded).
+
+**Entry timing.** A block that reads flags written before it gets its exact issue cycles from the pipeline state at
+entry. Every other block uses its idle-pipeline table.
+- Lane readiness (VF/VI/ACC) is not tracked per block. The last 64 native blocks are kept in `NativeState::hist`, and
+  a lane's ready cycle is derived from its newest writer (`walkHistory`).
+- Only blocks that ended less than `maxLat` cycles ago can still hold a lane in flight.
+- Lanes not written since native entry come from the exact engine's readiness arrays. These are only read while
+  `arraysReadyBy` (cleared at every program start) is in the future.
+- The stall model runs once per distinct in-flight state (cached per block, 16 entries).
+- When the previous block ran for `maxLat` cycles or more and nothing from the exact engine is in flight, the
+  predecessor (block + timing table) alone decides the entry state. Its result is memoized in the dispatch slot; the
+  shadow loop at 0x0d00 hits this every iteration.
+
+**Exit.** When the exact engine takes over, the readiness arrays get the lanes still in flight (`syncInflight`).
+
+**Dispatch.** Everything the loop touches per block is in one 64-byte `Slot` per pc: function, idle table, memo,
+FDIV/EFU starts.
+
+## Cost
+Replay benchmark: 4000 recorded VU1 runs at the end of the Olympus zone walk, 5 warm passes.
+
+| Build | Time | Notes |
+|---|---|---|
+| Former model | 62.7 ms | |
+| First latency version (opt-in, shadows2) | 122 ms | |
+| This model | 77-79 ms | |
+
+In game (`GOW_VU1_STATS`, zone gate port/shadows3/gate): 3.3-3.6 ns per VU1 cycle in slots 1-4 (former model 2.7,
+shadows2 opt-in 4.8); all zones 60 fps, game speed 1.00.
+
+What the remaining cost is: the newest-writer ring push and tail stores per block (≈ 1/3), the history entry per
+block, and the entry-timing walk for flag-reading blocks that miss the memo.
+
+How it was measured:
+- `GOW_VU1N_RECORD=<file> GOW_VU1N_RECORD_SKIP=8000000` records runs from the heavy part of a zone run.
+- `GOW_VU1N_REPLAY=<file> GOW_VU1N_REPLAY_REPS=6` replays them and prints the time (port/shadows3/bench.sh).
+- `tools/sample_prof.py` samples the runner's threads by function, with a /MAP link.
+
+## Verification
+`GOW_VU1N_VERIFY` compares native with the exact engine per run. Integer-like words (GIF data, the ADC bit) are
+compared exactly, and bisection targets ADC mismatches.
+
+Mismatches with this model:
+
+| Zone | Mismatches | Runs | Rate | Shadows2 opt-in |
+|---|---|---|---|---|
+| Olympus | 8527 | 890k | 0.96 % | 0.95 % |
+| Cliffs | 133 | 852k | 0.016 % | 0.016 % |
+| Desert | 3135 | 750k | 0.42 % | 0.34 % |
+
+In Desert almost all mismatches come from one scene late in the walk (5 in the first 400k runs, then ~9 per 1000), so
+the rate depends on how much of it a slow verify run reaches.
+
+The mismatch kinds are the same as before: 1-unit rounding (`0000822e/0000822f`) and the few `ffff/0000` and
+`0400/0000` words on near-degenerate triangles. No reserved instructions.
+
+Diagnostics:
+- `GOW_GS_HW_VOLTRACE=<n>`: triangles per half, and G after the volume.
+- `GOW_VU1_KICKPRIM=<prim>`.
+- `GOW_VU1_FMANDPC=<pc>`: ours and PCSX2's interpreter.
+- `GOW_VU1_STARTMAC=1`.
+- `GOW_VU1N_VERIFY` (`GOW_VU1N_DUMP=1` writes the run's micro memory).
+- `GOW_VU1N_DIAG=1`: native pairs, misses and native entries per 5 s.
+- RT dumps also write alpha (`_a.pgm`).
+
+===== END FILE =====

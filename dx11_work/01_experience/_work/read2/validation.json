@@ -1,0 +1,486 @@
+{
+ "md_total": 665,
+ "md_read": 466,
+ "md_unread": [
+  "r10_b1_g1-s1_prompt.md",
+  "r10_b1_g1-s1_reply_attempt1_gemini.md",
+  "r10_b1_g1-s1_reply_attempt1_gpt.md",
+  "r10_b1_g1-s1_reply_attempt2_gemini.md",
+  "r10_b1_g1-s1_reply_attempt2_gpt.md",
+  "r10_b1_g1-s1_reply_gemini.md",
+  "r10_b1_g1-s1_reply_gpt.md",
+  "r10_b1_g1-s1_report.md",
+  "r10_b1_g1-s1_scope.md",
+  "r10_b1_g1-s2_prompt_for_gpt_with_gemini.md",
+  "r10_b1_g1-s2_reply_attempt1_gemini.md",
+  "r10_b1_g1-s2_reply_attempt1_gpt.md",
+  "r10_b1_g1-s2_reply_attempt2_gemini.md",
+  "r10_b1_g1-s2_reply_attempt2_gpt.md",
+  "r10_b1_g1-s2_reply_attempt3_gemini.md",
+  "r10_b1_g1-s2_reply_attempt3_gpt.md",
+  "r10_b1_g1-s2_reply_attempt4_gemini.md",
+  "r10_b1_g1-s2_reply_attempt4_gpt.md",
+  "r10_b1_g1-s2_reply_attempt5_gpt.md",
+  "r10_b1_g1-s2_reply_attempt6_gpt.md",
+  "r10_b1_g1-s2_reply_gpt.md",
+  "r10_b1r_blocker_channel_1060.md",
+  "r10_b1r_g1-s2_evidence.md",
+  "r10_b1r_g1-s2_prompt.md",
+  "r10_b1r_g1-s2_prompt_with_evidence.md",
+  "r10_b1r_g1-s2_reply_gemini.md",
+  "r10_b1r_g1-s2_reply_gemini_attempt1.md",
+  "r10_b1r_g1-s2_report.md",
+  "r10_b1r_g2-0-hw_prompt.md",
+  "r10_b1r_g2-0-hw_prompt_with_report.md",
+  "r10_b1r_g2-0-hw_report.md",
+  "r10_b1r_g2-0_prompt.md",
+  "r10_b1r_g2-0_prompt_with_report.md",
+  "r10_b1r_g2-0_reply_gemini.md",
+  "r10_b1r_g2-0_reply_gemini_attempt1.md",
+  "r10_b1r_g2-0_report.md",
+  "r10_b1r_g2-1_prompt.md",
+  "r10_b1r_g2-1_prompt_with_report.md",
+  "r10_b1r_g2-1_report.md",
+  "r10_b2_g1-s1_prompt.md",
+  "r10_b2_g1-s1_reply_gemini.md",
+  "r10_b2_g1-s1_reply_gpt.md",
+  "r10_b2_g1-s1_report.md",
+  "r10_b2_g1-s2_evidence.md",
+  "r10_b2_g1-s2_prompt.md",
+  "r10_b2_g1-s2_reply_gemini.md",
+  "r10_b2_g1-s2_reply_gpt.md",
+  "r10_b2_g1-s2_report.md",
+  "r10_b2_g1_final_report.md",
+  "r10_b2_g2-0-hw_report.md",
+  "r10_b2_g2-0_evidence.md",
+  "r10_b2_g2-0_prompt.md",
+  "r10_b2_g2-0_reply_gemini.md",
+  "r10_b2_g2-0_status.md",
+  "r10_b3_g1-s1_prompt.md",
+  "r10_b3_g1-s1_prompt_run1.md",
+  "r10_b3_g1-s1_prompt_run2.md",
+  "r10_b3_g1-s1_reply_gemini.md",
+  "r10_b3_g1-s1_reply_gemini_run1.md",
+  "r10_b3_g1-s1_reply_gemini_run2.md",
+  "r10_b3_g1-s1_reply_gemini_run3.md",
+  "r10_b3_g1-s1_reply_gpt.md",
+  "r10_b3_g1-s1_reply_gpt_run1.md",
+  "r10_b3_g1-s1_report.md",
+  "r10_b3_g1-s2_prompt.md",
+  "r10_b3_g1-s2_prompt_for_gpt_with_gemini.md",
+  "r10_b3_g1-s2_prompt_v2.md",
+  "r10_b3_g1-s2_reply_gemini.bak-s2v1.md",
+  "r10_b3_g1-s2_reply_gemini.md",
+  "r10_b3_g1-s2_reply_gpt.bak-s2v1.md",
+  "r10_b3_g1-s2_reply_gpt.md",
+  "r10_b3_g1-s2_report.md",
+  "r10_b3_g2-0-hw_prompt.md",
+  "r10_b3_g2-0-hw_reply_gemini.md",
+  "r10_b3_g2-0-hw_report.md",
+  "r10_b4_g1-s1_baseline.md",
+  "r10_b4_g1-s1_prompt.md",
+  "r10_b4_g1-s1_prompt_v2.md",
+  "r10_b4_g1-s1_prompt_v3.md",
+  "r10_b4_g1-s1_prompt_v4.md",
+  "r10_b4_g1-s1_prompt_v5.md",
+  "r10_b4_g1-s1_reply_gemini.bak-1543.md",
+  "r10_b4_g1-s1_reply_gpt.bak-1543.md",
+  "r10_b4_g1-s1_report.md",
+  "r10_b4_g1-s2_evidence.md",
+  "r10_b4_g1-s2_prompt.md",
+  "r10_b4_g1-s2_prompt_for_gpt_with_gemini.md",
+  "r10_b4_g1-s2_prompt_v2.md",
+  "r10_b4_g1-s2_prompt_v3.md",
+  "r10_b4_g1-s2_prompt_v4.md",
+  "r10_b4_g1-s2_prompt_v5.md",
+  "r10_b4_g1-s2_reply_gemini.bak-s2v1.md",
+  "r10_b4_g1-s2_reply_gpt.bak-s2v1.md",
+  "r10_b4_g1-s2_reply_gpt.bak-s2v4.md",
+  "r10_b4_g1-s2_reply_gpt.bak-s2v4b.md",
+  "r10_b4_g1-s2_reply_gpt.bak-s2v5.md",
+  "r10_b4_g1-s2_reply_gpt.md",
+  "r10_b4_g1-s2_report.md",
+  "r10_b4r_g1-s2_evidence_v1.md",
+  "r10_b4r_g1-s2_prompt_v1.md",
+  "r10_b4r_g1-s2_reply_gemini.md",
+  "r10_b4r_g1-s2_report.md",
+  "r10_b4r_g2-0-hw_prompt.md",
+  "r10_b4r_g2-0-hw_reply_gemini.md",
+  "r10_b4r_g2-0-hw_report.md",
+  "r10_b4r_g2-1_report.md",
+  "r10_b5_g1-s1_evidence.md",
+  "r10_b5_g1-s1_prompt.md",
+  "r10_b5_g1-s1_reply_gemini.md",
+  "r10_b5_g1-s1_reply_gpt.md",
+  "r10_b5_g1-s1_report.md",
+  "r10_b5_g1-s2_evidence.md",
+  "r10_b5_g1-s2_prompt.md",
+  "r10_b5_g1-s2_reply_gemini.md",
+  "r10_b5_g1-s2_reply_gpt.md",
+  "r10_b5_g1_final_report.md",
+  "r10_b5_g2-0a_measure_status.md",
+  "r10_b5_g2-0a_pending_diff_drafts.md",
+  "r10_b5_g2-0a_plan.md",
+  "r10_b5_g2-0a_prompt.md",
+  "r10_b5_g2-0a_reply_gemini.md",
+  "r10_b5_g2-0a_report.md",
+  "r10_b5_g2-0b_channel_diagnosis.md",
+  "r10_b5_g2-0b_evidence.md",
+  "r10_b5_g2-0b_prompt.md",
+  "r10_b5_g2-0b_reply_gemini.md",
+  "r10_b5_g2-0hw_report.md",
+  "r10_c1_g1-s1_prompt.md",
+  "r10_c1_g1-s1_reply_gemini.md",
+  "r10_c1_g1-s1_report.md",
+  "r10_c1_g1-s2_prompt.md",
+  "r10_c1_g1-s2_reply_gemini.md",
+  "r9_c1_review_g1.md",
+  "r9_g2_b1_cmpfix_prompt.md",
+  "r9_g2_b1_cmpfix_reply.md",
+  "r9_g2_b1_cmpfix_report.md",
+  "r9_g2_b1_cmpfix_v2_prompt.md",
+  "r9_g2_b1_cmpfix_v2_reply.md",
+  "r9_g2_b1_g15a_prompt.md",
+  "r9_g2_b1_g15a_reply.md",
+  "r9_g2_b1_g15b_prompt.md",
+  "r9_g2_b1_g15b_reply.md",
+  "r9_g2_b1_m2_design.md",
+  "r9_g2_b1_m2_prompt.md",
+  "r9_g2_b1_m2_rev1.md",
+  "r9_g2_b1_m2_rev1_prompt.md",
+  "r9_g2_b1_m2_rev1_reply.md",
+  "r9_g2_b1_m2_rev2_prompt.md",
+  "r9_g2_b1_m2_rev2_reply.md",
+  "r9_g2_b1_r92_compile_prompt.md",
+  "r9_g2_b1_r92_compile_reply.md",
+  "r9_g2_b1_r92_design.md",
+  "r9_g2_b1_r92_p1_report.md",
+  "r9_g2_b1_r92_prompt.md",
+  "r9_g2_b1_r92_reply.md",
+  "r9_g2_b1_report.md",
+  "r9_g2_b2_compile_prompt.md",
+  "r9_g2_b2_compile_reply.md",
+  "r9_g2_b2_persist_audit.md",
+  "r9_g2_b2_persist_audit_reply.md",
+  "r9_g2_b2_persist_compile_prompt.md",
+  "r9_g2_b2_persist_prompt.md",
+  "r9_g2_b2_persist_reply.md",
+  "r9_g2_b2_report.md",
+  "r9_g2_b2_round2_report.md",
+  "r9_g2_b2_scissor_prompt.md",
+  "r9_g2_b2_scissor_reply.md",
+  "r9_g2_b2_split_hist.md",
+  "r9_g2_b2_split_prompt.md",
+  "r9_g2_b2_split_reply.md",
+  "r9_g2_b3_g2a_prompt.md",
+  "r9_g2_b3_g2a_reply.md",
+  "r9_g2_b3_report.md",
+  "r9_g2_b4_g15_prompt.md",
+  "r9_g2_b4_g15_reply.md",
+  "r9_g2_b4_g2a_prompt.md",
+  "r9_g2_b4_g2a_reply.md",
+  "r9_g2_b4_report.md",
+  "r9_g2_b5_compare2_prompt.md",
+  "r9_g2_b5_compare2_reply.md",
+  "r9_g2_b5_compare_prompt.md",
+  "r9_g2_b5_compare_reply.md",
+  "r9_g2_b5_g2a_prompt.md",
+  "r9_g2_b5_g2a_reply.md",
+  "r9_g2_b5_report.md",
+  "r9_g2_b5_ring_prompt.md",
+  "r9_g2_c1_g15_prompt.md",
+  "r9_g2_c1_g15_reply.md",
+  "r9_g2_c1_g15b_prompt.md",
+  "r9_g2_c1_g15b_reply.md",
+  "r9_g2_c1_m2_preaudit.md",
+  "r9_g2_c1_m2_prompt.md",
+  "r9_g2_c1_m2_reply.md",
+  "r9_g2_c1_persist_check.md",
+  "r9_g2_c1_persist_prompt.md",
+  "r9_g2_c1_r92_p1_prompt.md",
+  "r9_g2_c1_r92_prompt.md",
+  "r9_g2_c1_r92_reply.md",
+  "zhz3项目完整技术档案.md"
+ ],
+ "ex_total": 20,
+ "ex_read": 20,
+ "ex_unread": [],
+ "arch_done": false,
+ "units_done": 39,
+ "units_total": 45,
+ "unit_status": {
+  "unit_01": {
+   "kind": "md",
+   "total": 1,
+   "ok": 1,
+   "done": true
+  },
+  "unit_02": {
+   "kind": "md",
+   "total": 7,
+   "ok": 7,
+   "done": true
+  },
+  "unit_03": {
+   "kind": "md",
+   "total": 7,
+   "ok": 7,
+   "done": true
+  },
+  "unit_04": {
+   "kind": "md",
+   "total": 26,
+   "ok": 26,
+   "done": true
+  },
+  "unit_05": {
+   "kind": "md",
+   "total": 57,
+   "ok": 57,
+   "done": true
+  },
+  "unit_06": {
+   "kind": "extract",
+   "total": 5,
+   "ok": 5,
+   "done": true
+  },
+  "unit_07": {
+   "kind": "extract",
+   "total": 15,
+   "ok": 15,
+   "done": true
+  },
+  "unit_08": {
+   "kind": "archive_meta",
+   "total": 2,
+   "ok": 2,
+   "done": true
+  },
+  "unit_09": {
+   "kind": "archive_p2",
+   "total": 17,
+   "ok": 17,
+   "done": true
+  },
+  "unit_10": {
+   "kind": "archive_p2",
+   "total": 23,
+   "ok": 23,
+   "done": true
+  },
+  "unit_11": {
+   "kind": "archive_p2",
+   "total": 48,
+   "ok": 48,
+   "done": true
+  },
+  "unit_12": {
+   "kind": "archive_p2",
+   "total": 259,
+   "ok": 259,
+   "done": true
+  },
+  "unit_13": {
+   "kind": "archive_p2",
+   "total": 52,
+   "ok": 52,
+   "done": true
+  },
+  "unit_14": {
+   "kind": "archive_p2",
+   "total": 69,
+   "ok": 66,
+   "done": false
+  },
+  "unit_15": {
+   "kind": "archive_p2",
+   "total": 62,
+   "ok": 58,
+   "done": false
+  },
+  "unit_16": {
+   "kind": "archive_p2",
+   "total": 58,
+   "ok": 58,
+   "done": true
+  },
+  "unit_17": {
+   "kind": "archive_p2",
+   "total": 51,
+   "ok": 51,
+   "done": true
+  },
+  "unit_18": {
+   "kind": "archive_p2",
+   "total": 21,
+   "ok": 21,
+   "done": true
+  },
+  "unit_19": {
+   "kind": "archive_p2",
+   "total": 32,
+   "ok": 32,
+   "done": true
+  },
+  "unit_20": {
+   "kind": "archive_p2",
+   "total": 66,
+   "ok": 57,
+   "done": false
+  },
+  "unit_21": {
+   "kind": "archive_p2",
+   "total": 28,
+   "ok": 28,
+   "done": true
+  },
+  "unit_22": {
+   "kind": "archive_p3",
+   "total": 38,
+   "ok": 38,
+   "done": true
+  },
+  "unit_23": {
+   "kind": "archive_p3",
+   "total": 1,
+   "ok": 1,
+   "done": true
+  },
+  "unit_24": {
+   "kind": "archive_p3",
+   "total": 1,
+   "ok": 1,
+   "done": true
+  },
+  "unit_25": {
+   "kind": "archive_p3",
+   "total": 1,
+   "ok": 1,
+   "done": true
+  },
+  "unit_26": {
+   "kind": "archive_p3",
+   "total": 7,
+   "ok": 7,
+   "done": true
+  },
+  "unit_27": {
+   "kind": "archive_p3",
+   "total": 1,
+   "ok": 1,
+   "done": true
+  },
+  "unit_28": {
+   "kind": "archive_p3",
+   "total": 5,
+   "ok": 5,
+   "done": true
+  },
+  "unit_29": {
+   "kind": "archive_p3",
+   "total": 1,
+   "ok": 1,
+   "done": true
+  },
+  "unit_30": {
+   "kind": "archive_p3",
+   "total": 1,
+   "ok": 1,
+   "done": true
+  },
+  "unit_31": {
+   "kind": "archive_p3",
+   "total": 1,
+   "ok": 1,
+   "done": true
+  },
+  "unit_32": {
+   "kind": "archive_p3",
+   "total": 29,
+   "ok": 28,
+   "done": false
+  },
+  "unit_33": {
+   "kind": "archive_p3",
+   "total": 36,
+   "ok": 36,
+   "done": true
+  },
+  "unit_34": {
+   "kind": "archive_p3",
+   "total": 9,
+   "ok": 9,
+   "done": true
+  },
+  "unit_35": {
+   "kind": "archive_p3",
+   "total": 7,
+   "ok": 7,
+   "done": true
+  },
+  "unit_36": {
+   "kind": "archive_p3",
+   "total": 3,
+   "ok": 3,
+   "done": true
+  },
+  "unit_37": {
+   "kind": "archive_p3",
+   "total": 8,
+   "ok": 8,
+   "done": true
+  },
+  "unit_38": {
+   "kind": "archive_p3",
+   "total": 4,
+   "ok": 4,
+   "done": true
+  },
+  "unit_39": {
+   "kind": "archive_p3",
+   "total": 13,
+   "ok": 13,
+   "done": true
+  },
+  "unit_40": {
+   "kind": "archive_p3",
+   "total": 2,
+   "ok": 2,
+   "done": true
+  },
+  "unit_41": {
+   "kind": "archive_p3",
+   "total": 1,
+   "ok": 1,
+   "done": true
+  },
+  "unit_42": {
+   "kind": "archive_p3",
+   "total": 7,
+   "ok": 7,
+   "done": true
+  },
+  "unit_43": {
+   "kind": "archive_p3",
+   "total": 33,
+   "ok": 33,
+   "done": true
+  },
+  "unit_44": {
+   "kind": "archive_p3",
+   "total": 50,
+   "ok": 26,
+   "done": false
+  },
+  "unit_45": {
+   "kind": "archive_p3",
+   "total": 46,
+   "ok": 45,
+   "done": false
+  }
+ },
+ "findings": 1692,
+ "docs": 899,
+ "srcs": 292
+}

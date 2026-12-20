@@ -1,0 +1,827 @@
+﻿===== FILE: ps2_dx11_gs_hw_rt_w2_ringbuffer.md | Size=34049 | Hash=A553D07BE61F =====
+# PS2 DX11 GS 后端完整优化实现（HW_RT W2 + RingBuffer + 批处理）
+
+针对 `PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp` 在 Intel HD 4400 上暴露的三大瓶颈（UAV 软像素 40× 过绘、HW_RT 漏斗卡在 ABE=0、保守 bbox 拆批导致 avgBatch=1.044），本文档提供可直接落地集成的完整优化代码。
+
+---
+
+## 1. 优化架构总览
+
+| 优先级 | 优化模块 | 解决的核心问题 | 预期收益 |
+| :--- | :--- | :--- | :--- |
+| **P0** | **HW_RT W2 硬件光栅漏斗** | 放开 `ABE=1` 白名单精确映射 `ID3D11BlendState`；核对 `COLCLAMP`；`AFAIL != KEEP` 回退 UAV；拆出无 `discard` 的 `[earlydepthstencil]` PS | HW_RT 命中率 `0% → 90%+`，硬件 Early-Z + ROP 直接砍掉 40× 过绘（消除 ~650ms EU 瓶颈） |
+| **P1** | **DX11 Dynamic RingBuffer** | 替换每帧/每 Draw 的 `UpdateSubresource` 与频繁 `MAP_WRITE_DISCARD`，改为 `NO_OVERWRITE` 环形写入 | 消除 UMD 驱动重命名停顿与 CPU 上传开销 |
+| **P2** | **HW_RT 免 bbox 拆批合批** | 硬件光栅由 ROP/Early-Z 保证同 Draw 内图元严格有序，**无需因 bbox 重叠拆批**；仅在 UAV 软路径保留冲突拆批 | `avgBatch 1.044 → 15~50+`，Draw 调用从 ~33,000 降至 ~1,000–2,000（砍掉 ~90ms CPU 提交） |
+
+---
+
+## 2. 头文件核心结构与状态缓存（`ps2_dx11_gs_backend.h` 增补）
+
+```cpp
+#pragma once
+
+#include <d3d11.h>
+#include <wrl/client.h>
+#include <cstdint>
+#include <vector>
+#include <unordered_map>
+#include <array>
+
+using Microsoft::WRL::ComPtr;
+
+namespace ps2::gs::dx11 {
+
+// ============================================================================
+// PS2 GS 寄存器位域解码（严格按 GS User's Manual 核对）
+// ============================================================================
+
+struct GsAlphaReg {
+    uint8_t A;    // bits 0..1:   0=Cs, 1=Cd, 2=0, 3=reserved
+    uint8_t B;    // bits 2..3:   0=Cs, 1=Cd, 2=0, 3=reserved
+    uint8_t C;    // bits 4..5:   0=As, 1=Ad, 2=FIX, 3=reserved
+    uint8_t D;    // bits 6..7:   0=Cs, 1=Cd, 2=0, 3=reserved
+    uint8_t FIX;  // bits 32..39: 固定 Alpha 值 (0x80 = 1.0)
+
+    static GsAlphaReg Decode(uint64_t raw) {
+        GsAlphaReg r{};
+        r.A   = static_cast<uint8_t>((raw >> 0) & 0x3);
+        r.B   = static_cast<uint8_t>((raw >> 2) & 0x3);
+        r.C   = static_cast<uint8_t>((raw >> 4) & 0x3);
+        r.D   = static_cast<uint8_t>((raw >> 6) & 0x3);
+        r.FIX = static_cast<uint8_t>((raw >> 32) & 0xFF);
+        return r;
+    }
+};
+
+struct GsTestReg {
+    bool    ATE;   // bit 0:     Alpha Test Enable
+    uint8_t ATST;  // bits 1..3: 0=NEVER,1=ALWAYS,2=LESS,3=LEQUAL,4=EQUAL,5=GEQUAL,6=GREATER,7=NOTEQUAL
+    uint8_t AREF;  // bits 4..11: Alpha Reference (0..255)
+    uint8_t AFAIL; // bits 12..13: 0=KEEP, 1=FB_ONLY, 2=ZB_ONLY, 3=RGB_ONLY
+    bool    DATE;  // bit 14:    Destination Alpha Test Enable
+    bool    DATM;  // bit 15:    Destination Alpha Test Mode
+    bool    ZTE;   // bit 16:    Depth Test Enable
+    uint8_t ZTST;  // bits 17..18: 0=NEVER, 1=ALWAYS, 2=GEQUAL, 3=GREATER
+
+    static GsTestReg Decode(uint64_t raw) {
+        GsTestReg r{};
+        r.ATE   = ((raw >> 0) & 0x1) != 0;
+        r.ATST  = static_cast<uint8_t>((raw >> 1) & 0x7);
+        r.AREF  = static_cast<uint8_t>((raw >> 4) & 0xFF);
+        r.AFAIL = static_cast<uint8_t>((raw >> 12) & 0x3);
+        r.DATE  = ((raw >> 14) & 0x1) != 0;
+        r.DATM  = ((raw >> 15) & 0x1) != 0;
+        r.ZTE   = ((raw >> 16) & 0x1) != 0;
+        r.ZTST  = static_cast<uint8_t>((raw >> 17) & 0x3);
+        return r;
+    }
+};
+
+// COLCLAMP 寄存器：仅 bit 0 有效。1 = CLAMP [0, 255]（硬件兼容），0 = MASK (mod 256，需回退 UAV)
+inline bool IsColClampEnabled(uint64_t colclampReg) {
+    return (colclampReg & 0x1ULL) != 0;
+}
+
+// ============================================================================
+// HW_RT 管线状态 Key（用于合批比较与状态对象缓存）
+// ============================================================================
+
+struct HwRtBlendDescKey {
+    uint8_t  srcBlend;       // D3D11_BLEND
+    uint8_t  destBlend;      // D3D11_BLEND
+    uint8_t  blendOp;        // D3D11_BLEND_OP
+    uint8_t  writeMask;      // D3D11_COLOR_WRITE_ENABLE
+    bool     blendEnable;
+    bool     useFixFactor;   // 是否使用 BlendFactor 传递 FIX/128.0f
+    uint8_t  fixValue;       // 原始 FIX 值 (0..255)
+    bool     srcAlphaDoubled;// PS2 As=0x80 表示 1.0，需在 PS 输出 alpha*2.0
+
+    bool operator==(const HwRtBlendDescKey& o) const {
+        return srcBlend == o.srcBlend &&
+               destBlend == o.destBlend &&
+               blendOp == o.blendOp &&
+               writeMask == o.writeMask &&
+               blendEnable == o.blendEnable &&
+               useFixFactor == o.useFixFactor &&
+               (!useFixFactor || fixValue == o.fixValue) &&
+               srcAlphaDoubled == o.srcAlphaDoubled;
+    }
+};
+
+struct HwRtDepthDescKey {
+    bool    depthEnable;
+    bool    depthWriteEnable;
+    uint8_t depthFunc; // D3D11_COMPARISON_FUNC
+
+    bool operator==(const HwRtDepthDescKey& o) const {
+        return depthEnable == o.depthEnable &&
+               depthWriteEnable == o.depthWriteEnable &&
+               depthFunc == o.depthFunc;
+    }
+};
+
+enum class RenderPath : uint8_t {
+    HwRt_EarlyZ = 0,    // 最快路径：硬件光栅 + ROP + [earlydepthstencil]（无 discard）
+    HwRt_AlphaTest = 1, // 次快路径：硬件光栅 + ROP + PS 内 clip()（ATE=1 且 AFAIL=KEEP）
+    Uav_Software = 2    // 回退路径：UAV 软件像素管线（DATE/AFAIL!=KEEP/COLCLAMP=0/非常规 ABE）
+};
+
+struct HwRtPipelineKey {
+    RenderPath       path;
+    HwRtBlendDescKey blend;
+    HwRtDepthDescKey depth;
+    uint32_t         fbAddress;   // FBP
+    uint32_t         zbAddress;   // ZBP
+    uint64_t         texCacheKey; // 纹理地址 + PSM + CLUT 哈希（无纹理为 0）
+    bool             useTexture;
+    bool             linearFilter;
+    uint8_t          atst;        // 仅 HwRt_AlphaTest 有效
+    uint8_t          aref;        // 仅 HwRt_AlphaTest 有效
+
+    bool operator==(const HwRtPipelineKey& o) const {
+        return path == o.path &&
+               blend == o.blend &&
+               depth == o.depth &&
+               fbAddress == o.fbAddress &&
+               zbAddress == o.zbAddress &&
+               texCacheKey == o.texCacheKey &&
+               useTexture == o.useTexture &&
+               linearFilter == o.linearFilter &&
+               (path != RenderPath::HwRt_AlphaTest || (atst == o.atst && aref == o.aref));
+    }
+};
+
+// ============================================================================
+// 顶点与常量缓冲结构
+// ============================================================================
+
+struct alignas(16) GsHwVertex {
+    float pos[4];   // x, y (NDC), z (0..1), invW (1/Q)
+    float uv[2];    // u, v
+    float color[4]; // r, g, b, a (0..1，注意 PS2 纹理调制 2x 在 PS 处理)
+};
+
+struct alignas(16) GsHwDrawCB {
+    float    alphaRef;        // AREF / 255.0f
+    uint32_t atstMode;        // 0..7
+    uint32_t tfxMode;         // 0=MODULATE, 1=DECAL, 2=HIGHLIGHT, 3=HIGHLIGHT2
+    uint32_t tccMode;         // 0=RGB, 1=RGBA
+    uint32_t doubleSrcAlpha;  // 1 = PS 输出 alpha * 2.0 (映射 PS2 0x80 -> 1.0)
+    uint32_t useTexture;      // 0/1
+    float    invTexSize[2];   // 1/W, 1/H
+};
+
+// ============================================================================
+// P1: DX11 动态环形缓冲（NO_OVERWRITE / DISCARD 生命周期管理）
+// ============================================================================
+
+class Dx11RingBuffer {
+public:
+    bool Init(ID3D11Device* device, UINT byteWidth, UINT bindFlags) {
+        m_capacity = (byteWidth + 255u) & ~255u;
+        m_offset = 0;
+
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth      = m_capacity;
+        desc.Usage          = D3D11_USAGE_DYNAMIC;
+        desc.BindFlags      = bindFlags;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+        return SUCCEEDED(device->CreateBuffer(&desc, nullptr, &m_buffer));
+    }
+
+    // 分配并写入数据，返回在 Buffer 中的字节偏移
+    bool AllocateAndCopy(ID3D11DeviceContext* ctx,
+                         const void* srcData,
+                         UINT byteSize,
+                         UINT alignment,
+                         UINT& outByteOffset) {
+        if (byteSize == 0 || byteSize > m_capacity) return false;
+
+        UINT alignedOffset = (m_offset + alignment - 1u) & ~(alignment - 1u);
+        D3D11_MAP mapType = D3D11_MAP_WRITE_NO_OVERWRITE;
+
+        if (alignedOffset + byteSize > m_capacity) {
+            alignedOffset = 0;
+            mapType = D3D11_MAP_WRITE_DISCARD;
+        }
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(m_buffer.Get(), 0, mapType, 0, &mapped))) {
+            return false;
+        }
+
+        std::memcpy(static_cast<uint8_t*>(mapped.pData) + alignedOffset, srcData, byteSize);
+        ctx->Unmap(m_buffer.Get(), 0);
+
+        outByteOffset = alignedOffset;
+        m_offset = alignedOffset + byteSize;
+        return true;
+    }
+
+    void ResetFrame() {
+        // 每帧开始不强制 DISCARD，继续利用 Ring 空间；仅在环满时 DISCARD
+    }
+
+    ID3D11Buffer* Get() const { return m_buffer.Get(); }
+
+private:
+    ComPtr<ID3D11Buffer> m_buffer;
+    UINT m_capacity = 0;
+    UINT m_offset   = 0;
+};
+
+// ============================================================================
+// 后端核心状态扩展（嵌入到 Ps2Dx11GsBackend 类中）
+// ============================================================================
+
+struct GsPrimSubmitInput {
+    const GsHwVertex* vertices;
+    uint32_t          vertexCount; // 已展开为 TriangleList (3 的倍数)
+    // 当前 GS 寄存器快照
+    bool              abe;         // PRIM.ABE
+    bool              tme;         // PRIM.TME
+    uint64_t          alphaReg;
+    uint64_t          testReg;
+    uint64_t          colclampReg;
+    uint64_t          zbufReg;     // 含 ZMSK (bit 32)
+    uint64_t          frameReg;    // 含 FBMSK (bits 32..63) & FBP
+    uint64_t          tex0Reg;
+    uint64_t          tex1Reg;
+    float             bboxMinX, bboxMinY, bboxMaxX, bboxMaxY;
+};
+
+} // namespace ps2::gs::dx11
+```
+
+---
+
+## 3. HW_RT W2 准入漏斗、ABE 白名单映射与合批实现（`ps2_dx11_gs_backend.cpp`）
+
+```cpp
+#include "ps2_dx11_gs_backend.h"
+#include <algorithm>
+#include <cmath>
+
+namespace ps2::gs::dx11 {
+
+// ============================================================================
+// P0-1: ABE 白名单 -> D3D11_BLEND_DESC 精确映射
+// PS2 混合公式: Cout = ((A - B) * C >> 7) + D
+// 0=Cs, 1=Cd, 2=0  |  C: 0=As, 1=Ad, 2=FIX
+// ============================================================================
+
+static bool TryMapGsAlphaToDx11Blend(bool abe,
+                                     const GsAlphaReg& alpha,
+                                     uint32_t fbmsk,
+                                     HwRtBlendDescKey& outKey) {
+    outKey = {};
+    // 解析 FBMSK 到 RGBA 写掩码（仅支持通道级全开/全关，半位掩码回退 UAV）
+    uint8_t mask = 0;
+    uint8_t mR = (fbmsk >> 0) & 0xFF;
+    uint8_t mG = (fbmsk >> 8) & 0xFF;
+    uint8_t mB = (fbmsk >> 16) & 0xFF;
+    uint8_t mA = (fbmsk >> 24) & 0xFF;
+    if ((mR != 0x00 && mR != 0xFF) || (mG != 0x00 && mG != 0xFF) ||
+        (mB != 0x00 && mB != 0xFF) || (mA != 0x00 && mA != 0xFF)) {
+        return false; // 亚字节位掩码无法用硬件 WriteMask 表达，回退 UAV
+    }
+    if (mR == 0x00) mask |= D3D11_COLOR_WRITE_ENABLE_RED;
+    if (mG == 0x00) mask |= D3D11_COLOR_WRITE_ENABLE_GREEN;
+    if (mB == 0x00) mask |= D3D11_COLOR_WRITE_ENABLE_BLUE;
+    if (mA == 0x00) mask |= D3D11_COLOR_WRITE_ENABLE_ALPHA;
+    outKey.writeMask = mask;
+
+    if (!abe) {
+        outKey.blendEnable = false;
+        outKey.srcBlend    = D3D11_BLEND_ONE;
+        outKey.destBlend   = D3D11_BLEND_ZERO;
+        outKey.blendOp     = D3D11_BLEND_OP_ADD;
+        return true;
+    }
+
+    // 保留值 (3) 非法，回退 UAV
+    if (alpha.A == 3 || alpha.B == 3 || alpha.C == 3 || alpha.D == 3) {
+        return false;
+    }
+
+    // 辅助：将 C (0=As, 1=Ad, 2=FIX) 映射为 DX11 Blend Factor
+    auto mapFactor = [&](uint8_t c, bool inv, D3D11_BLEND& outFactor) -> bool {
+        if (c == 0) { // As (PS2 0x80 = 1.0)
+            outKey.srcAlphaDoubled = true;
+            outFactor = inv ? D3D11_BLEND_INV_SRC_ALPHA : D3D11_BLEND_SRC_ALPHA;
+            return true;
+        }
+        if (c == 1) { // Ad
+            // 目标 Alpha 同样是 0x80=1.0，硬件无法直接对 DestAlpha*2，保守回退 UAV
+            // 若确认游戏 RT Alpha 已归一化到 0..255，可在此放开
+            return false;
+        }
+        if (c == 2) { // FIX
+            if (alpha.FIX > 0x80) {
+                // FIX > 1.0 (overbright) 无法用标准 [0,1] BlendFactor 表达，回退 UAV
+                return false;
+            }
+            outKey.useFixFactor = true;
+            outKey.fixValue     = alpha.FIX;
+            outFactor = inv ? D3D11_BLEND_INV_BLEND_FACTOR : D3D11_BLEND_BLEND_FACTOR;
+            return true;
+        }
+        return false;
+    };
+
+    outKey.blendEnable = true;
+
+    // ------------------------------------------------------------------------
+    // 白名单 1: 标准 Alpha 混合 (Cs - Cd) * C + Cd = Cs * C + Cd * (1 - C)
+    // 覆盖绝大多数半透明 UI、粒子、角色边缘
+    // ------------------------------------------------------------------------
+    if (alpha.A == 0 && alpha.B == 1 && alpha.D == 1) {
+        D3D11_BLEND srcF, dstF;
+        if (!mapFactor(alpha.C, false, srcF) || !mapFactor(alpha.C, true, dstF)) return false;
+        outKey.srcBlend  = srcF;
+        outKey.destBlend = dstF;
+        outKey.blendOp   = D3D11_BLEND_OP_ADD;
+        return true;
+    }
+
+    // ------------------------------------------------------------------------
+    // 白名单 2: 反向 Alpha 混合 (Cd - Cs) * C + Cs = Cs * (1 - C) + Cd * C
+    // ------------------------------------------------------------------------
+    if (alpha.A == 1 && alpha.B == 0 && alpha.D == 0) {
+        D3D11_BLEND srcF, dstF;
+        if (!mapFactor(alpha.C, true, srcF) || !mapFactor(alpha.C, false, dstF)) return false;
+        outKey.srcBlend  = srcF;
+        outKey.destBlend = dstF;
+        outKey.blendOp   = D3D11_BLEND_OP_ADD;
+        return true;
+    }
+
+    // ------------------------------------------------------------------------
+    // 白名单 3: 加法混合 (Cs - 0) * C + Cd = Cs * C + Cd * 1
+    // 覆盖光效、火焰、发光粒子
+    // ------------------------------------------------------------------------
+    if (alpha.A == 0 && alpha.B == 2 && alpha.D == 1) {
+        D3D11_BLEND srcF;
+        if (!mapFactor(alpha.C, false, srcF)) return false;
+        outKey.srcBlend  = srcF;
+        outKey.destBlend = D3D11_BLEND_ONE;
+        outKey.blendOp   = D3D11_BLEND_OP_ADD;
+        return true;
+    }
+
+    // ------------------------------------------------------------------------
+    // 白名单 4: 减法混合 (0 - Cs) * C + Cd = Cd * 1 - Cs * C
+    // 覆盖阴影、暗部衰减
+    // ------------------------------------------------------------------------
+    if (alpha.A == 2 && alpha.B == 0 && alpha.D == 1) {
+        D3D11_BLEND srcF;
+        if (!mapFactor(alpha.C, false, srcF)) return false;
+        outKey.srcBlend  = srcF;
+        outKey.destBlend = D3D11_BLEND_ONE;
+        outKey.blendOp   = D3D11_BLEND_OP_REV_SUBTRACT;
+        return true;
+    }
+
+    // ------------------------------------------------------------------------
+    // 白名单 5: 源减目标 (Cs - Cd) * C + 0 = Cs * C - Cd * C
+    // ------------------------------------------------------------------------
+    if (alpha.A == 0 && alpha.B == 1 && alpha.D == 2) {
+        D3D11_BLEND srcF, dstF;
+        if (!mapFactor(alpha.C, false, srcF) || !mapFactor(alpha.C, false, dstF)) return false;
+        outKey.srcBlend  = srcF;
+        outKey.destBlend = dstF;
+        outKey.blendOp   = D3D11_BLEND_OP_SUBTRACT;
+        return true;
+    }
+
+    // ------------------------------------------------------------------------
+    // 白名单 6: 纯源缩放 (Cs - 0) * C + 0 = Cs * C
+    // ------------------------------------------------------------------------
+    if (alpha.A == 0 && alpha.B == 2 && alpha.D == 2) {
+        D3D11_BLEND srcF;
+        if (!mapFactor(alpha.C, false, srcF)) return false;
+        outKey.srcBlend  = srcF;
+        outKey.destBlend = D3D11_BLEND_ZERO;
+        outKey.blendOp   = D3D11_BLEND_OP_ADD;
+        return true;
+    }
+
+    // ------------------------------------------------------------------------
+    // 白名单 7: 退化混合 (A == B) -> 结果直接等于 D
+    // ------------------------------------------------------------------------
+    if (alpha.A == alpha.B) {
+        if (alpha.D == 0) { // Cs
+            outKey.blendEnable = false;
+            outKey.srcBlend    = D3D11_BLEND_ONE;
+            outKey.destBlend   = D3D11_BLEND_ZERO;
+            outKey.blendOp     = D3D11_BLEND_OP_ADD;
+            return true;
+        }
+        if (alpha.D == 1) { // Cd (no-op)
+            outKey.srcBlend  = D3D11_BLEND_ZERO;
+            outKey.destBlend = D3D11_BLEND_ONE;
+            outKey.blendOp   = D3D11_BLEND_OP_ADD;
+            return true;
+        }
+        if (alpha.D == 2) { // 0
+            outKey.srcBlend  = D3D11_BLEND_ZERO;
+            outKey.destBlend = D3D11_BLEND_ZERO;
+            outKey.blendOp   = D3D11_BLEND_OP_ADD;
+            return true;
+        }
+    }
+
+    // 其余非常规组合回退 UAV
+    return false;
+}
+
+// ============================================================================
+// P0-2: HW_RT W2 完整准入漏斗（含 COLCLAMP 核对与 ATST/AFAIL 分流）
+// ============================================================================
+
+static RenderPath EvaluateHwRtPath(const GsPrimSubmitInput& in,
+                                   HwRtBlendDescKey& outBlend,
+                                   HwRtDepthDescKey& outDepth) {
+    // 1. 核对 COLCLAMP 位解码：仅 COLCLAMP=1 (clamp) 兼容硬件 ROP，0 (mask) 回退 UAV
+    if (!IsColClampEnabled(in.colclampReg)) {
+        return RenderPath::Uav_Software;
+    }
+
+    const GsTestReg test = GsTestReg::Decode(in.testReg);
+
+    // 2. DATE (Destination Alpha Test) 需要读取 RT 的 Alpha 判定，回退 UAV
+    if (test.DATE) {
+        return RenderPath::Uav_Software;
+    }
+
+    // 3. ATST / AFAIL 判定：
+    //    - 若 ATE=0 或 ATST==ALWAYS(1)：走 HwRt_EarlyZ（无 discard，吃满 HD 4400 硬件 Early-Z）
+    //    - 若 ATE=1 且 AFAIL==KEEP(0)：走 HwRt_AlphaTest（PS 内 clip()）
+    //    - 若 ATE=1 且 AFAIL!=KEEP (FB_ONLY/ZB_ONLY/RGB_ONLY)：硬件单 Pass 无法表达，回退 UAV
+    bool needsAlphaTest = false;
+    if (test.ATE) {
+        if (test.ATST == 1) { // ALWAYS
+            needsAlphaTest = false;
+        } else if (test.AFAIL == 0) { // KEEP
+            needsAlphaTest = true;
+        } else {
+            return RenderPath::Uav_Software;
+        }
+    }
+
+    // 4. 映射 DepthStencilState (PS2 Z 越大越近，假设已映射到 DX11 0..1 反向深度)
+    const bool zmsk = ((in.zbufReg >> 32) & 0x1ULL) != 0;
+    outDepth.depthEnable      = test.ZTE;
+    outDepth.depthWriteEnable = test.ZTE && !zmsk;
+    switch (test.ZTST) {
+        case 0: outDepth.depthFunc = D3D11_COMPARISON_NEVER;         break;
+        case 1: outDepth.depthFunc = D3D11_COMPARISON_ALWAYS;        break;
+        case 2: outDepth.depthFunc = D3D11_COMPARISON_GREATER_EQUAL; break;
+        case 3: outDepth.depthFunc = D3D11_COMPARISON_GREATER;       break;
+        default: outDepth.depthFunc = D3D11_COMPARISON_ALWAYS;       break;
+    }
+
+    // 5. 第 8 步突破：ABE 白名单精确映射 BlendState
+    const GsAlphaReg alpha = GsAlphaReg::Decode(in.alphaReg);
+    const uint32_t fbmsk   = static_cast<uint32_t>((in.frameReg >> 32) & 0xFFFFFFFFULL);
+    if (!TryMapGsAlphaToDx11Blend(in.abe, alpha, fbmsk, outBlend)) {
+        return RenderPath::Uav_Software;
+    }
+
+    return needsAlphaTest ? RenderPath::HwRt_AlphaTest : RenderPath::HwRt_EarlyZ;
+}
+
+// ============================================================================
+// P0 + P1 + P2: 批处理提交器（HW_RT 免 bbox 拆批 + RingBuffer）
+// ============================================================================
+
+class OptimizedGsBatcher {
+public:
+    static constexpr uint32_t kMaxBatchVertices = 16384;
+
+    bool Init(ID3D11Device* device, ID3D11DeviceContext* ctx) {
+        m_device = device;
+        m_ctx    = ctx;
+        // 4MB 顶点环形缓冲 + 256KB 常量环形缓冲
+        if (!m_vbRing.Init(device, 4 * 1024 * 1024, D3D11_BIND_VERTEX_BUFFER)) return false;
+        if (!m_cbRing.Init(device, 256 * 1024, D3D11_BIND_CONSTANT_BUFFER))    return false;
+        m_pendingVerts.reserve(kMaxBatchVertices);
+        return true;
+    }
+
+    // 核心入口：提交单个图元（已展开为 TriangleList）
+    void SubmitPrimitive(const GsPrimSubmitInput& in) {
+        HwRtBlendDescKey blendKey{};
+        HwRtDepthDescKey depthKey{};
+        const RenderPath path = EvaluateHwRtPath(in, blendKey, depthKey);
+
+        if (path == RenderPath::Uav_Software) {
+            // 切换到 UAV 路径前，先刷出待提交的 HW_RT 批次
+            if (!m_pendingVerts.empty() && m_activeKey.path != RenderPath::Uav_Software) {
+                FlushHwRtBatch();
+                TransitionHwRtToUav();
+            }
+            // UAV 路径保留保守 bbox 重叠检测，防止软像素写冲突
+            SubmitToUavFallback(in);
+            return;
+        }
+
+        // 若此前在 UAV 路径，先刷出 UAV 并同步回 HW_RT
+        if (m_lastExecutedPath == RenderPath::Uav_Software) {
+            FlushUavFallback();
+            TransitionUavToHwRt();
+        }
+
+        // 构建当前图元的 HW_RT 管线状态 Key
+        const GsTestReg test = GsTestReg::Decode(in.testReg);
+        HwRtPipelineKey key{};
+        key.path         = path;
+        key.blend        = blendKey;
+        key.depth        = depthKey;
+        key.fbAddress    = static_cast<uint32_t>(in.frameReg & 0x1FFULL);
+        key.zbAddress    = static_cast<uint32_t>(in.zbufReg & 0x1FFULL);
+        key.useTexture   = in.tme;
+        key.texCacheKey  = in.tme ? (in.tex0Reg & 0x3FFFFFFFFFFFFFFFULL) : 0ULL;
+        key.linearFilter = in.tme && (((in.tex1Reg >> 5) & 0x1ULL) != 0);
+        key.atst         = test.ATST;
+        key.aref         = test.AREF;
+
+        // ====================================================================
+        // P2 关键优化：HW_RT 路径下彻底移除 bbox 重叠拆批！
+        // 硬件 ROP + Early-Z 保证同一次 Draw 内图元按提交顺序严格光栅化。
+        // 仅在管线状态变化或顶点缓冲达到上限时 Flush。
+        // ====================================================================
+        const bool stateChanged = !m_pendingVerts.empty() && !(key == m_activeKey);
+        const bool wouldOverflow = (m_pendingVerts.size() + in.vertexCount) > kMaxBatchVertices;
+
+        if (stateChanged || wouldOverflow) {
+            FlushHwRtBatch();
+        }
+
+        if (m_pendingVerts.empty()) {
+            m_activeKey = key;
+            // 记录当前批次的 TFX/TCC 等 Shader 常量参数
+            m_activeTfx = static_cast<uint32_t>((in.tex0Reg >> 35) & 0x3ULL);
+            m_activeTcc = static_cast<uint32_t>((in.tex0Reg >> 34) & 0x1ULL);
+        }
+
+        m_pendingVerts.insert(m_pendingVerts.end(), in.vertices, in.vertices + in.vertexCount);
+        m_statsPrimCount++;
+    }
+
+    void FlushAll() {
+        if (!m_pendingVerts.empty()) {
+            FlushHwRtBatch();
+        }
+        FlushUavFallback();
+    }
+
+private:
+    void FlushHwRtBatch() {
+        if (m_pendingVerts.empty()) return;
+
+        // 1. 通过 RingBuffer 零停顿上传顶点
+        UINT vbOffset = 0;
+        const UINT vbBytes = static_cast<UINT>(m_pendingVerts.size() * sizeof(GsHwVertex));
+        if (!m_vbRing.AllocateAndCopy(m_ctx, m_pendingVerts.data(), vbBytes, sizeof(GsHwVertex), vbOffset)) {
+            m_pendingVerts.clear();
+            return;
+        }
+
+        // 2. 上传常量缓冲（若支持 DX11.1 可用 PSSetConstantBuffers1 + RingBuffer；
+        //    此处兼容纯 DX11.0，使用 16B 对齐的小 CB UpdateSubresource 或 Map Discard）
+        GsHwDrawCB cb{};
+        cb.alphaRef       = static_cast<float>(m_activeKey.aref) / 255.0f;
+        cb.atstMode       = m_activeKey.atst;
+        cb.tfxMode        = m_activeTfx;
+        cb.tccMode        = m_activeTcc;
+        cb.doubleSrcAlpha = m_activeKey.blend.srcAlphaDoubled ? 1u : 0u;
+        cb.useTexture     = m_activeKey.useTexture ? 1u : 0u;
+        UpdateDrawConstantBuffer(cb);
+
+        // 3. 绑定缓存的 BlendState（含 FIX BlendFactor）
+        ID3D11BlendState* bs = GetOrCreateBlendState(m_activeKey.blend);
+        float blendFactor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        if (m_activeKey.blend.useFixFactor) {
+            const float f = std::min(1.0f, static_cast<float>(m_activeKey.blend.fixValue) / 128.0f);
+            blendFactor[0] = blendFactor[1] = blendFactor[2] = blendFactor[3] = f;
+        }
+        m_ctx->OMSetBlendState(bs, blendFactor, 0xFFFFFFFF);
+
+        // 4. 绑定缓存的 DepthStencilState
+        ID3D11DepthStencilState* dss = GetOrCreateDepthState(m_activeKey.depth);
+        m_ctx->OMSetDepthStencilState(dss, 0);
+
+        // 5. 绑定对应的 Pixel Shader（Early-Z 无 discard 版 vs AlphaTest 版）
+        m_ctx->VSSetShader(m_vsHwRt.Get(), nullptr, 0);
+        m_ctx->PSSetShader(
+            m_activeKey.path == RenderPath::HwRt_EarlyZ ? m_psHwRtEarlyZ.Get() : m_psHwRtAlphaTest.Get(),
+            nullptr, 0);
+
+        // 6. 绑定顶点缓冲并一次 Draw 提交整个批次
+        ID3D11Buffer* vb = m_vbRing.Get();
+        UINT stride = sizeof(GsHwVertex);
+        m_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_ctx->IASetVertexBuffers(0, 1, &vb, &stride, &vbOffset);
+        m_ctx->Draw(static_cast<UINT>(m_pendingVerts.size()), 0);
+
+        m_lastExecutedPath = m_activeKey.path;
+        m_statsDrawCalls++;
+        m_pendingVerts.clear();
+    }
+
+    ID3D11BlendState* GetOrCreateBlendState(const HwRtBlendDescKey& k) {
+        // 简单线性/哈希查找缓存（实际场景中唯一 BlendState 通常 < 20 个）
+        for (auto& entry : m_blendCache) {
+            if (entry.first == k) return entry.second.Get();
+        }
+        D3D11_BLEND_DESC desc{};
+        desc.RenderTarget[0].BlendEnable           = k.blendEnable ? TRUE : FALSE;
+        desc.RenderTarget[0].SrcBlend              = static_cast<D3D11_BLEND>(k.srcBlend);
+        desc.RenderTarget[0].DestBlend             = static_cast<D3D11_BLEND>(k.destBlend);
+        desc.RenderTarget[0].BlendOp               = static_cast<D3D11_BLEND_OP>(k.blendOp);
+        desc.RenderTarget[0].SrcBlendAlpha         = D3D11_BLEND_ONE;
+        desc.RenderTarget[0].DestBlendAlpha        = D3D11_BLEND_ZERO;
+        desc.RenderTarget[0].BlendOpAlpha          = D3D11_BLEND_OP_ADD;
+        desc.RenderTarget[0].RenderTargetWriteMask = k.writeMask;
+
+        ComPtr<ID3D11BlendState> state;
+        m_device->CreateBlendState(&desc, &state);
+        m_blendCache.emplace_back(k, state);
+        return state.Get();
+    }
+
+    ID3D11DepthStencilState* GetOrCreateDepthState(const HwRtDepthDescKey& k) {
+        for (auto& entry : m_depthCache) {
+            if (entry.first == k) return entry.second.Get();
+        }
+        D3D11_DEPTH_STENCIL_DESC desc{};
+        desc.DepthEnable    = k.depthEnable ? TRUE : FALSE;
+        desc.DepthWriteMask = k.depthWriteEnable ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
+        desc.DepthFunc      = static_cast<D3D11_COMPARISON_FUNC>(k.depthFunc);
+
+        ComPtr<ID3D11DepthStencilState> state;
+        m_device->CreateDepthStencilState(&desc, &state);
+        m_depthCache.emplace_back(k, state);
+        return state.Get();
+    }
+
+    // 以下钩子对接原有 Ps2Dx11GsBackend 方法
+    void UpdateDrawConstantBuffer(const GsHwDrawCB& cb);
+    void TransitionHwRtToUav(); // 解绑 RTV/DSV，绑定 UAV（若 RT 与 GS VRAM 需同步则做 Resolve）
+    void TransitionUavToHwRt(); // 解绑 UAV，恢复 RTV/DSV
+    void SubmitToUavFallback(const GsPrimSubmitInput& in);
+    void FlushUavFallback();
+
+private:
+    ID3D11Device*        m_device = nullptr;
+    ID3D11DeviceContext* m_ctx    = nullptr;
+
+    Dx11RingBuffer m_vbRing;
+    Dx11RingBuffer m_cbRing;
+
+    ComPtr<ID3D11VertexShader> m_vsHwRt;
+    ComPtr<ID3D11PixelShader>  m_psHwRtEarlyZ;
+    ComPtr<ID3D11PixelShader>  m_psHwRtAlphaTest;
+
+    std::vector<std::pair<HwRtBlendDescKey, ComPtr<ID3D11BlendState>>>        m_blendCache;
+    std::vector<std::pair<HwRtDepthDescKey, ComPtr<ID3D11DepthStencilState>>> m_depthCache;
+
+    std::vector<GsHwVertex> m_pendingVerts;
+    HwRtPipelineKey         m_activeKey{};
+    uint32_t                m_activeTfx = 0;
+    uint32_t                m_activeTcc = 1;
+    RenderPath              m_lastExecutedPath = RenderPath::HwRt_EarlyZ;
+
+    uint64_t m_statsPrimCount = 0;
+    uint64_t m_statsDrawCalls = 0;
+};
+
+} // namespace ps2::gs::dx11
+```
+
+---
+
+## 4. 硬件光栅 HLSL 着色器（Early-Z 专用版 + ATST 版）
+
+> **关键设计**：将无 `discard` 的 `PS_HwRt_EarlyZ` 与带 `clip()` 的 `PS_HwRt_AlphaTest` 拆分为两个独立的 Pixel Shader，并在前者显式声明 `[earlydepthstencil]`，确保 Intel HD 4400 的硬件 Early-Z 单元在像素着色前直接剔除被遮挡的 40× 过绘像素。
+
+```hlsl
+// ============================================================================
+// ps2_gs_hw_rt.hlsl (SM 5.0)
+// ============================================================================
+
+cbuffer GsHwDrawCB : register(b0) {
+    float  g_alphaRef;
+    uint   g_atstMode;
+    uint   g_tfxMode;        // 0=MODULATE, 1=DECAL, 2=HIGHLIGHT, 3=HIGHLIGHT2
+    uint   g_tccMode;        // 0=RGB, 1=RGBA
+    uint   g_doubleSrcAlpha; // 1 = 将 PS2 0x80=1.0 映射到 DX11 1.0
+    uint   g_useTexture;
+    float2 g_invTexSize;
+};
+
+Texture2D    g_tex     : register(t0);
+SamplerState g_sampler : register(s0);
+
+struct VSInput {
+    float4 pos   : POSITION;
+    float2 uv    : TEXCOORD0;
+    float4 color : COLOR0;
+};
+
+struct PSInput {
+    float4 pos   : SV_POSITION;
+    float2 uv    : TEXCOORD0;
+    float4 color : COLOR0;
+};
+
+PSInput VS_HwRt(VSInput input) {
+    PSInput o;
+    o.pos   = float4(input.pos.xyz, 1.0f);
+    o.uv    = input.uv;
+    o.color = input.color;
+    return o;
+}
+
+float4 ComputeGsColor(PSInput input) {
+    float4 c = input.color;
+
+    if (g_useTexture != 0) {
+        float4 t = g_tex.Sample(g_sampler, input.uv);
+
+        // PS2 TFX 纹理函数（MODULATE 需乘 2.0，因为 PS2 0x80 表示 1.0）
+        if (g_tfxMode == 0) { // MODULATE
+            c.rgb = saturate(c.rgb * t.rgb * 2.0f);
+            c.a   = (g_tccMode != 0) ? saturate(c.a * t.a * 2.0f) : c.a;
+        } else if (g_tfxMode == 1) { // DECAL
+            c.rgb = t.rgb;
+            c.a   = (g_tccMode != 0) ? t.a : c.a;
+        } else if (g_tfxMode == 2) { // HIGHLIGHT
+            c.rgb = saturate(c.rgb * t.rgb * 2.0f + c.a);
+            c.a   = (g_tccMode != 0) ? saturate(c.a + t.a) : c.a;
+        } else { // HIGHLIGHT2
+            c.rgb = saturate(c.rgb * t.rgb * 2.0f + c.a);
+            c.a   = (g_tccMode != 0) ? t.a : c.a;
+        }
+    }
+
+    return c;
+}
+
+// ============================================================================
+// 路径 A：纯硬件 Early-Z（无 discard，专杀 40x 过绘）
+// ============================================================================
+[earlydepthstencil]
+float4 PS_HwRt_EarlyZ(PSInput input) : SV_TARGET {
+    float4 c = ComputeGsColor(input);
+    if (g_doubleSrcAlpha != 0) {
+        c.a = saturate(c.a * 2.0f);
+    }
+    return c;
+}
+
+// ============================================================================
+// 路径 B：带 Alpha Test (ATE=1, AFAIL=KEEP)
+// ============================================================================
+float4 PS_HwRt_AlphaTest(PSInput input) : SV_TARGET {
+    float4 c = ComputeGsColor(input);
+
+    // 注意：ATST 比较使用未翻倍的原始 PS2 Alpha (0..1 对应 0..255)
+    bool passTest = true;
+    const float eps = 0.5f / 255.0f;
+    switch (g_atstMode) {
+        case 0: passTest = false; break;                       // NEVER
+        case 1: passTest = true;  break;                       // ALWAYS
+        case 2: passTest = (c.a <  g_alphaRef - eps); break;   // LESS
+        case 3: passTest = (c.a <= g_alphaRef + eps); break;   // LEQUAL
+        case 4: passTest = (abs(c.a - g_alphaRef) <= eps); break; // EQUAL
+        case 5: passTest = (c.a >= g_alphaRef - eps); break;   // GEQUAL
+        case 6: passTest = (c.a >  g_alphaRef + eps); break;   // GREATER
+        case 7: passTest = (abs(c.a - g_alphaRef) >  eps); break; // NOTEQUAL
+    }
+    if (!passTest) {
+        discard;
+    }
+
+    if (g_doubleSrcAlpha != 0) {
+        c.a = saturate(c.a * 2.0f);
+    }
+    return c;
+}
+```
+
+---
+
+## 5. 集成与探针验证清单
+
+将上述代码接入 `ps2_dx11_gs_backend.cpp` 后，建议按以下指标回归第 11 轮探针：
+
+1. **HW_RT 命中率**：从 `0%` 提升至 `90%+`（重点观察 `TryMapGsAlphaToDx11Blend` 未命中的 `ALPHA` 组合，若某游戏高频使用特定未覆盖组合，直接补充进白名单）。
+2. **每帧 Draw 次数与 `avgBatch`**：`Draw` 从 `~33,000` 降至 `< 3,000`，`avgBatch` 从 `1.044` 提升至 `10+`。
+3. **帧耗时拆账预期**：
+   - 像素层：`~650ms` → `< 15–30ms`（硬件 Early-Z + ROP 接管）
+   - 提交层：`~100ms` → `< 10ms`（免 bbox 拆批 + RingBuffer）
+   - 整帧表现：从 `895ms (~1.1 FPS)` 回归至上游主导区间，解除 `vif1_fence` / `gs_backpressure` 反压。
+===== END FILE =====

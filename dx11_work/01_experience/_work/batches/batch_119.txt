@@ -1,0 +1,200 @@
+﻿===== FILE: r15_builder_d_report.md | Size=16272 | Hash=7636472067A6 =====
+# R15 Builder-D 交付报告（Analyzer / IOP / VIF / Memory）
+
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`
+- 源码根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp`
+- MD（只读）：`C:\Users\nb\Downloads\zhz3_dx11.md`
+- 备份基线：`C:\Users\nb\Desktop\zhz3\_diag\r15_backup\`（保留相对路径）
+- 边界：仅修改下列 6 个产品文件；`iop_kernel.cpp` 全程只读；未改备份、MD、头文件、其他 Builder 文件；未执行 cmake/cl/msbuild/ctest/实机采集（按纪律由总控串行编译）。
+
+## 1. 改动文件与 MD 章节映射
+
+| # | 产品文件（相对 PS2Recomp） | MD 章节 | 真实函数 / 位置 |
+|---|---|---|---|
+| 1 | `ps2xAnalyzer/src/elf_analyzer.cpp` | §4.5 / HW-B1-04 | CFG 构建循环，`terminator->isBranch` 分支（约 1386–1421 行） |
+| 2 | `ps2xIOP/src/emulator/core/iop_memory.cpp` | §4.6 / HW-B1-06 | `IopMemory::writeHardware32` SPU0/SPU1 DMA 触发（约 272–281 行） |
+| 3 | `ps2xIOP/src/emulator/iop_emulator.cpp` | §4.7 / HW-B1-07 | `write8/16/32`、`schedulePendingDma`、`runCycles` 分级捕获（270–296、818–833 行） |
+| 4 | `ps2xIOP/src/emulator/core/iop_cpu.cpp` | §4.9 / HW-B1-09 | `IopCpuCore::executeInstruction` JALR（opcode 0x09，144–159 行） |
+| 5 | `ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp` | §5.2 / HW-B3-02/05/07 | VIF1 FLUSH 同步（3038–3047）；VIF1 标量解包 srcPtr 推进（3607、3709–3719）；VIF0 tops 清理（809–811） |
+| 6 | `ps2xRuntime/src/lib/ps2_memory.cpp` | §5.3 / HW-B4R-13 | `vifAsync()` 值对象（813–818）；翻译失败计数/限流诊断（20–29）；9 处 DMA/VIF 翻译 catch 埋点 |
+| 审计 | `ps2xIOP/src/emulator/core/iop_kernel.cpp` | §4.19 | 只读审计，未改动（见第 5 节） |
+
+## 2. 逐项缺陷与修改说明
+
+### 2.1 §4.5 elf_analyzer.cpp — 条件分支可能指令的 PC+8 fallthrough CFG 边
+
+**缺陷（基线）**：CFG 构建时用 `likelyBranch`（BEQL/BNEL/BLEZL/BGTZL）判定，仅当“非 likely 分支”才补 PC+8 fallthrough 边。这导致 BEQL/BNEL/BLEZL/BGTZL 在条件不满足、延迟槽被空操作后实际落到 PC+8 的后继被 CFG 漏掉。
+
+**真实结构核对**：`Instruction`（`ps2xRecomp/include/ps2recomp/types.h:14`）字段含 `opcode/rs/rt/isBranch/hasDelaySlot`；分支无条件判定在本文件内即 `OPCODE_BEQ && rs == rt`。未引入 MD 中不存在的新 API。
+
+**修改**（`isBranch` 分支内，1397–1403 行）：
+- 删除 `likelyBranch` 判定；改为 `const bool isUnconditionalBranch = (terminator->opcode == OPCODE_BEQ && terminator->rs == terminator->rt);`
+- 仅当真正无条件（BEQ rs==rt）时跳过 fallthrough；其余所有条件分支（含 likely 分支、REGIMM/COP1/COP2 likely 形式）按 `hasDelaySlot ? 8 : 4` 步长补 PC+8 边。
+- 原有的 taken 边构建逻辑保持不变。
+
+### 2.2 §4.6 iop_memory.cpp — SPU0/SPU1 DMA 触发按位 OR 锁存 INTC_STAT
+
+**缺陷（基线）**：SPU0/SPU1 CHCR 启动 DMA 时只写 DMAC 通道状态寄存器并构造 `DmaStart`，未把对应中断位置入 INTC_STAT；`checkInterrupt` 以 `interruptStatus & interruptMask` 为判据，中断无法真正挂起。
+
+**真实结构核对**：INTC 状态寄存器为 `IopMemory::m_interruptStatus`（iop_memory.h:86，写零清零，读 `0x1F801070`）；`writeHardware32` 是成员函数，可直接写该成员。DMA irq 常量沿用基线 `kDmaSpu0Irq=0x24`、`kDmaSpu1Irq=0x28`（与 MD §4.6 15395–15396 行一致，未改动）。
+
+**修改**（272–281 行）：在构造 `m_dmaStart` 前按位 OR 锁存：
+```cpp
+const uint32_t dmaIrq = secondCore ? static_cast<uint32_t>(kDmaSpu1Irq)
+                                    : static_cast<uint32_t>(kDmaSpu0Irq);
+if (dmaIrq < 32u)
+    m_interruptStatus |= (1u << dmaIrq);
+m_dmaStart = DmaStart{ static_cast<int>(dmaIrq), ... };
+```
+说明：`INTC_STAT` 是写零清零寄存器，必须 OR 而非覆盖；`<32u` 守卫沿用 MD，避免位移越界（遗留风险见第 6 节）。
+
+### 2.3 §4.7 iop_emulator.cpp — 写路径清除 idleSkipUntil；catch(...) 分级捕获 + 限流日志
+
+**缺陷（基线）**：
+1. `write8/16/32` 与 `schedulePendingDma` 不清 `idleSkipUntil`；客人写 / 待办 DMA 使 idle 跳过提示失效后，陈旧的跳过窗口仍可能压过后续工作。
+2. `runCycles` 末尾 `catch (...) {}` 静默吞掉所有异常，既无分级也无诊断。
+
+**真实结构核对**：`idleSkipUntil` 是匿名 impl 结构成员（938 行）；`write8/16/32`、`schedulePendingDma`、`runCycles` 均为其成员；`<atomic>`、`<cstdio>` 已在文件头包含。
+
+**修改**：
+- `write8`（270–275）、`write16`（277–282）、`write32`（284–289）：写内存后 `idleSkipUntil = 0u;`，再 `schedulePendingDma();`。
+- `schedulePendingDma`（291–296）：入口即 `idleSkipUntil = 0u;`（待办 DMA 使 idle 跳过失效）。
+- `runCycles` 尾部捕获（818–833）：拆为分级 `catch (const std::exception &e)` 与 `catch (...)`，各自用 `static std::atomic<uint32_t>` 限流到前 8 次，`std::fprintf(stderr, ...)` 输出；两分支均复位 `idleSkipUntil = 0u;`。运行时调度仍不得抛穿 `EeScheduler::accountCycles()`（行为不变，仅补诊断）。
+- `servicePendingDmaInterrupts` 中原有的重抛 `catch (...)`（663–667）按 MD §4.7 保持原样未动。
+
+### 2.4 §4.9 iop_cpu.cpp — JALR 非 4 字节对齐置 BadVAddr 并抛 AdEL(4)
+
+**缺陷（基线）**：JALR（opcode 0x09）直接取 `rs` 跳转，未校验目标对齐；非法对齐应触发地址错（AdEL，MIPS 异常码 4）并写 BadVAddr（Cop0[8]）。
+
+**真实结构核对**：`raiseException(cpu, code, faultPc, delaySlot, badAddress 可选)`（iop_cpu.cpp:30）已支持可选 badAddress 并写 `cop0[8]`；JALR 顺序为“先读 rs、后写 rd”。
+
+**修改**（144–159 行）：
+```cpp
+const uint32_t branchTarget = cpu.gpr[rs];   // 先读 rs
+write(rd, pc + 8u);                          // 后写 rd（链接地址）
+if ((branchTarget & 3u) != 0u)
+{
+    cpu.cop0[8] = branchTarget;               // BadVAddr
+    raiseException(cpu, 4u, pc, wasDelaySlot, branchTarget); // AdEL
+    break;
+}
+newBranch = true;
+newBranchTarget = branchTarget;
+```
+保留先读 rs 后写 rd 的顺序；对齐异常路径不进入分支。
+
+### 2.5 §5.2 ps2_vif1_interpreter.cpp — FLUSH 排空同步 / 源向量推进与越界保护 / VIF0 tops 清理
+
+**(a) FLUSHE/FLUSH/FLUSHA 排空同步**（3038–3047 行）
+
+**缺陷（基线）**：VIF1 的 `VIF_FLUSHE/FLUSH/FLUSHA` 仅记录 probe 后 `continue`，未排空本地排队 GIF 包，VU1/GIF/GS 顺序可能错乱。
+
+**真实结构核对**：MD 引用的 `flushPendingGifPackets()` 在本仓库不存在；真实可调用的排空原语是 `ps2_gs_async_fence()`（`gs/ps2_gif_arbiter.cpp:440`，`extern "C"`，先 flush 排队 GIF 包再 join 异步 GS worker；异步关闭时直接返回，热路径零开销）。已在文件头（第 6 行）补 `extern "C" void ps2_gs_async_fence();` 声明。
+
+**修改**：
+- FLUSH/FLUSHE：调用 `ps2_gs_async_fence()` 排空待发 GIF 包。
+- FLUSHA：再调用一次 `ps2_gs_async_fence()`，等待所有在飞异步 GS 路径（队列空 + worker 闲谓词；二次调用在队列为空时代价很低）。
+- 备注：本运行时没有独立的“仅 flush 不等待”原语，FLUSH 与 FLUSHA 的差异在本实现里映射到同一 fence 原语，见第 6 节。
+
+**(b) PROTECT/CONST 仅在真实消耗源向量槽位推进 srcPtr，并越界保护**（3607、3709–3719 行）
+
+**缺陷（基线）**：VIF1 标量解包循环按 `writeVectorCount` 迭代，每轮无条件 `srcPtr += bytesPerVector`；当 `cl < wl` 且整槽位为 PROTECT/CONST（不解码任何通道）时，并未消耗源向量却仍推进 srcPtr，导致后续向量源错位解码。
+
+**真实结构核对**：`act[4][4]` 行为 `ACT_DECODED/ACT_CONST/ACT_PROTECT`（3449–3486 行构建）；`totalBytes = sourceVectorCount * bytesPerVector`（3362 行，含 4 字节对齐）；`srcBase`（3447 行）在作用域内。SIMD 模板辅助循环（`vifUnpackLoop`/`vifUnpackToRecLoop`）接收的 `count` 已是 `sourceVectorCount`，源字节天然对齐，无需改动；仅标量回退循环需要修正。
+
+**修改**：
+- 循环前增加源界：`const uint8_t *srcEnd = srcBase + totalBytes;`
+- 每轮计算当前周期行 `c = min(cyclePos, 3)`，判定 `rowConsumesSource = 任一条道 == ACT_DECODED`；`consumesSource = rowConsumesSource || (cl >= wl);`
+- 仅当 `consumesSource && srcPtr + bytesPerVector <= srcEnd` 才 `srcPtr += bytesPerVector;`，保证不越界、不错位。
+
+**(c) VIF0 清理 tops**（809–811 行）
+
+**缺陷（基线）**：VIF0 解包引用 `vif0_regs.tops`，但 VIF0 无双缓冲 TOPS 寄存器（仅 VIF1 有 TOP/TOPS/ITOP）；该字段在 VIF0 路径从未赋值（全文件仅此处读、693 行写 `itops`），属于无效叠加。
+
+**修改**：移除基于未赋值 `vif0_regs.tops` 的地址叠加，`vuAddr = imm & 0x3FFu;`。
+
+### 2.6 §5.3 ps2_memory.cpp — Vif1AsyncState 值对象；DMA TLB 翻译 catch 限流诊断
+
+**(a) Vif1AsyncState 静态值对象**（813–818 行）
+
+**缺陷（基线）**：`vifAsync()` 用 `static Vif1AsyncState *s = new Vif1AsyncState();` 泄漏堆指针，进程退出时不析构。
+
+**修改**：改为静态值对象 `static Vif1AsyncState s_state; return s_state;`，进程退出随静态析构释放。`VifBufPool` 按基线注释仍为有意泄漏（detached worker），未改动。
+
+**(b) DMA/VIF 地址翻译失败计数 + 限流诊断**（20–29 行；9 处 catch）
+
+**缺陷（基线）**：链扫描 / 探针 / 线性 DMA 路径中多处 `translateAddress(...)` 的 `catch (...) {}` 或 `catch (const std::exception &) { break/return; }` 静默失败，无计数、无诊断。
+
+**真实结构核对**：`ps2xSafeLog` 为文件头已声明的变参日志（18 行）；`translateAddress` 在 `PS2Memory` 成员内调用；被埋点 catch 所在函数 `channelBase` 均在作用域内。未使用 MD 中未必存在的 `g_dmaTranslateFailCount` 全局导出，而是定义文件内 `static std::atomic<uint64_t> g_dmaTranslateFailCount{0};` 与 `static inline recordDmaTranslateFailure(channelBase, addr, what)`，限流前 16 次，格式 `[dma:err] translate fail #N ch=0x… addr=0x… (what)`。
+
+**埋点清单**（行号为修改后）：
+| 行号 | 路径 | what 标签 | 原行为 |
+|---|---|---|---|
+| 3407 | E6b 探针 DMAC 扫描 | E6b | `catch (...) {}` 静默 |
+| 3420 | E6c 探针 VIF 扫描 | E6c | `catch (...) {}` 静默 |
+| 3442 | probe_ae `onAwDma1Tag` 采样 | aw-tag | `catch(...) {}` 静默 |
+| 3466 | VIF 标签 verbose 采样 | sample-tag | `catch(...) {}` 静默 |
+| 3840 | probeEnabled VIF1 标签采样 | probe-tag | `catch(...) {}` 静默 |
+| 3867 | VIF verbose 采样 | sample-tag | `catch(...) {}` 静默 |
+| 4146 | SPR 链模式标签翻译（tadr） | spr-tag | 记录后 `break` |
+| 4187 | SPR 链模式数据翻译（mainAddr） | spr-data | 记录后 `break` |
+| 4240 | 普通线性 DMA 翻译（originalMadr） | linear-dma | 记录后 `return false` |
+
+未埋点的同类 catch（3283、3654）原本已写 `aw3EndReason="bad-addr"` 并 `break`，非静默；4337/4402/4467/4502/4863/5075 为其他既有 DMA/GIF 路径，保留原行为。
+
+## 3. Diff 统计（相对 r15_backup 基线，行级）
+
+| 文件 | 插入行 | 删除行 |
+|---|---:|---:|
+| ps2xAnalyzer/src/elf_analyzer.cpp | 6 | 5 |
+| ps2xIOP/src/emulator/core/iop_memory.cpp | 7 | 1 |
+| ps2xIOP/src/emulator/iop_emulator.cpp | 17 | 1 |
+| ps2xIOP/src/emulator/core/iop_cpu.cpp | 8 | 0 |
+| ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp | 21 | 3 |
+| ps2xRuntime/src/lib/ps2_memory.cpp | 24 | 10 |
+
+> 行级 diff 含注释行；实际代码变更以第 2 节函数/行号为准。
+
+## 4. 静态验证证据（未执行编译）
+
+1. **括号配平**（PowerShell 正则统计 `{}` 与 `()`，六个文件全部配平）：
+
+   | 文件 | 花括号 | 圆括号 |
+   |---|---|---|
+   | elf_analyzer.cpp | 307/307 | 717/717 |
+   | iop_memory.cpp | 55/55 | 238/238 |
+   | iop_emulator.cpp | 172/172 | 543/543 |
+   | iop_cpu.cpp | 52/52 | 222/222 |
+   | ps2_vif1_interpreter.cpp | 773/773 | 2618/2618 |
+   | ps2_memory.cpp | 843/843 | 3049/3049 |
+
+2. **kernel 只读核验**：`iop_kernel.cpp` 与备份 `Compare-Object` 差异 0 行；与 MD §4.19 代码块（MD 24672–25415 行，已剔除围栏）差异 0 行。
+3. **标识符定位核验**：
+   - `Instruction.rs/rt/opcode` 存在于 `types.h:18-19`；`OPCODE_BEQ` 等枚举存在于 `instructions.h:57,76`。
+   - `raiseException` 签名支持可选 `badAddress`（iop_cpu.cpp:30,45-46）。
+   - `ps2_gs_async_fence` 定义于 `ps2_gif_arbiter.cpp:440`，`extern "C"` 链接；文件头已补声明。
+   - `recordDmaTranslateFailure` / `g_dmaTranslateFailCount` 各仅 1 处定义；调用点 9 处（见 2.6 表）。
+4. **未触碰清单**：备份目录、MD、`ps2xRecomp/include/**` 头文件、其他 Builder 归属文件均未改；未执行 `cmake --build / -S / -B`、`cl`、`msbuild`、`ctest`、`ps2EntryRunner` 或 GUI 操作。
+
+## 5. §4.19 iop_kernel.cpp 只读审计结论
+
+**结论：MD §4.19 代码块与仓库基线逐行一致，未发现误掺的 §5 文本/脚本；基线自身不存在必须由本任务修复的缺陷。**
+
+- 核对方式：抽取 MD 24672–25415 行代码块（剔除 ``` 围栏），与仓库 `iop_kernel.cpp` 做 `Compare-Object`，差异 0；与备份基线差异 0。提示中“尾部混入 §5 文本/脚本”的部分位于代码块围栏之外，未纳入审计。
+- 审计范围：线程/信号量/事件标志内核（`dispatchThreadImport`、`dispatchSemaphoreImport`、`dispatchEventImport`、`beginNextReady`、`nextWakeCycle`、`endTimeslice`、`cleanupDeadThreads` 等）。
+- 观察到的既有模型简化（非 MD 引入，按只读边界未改，也不构成本任务必修项）：
+  1. `DeleteThread` 释放栈块后，未主动摘除仍引用该线程的信号量/事件标志等待项；当前模型下依赖后续调度清理。
+  2. 信号量 `wakeOneSemaphore` 先减 `current` 再唤醒就绪线程；与硬件信号量释放语义一致，未发现计数错误。
+  3. 事件标志删除时把等待者返回值置 -1 并清 `waitId`，等待集清空，行为自洽。
+  4. `referThreadStatus` 对 id=0 解析为当前线程；输出字段布局与基线一致。
+- 未在 kernel 内发现与本次 §4.5/4.6/4.7/4.9/5.2/5.3 修改相互依赖、需要联动调整的接口。
+
+## 6. 遗留风险 / 假设 / 待总控确认
+
+1. **INTC 位映射（§4.6）**：基线 `kDmaSpu0Irq=0x24(36)`、`kDmaSpu1Irq=0x28(40)` 均 ≥32，`<32u` 守卫当前会跳过 `1u << dmaIrq` 锁存。该 irq 同时作为 intrman 处理器表的键使用，故未改动常量。是否应把 SPU DMA 完成映射到 INTC 的 DMAC 位（硬件文档中 DMAC 为 bit 7）或其它位，需要结合实机/PS2OS 行为确认；本实现严格沿用 MD 给定的 `1u << dmaIrq` 与守卫，未自行猜测位映射。
+2. **FLUSH/FLUSHA 原语粒度（§5.2）**：本运行时无独立“flush 待发 GIF 包但不等待 worker”的接口，FLUSH 与 FLUSHA 都落到 `ps2_gs_async_fence()`（排空 + join）。FLUSHA 的二次 fence 在队列已空时开销很低；若后续需要区分“本地排空”与“全局等待”，需在 GIF 仲裁层新增独立原语。
+3. **Vif1AsyncState 静态析构（§5.3）**：改为值对象后，进程退出时随静态析构释放；若 VIF1 worker 线程为 detached 且在静态析构时仍在运行，存在访问已析构成员的潜在竞态。基线注释表明 worker 为 detached，建议总控在集成编译/实机阶段关注退出路径；本任务按 MD 要求落地值对象，未额外改线程生命周期。
+4. **标量解包源推进（§5.2）**：修复作用于 VIF1 标量回退循环；SIMD 模板辅助循环按 `sourceVectorCount` 计数，已源对齐。未对 SIMD 路径重复施加保护。
+5. **未做编译验证**：按纪律本机未跑构建；上述静态检查（配平、标识符、作用域）不能替代编译器/链接器确认。建议总控在串行编译后回查本节涉及的符号与告警。
+
+===== END FILE =====

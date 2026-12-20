@@ -1,0 +1,932 @@
+﻿===== FILE: jp-edition-boot-fixes-2026-10-29.md | Size=26551 | Hash=5BD52ACEB328 =====
+# The Japanese edition (SCAJ_973.99): boot fixes, one blocker left
+
+**Status.** The purple screen is gone as a *symptom of a dead boot*: the guest now loads every IRX module,
+binds every RPC client, runs the game's own servers, and reaches the main loop. It still never presents a
+frame, because the main loop waits for a thread that the game never creates. This document records what was
+found, what was changed, and what is left.
+
+Everything below was measured on this machine (i3-4170, Intel HD 4400, 1600x900 virtual display) against
+`data/gow1/discs/jpn/SCAJ_973.99`. The log evidence is in `data/gow1/logs/run5` .. `data/gow1/logs/run18`
+(`run11` = the module-loading fix, `run17`/`run18` = the empty-queue fix).
+
+---
+
+## 1. The purple screen was not a rendering bug
+
+The GS present path faithfully uploads whatever is in the frame buffer. The game had never drawn into it,
+so the runtime showed the leftover pattern of the RAM frame buffer: purple. `docs/工程总结-...md` section 9.4
+already established this. The purple frame was therefore only ever a *symptom*; the causes were in the boot
+sequence, and there were three of them, one on top of the other.
+
+---
+
+## 2. Root cause #1: the OpenGL version negotiation (runtime, generic)
+
+The hardware GS backend asked for an OpenGL 4.6 core context. The Intel HD 4400 driver only exposes 3.3, so
+the render-target renderer never came up and no GS state was ever mirrored to the GPU.
+
+**Fix:** `engine/runtime/PS2Recomp/ps2xRuntime/src/runner/gs_gl.{cpp,h}` and
+`.../src/lib/runtime/gs/gs_hw_backend.cpp` now negotiate 4.6 -> 4.5 -> 4.4 -> 4.3 and make `glTextureBarrier`
+optional (falling back to `glFinish`). The log line
+
+```
+[gs-hw] render-target renderer ready, scale 2.00 (Intel(R) HD Graphics 4400)
+[gs-present] shared GPU textures active
+```
+
+is the proof that this layer is alive. This is a **generic runtime fix** and must be shipped as
+`engine/patches/46-*.patch` (see section 8).
+
+---
+
+## 3. Root cause #2: the IOP module drive id (game specific, Japanese build only)
+
+This is the real cause of the dead boot, and it is specific to the Japanese ELF.
+
+`sub_0017AF10` builds the path of every IRX module the game loads:
+
+| drive id in `*(0x29D5C4)` | path produced |
+|---|---|
+| 0 | `cdrom0:\<name>;1` |
+| 1 | `host0:<name>` |
+| 2 | `<prefix>\<name>` |
+| -2 / already `host0:` | returned unchanged |
+| **-1** | **no branch at all: the buffer is never written** |
+
+In the Japanese ELF the global at `0x29D5C4` keeps its `.data` initial value **-1**, and the guest never
+writes it (the writer, if any, uses `$gp`-relative addressing and is not visible in the disassembly).
+Result: all eight `sceSifLoadModule` calls received an **empty path**, no IRX was ever loaded, the DBCMAN
+RPC server (SID `0x80001300`) could never be bound, and `sceDbcInit` (`0x27BE30`) waited forever for
+`client->server != 0`.
+
+Evidence before the fix (`run10`):
+
+```
+[sif-load] path="" pathAddr=0x003034e8 argSize=0x0 argAddr=0x00000000
+[sif-bind] client=0x003096c8 sid=0x80001300 mode=0x0 server=0x00000000 bindable=0
+```
+
+and the guest was frozen at `pc=0x0027be98` with 91 % of its time in `guest_wait`.
+
+**Fix** (game specific, per the AGENTS.md split between game values and runtime code):
+
+* `games/gow1/game.toml`, under `[runtime.editions.jpn]`:
+
+  ```toml
+  # Drive id the guest builds its IOP module paths with (the global at 0x29D5C4 in this build): 1 = host0, the IRX
+  # modules are read from [disc].iop_modules_dir next to the ELF. This edition keeps the value of the ELF's .data
+  # (-1) because its file-system init never sets it, and its path builder has no branch for -1: every
+  # sceSifLoadModule then gets an empty path, no IRX is loaded and the game waits forever for the DBCMAN server.
+  iop_module_drive = 1
+  ```
+
+* `games/gow1/gow_overrides-jpn.cpp` (and its byte-identical copy in the runtime,
+  `engine/runtime/PS2Recomp/ps2xRuntime/src/runner/gow_overrides-jpn.cpp`) writes the value into guest RAM at
+  startup and logs it:
+
+  ```
+  [gow-override] iop-module drive=1 (global 0x0029d5c4)
+  ```
+
+Drive 1 (`host0:`) is the right choice because the IRX modules live in the host file system under
+`[disc].iop_modules_dir` (`IOP_MOD/`). Drive 0 would build `cdrom0:\<name>;1`, and AGENTS.md records that the
+`cdrom0:\...;1` form made the *USA* build hang at boot (patch 05).
+
+**Proof (`run11`):**
+
+```
+[sif-load] path="host0:IOP_MOD/sio2man.irx" ... [sif-load] path="host0:IOP_MOD/smpd_iop.irx"
+[ps2xIOP] [IOP] loaded IRX id=1 entry=0x10634 base=0x10000 start=0     (sio2man)
+... sio2man / dbcman / sio2d / mc2_d / ds2u_d / libsd / 989nomid / smpd_iop
+[sif-bind] client=0x003096c8 sid=0x80001300 mode=0x0 server=0x000ec000 bindable=1
+```
+
+All eight modules load, every RPC client binds, `sceDbcInit` returns, and the guest starts executing real
+game code (audio commands, the SMPD plugin `R_LglScJ`, the server framework). `ee_ms` per 5 s window went
+from ~320 ms (spinning on a wait) to 2500-4300 ms of real work.
+
+---
+
+## 4. Root cause #3: the server update walks a NULL list on an empty queue (game specific)
+
+With the modules loaded, the guest got one step further and then froze again, spinning inside
+`sub_0023B9D0` (the message-server update):
+
+```
+0x23b9e8: lw   $v0, 0x80($a1)        ; $v0 = *(this + 0xC8)   (the queue count)
+0x23b9ec: bltz $v0, 0x23BA00         ; empty queue -> $s0 = 0
+0x23ba00: daddu $s0, $zero, $zero
+0x23ba14: lw   $a0, 0x38($s0)        ; list head of a NULL message: scratchpad[0x38]
+0x23ba1c: beq  $a0, $v0, 0x23BA7C    ; "the list is empty" test
+0x23ba28: ... walk the list ...     ; never ends
+```
+
+The queue count at `this+0xC8` is the index of the last message, so an **empty queue is -1**. The `bltz`
+branch is the game's own "queue is empty" case, and it sets the message pointer to 0 - but the code then
+walks that NULL message's child list anyway. The list head of a NULL message is read from the EE scratchpad
+(address `0x38`), which can never equal the head address, so the loop never ends.
+
+Measured with a write watchpoint on the count (`[gow-queue]`):
+
+```
+[gow-queue] 00572320: 00000000 -> ffffffff pc=0028a59c     ; the init fills the queue with 0xFF (= -1)
+[gow-queue] 00572320: ffffffff -> fffffffe pc=0023ba28     ; the update pops from the empty queue
+```
+
+The server object (id 27, `this = 0x00572258`) has its handler table at `this+0x20` (`0x002BE790`), the
+message pointer array at `this+0x48` (all zero) and the count at `this+0xC8`.
+
+**Fix:** `games/gow1/gow_overrides-jpn.cpp` replaces the update with `gowServerUpdate`, which detects the
+empty queue and resumes the function **after** the child-list walk (`0x23BA7C`), so the rest of the update
+(the global counter and the post-update callback) still runs:
+
+```cpp
+runtime.replaceFunction(0x0023B9D0u, gowServerUpdate);
+```
+
+**Proof (`run17`):** the guest no longer spins; it reaches the main loop (`0x1BB900` calling the per-frame
+function `0x185E20`), the sound system keeps running, and the dispatch history shows real work instead of a
+single address.
+
+---
+
+## 5. The blocker that is left: the main loop waits for a thread that is never created
+
+The main loop (`sub_001BB900`) ends each iteration with `jal 0x185E20`, and loops while that function
+returns non-zero. `sub_00185E20` polls two globals in `.data`:
+
+```
+0x1861d4: lw    $v0, -0x271C($v0)     ; $v0 = *(0x29D8E4)
+0x1861d8: beql  $v0, $zero, 0x185F00  ; keep waiting while the counter is 0
+0x18617c: lw    $v0, -0x2708($v0)     ; $v0 = *(0x29D8F8)
+0x186180: bnel  $v0, $zero, 0x185F00  ; keep waiting while the flag is not 0
+```
+
+`0x29D8E4` is the **thread counter**: `sub_00172FF0` increments it and then calls `sceKernelCreateThread`
+(`0x294F60`). `0x29D8F8` is a flag cleared by `0x186328` / `0x186278` / `0x185A78` and is already 0.
+
+Measured state (`run18`), unchanged over the whole run:
+
+```
+[gow-live] threads(0x29d8e4)=00000000 flag(0x29d8f8)=00000000
+```
+
+So the game is waiting for a thread that is never created, and therefore never renders
+(`guest_flip_hz=0.00`, `gs_ms=0.00`, no `host_shot`).
+
+### Leads for the next step
+
+* `sub_00172FF0` is called by `jal` from `0x17466C` and `0x1746B4` only. Nothing reaches them yet; the boot
+  chain seen in the dispatch history stops at `0x17d740` / `0x17ca58` / `0x17cc54`.
+* `sub_00172FE0` is one of the two functions the recompiler cannot emit (it starts in the delay slot of a
+  loose `jr $ra`), and the code after it - `sw $zero, 0xDC($a2)` at `0x172FE8` - is **dead** in the recompiled
+  program. The USA build solves the same class of problem with
+  `ps2_game_overrides::bindAddressHandler(runtime, 0x00296C48u, "sceSifInitRpc")` and
+  `bindAddressHandler(runtime, 0x00294990u, "iWakeupThread")`; **those two addresses are the USA ones and were
+  not remapped for this build** (the port script only rewrites `replaceFunction` calls). The Japanese
+  equivalents are around `0x29AEC0` and `0x298Cxx` (the code shift there is +4272..+4280) and must be found by
+  reading the Japanese ELF, not by extrapolating.
+* The same applies to every other USA address still present in `gow_overrides-jpn.cpp` that was only used by
+  the diagnostics (see section 8).
+
+---
+
+## 6. How to build and run (this machine)
+
+```powershell
+# build (C:\gbp-clang is the writable build tree; C:\gow-build-clang is not writable)
+$env:PATH = "C:\gbp-tools\llvm-mingw-20261020-ucrt-x86_64\bin;C:\gbp-tools\cmake\cmake-3.31.12-windows-x86_64\bin;$env:PATH"
+& 'C:\gbp-tools\ninja\ninja.exe' -C 'C:\gbp-clang' -j2 ps2EntryRunner
+
+# run (the working directory receives the log and the PPM dumps)
+$run = 'C:\Users\nb\Desktop\gow-src-upstream\data\gow1\logs\runNN'
+New-Item -ItemType Directory -Force -Path $run | Out-Null
+$env:PS2X_GS_HW = '1'; $env:PS2X_GS_WORKER = '1'; $env:GOW_PERF_DIAG = '1'
+$p = Start-Process 'C:\gbp-clang\ps2xRuntime\ps2EntryRunner.exe' `
+    -ArgumentList 'C:\Users\nb\Desktop\gow-src-upstream\data\gow1\discs\jpn\SCAJ_973.99' `
+    -WorkingDirectory $run -RedirectStandardOutput "$run\out.log" -RedirectStandardError "$run\err.log" -PassThru
+Start-Sleep -Seconds 20; if (-not $p.HasExited) { $p.Kill() }
+```
+
+Notes:
+
+* The runner must not be running while it is linked ("Permission denied" otherwise).
+* The runtime build uses CMake's UNITY_BUILD: 6619 recompiled `.cpp` files are packed into ~828 `unity_*.cxx`.
+  Changing `ps2_runtime.h` triggers a full rebuild (~40 min); changing only a `.cpp` takes about a minute.
+* The IRX modules come from `data/gow1/discs/jpn/IOP_MOD/` (and the same files in the disc root), which the
+  host0: paths resolve to.
+
+---
+
+## 7. Temporary diagnostics that must be removed before delivery
+
+These were added to the runtime to find the causes above. They are **not** production code:
+
+| File | What it prints |
+|---|---|
+| `engine/runtime/.../src/lib/Kernel/EeScheduler.cpp` | `[gow-live]` (live pc, dispatch history, thread counter), `[gow-queue]` (write watchpoints), the object/handler/table dump |
+| `engine/runtime/.../src/lib/Kernel/Syscalls/RPC.cpp` | `[sif-load]` (module path and the guest buffer), `[sif-bind]` (client, sid, server) |
+| `engine/runtime/.../include/ps2_runtime.h`, `src/lib/ps2_runtime.cpp` | `PS2Runtime::formatGuestDispatchHistory()` |
+
+They should become env-gated diagnostics or be dropped when the runtime patch is written.
+
+---
+
+## 8. Checklist for the delivery
+
+- [ ] Find why `sub_00172FF0` is never called and fix it (the thread counter `0x29D8E4`).
+- [ ] Remap the two `bindAddressHandler` addresses to this build (and audit the other USA addresses that only
+      the diagnostics read: `0x29E560`, `0x29E574`, `0x29E5A0`, `0x29E584`, `0x29E5CC`, `0x29D2B4`, `0x29BE50`,
+      `0x2C7790`, `0x29CAC8`, `0x29CAB0/4/8/C`, `0x304F20`, `0x304D90`, `0x304D10`, `0x2FD9C8`, `0x32F1F0`,
+      `0x29C64C`, `0x33104C`, `0x32E848`, `0x305600`, `0x305640`, `0x2A1610`, `0x2A1660`, `0x2A4294`,
+      `0x2BF4C0`).
+- [ ] Fix the USA addresses hard-coded in the runtime for this game: `gow_integracion.cpp`
+      (`0x32F1B0` -> `0x32DD30`, `0x2FD930` -> `0x2FC3B0`, `0x2FD968` -> `0x2FC3E8`, `0x29CC90` -> `0x29DF80`,
+      `0x29C838` -> `0x29D918`, and the still unknown `0x304D94` / `0x29CC50`) and `gow_espera.cpp`
+      (`0x29C7D0` -> `0x29D8B0`).
+- [ ] Write `engine/patches/46-*.patch` for the OpenGL version negotiation (generic runtime fix) and check the
+      whole chain `01..46` applies to the pinned runtime commit.
+- [ ] Decide whether the game-specific fixes stay in `games/gow1/` (they should): `iop_module_drive` in
+      `game.toml`, and `gowServerUpdate` in `gow_overrides-jpn.cpp` (plus its byte-identical runtime copy).
+- [ ] Remove the temporary diagnostics of section 7.
+- [ ] Record the result in `docs/tested-hardware.md`.
+
+---
+
+## 9. Files touched in this session
+
+| File | Change |
+|---|---|
+| `games/gow1/game.toml` | `[runtime.editions.jpn].iop_module_drive = 1` |
+| `games/gow1/gow_overrides-jpn.cpp` | drive id write + log; `gowServerUpdate` override for `0x23B9D0` |
+| `engine/runtime/PS2Recomp/ps2xRuntime/src/runner/gow_overrides-jpn.cpp` | byte-identical copy of the file above |
+| `engine/runtime/.../src/runner/gs_gl.{cpp,h}`, `.../gs_hw_backend.cpp` | OpenGL 4.6 -> 4.3 negotiation, optional `glTextureBarrier` (needs patch 46) |
+| `engine/runtime/.../src/lib/Kernel/EeScheduler.cpp` | temporary `[gow-live]` / `[gow-queue]` diagnostics |
+| `engine/runtime/.../src/lib/Kernel/Syscalls/RPC.cpp` | temporary `[sif-load]` / `[sif-bind]` diagnostics |
+| `engine/runtime/.../include/ps2_runtime.h`, `src/lib/ps2_runtime.cpp` | temporary `formatGuestDispatchHistory()` |
+
+## 9. Fourth and fifth root causes, and where the boot still stops (updated 2026-10-29, later session)
+
+### 9.1 Root cause 4 (fixed): the EE thread priority order was inverted
+
+The EE scheduler scanned the ready queues from priority 0 upwards and only let a thread
+preempt the running one when its priority number was *smaller*. The real EEOS rule is the
+opposite: priority 0 is the lowest, 127 the highest, and the larger number wins.
+
+This edition creates its game thread with priority 1 (`sub_0027D230`, `CreateThread` at
+0x27D344) while the boot thread keeps priority 0, so with the inverted order the boot
+thread monopolised the CPU and the game thread was never scheduled.
+
+Proof (before/after, `GOW_THREAD_WATCH=2`):
+
+```
+before:  id=1 prio=0 status=Running   id=2 prio=1 status=Ready     <- the game thread never ran
+after:   id=1 prio=0 status=Waiting  id=2 prio=1 status=Running   <- the game thread runs
+```
+
+The fix is now unconditional in the runtime (`selectReady`, `requestPreemptionIfHigher`,
+`hasReadyAtOrAbovePriority`, and the reschedule scan in `changePriority`) and is shipped as
+`engine/patches/47-ee-thread-priority-order.patch`. The temporary `PS2X_EE_PRIO_REVERSE`
+environment switch is gone.
+
+### 9.2 Root cause 5 (fixed): the OpenGL context was requested at 4.6 only
+
+`engine/patches/46-gs-opengl-version-negotiation.patch`: the GS backend now negotiates
+4.6 -> 4.5 -> 4.4 -> 4.3 and treats `glTextureBarrier` as optional. On this machine the
+log now shows `[gs-hw] render-target renderer ready ... Intel(R) HD Graphics 4400` and
+`[gs-present] shared GPU textures active` instead of a silent context failure.
+
+### 9.3 Where the boot still stops (measured, run27)
+
+The game no longer stops in the IOP/RPC layer: all eight IRX modules load, every SIF
+bind succeeds and the DBC manager is bound. The remaining stop is a two-sided wait:
+
+* **Main thread (id 1, priority 0)**: spins in `sub_00185E20` (0x185E20-0x186278) and
+  burns the whole EE budget (`ee_ms=4913` of 5000 ms, `guest_flip_hz=0.00`). The loop is
+  a poll on a state word of the object it was given:
+
+  ```
+  0x185EFC: lw    $v1, 0($s1)          ; v1 = *s1          (s1 = 0x5CC4A8, in the game heap)
+  0x185F00: addiu $v0, $zero, 0x1
+  0x185F04: beq   $v1, $v0, 0x185F30   ; state 1 -> do the work
+  0x185F08: slti  $v0, $v1, 0x2
+  0x185F0C: bnez  $v0, 0x18617C        ; state 0 -> 0x18617C
+  0x185F18: beq   $v1, $v0, 0x185F58   ; state 2 -> 0x185F58
+  0x185F20: beq   $v1, $v0, 0x186094   ; state 3 -> 0x186094
+  0x185F28: lui   $v0, 0x2A
+  0x185F2C: lw    $v0, -0x2708($v0)    ; v0 = *(0x29D8F8)
+  0x186180: bnel  $v0, $zero, 0x185F00 ; wait while the flag is set
+  0x1861D4: lw    $v0, -0x271C($v0)    ; v0 = *(0x29D8E4)
+  0x1861D8: beql  $v0, $zero, 0x185F00 ; wait while the counter is 0
+  ```
+
+  Both globals stay at 0 for the whole run (`[gow-live] threads(0x29d8e4)=00000000
+  flag(0x29d8f8)=00000000`), so the loop never leaves. `0x29D8E4` is the count of
+  pending deferred callbacks: `sub_00172FF0` stores its two arguments in `0x29D468` /
+  `0x29D46C`, increments the count and calls the cache-flush wrapper at 0x294F60;
+  `sub_00173030` drains it again.
+
+* **Game thread (id 2, priority 1)**: blocked in `WaitSema` on semaphore 6
+  (`pc=0x00294d28`, `ra=0x0027dd38`). `sub_0027D230` creates three semaphores at
+  `0x30F42C` (init 1), `0x30F424` (init 0) and `0x30F428` (init 0); the game thread
+  entry `sub_0027DD00` starts with `WaitSema(*(0x30F424))`. This is the JP counterpart of
+  the USA build's `vid::WaitForDMAComplete` (0x183878) that polls the GS-done flag
+  `0x29C7D0`; the JP equivalents are the GS-finish flag `0x29D8B0` and the semaphore
+  `0x30F424`. The USA flag is set to 2 by the GS interrupt handler; on this edition
+  nothing signals the semaphore, so the wait never ends.
+
+* **The chain that should signal it is never entered.** `sub_00172FF0` is only called
+  from `sub_001745F8` (0x17466C / 0x1746B4), which is a command dispatcher
+  (`lhu $v1, 0x2($a2)`, dispatch on the command code). `sub_001745F8` has no direct
+  `jal` caller: it is reached through a pointer table (its pointer sits at vaddr
+  `0x2BCF04`, the sibling entry at `0x2BCAFC` holds `0x172FE0`). `sub_00174260`
+  tail-calls `sub_001745F8` and `sub_00172FD8` tail-calls `sub_00172FE0`, and none of
+  them appear in the dispatch history of a healthy run.
+
+* **`sub_00172FE0` is recompiled as dead code.** Its body is a single `jr $ra`; the
+  instruction after it (`sw $zero, 0xDC($a2)` at 0x172FE8) can never run. If the pointer
+  table is dispatched, this handler returns without doing its work.
+
+### 9.4 Diagnostics used (all env-gated, safe to keep)
+
+| Variable | Effect |
+| --- | --- |
+| `GOW_EE_DIAG=1` | EE kernel traces (thread/semaphore/IRQ lifecycle), the live guest pc and the guest call history |
+| `GOW_SIF_DIAG=1` | SIF module loads and RPC binds |
+| `GOW_THREAD_WATCH=<s>` | EE thread snapshot every `<s>` seconds (status, wait reason, wait id, pc, ra) |
+| `GOW_PERF_Diag=1` | `ee_ms / vu_ms / gs_ms / guest_wait_ms / guest_flip_hz` every 5 s |
+| `GOW_FAST_BOOT=1`, `GOW_SKIP_FMV=1`, `GOW_PAD_TEST=1` | the documented quick-start set; they do not change this stop |
+
+### 9.5 Still open
+
+1. Find why the pointer-table chain (`sub_00174260` -> `sub_001745F8` -> `sub_00172FF0`)
+   never runs, so `0x29D8E4` stays 0 and the main loop keeps waiting.
+2. Give `sub_00172FE0` a real body (the recompiler cannot emit a function that starts in
+   the delay slot of a loose `jr $ra`; the `sw $zero, 0xDC($a2)` after it is unreachable).
+3. Find who signals semaphore 6 (`0x30F424`) once the main loop is unblocked.
+4. The runtime still hard-codes USA addresses for this game in `gow_integracion.cpp`
+   (`0x32F1B0 -> 0x32DD30`, `0x2FD930 -> 0x2FC3B0`, `0x2FD968 -> 0x2FC3E8`,
+   `0x29CC90 -> 0x29DF80`, `0x29C838 -> 0x29D918`) and in `gow_espera.cpp`
+   (`0x29C7D0 -> 0x29D8B0`). `gowPanoramicoVBlank` runs on every VBlank without an ELF
+   guard, so on this edition it writes a garbage widescreen factor into `0x7F00` every
+   frame. `gow_espera.cpp` is already inert here (it is guarded by
+   `filename() != "SCUS_973.99"`).
+
+---
+
+## 10. Root cause #5: 73 analyzer "self-modifying code" NOP patches in the JP template
+
+### 10.1 How they got there
+
+`tools/edition/build_edition.py` builds every per-edition recompiler template as
+
+```python
+patches = dict(an_patches)   # analyzer output
+patches.update(ported_patches)  # hand-ported entries
+```
+
+`an_patches` comes from the ELF analyzer's self-modifying-code heuristic: a store whose
+target address lands inside the executable's text range is assumed to be patching code,
+so the analyzer rewrites it to a NOP and records the original bytes in the template.
+For this game that heuristic fires on ordinary stores into `.data` globals, because the
+guest keeps its game state in the same address window.
+
+The USA template was cleaned by hand years ago; the JP template never was:
+
+| Template | Entries | Zero-valued (`0x00000000`) entries |
+| --- | --- | --- |
+| `engine/runtime/config/recomp.template.toml` (USA) | 129 | 1 (`0x1692bc = 0x0`, the legitimate wide-screen NOP) |
+| `games/gow1/recomp-jpn.template.toml` (JP, before this fix) | 202 | **74** |
+| `games/gow1/recomp-jpn.template.toml.bak_widescreen` (JP, after the pseudo-NOPs were removed, before the wide-screen block was dropped) | 129 | 1 (`0x001695E4 = 0x00000000`) |
+| `games/gow1/recomp-jpn.template.toml` (JP, today) | **1** | **0** |
+
+So the JP template went 202 -> 129 (the 73 pseudo-NOPs removed) -> 1 (the wide-screen
+block dropped as well, see 10.3). The USA template still holds its 129 entries.
+
+Restoring the original bytes for the 73 extra zero-valued entries shows that every one
+of them is a plain `sw`/`sh` into a **global variable**, not a code patch. Four of them
+write the GS-finish flag `0x29D8B0`:
+
+| Address | Original instruction | Function |
+| --- | --- | --- |
+| `0x00140A38` | `sw $v0, 0xD8B0($v1)` | `sub_00140980` |
+| `0x00140BA8` | `sw $v0, 0xD8B0($v1)` | `sub_00140A98` |
+| `0x00140D18` | `sw $v0, 0xD8B0($v1)` | `sub_00140C88` |
+| `0x0017A50C` | `sw $v1, 0xD8B0($a0)` | `sub_0017A4C8` |
+
+### 10.2 What they broke
+
+`sub_0017A688` is the guest's GS "swap finished" handshake. It spins on that flag and
+then re-arms it:
+
+```
+0x17A738: lw    $v1, -0x2750($a1)   ; v1 = *(0x29D8B0)
+0x17A73C: addiu $v0, $zero, 1
+0x17A740: beq   $v1, $v0, 0x17A710 ; while (*(0x29D8B0) == 1) spin
+0x17A74C: jal   0x17A5B8
+0x17A754: jal   0x17A4C8           ; re-arm: sets *(0x29D8B0) = 1
+```
+
+With the stores NOP'd the flag never changed value, so the handshake could never
+complete and every later stage that waits on GS completion blocked.
+
+### 10.3 The fix
+
+The 73 pseudo-NOP entries were removed from `games/gow1/recomp-jpn.template.toml`. The
+wide-screen patch block that was still in the file was removed afterwards as well: it was
+the **USA** block `0x169578`-`0x169774`, copied instruction for instruction with only the
+addresses remapped to this build, which broke the boot
+(`[guest-branch:missing-target] source=0x45000000 target=0x45000000`). The full analysis
+is in [jp-widescreen-patch-desync-2026-10-29.md](jp-widescreen-patch-desync-2026-10-29.md);
+the old file is kept as `games/gow1/recomp-jpn.template.toml.bak_widescreen` (129 entries).
+
+What is left in `games/gow1/recomp-jpn.template.toml` is a single instruction patch:
+
+```
+{ address = "0x0021F468", value = "0x8C077F04" },
+```
+
+so the JP template has **exactly one** entry and **zero** zero-valued entries today, while
+the USA template (`engine/runtime/config/recomp.template.toml`) still has its 129 entries
+with the one legitimate wide-screen NOP (`0x1692bc = 0x0`).
+
+Verified in the regenerated runner (the runner sources are build artifacts, not tracked):
+
+* `sub_0017A4C8_0x17a4c8.cpp` emits the store again at `0x17a50c`
+  (`sw $v1, -0x2750($a0)` -> `0x29D8B0`).
+* `sub_00140980_0x140980.cpp` emits `FAST_WRITE32(0x29D8B0u, _value)` at `0x140a38`.
+* `data/gow1/logs/recomp2.log` (2026-10-29 23:00) is the JP build with the current
+  template: exactly **one** `Applied patch at 0x21f468`.
+* `data/gow1/logs/recomp.log` (2026-10-29 20:48) records 129 `Applied patch at` entries,
+  but they are the JP addresses of the template as it was **before** the wide-screen block
+  was dropped (`0x169578`-`0x169774` plus `0x21f468`, exactly the address set of
+  `recomp-jpn.template.toml.bak_widescreen`). The USA template's own 129 addresses
+  (`0x169250`-`0x16944C` plus `0x21e4f0`) appear nowhere in that log, so it is an older
+  JP build and not the USA one - it does not describe the current JP template.
+
+### 10.4 Correction to chapter 9: the `jal` target arithmetic
+
+Chapter 9's "this function has no caller" conclusions were derived from a plain
+`PC + 4 + index*4` computation and are wrong. The PS2 EE (R5900) computes a J/JAL target as
+
+```
+target = (((PC + 4) & 0xF0000000) | (index26 << 2)) & 0x1FFFFFFF
+```
+
+i.e. the region nibble comes from `PC+4` and only the low 29 bits survive. The
+recompiler already implements this (`buildAbsoluteJumpTarget` in
+`engine/runtime/PS2Recomp/ps2xRecomp/include/ps2recomp/control_flow_utils.h`), and the
+runtime log confirms it: the seventeen registration calls in `sub_00185A98` all carry the
+same instruction word and therefore all land on the same target `0x186700`, with the
+distinct return addresses `0x185B18 .. 0x185C18` visible in the `[eewatch]` trace.
+
+Corrected call graph:
+
+| Callee | Called from |
+| --- | --- |
+| `sub_00172FF0` (increments `0x29D8E4`) | `0x17466C`, `0x1746B4` (inside `sub_001745F8`) |
+| `sub_00173030` (decrements `0x29D8E4`) | `0x1730F0`, `0x173458`, `0x173618`, `0x1736D0` |
+| `sub_00185A98` (registers the handlers) | `0x21D6F0` |
+| `sub_00186818` (event pump) | `0x185A08` (inside `sub_001859E8`) |
+| `sub_0017A4C8` (re-arms the GS flag) | `0x17A754` (inside `sub_0017A688`) |
+| `sub_001859E8` (sets `0x29D8F8`) | registered as event id 888 at `0x185BF4` |
+| `sub_00185A78` (clears `0x29D8F8`) | registered as event id 999 at `0x185C04` |
+| `SignalSema(0x30F424)` | `0x27D794` (inside `sub_0027D6B0`), reached from `0x22F760` |
+
+### 10.5 How the main thread is supposed to be woken
+
+`0x29D8F8` is not an interrupt flag; it belongs to the game's own event system:
+
+* `sub_00185A98` fills a 20-entry table at `0x336AE0` with `(id, handler)` pairs through
+  `sub_00186700(id, handler)`. The 64-bit `daddu` (`SPECIAL` function `0x2D`) copies the
+  id into `$t0` and the handler into `$a1`; the slots are kept sorted by id.
+* `sub_001867B8(key)` binary-searches that table and returns the handler registered for
+  an id.
+* `sub_00186818` is the pump: it looks the handler up and calls it.
+* `sub_001859E8` (event id 888) sets `*(0x29D8F8) = 1` and then calls the pump again.
+
+So the main thread's spin at `0x186180` (`beql $v0, $zero, 0x185F00` on
+`*(0x29D8F8)`) waits for the event system to deliver event id 888, which is the
+"GS frame finished" notification. With the GS-finish stores NOP'd, that notification
+could never be produced.
+===== END FILE =====
+===== FILE: jp-edition-port-2026-10-29.md | Size=7329 | Hash=C5BA143F87AD =====
+# The Japanese edition (SCAJ_973.99): a second build of the game
+
+**What was wrong.** The profile of the game accepts the Japanese disc since `c85b196`, and the runtime registers
+the overrides of both boot ELF names since `c2993a4` (patch 30). But the *recompiled program* was still the USA
+one: the pipeline always took the function map and the recompiler template of the runtime checkout
+(`engine/runtime/config/funcmap.csv`, `engine/runtime/config/recomp.template.toml`), and both are the addresses
+of the USA build. The Japanese disc ran the USA code with the USA addresses, which is why the game stopped at the
+first jump to an address that is not a function of the USA map:
+
+```
+[guest-branch:missing-target] kind=DirectJump target=0x29a4ac
+```
+
+`0x29a4ac` is inside `sub_0029A4A8` (0x29A4A8-0x29A700) in the USA map, and in the Japanese ELF it is an ordinary
+instruction (`daddu $t3, $v0, $zero`), not the start of a function.
+
+**What the two builds are.** The Japanese disc is not a translation of the USA one: it is a different compile of
+the same program. The ELF has no symbol table (the USA one has none either), the entry point is the same
+(0x00100008), and the first 0x130000 bytes of code sit at the same addresses. From there the addresses drift:
+the Japanese build has more code (the localized strings and the different data move the code), so the shift grows
+step by step to +4288 bytes at the end of `.text`.
+
+Measured on this machine (`tools/edition/remap_edition.py`, the two function maps aligned by the order of the
+functions and their size):
+
+| region | functions | the same size | shift |
+|---|---|---|---|
+| 0x00100000-0x00130000 | 412 | 100 % | 0 |
+| 0x00130000-0x00190000 | 1 574 | 12 % | +752 … +1024 |
+| 0x00190000-0x00230000 | 1 876 | 4 % | +2464 … +3856 |
+| 0x00230000-0x00260000 | 1 634 | 43 % | +4272 … +4280 |
+| 0x00260000-0x0029CC64 | 806 | 49 % | +4280 … +4400 |
+
+The alignment gives 6 258 function pairs, of which **6 094 (97.4 %) have exactly the same size**: the programs are
+the same function by function, and only the addresses moved. That is what makes the port possible.
+
+**What was done.**
+
+1. **The function map of the Japanese build** (`games/gow1/funcmap-jpn.csv`, 6 507 functions). The map of a retail
+   ELF has to be discovered: the runtime's `tools/waffle/find_functions.py` does it with constants of the USA ELF
+   hard-coded. `tools/edition/build_edition.py` does the same with the geometry read from the ELF (`.text`,
+   `.data`, `.rodata` from the section headers), which gives the 6 308 function starts of the Japanese build
+   (every `jal` target, plus the `j` targets, the data pointers and the addresses built in code that sit on a
+   function boundary).
+
+2. **The names of the SDK functions.** A retail ELF has no symbols, so the analyzer has nothing to name. The
+   analyzer of the runtime (`ps2_analyzer`) can import a function map, but no command line reached it: patch 31
+   adds `--map <csv>` (import a function map before the analysis) and `--csv-out <csv>` (write the analysed map).
+   With the map, the embedded SCE symbol database recognises 384 functions of the Japanese build by their code
+   (`sceMpegCreate`, `sceMpegInit`, `sceIpuInit`, `memclr`, …), which is what the stubs of the template need: the
+   recompiler matches a stub by the name of the function (`PS2Recompiler::isStubFunction`,
+   `ps2_recompiler.cpp:2190`), so the same names work on the other addresses.
+
+3. **The recompiler template of the Japanese build** (`games/gow1/recomp-jpn.template.toml`). The analyzer writes
+   the whole configuration of a build (stubs, entry points, MMIO accesses, instruction patches, performance
+   hints). `build_edition.py` merges it with the decisions of the USA template:
+   - the 78 stubs the game keeps (by name; the 4 the analyzer adds and the game does not want — `fabs`, `floor`,
+     `rand`, `sin` — are left out, as in the USA template);
+   - the 129 instruction patches of the USA template, carried over to the addresses of this build (all 129 map
+     without a conflict): the widescreen patch of the camera projection (`0x169250` → `0x169578`) and the rest;
+   - the 235 MMIO accesses the analyzer found in this build (the 227 of the USA template that map onto it are
+     added to them).
+
+4. **The overrides of the Japanese build** (`games/gow1/gow_overrides-jpn.cpp`). `engine/runtime/src/gow_overrides.cpp`
+   replaces game functions by their guest address. `tools/edition/port_overrides.py` rewrites those 56 calls with
+   the addresses of this build (52 moved, 3 of them in a function whose size changed, none dropped). The game
+   globals the diagnostics read are not functions: they cannot be carried over and are left as they are, so the
+   diagnostics that read them show the values of the other build (the calls that *write* them are behind an
+   environment variable).
+
+5. **The pipeline** (`tools/pipeline/build.ps1`). The profile can give an edition its own configuration
+   (`games/gow1/game.toml`):
+
+   ```toml
+   [runtime.editions.jpn]
+   recompiler_template = "recomp-jpn.template.toml"
+   function_map = "funcmap-jpn.csv"
+   overrides = ["gow_overrides-jpn.cpp", "src/gow_pad2_packet.h", "src/gow_gs_replay.h"]
+   ```
+
+   The values of an edition are relative to the profile's folder (`games/gow1`), the values of `[runtime]` to the
+   runtime checkout. The recompile stage takes the template and the map of the edition of the executable it
+   recompiles (`data/<game>/languages.json`), and the sync stage copies the overrides of the edition. The sync
+   stage also removes the generated files of the previous edition (`sub_*.cpp`, `entry_*.cpp` that the new
+   recompile did not produce): without that, the two builds are linked together.
+
+**How it was verified.**
+
+- The patch chain `01..31` applies cleanly to the pinned runtime commit and the working copy of the runtime is
+  exactly the tree of the chain (`git apply --cached` over a temporary index, the same check the `fetch` stage of
+  the pipeline does).
+- The function map of the Japanese build is a partition: 6 507 functions, no overlap, no gap inside `.text`.
+- The template of the Japanese build has the same 78 stubs as the USA one and 202 instruction patches (129 ported
+  + 73 found by the analyzer), all of them at addresses that are function starts of the Japanese map.
+- The recompile of the Japanese ELF produced 6 510 files (the USA build: 6 418) and the runner was built from
+  them.
+
+**What is still open.**
+
+- The frame rate of the Japanese build cannot be compared with the USA one on this machine: the GPU of the i3-4170
+  has no OpenGL 4.6, so the hardware renderer is off and the software renderer runs (the same for both builds).
+- The addresses of the game globals in the overrides are still those of the USA build (diagnostics only).
+- The `text_sha1` of the profile covers the USA `.text`; the Japanese build has its own value (already in
+  `[[editions]]`).
+
+**The tools** (all in `tools/edition/`, they work on any edition of any game):
+
+| tool | what it does |
+|---|---|
+| `build_edition.py` | the function map and the recompiler template of an edition, from its own ELF |
+| `remap_edition.py` | the address of one edition in the other one |
+| `port_overrides.py` | the runtime overrides of an edition, with its addresses |
+
+===== END FILE =====
+===== FILE: jp-widescreen-patch-desync-2026-10-29.md | Size=6398 | Hash=AC1261564405 =====
+# The Japanese template carried the USA widescreen patch verbatim, and that deadlocked the boot
+
+**What was wrong.** `games/gow1/recomp-jpn.template.toml` had 129 instruction patches. 128 of them belonged to one
+block, `0x169578`–`0x169774`, and that block was the **USA** widescreen field-of-view patch
+(`engine/runtime/config/recomp.template.toml`, `0x169250`–`0x16944C`) copied instruction for instruction: only the
+addresses were remapped to the Japanese build, the values were not. A patch that re-emits instructions has to be
+re-derived from the target build: it inserts three instructions (`lui`/`ori`/`mtc1` that replace the hard-coded
+0.75 with 0.5675) and moves the rest of the block, so every value in it is "the original word at another address".
+
+**Why it broke the boot.** The block covers the whole body of `sub_00169560` (`0x169560`–`0x169778`). With the USA
+values in place the recompiler emitted that function with the wrong instruction at the wrong address, and the error
+is visible by comparing the generated file with the ELF:
+
+| address | what the generated code does | what the ELF says |
+|---|---|---|
+| `0x1695A4` | `jal 0x183B88`, returns to `0x1695AC` | `div.s $f0, $f0, $f1` |
+| `0x169598` | `lwc1 $f0, 0xF8($v0)` | `jal 0x183F88`, returns to `0x1695A0` |
+
+120 of the 128 instructions of that function did not match the ELF. `0x1695AC` is the address of a branch delay
+slot, so the callee returned into the middle of a computation; from there the stack pointer of every frame stopped
+matching its prologue, and eventually a `jr $ra` loaded `0x45000000` (the float `2048.0`) from a slot that held
+data, not a return address. The scheduler reported
+
+```
+[guest-branch:missing-target] kind=DirectJump op=EE scheduler source=0x45000000 target=0x45000000
+```
+
+and made the main thread dormant; the second thread was waiting on semaphore 5 (created with `init=0`), so the game
+was stuck on its boot splash with `guest_flip_hz=0` and 96 % of the EE clock spent in `guest_wait`.
+
+**How it was found.** `GOW_CALL_RING=1` (a ring of the last 1024 guest functions the dispatcher entered, dumped on
+dormancy) plus a stack dump at the missing target, then `PS2X_STRICT_RETURN_DIAGNOSTICS=ON` so that every `jr $ra`
+goes through `dispatchGuestBranch` and prints its site:
+
+```
+src=00169770 dst=45000000 ra=45000000 sp=01fffbe0 kind=4
+```
+
+`0x169770` is the delay slot of `jr $ra` at `0x16976c`, the epilogue of `sub_00169560`. Comparing the generated
+file of that function with the ELF word by word gave the table above.
+
+**The fix.** The 128 instruction patches of `[0x169578, 0x169778)` were removed from
+`games/gow1/recomp-jpn.template.toml` (the old file is kept as `recomp-jpn.template.toml.bak_widescreen`). The
+Japanese build now runs the original 4:3 projection code; the widescreen patch has to be re-ported from the
+Japanese instructions (insert the three constants, shift the block, keep the `jal` targets of **this** build) before
+it can come back.
+
+**Verification.**
+
+- `sub_00169560_0x169560.cpp` now matches the ELF: 0 mismatching instructions (was 120), and the call at
+  `0x169598` is `jal 0x183F88` returning to `0x1695A0`.
+- The `0x45000000` deadlock is gone: no `missing-target` for `0x45000000`, and the main thread no longer goes
+  dormant. That deadlock was the widescreen block (a branch into a float constant); it is not the RPC stall below,
+  which is a different thing. The guest presents frames now as well (`guest_flip_hz` 18.20 Hz in
+  `data/gow1/logs/health-20261030-133537/err.log`), which was not the case when this was written.
+- `tools/edition/audit_patches.py` (new) compares an edition's instruction patches with its ELF: `equal`,
+  `shifted` (the value is the original word at `addr - 4n`, i.e. a block re-emission) and `other` (a real patch).
+  It is how the 108 shifted entries were identified.
+
+**What the boot screen looked like (before the RPC fix).** After the widescreen fix the guest ran a sustained loop
+but **never presented a frame**: `guest_flip_hz` stayed 0.00, `gs_ms`/`upload_ms` stayed near zero (no draw work
+reached the GS) and the screen kept showing the boot splash.
+
+The `TEMP DIAGNOSTIC` block of `EeScheduler.cpp` that watched 48 queue counters on every dispatch (and printed the
+`[gow-queue]` flood) was hiding the shape of the loop: with `GOW_QUEUE_DIAG` now required for it, the EE drops from
+100 % busy to ~12 %, `guest_wait_ms` ≈ 4200 of 5000 and the steady state is one line repeating:
+
+```
+[ee-diag] dispatch irq intc cause=2 handler=00183328   (VBlank: toggles 0x2AD8B8, ++0x2AD8B4, ++0x336AD8, eret)
+[ee-sys] t=1 num=0x64 ...                              (cache writeback)
+[ee-diag] dispatch irq intc cause=0 handler=001831d8
+[ee-sys] t=1 num=0x45 a0=00000006 a1=01fffec0          (PollSema(6))
+```
+
+So VBlank and the frame counter worked; the game was polling **semaphore 6** (created at boot with `init=0`) once
+per frame and, in the state before the RPC fix, no signal ever reached it. The missing producer was not a missing
+guest thread: the runtime never gave the RPC client a completion semaphore to signal in the first place.
+
+**Root cause and fix (2026-10-30).** `SifBindRpc()` set `client->hdr.sema_id = -1`, so the client never got a
+completion semaphore; `SifCallRpc` then fell back to `endParameter` (0) and `signalRpcCompletionSema(runtime, 0)`
+returns false for `semaId == 0`, so the blocking `SifCallRpc` of the `libmc2` memory-card client never completed.
+The fix is in `engine/runtime/PS2Recomp/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp` (`SifBindRpc()`, line 347: it
+creates the semaphore at bind time through the scheduler and publishes its id in `client->hdr.sema_id`) together with
+`Syscalls/Helpers/State.h` (`RpcClientState::semaId`). With it the `[gow-rpc]` lines print real ids
+(`sema=12 / 3 / 4` instead of `sema=0`), and the game leaves the boot screen on its own — no `GOW_POKE_SEMA=6` — and
+reaches the title screen.
+
+**What is still open.** The guest does present frames now (`guest_flip_hz` 18.20 Hz in
+`data/gow1/logs/health-20261030-133537/err.log`), and the blocker behind the boot screen was the RPC
+completion-semaphore bug, not the widescreen block. What is open now is the picture after that title screen: the
+scene renders nearly black. That is a separate bug, tracked in
+`docs/research/black-screen-battle-plan-2026-10-30.md` (§8.4, and the §9 conclusion).
+
+
+===== END FILE =====
+===== FILE: LANZADOR.md | Size=13813 | Hash=7E90D0A81F87 =====
+# God Of War: Tobiichi Launcher
+
+Lanzador gráfico del port (`launcher/`, C++20 y Qt 6 Quick). Guarda los ajustes y arranca `ps2EntryRunner` con
+las variables de entorno que les corresponden. La interfaz está en turco, inglés y español (`qml/Textos.js`).
+
+## Compilar y ejecutar
+
+```sh
+cmake -S launcher -B launcher/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+ninja -C launcher/build
+launcher/build/tobiichi-launcher             # --jugar: arranca el juego con los ajustes guardados
+```
+
+Requiere Qt ≥ 6.5 (Core, Gui, Qml, Quick, QuickControls2; módulos QML Controls, Dialogs, Effects, Shapes y
+Particles). En "Otros" crea la entrada del menú de aplicaciones (`~/.local/share/applications/
+tobiichi-launcher.desktop`, con la acción "Jugar ya" = `--jugar`) y un acceso directo en el escritorio.
+
+## Dónde guarda cada cosa
+
+| Qué | Dónde (Linux) |
+|---|---|
+| Ajustes | `~/.config/Tobiichi/Launcher.conf` (`[ajustes]`) |
+| Registro de la última partida (stdout + stderr) | `~/.local/share/Tobiichi/Launcher/registros/ultimo.log` (la anterior, `anterior.log`) |
+| Icono generado (omega con la fuente Cinzel) | `~/.local/share/Tobiichi/Launcher/icono.png` |
+| Imagen de portada elegida por el usuario (copia) | `~/.local/share/Tobiichi/Launcher/portada-<ms>.<ext>` |
+| Caché de sombreadores del GS | `~/.cache/Tobiichi/Launcher/sombreadores` (`PS2X_GS_SHADER_CACHE_DIR`) |
+| Tarjeta de memoria | `mc0/` junto a `SCUS_973.99` (como siempre) |
+
+El juego se ejecuta con la carpeta de datos del lanzador como directorio de trabajo. Al arrancar crea ahí `mc0/` y
+`mc1/` vacías (rutas por defecto antes de cargar el ELF); las partidas van a `mc0/` junto al ELF.
+
+## Controles
+
+Las teclas son configurables: dos teclas o botones del ratón por acción y grupos Movimiento, Combate, Poderes,
+Menús y Avanzado (stick derecho y clics de stick).
+
+- Clic en el hueco y luego la tecla o el botón del ratón (una capa a toda la ventana recoge también los clics).
+  Escape cancela; clic derecho borra.
+- La tecla se toma por su posición física (código de escaneo de X/Wayland → tecla GLFW, `Teclas.js`), igual que
+  GLFW en el juego, así que también vale en teclados turcos.
+- Las teclas repetidas se marcan en ámbar con las otras acciones, salvo la pareja intencionada esquiva + R2 (Ctrl).
+  F1/F2/F11 se avisan como reservadas.
+- El mapa se guarda en `teclas` (JSON) y va al juego en `TOBIICHI_TECLAS` (ver `CONTROLES.md`).
+- Magias con nombre (1 Poseidón, 2 Medusa, 3 Zeus, 4 Hades) y Espada de Artemisa con clic central (L1 + R1).
+  - Un mapa guardado sin `poseidon` es de antes: `Teclas.leer` quita 1-4 de la cruceta y las magias toman sus
+    teclas por defecto; lo demás se conserva.
+  - La cruceta queda en el grupo "Menús" (flechas).
+- Pruebas: `qmltestrunner -import <dir con Tobiichi/qmldir> -input launcher/pruebas/tst_teclas.qml`. El qmldir de
+  `launcher/build/Tobiichi` no sirve tal cual (`prefer :/qt/qml/...` apunta a recursos que solo están dentro del
+  ejecutable); vale una carpeta `Tobiichi/` con `qml/*.qml`, `qml/*.js` y ese qmldir sin las líneas `prefer` y
+  `typeinfo`. Las pruebas cubren:
+  - captura de una tecla y de un botón del ratón;
+  - Escape;
+  - conflictos y borrado;
+  - esquema por defecto.
+
+## Trucos
+
+La pestaña "Trucos" elige los trucos activos al arrancar (ajuste `trucos`, separados por comas; "Apagar todos" lo
+vacía). En la partida, **F2** abre el menú de trucos del juego y los cambia al momento (ver
+[`CONTROLES.md`](CONTROLES.md#menú-de-trucos-f2)); lo que se cambia ahí no vuelve al lanzador. Con seis pestañas,
+cada pestaña mide lo que su texto (14 px): repartidas a partes iguales, "PERFORMANCE" se montaba sobre "GRAPHICS".
+
+## Imagen de portada
+
+En "Otros" (o arrastrándola a la ventana) se puede poner una imagen propia en la portada (p. ej. Origami Tobiichi,
+que da nombre al port). El repositorio no incluye ninguna: el personaje tiene derechos de autor.
+
+- Se copia a la carpeta de datos, así que no depende del archivo original.
+- Cubre la portada sin deformarse. "Posición" la sube o la baja hasta un 40 % de la zona, para dejar la cara en el
+  hueco central.
+- El borde superior se funde con el fondo (máscara de `MultiEffect` con `maskSpreadAtMin`; sin dispersión la
+  máscara es un umbral duro).
+- Se oscurece arriba (título) y abajo (estado y botón). "Brillo" la oscurece entera.
+
+## Archivos del juego
+
+- **ELF** (`SCUS_973.99`): se comprueba con el CRC de PCSX2 (XOR de las palabras de 32 bits) = `D6385328`.
+- **Datos**: la ISO elegida (`GOW_ISO`) o, si no hay, la que buscaría el juego (`../God of War.iso` respecto al ELF
+  o la primera `.iso` de su carpeta), o los archivos extraídos (`GODOFWAR.TOC` y `PART1.PAK`).
+- **Ejecutor**: `ps2EntryRunner`. `rutasDetectadas()` busca el ELF y `PS2Recomp/build/ps2xRuntime/ps2EntryRunner`
+  hacia arriba desde la carpeta del lanzador.
+
+## Variables que pasa al juego
+
+Las de rendimiento son las de `run_gow.sh` (`PS2X_GS_GPU`, `GOW_EE_CICLOS=50`, `PS2X_VU1_HILO`,
+`PS2X_GS_PRESENT_BUZON`, y en Linux `PS2X_GS_DIRECT_PRESENT=1`, la presentación compartida...). Si una ya está en el
+entorno del usuario, se respeta.
+
+| Ajuste | Variable |
+|---|---|
+| Tarjeta gráfica (Linux) | NVIDIA propietaria: `__NV_PRIME_RENDER_OFFLOAD=1`, `__GLX_VENDOR_LIBRARY_NAME=nvidia`; otra no predeterminada (Mesa): `DRI_PRIME=pci-0000_BB_DD_F`; "Automática": nada |
+| Tarjeta gráfica (Windows) | `HKCU\Software\Microsoft\DirectX\UserGpuPreferences`, `GpuPreference=1/2;` para el ejecutor |
+| Pantalla completa / ventana | `TOBIICHI_PANTALLA=completa\|ventana`, `TOBIICHI_ANCHO`, `TOBIICHI_ALTO` |
+| Relación de aspecto | `TOBIICHI_PANORAMICO=16:9\|16:10\|21:9` (sin variable: 4:3), `TOBIICHI_ASPECTO=auto\|estirar` |
+| Escalado | `TOBIICHI_FILTRO=fsr\|bilineal\|pixel`, `TOBIICHI_NITIDEZ` (pasos de RCAS, 0-2), `TOBIICHI_FXAA=1` |
+| Límite de FPS / VSync / contador | `TOBIICHI_VENTANA_FPS` (0 = sin límite), `TOBIICHI_VSYNC=1`, `TOBIICHI_FPS_GOSTER=1` |
+| Opciones | `GOW_SKIP_FMV=1`, `GOW_FAST_BOOT=1` (o sin ellas), `TOBIICHI_DMC5_CONTROLS=1\|0` (esquema del mando), `TOBIICHI_ESC_SALIR=0\|1`, `GOW_ICONOS_ESTILO=teclado\|xbox\|original` (iconos de botones; sin la variable, automático), `GOW_CANCELAR=1\|0` (combate ágil, pestaña "Controles"; ver [`CONTROLES.md`](CONTROLES.md#cancelar-animaciones-combate-ágil)) |
+
+El arranque rápido viene desactivado y los ajustes de la versión 2 (`versionAjustes`) lo desactivan una vez en las
+instalaciones anteriores: daba por terminada la animación de entrada de cada vídeo al cargar el nivel, así que se
+cortaba la frase de Kratos al principio ("The gods of Olympus have abandoned me") y la espera de los demás vídeos.
+| Teclado y ratón | `TOBIICHI_TECLAS` con el mapa de la pestaña "Controles" ([`CONTROLES.md`](CONTROLES.md#teclado)) |
+| Trucos | `TOBIICHI_TRUCOS=inmortal,un_golpe,...` (los activos al arrancar, pestaña "Trucos") y `TOBIICHI_IDIOMA=tr\|en\|es` (idioma del menú F2) |
+| Siempre | `TOBIICHI_TITULO=God of War`, `TOBIICHI_ICONO=<icono.png>`, `TOBIICHI_PANEL=0` (panel de depuración oculto, F1 lo abre) |
+
+## Lado del runtime
+
+### Ventana y presentación (`ps2_runtime.cpp`, espacio `presentacion`)
+
+Sin las variables todo queda como antes (`run_gow.sh` no las usa).
+
+- **Pantalla completa**: `SetWindowSize(monitor)` + `ToggleFullscreen()`, es decir, `glfwSetWindowMonitor` con el
+  modo de vídeo actual: no cambia la resolución. `ToggleBorderlessWindowed` de raylib solo quita el marco y KWin
+  (XWayland) dejaba la ventana en 922x1074 en una pantalla de 1920x1200. F11 alterna; al volver se recupera el
+  tamaño de ventana. En pantalla completa se oculta el cursor.
+- **Proporción**: `TOBIICHI_ASPECTO=auto` usa 4:3, el aspecto de `TOBIICHI_PANORAMICO` o 16:9 si el juego tiene
+  activado su propio modo panorámico (0x29CC90). Sin la variable se conserva la proporción de píxeles del GS
+  (640x448, 1,43), la de antes. El rectángulo de destino va en píxeles enteros.
+- **Escalado**: sombreadores GLSL 330 en el hilo principal (raylib).
+  - `fsr`: EASU de AMD FSR 1.0 (12 texeles con `texelFetch`, mismo núcleo de Lanczos aproximado) a la resolución
+    de destino en una textura, y RCAS 1:1 a la pantalla.
+  - `bilineal`: muestreo bilineal limitado a la zona válida (el cuadro mide 640x512 y el GS llena 640x448).
+  - `pixel`: el dibujo de antes.
+  - `TOBIICHI_FXAA=1` suaviza a 640x448 antes de escalar.
+  - Los pasos fuera de pantalla solo se rehacen con un cuadro nuevo o un cambio de tamaño.
+  - Si un sombreador no compila se usa el dibujo de antes.
+- **Contador** (`TOBIICHI_FPS_GOSTER=1`): cuadros del juego (`g_gowGuestFrames`, entradas a `GOW_PERF_FRAME_PC`) y
+  de la ventana (`GetFPS`).
+- `TOBIICHI_ESC_SALIR=0`: `SetExitKey(KEY_NULL)`; con el teclado clásico Escape es el círculo del mando.
+- Pruebas: `TOBIICHI_CAPTURAS=20,50` guarda `ventana_20.png`... (la ventana tal como se ve) en la carpeta de
+  trabajo.
+
+### Pantalla panorámica (Hor+)
+
+Basada en el parche "Widescreen 16:9" de PCSX2 para `SCUS-97399_D6385328` (nemesis2000 y CRASHARKI). El juego tiene
+un modo panorámico propio (`sub_001B5A98`: aspecto 16/9 en 0x32F1B0 y en los modos de pantalla 0x2FD930/0x2FD968,
+indicador 0x29CC90) que recorta la imagen por arriba y por abajo. El parche reescribe la proyección de la cámara
+(`sub_00169238`, 0x169250-0x16944C) para ampliar el campo de visión horizontal por 0,75 × aspecto, y además:
+
+- fija los tres aspectos;
+- pone el indicador del juego a 1;
+- escribe 0x304D94 = 2;
+- hace que el reproductor de vídeo reciba 0 (0x21E4F0);
+- en el fondo del menú (0x29CC50 = 1) usa 0,5625 en vez de 0,75 (recorte vertical).
+
+En un port recompilado el código no se puede parchear en memoria, así que:
+
+1. **Al recompilar**, `config/recomp.template.toml` aplica las 128 palabras del parche a `sub_00169238`. En
+   0x1692B8/0x1692BC, `lwc1 $f1, 0x7F00($zero)` + `nop` sustituyen a `lui $at, 0x3F40` + `mtc1`: el factor F
+   se lee de memoria. 0x21E4F0 pasa a `lw $a3, 0x7F04($zero)`. 0x7F00-0x7F07 es memoria del núcleo que el juego no
+   usa; el runtime solo usa 0x2F0/0x2F8 y la tabla de syscalls en 0x11F80.
+2. **En el runtime**, `gowPanoramicoVBlank` (`Kernel/EeScheduler.cpp`) escribe F y el indicador de vídeo al
+   arrancar el planificador y en cada VBlank.
+   - **Sin `TOBIICHI_PANORAMICO`**: F = 0,75 (o 0,5625 si el juego está en su modo 16:9; si no, 1/aspecto), y el
+     indicador de vídeo = 0x29CC90. F × aspecto da exactamente 1,0 (`0x3F800000`, comprobado en el host), así que
+     la proyección da lo mismo bit a bit que el código original.
+   - **Con `TOBIICHI_PANORAMICO=A`**: hace lo mismo que el parche, con A en lugar de 16/9 y F = 1/A en el fondo
+     del menú.
+
+El HUD y las pantallas 2D se estiran en horizontal (el parche tampoco los corrige). Con un ejecutor generado sin
+estos parches, el runtime escribe en 0x7F00/0x7F04 sin efecto (el código original no lee ahí) y solo queda el modo
+panorámico del juego, con recorte.
+
+### Resolución de dibujo e imagen nítida (13 de octubre de 2026)
+
+- **Resolución de dibujo** (`resolucionInterna`: `auto` o `1`..`8`) → `PS2X_GS_ESCALA`. Automático:
+  `floor(alto / 448)` entre 2 y 8, con el alto de la pantalla en pantalla completa o el de la ventana; 1080p y
+  1200p dan 2×, 1440p 3×, 4K 4×, 8K 8×. Cada opción muestra la imagen que produce (2× · 1024×896); 4× y 5× avisan de
+  que necesitan una GPU potente y 6× y 8× de que son experimentales. El resumen de la portada muestra la escala.
+- **Imagen nítida** (`imagenNitida`, activada) → `PS2X_GS_NITIDO=1`, o `0` si se apaga.
+- **Resolución dinámica** (`escalaDinamica`, activada) → `PS2X_GS_ESCALA_DINAMICA=1`: la resolución elegida es el
+  tope. Versión 3 de los ajustes: `resolucionInterna` pasa a `"2"` (2× por defecto, a petición del usuario) y la
+  dinámica se activa una vez.
+- Detalles del GS en [`RENDERIZADO.md`](RENDERIZADO.md#resolución-interna-supermuestreo). Si la imagen supera el
+  destino, la presentación la reduce por área (sin FXAA ni EASU; RCAS sigue afilando con FSR).
+- Rendimiento medido en la RTX 4050 Laptop (cubierta del barco, imagen nítida): 1× 60 FPS; 2× 40-60 FPS con la
+  GPU al 100 %; 3× 18-24 FPS. La escala automática sigue a la pantalla y no a la potencia de la GPU, como se pidió:
+  en equipos modestos hay que bajar a 1×.
+
+## Verificado (12 de octubre de 2026, Radeon 680M, pantalla 1920x1200)
+
+- `logs/perf_lanzador2`: 150 s con `GOW_PAD_TEST` y las variables del lanzador (pantalla completa, 16:10, FSR + FXAA,
+  contador).
+  - Guarda de imagen: OK.
+  - Velocidad del juego 1,00.
+  - Ventana 105-120 FPS.
+  - Juego 60 en el menú y 30 en la partida, con la GPU integrada al 90-100 % (limita el rasterizado del GS).
+  - Sonido: tempo 1,00 y sin vaciados.
+- Capturas de la ventana: 1920x1200, imagen 16:10 sin bandas; los personajes y la cara de Kratos del menú con
+  proporciones correctas (Hor+), el HUD estirado.
+- Lanzador de punta a punta (`--jugar`):
+  - encontró el ELF (CRC correcto), la ISO y el ejecutor;
+  - el juego arrancó a pantalla completa 1920x1200;
+  - el registro quedó en `registros/ultimo.log`.
+- Recompilación: con `config/recomp.template.toml` el recompilador genera exactamente los 6418 archivos de
+  `generated2` (0 diferencias). Sin las palabras nuevas también: el `generated2` de antes salía igual.
+
+### Vídeos desactivados por defecto (13 de octubre de 2026)
+
+Ajustes v5: `saltarVideos` pasa a `true` una vez (`GOW_SKIP_FMV=1`). A petición del usuario, los vídeos se retoman
+después de optimizar la partida. `run_gow.sh` usa el mismo valor por defecto.
+
+La resolución dinámica también baja un paso cuando la media de cuadros del juego cae por debajo de 55. Ver
+`RENDIMIENTO.md`, "Portátil en ahorro de energía con la iGPU".
+
+===== END FILE =====

@@ -1,0 +1,878 @@
+﻿===== FILE: optimization-tasks-2026-10-29.md | Size=19432 | Hash=C9E175191E73 =====
+# 《战神1》PC 移植性能优化任务书（i3-4170）
+
+**日期**：2026-10-29 · **依据**：`docs/performance-audit-i3-4170.md`（30 项审查发现，行号已逐条核实）
+**执行人**：AI 代理 / 维护者 · **开工前必读**：`AGENTS.md`（契约与测试协议）、`engine/README.md`（补丁表 01-44）
+
+---
+
+## 一、背景与硬性约束
+
+本项目把《战神1》（PS2，SCUS-973.99）的 MIPS R5900 代码经 PS2Recomp 静态重编译为 C++ 并原生运行，
+PS2 硬件（GS/VU1/IOP/声音/手柄/记忆卡）全部由原生代码替换。目标机器为 i3-4170：**2 核 4 线程
+Haswell 3.7GHz**，支持 AVX2/FMA/SSE4.2，**无 AVX-512**，L3 仅 3MB，DDR3-1600 双通道（约
+25.6GB/s），iGPU 为 **OpenGL 4.3 上限**。由此得出四条设计推论，全部任务的取舍都以它们为准：
+
+1. **带宽与 L3 是第一瓶颈**——消除内存拷贝的收益普遍高于增加 SIMD 运算；
+2. **4 个硬件线程已被占满**（GameThread=EE、VU1 worker、GSThread、音频），热路径上的任何额外工作
+   都直接挤压帧预算，忙碌等待和多余锁是重点打击对象；
+3. **编译并行度 = 4**，任何巨型单一翻译单元（unity 超大 TU、13MB 生成文件）都是构建时长杀手；
+4. GL 代码**禁止**把 `glBufferStorage`/持久映射（GL 4.4 特性）作为唯一路径，必须用 4.3 兼容写法。
+
+**红线（不可违反）**：
+- VU1/GS/音频数值**位精确性**不得改变：`GOW_VU1N_VERIFY`、vu1_x64 fuzz digest、`GOW_SND_VERIFY`
+  必须全过；VU1 乘加不用 FMA 是位精确要求，不得"顺手优化"；
+- AGENTS.md 契约不得破坏：pipeline 输出协议（`=== <step> ===`、`@@progress`）、configure-skip 签名
+  （新增配置期读取必须进 `gow-configure.sig`）、LoadingScreen 步骤文本前缀；
+- 每项改动一个补丁：`engine/patches/NN-*.patch`，英文注释，头部写明 what/why/measured；改动运行时
+  语义的（重编译器输出、VU1 生成规则）必须在头部注明"needs the recomp stage again"；
+- 全部改动只用 i3-4170 具备的能力：SSE4.2/AVX2/FMA、OpenGL 4.3，不引入 AVX-512。
+
+**度量协议**：`build.cmd -Stages configure,build` 构建（本机首次会下载 llvm-mingw clang）；
+`GOW_PERF_DIAG=1` 每 5 秒打印 ee/vu/gs/iop/guest_wait 毫秒与 host_hz；`TOBIICHI_FPS_GOSTER=1`
+显示帧率；战斗段统一用 optimize 手柄脚本 t=75-125s，记录平均/最低帧；热函数用
+`tools/profile/sampler.cpp` 采样（GameThread=EE、VIF1/VU1 worker、GSThread）。**GS 渲染类改动必须
+AMD 与 NVIDIA 双测**（AGENTS.md 已知坑：AMD OpenGL 驱动对状态切换敏感）。
+
+---
+
+## 二、阶段一：已完成（补丁 32-38，待实机测量）
+
+以下优化已直接升级进 `engine/runtime` 源码，并通过补丁链闭环验证：每个补丁 `git apply -R` 反向
+校验通过；从 pinned HEAD 克隆后按序正向应用全部 38 个补丁，8 个改动文件与工作树逐字节一致。
+
+| 补丁 | 内容 | 预期收益 |
+|---|---|---|
+| 32 | GS 每批 draw 的驱动开销：环形 VBO（每批一次 MapBufferRange、回绕才 orphan、超大批次恢复环容量）、单元 0 采样参数按对象去重（texParamEpoch 由全部 10 处外部设置/删除点失效）、glGetError 预算制、uploadLog 按 seq 反向扫描、LoadClut 寄存器备忘录（同寄存器且无传输则跳过 flush 与 256 项重读） | GS 线程 +5-15 fps |
+| 33 | 函数表初始化游程压缩：157k 条逐槽赋值 → 6.5k 段循环（register_functions.cpp 13MB → 约 0.5MB） | 该 TU 编译分钟级→秒级 |
+| 34 | 外部入口包含函数查询：O(F) 全函数线性扫（含每候选字符串前缀比较）→ start 排序区间索引 + upper_bound 二分（索引按函数向量身份重建） | 重编译器运行 -40-70% |
+| 35 | nativeTiming 不再每 block 拷贝 ~260KB 解释器（同 VU 单元新对象，直写标志显式继承，时序输出位相同） | JIT 编译 -30-50% |
+| 36 | avxEnabled 补 AVX2 检查（修复 AVX1-only 机器在 PMAXSD 上的 SIGILL 地雷） | 跨机器正确性 |
+| 37 | GIF_STAT 三寄存器 count+[] 双哈希 → 单次 find() | +0.5-1.5% |
+| 38 | 每场 14 个 pacing no-op 事件跳过线程扫描与快照发布 | +0.5-1.5% |
+
+**开工第一件事**：完整构建一次 + `GOW_PERF_DIAG` 跑战斗段，把 32-38 的实测数写进
+`docs/tested-hardware.md` 与各补丁头部，作为后续所有项的对照基线。**注意：补丁 33 改变了 recomp
+产物，需重跑 recomp 阶段。**
+
+---
+
+## 三、阶段二：待实施任务（本轮开工范围，按收益排序）
+
+**补丁号对照（以此为准，正文各任务标题里的原计划号已被占用）**：实施顺序与计划不同，
+T9 并进了 T1、T10 提前落地，所以 39-44 已被占用，T6 起整体顺延一号。
+
+| 任务 | 实际补丁 | 状态 |
+|---|---|---|
+| T1 + T9 | 39-ee-scheduler-hot-path | 已落地，待实测 |
+| T3 | 40-iop-single-fetch | 已落地，待实测 |
+| T4 | 41-gs-finish-single-roundtrip | 已落地，待实测 |
+| T5 | 42-gif-zero-copy | 已落地，待实测 |
+| T10 | 43-sif-chunked-pad-snapshot | 已落地，待实测 |
+| T2 | 44-vu1-lazy-pair-decode | 已实测（见 T2 小节）|
+| T6 | 45-vu1-jit-stack-analysis | 已实测，未达验收线（见 T6 小节）|
+| T7 / T8 | 46 / 47 | 未开始（T7 动 recomp 文件，与另一会话的 JPN 移植改动重叠）|
+| T11 … T16 | 48 … 53 | 未开始 |
+
+
+### T1（补丁 39，已落地）调度器快照发布改脏标记 —— 预期 +2-5%
+
+**位置**：`Kernel/EeScheduler.cpp:1593-1656`，38 处调用点。
+**问题**：`publishSnapshot()` 在每次内核操作（signalSemaphore/pollEventFlag/blockCurrent/makeReady，
+每帧数百次）全量重建 3 组 vector + sort + 互斥锁 + 数 KB 拷贝，而快照只服务调试面板。
+**实现要点**：`ee_scheduler.h` 加 `bool m_snapshotDirty = false;` 与 `markSnapshotDirty()`；把 38 处
+`publishSnapshot()` 调用替换为 `markSnapshotDirty()`；在 `run()` 主循环每轮末尾统一
+`if (m_snapshotDirty) { publishSnapshot(); m_snapshotDirty = false; }`。
+**验收**：开 Performance 诊断开关确认调试面板数据仍刷新；战斗段帧率与 EE 线程忙碌秒数对照基线。
+**风险**：低——纯时机后移，不改数据内容。
+
+### T2（补丁 44，已落地）VU1 微码换代惰性解码 —— 回退热点区 VU1 时间 -5-10%
+
+**位置**：`vu/ps2_vu1_core.cpp:1839-1897`（rebuildDecodedCodeCache）、2443-2447（预热调用）。
+**问题**：任何回退路径被走到时，每次微码换代（战斗中约 650 次/秒）全量急切解码 2048 个指令对
+（55-160µs/次），而状态扫描只需读原始字的 5 位 opcode。
+**实现要点**：`ps2_vu1.h` 加 `std::bitset<kMaxDecodedPairs> m_decodedValid`；rebuild 只置失效标记 +
+对原始字直接扫描（`op = lower >> 25`：0x14/0x16/0x17 置 m_statusUnread=false，0x15 置
+m_statusQuiet=false，早停）；`getDecodedInstructionPairForPc` 逐对惰性解码并置 valid 位；删除 2447
+行预热调用。
+**验收**：`GOW_VU1N_VERIFY` 与 vu1_x64 fuzz digest 完全不变；换代耗时从 55-160µs 降到 3-5µs
+（可用 GOW_VU1N_DIAG 计数器确认）。
+**风险**：中——必须确认 m_decodedCodeCache 只有 rebuild 写入、getter 返回这一条访问路径（已核实）。
+
+**实测（2026-10-29，本机 i3-4170，隔离 VU1 测试构建）**：`tools/test/vu1_change_cost.cpp` 分别链接"打满补丁"与
+"反向应用补丁 44"两棵树，一次换代 = 16KB 微码拷入 + `markVU1CodeModified()` + 解码缓存刷新，2,000-20,000 次取
+均值、两棵树的运行交错进行（每列 8-11 次）：budget=8 时 **38.7-112.1µs → -0.8~+1.1µs**（已在计时器分辨率之下）；
+budget=256 时 **42.6-55.6µs → 0.15-1.06µs**。baseline 列的散布跟着"什么都没加"那一档一起变（同分钟 0.53↔0.94µs），
+是机器被其它构建抢占所致，所以换代两列按倍率读更稳妥（每次运行都 >100×）。优于预测的 3-5µs。
+正确性门全过：vu1_x64 fuzz（seed 1/4/7 × exact/x64）六个 digest 与补丁前逐个相同（
+`0243f6d95fa78088` `28d2d98366dd791a` `02d8686a8aaefc57` `cf4b88fc04ab0488` `f19f6ee31242c0f9`
+`3062c248d18231e3`，x64 block 数 253/247/265 亦相同）；bench exact/hybrid/jit 三档 digest 全为
+`17b71b300f7b9090`，稳态每遍时间无回退（exact 559.62→555.57µs）。**未完成**：游戏内 `GOW_VU1N_VERIFY` 长跑与
+帧率——完整构建目前在 runner 之前失败（JPN overrides 与 unity TU 冲突，见
+docs/research/jp-edition-port-2026-10-29.md），与本补丁无关。
+
+### T3（补丁 40，已落地）IOP 单次取指 + 范围命中缓存 —— +1-3 fps
+
+**位置**：`ps2xIOP/src/emulator/iop_emulator.cpp:449、481-482、506-507`；`iop_cpu.cpp:20`。
+**问题**：每条指令重复 fetch32 两次（37.5M 条/秒）+ nativeRanges 线性扫描，合计每指令 3-10ns 额外
+开销，在 2 物理核上直接挤占 EE/GS。
+**实现要点**：`step()` 取一次 `const uint32_t instr = memory.fetch32(cpu.pc)`，把指令字作为参数传入
+`executeInstruction(IopCpuState&, uint32_t)`（`iop_cpu.h/.cpp` 同步改签名，内部不再二次取指）；
+`nativeRanges` 加成员 `const NativeRange *m_lastNativeRange`，未命中才重扫，模块加载/卸载处置空。
+**验收**：`iop_emulator_tests`、`iop_compatibility_tests` 全过；加载画面等 IOP 密集场景帧时间下降。
+
+### T4（补丁 41，已落地）GS FINISH 单次往返 + 异步默认 —— 去毛刺 +1-3 fps
+
+**位置**：`gs_frontend.cpp:1795-1806`；`gs_threaded_backend.cpp:332`。
+**问题**：每帧 `GS_REG_FINISH` 做 `Flush()`+`Sync()` 两次 GameThread→GSThread 完整往返（两次锁 +
+条件变量唤醒各 20-50µs），而 `GSHwBackend::Sync` 内部本来就调用 flushPending——第一次 Flush 纯冗余；
+项目已有异步路径（`GOW_GS_FINISH_ASINCRONO`）却默认关闭。
+**实现要点**：case 分支只保留 `m_backend->Sync(GSSyncReason::Finish)` 与 csr 位设置；
+`gowFinishAsync()` 默认值改 true（env 逃生口保留，设 0 回退旧行为）。
+**验收**：AMD/NVIDIA 双测无回归；帧时间方差（p95-p5）下降。
+
+### T5（补丁 42，已落地）GIF 包数据零拷贝 —— +0.5-1.5%
+
+**位置**：`gs/ps2_gif_arbiter.cpp:66-78`；上游 `ps2_memory.cpp:2011-2035`。
+**问题**：包数据从 DMA 缓冲池 → worker item → arbiter 队列全程 2-3 次整包 memcpy，每帧数 MB 纯带宽
+浪费（对 3MB L3 的双通道 Haswell 尤其昂贵）。
+**实现要点**：`GifArbiter` 增加 `submitBuffer(GifPathId, std::vector<uint8_t>&&, bool path2DirectHl=false)`
+移动重载（`pkt.data = std::move(data)` 后入队）；`runGsWorkerJob` 在 item.data 后续不再读取的路径
+改调移动重载；VIF1 DIRECT（PATH2）路径同样处理。
+**验收**：图像逐帧对比无差异；`GOW_GS_TEXSRC` 分类计数不变。
+
+### T6（补丁 45，已落地）JIT translate() 栈数组 + 分析复用 —— 翻译耗时 -25-40%
+
+**位置**：`vu/ps2_vu1_x64.inl:749-799`（vector 分配）、794-799（flushList 闭包临时 vector）、
+1131-1137（summary 重算 pairEffect）、1102、2270（emit 的 use）。
+**问题**：n≤64 是硬上限，每 block 10-140 次 malloc/free（约 2-12µs 纯分配器开销），pairEffect 全块
+重算两遍是纯冗余。
+**实现要点**：`L/U/infos/uinfo/macW/clipW/effs` 全部改 64 长度栈数组；`macW/clipW` 改
+`(数组, 计数)` 传参；主循环里 `effs[i] = eff` 存下，block summary 改用 `applyPair(top, effs[i])`；
+`emit()` 的 `std::vector<Use>` 改 `Use use[64]`。
+**验收**：`vu1_x64_fuzz_test` 六个 seed digest 与编译块数完全不变；`avgCompileUs` 下降 25% 以上。
+
+**实测（2026-10-29，本机 i3-4170）**：正确性门全过——同一棵树只打 01-44 作 baseline，
+`gow_vu1_x64_fuzz_test x64 60 1`（seed 41，3704 个 block）交错跑 35 对，70 次运行 digest 均为
+`61200f1297b945c9`、block 数与生成码字节数逐个相同。翻译耗时 **19.3 → 17.6 µs/block（中位数，-8.8%）**、
+最快的一次 15.9 → 14.5 µs（-8.8%）、best-of-5 均值 -10.6%，35 对里 patched 赢 27 对；输的 8 对与
+25-37µs 的离群值都是机器被其它构建抢占所致（budget 越小的配置散布越大，40 images×20 trials 那组只有
+-5%，因为主线程同时跑 exact 引擎抢核）。**未达 -25% 的验收线**，原因：计划按"每对一个 writer list"估 malloc 次数，
+实测一个 block 只分配约 10-25 次，省下后 `emit()` 的指令生成仍是主要开销。
+**偏离计划的一处**：`emit()` 的 `std::vector<Use>` 保持 vector——`stmts` 只有 `reserve(8n+16)`，没有可证的容量上限，
+改成定长数组等于埋一个越界写。
+
+### T7（补丁 46）指令注释默认关闭 —— 生成源码 -30-40%，构建等比下降
+
+**位置**：`ps2_recompiler.cpp:1025`（硬编码开注释）、`function_emitter.cpp:433-442`（每指令拼接注释）、
+`r5900_decoder.cpp:218`（反汇编字符串常驻，43 万条 × ~100B ≈ 40-50MB 内存）。
+**实现要点**：`RecompilerConfig` 加 `bool emitInstructionComments = false`（config_manager 读入）；
+1025 行改读配置；decoder 的 `includeDisassembly` 改为
+`m_config.lowMemoryMode ? false : m_config.emitInstructionComments`。
+**验收**：默认配置重编译产物语义不变（开/关注释各跑一次，对比函数表与生成代码除注释外逐字节
+一致）；重编译器峰值内存 -40-50MB。需重跑 recomp。
+
+### T8（补丁 47）unity build 大文件隔离 —— runner 编译 -10-25%
+
+**位置**：`ps2xRuntime/CMakeLists.txt:294-299`。
+**实现要点**：unity 开启时对 `RUNNER_SRC_FILES` 逐个 `file(SIZE)`，>262144 字节者设
+`SKIP_UNITY_BUILD_INCLUSION ON`。
+**验收**：构建日志的 unity 批次目标数上升、ninja 尾部串行段缩短、总时长下降。
+
+### T9（并入补丁 39，已落地）EeScheduler 小项打包 —— 合计 +0.5-1.5%
+
+`dispatchIrq`（1363-1396）：每次触发的堆分配+排序 → 成员 `m_irqScratch` 复用，`hasFunction` 结果在
+addIrqHandler 时缓存为 bool；主循环 329 行的重复 `processPendingEvents()` 删除（循环顶部那次已覆盖）；
+`processDueDeadlines` 开头加 `if (m_deadlines.empty()) { updateNextDeadline(); return; }`。
+
+### T10（补丁 43，已落地）SIF/Pad 传输与输入路径 —— 合计 +0.3-1%
+
+`sceSifSendCmd`（SIF.cpp:25-52）：逐字节 `getConstMemPtr` → 分块 memcpy（`phys = (addr+copied) &
+PS2_RAM_MASK`，chunk = min(剩余, PS2_RAM_SIZE-phys)，处理回绕）；`readPadPortData`
+（Pad.cpp:269-335）：按主机帧缓存输入快照（帧号相同直接用快照，跳过三进三出互斥区与 40 次
+raylib 轮询），快照在每帧输入采样点统一刷新。
+
+### T11（补丁 48）音频：环形缓冲 + SIMD 终混
+
+**位置**：`ps2xIOP/src/emulator/core/sound_engine.cpp:750-811、638-681`。
+**实现要点**：输出队列 `m_output` 改环形缓冲（`m_ring` + `m_rHead/m_rTail` 索引模运算，"丢弃最旧"
+变 head 前移，零 memmove）；终混改 SSE4.1（`_mm_mullo_epi32` + `_mm_sra_epi32` +
+`_mm_min_epi32/_mm_max_epi32` 饱和，8 帧/迭代，尾部标量）。**范围检查已证明 32 位安全**
+（|m_mix| ≤ 24×32767×0x3FFF < 2^31）。溢出语义与补丁 24 的加宽乘法保持一致。
+**验收**：`GOW_SND_VERIFY` 位相同；音频回调路径 CPU -30-60%。
+
+### T12（补丁 49）FMV 解码输出路径 AVX2 化
+
+**位置**：`Kernel/Stubs/MPEG.cpp:543-559、1899-1954`。
+**实现要点**：YUV→RGBA 内层改 AVX2（`_mm256_cvtepu8_epi32` 扩载 8 像素、`_mm256_mullo_epi32`
+算 c/d/e、`_mm256_packus_epi32` 双饱和打包，alpha 置 0x80，尾部 <8 像素走原标量）；
+`writeDecodedFrameToGuest` 的宏块条带改 memcpy + alpha 覆盖；`MpegDecodedFrame::rgba` 复用不缩容。
+**验收**：同一段 FMV 逐帧像素对比无差异；播放期 CPU 余量 +10-25%。
+
+### T13（补丁 50）CLUT 目标回读异步化
+
+**位置**：`gs_hw_backend.cpp` clutFromTarget（约 1290-1340）。
+**实现要点**：`glReadPixels` 改 PBO + `FenceSync(GL_GPU_COMMANDS_COMPLETE)` 立即返回；函数入口
+收割已完成 fence（`ClientWaitSync(..., 0)` == already signaled 才收，否则留到下帧）；结果仍进
+clutCache，键不变。GL 3.0+ 特性，4.3 兼容。
+**验收**：调色板频繁更新的场景（战斗新角色入场）帧率与方差；CLUT 内容正确性靠画面对比。
+
+### T14（补丁 51）GS 卫生项打包
+
+`gs_hw_backend.cpp:1095-1101`：palettes 超 4096 一次性全删（此后全部冷启动，数百 ms 单帧尖峰）→
+每次只淘汰 1/4（迭代器删除 + `++texParamEpoch`）；`ps2_memory.h:550-552` 死成员 `m_gifStatSlot`
+及其注释删除（其声称的设计已由补丁 37 的 find() 实现替代）。
+
+### T15（补丁 52）JIT 线程与内存卫生
+
+**位置**：`ps2_vu1_jit.inl:240-241、293-321`；`ps2_vu1_x64.inl:1251、1281`。
+**实现要点**：后台编译线程加 `std::atomic<bool> m_quit`，worker 循环 `wait(lock, [&]{ return
+!m_queue.empty() || m_quit; })`，退出条件 `m_quit && m_queue.empty()` 时 return；不再 detach，
+进程退出路径请求退出 + join；`CodeArena::put` 在写入 + FlushInstructionCache 之后
+`VirtualProtect(at, size, PAGE_EXECUTE_READ, &old)`（W^X；非 Windows 侧 mprotect PROT_READ|EXEC）。
+**验收**：`tools/test/jit-smoke.ps1` 三模式全过；游戏正常退出无挂起、无崩溃。
+
+### T16（补丁 53）重编译器杂项
+
+三份 `findContainingFunction`（ps2_recompiler.cpp:336-372、620-661、1962-2003）合并为一个文件级
+辅助函数，删除恒真的 `any_of` 逐指令验证（指令按 4 字节连续解码，地址落在 [start,end) 内必存在），
+预建按 start 排序的索引向量做 upper_bound；输出 worker 的 `CodeGenerator generator(*m_codeGenerator)`
+按值深拷贝（1416/1638）→ 只读共享表抽 `shared_ptr<const GeneratorSharedTables>`；`function_emitter.cpp:413`
+的 `hex()` 每次构造 `ostringstream` → `fmt::format("{:x}", value)`（项目已依赖 {fmt}）。
+
+---
+
+## 四、实施顺序、验收门与回滚
+
+1. **基线（第 0 步）**：构建 + 实测 32-38 → 写入 `docs/tested-hardware.md` 与补丁头部；
+2. **第一批（帧率，互不依赖可并行）**：T1、T3、T4、T5、T9、T10；
+3. **第二批（JIT/构建）**：T2、T6、T7、T8 —— T7/T8 落地后必须重跑 recomp 并对比产物 digest；
+4. **第三批（专项，各带位精确/画面验收）**：T11、T12、T13；
+5. **第四批（卫生）**：T14、T15、T16。
+
+每个补丁落盘后重复阶段一的验证闭环：`git apply -R` 反查 + 从 pinned HEAD 全量重放 + 与工作树
+逐字节比对，然后进构建与运行时验收。**任何一项验收不过：单独 revert 该补丁即可回滚**（一事一
+补丁保证互不牵连）。全部实测数据按 AGENTS.md 记入 `docs/tested-hardware.md`，并在
+`engine/README.md` 补丁表加行。
+
+**总预期**（叠加阶段一）：战斗场景稳定 55-60 fps、JIT 首访卡顿消失、全流程构建时长约减半、
+重编译器阶段 -60-80%、峰值内存显著下降。
+
+===== END FILE =====
+===== FILE: performance-audit-i3-4170.md | Size=33057 | Hash=A8BEF79B56E2 =====
+# 《战神1》重编译项目性能审查报告（目标硬件：i3-4170）
+
+审查范围：`engine/runtime` 全部运行时源码、PS2Recomp 重编译器本体、VU1 x64 JIT 链路、GS/IOP/音频路径、构建编排。
+所有发现均经逐行核对，行号以当前工作区代码为准。
+
+## 硬件画像与总体结论
+
+i3-4170：2 核 4 线程 Haswell @3.7GHz，AVX2/FMA/SSE4.2（无 AVX-512），3MB L3，DDR3-1600 双通道（约 25.6GB/s）。
+
+推论：
+- **带宽与 L3 是第一瓶颈** → 消除多余内存拷贝的收益普遍高于加 SIMD；
+- **只有 4 个硬件线程** → GameThread(EE)/VU1/GSThread/音频刚好占满，任何热路径上的额外工作都直接挤压帧预算；
+- **编译并行度 = 4** → 任何巨型单一翻译单元（TU）都是构建时长的杀手；
+- iGPU（HD 4400）为 OpenGL 4.3 上限，**`glBufferStorage`/持久映射（GL 4.4）不能作为唯一路径**，必须用 4.3 兼容写法；
+- 代码库现状确认：未使用 AVX-512（合规），FMA 未用于 VU1 乘加是位精确性要求（正确设计，不改）。
+
+实测锚点（仓库内已有）：`register_functions.cpp` 13,004,063 字节 / 156,947 行 / 156,934 条逐槽赋值（可压缩为 6,507 段循环，已脚本验证）；runner 目录 6,512 个生成 TU 共 128MB；函数表 422,675 槽。
+
+---
+
+# S 级：最高收益（帧率 +5fps 以上 或 构建时长分钟级削减）
+
+## S1. GS：每个 draw 批次无条件 `glBufferData` 重分配 + 4~10 次 `TexParameteri`
+
+**位置**：`PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp:2272-2299`
+
+**问题**：每批都把顶点数据用 `glBufferData` 全量重新入库——Windows OpenGL 驱动上每次调用都可能触发后备存储的分配/回收（无 orphan 保证）；同一批内 `TexParameteri` 无条件重复设置 4~10 次，每次都会使驱动侧纹理状态校验缓存失效。GoW 每帧数百到数千批，单批 2-6µs 的额外驱动 CPU 时间累计 **4-25ms/帧**——这正是 i3-4170 上最稀缺的资源。
+
+**修改**（GL 4.3 兼容：orphan + MapBufferRange；`Impl` 增加成员 `GLuint vbo = 0; GLsizei vboOffset = 0;` 与纹理参数缓存字段）：
+
+```cpp
+// ensure() 创建 vbo 处，容量扩为环形缓冲：
+constexpr GLsizei kVboRingBytes = 4 << 20; // 4MB
+g.BindBuffer(kArrayBuffer, vbo);
+g.BufferData(kArrayBuffer, kVboRingBytes, nullptr, kStreamDraw);
+
+// drawOne() 内替换 2272-2291 的纹理参数设置：
+const GLint filter = s.linearFilter ? kLinear : kNearest;
+if (tex.id != lastTexParamsObj || filter != lastMinFilter || indexed || zsrc)
+{
+    const GLint minF = (indexed || zsrc) ? kNearest : filter;
+    g.TexParameteri(kTexture2D, kTextureMinFilter, minF);
+    g.TexParameteri(kTexture2D, kTextureMagFilter, minF);
+    lastTexParamsObj = tex.id; lastMinFilter = minF;
+}
+const uint64_t clamp = c.clamp;
+const GLint wu = (clamp & 3u) == 0u ? kRepeat : kClampToEdge;
+const GLint wv = ((clamp >> 2) & 3u) == 0u ? kRepeat : kClampToEdge;
+if (tex.id != lastTexParamsObj || wu != lastWrapS || wv != lastWrapT)
+{
+    g.TexParameteri(kTexture2D, kTextureWrapS, wu);
+    g.TexParameteri(kTexture2D, kTextureWrapT, wv);
+    lastWrapS = wu; lastWrapT = wv;
+}
+// （zsrc 分支保留，其 Nearest 覆盖已包含在上面 minF 逻辑中）
+
+// 替换 2297-2299：
+g.BindVertexArray(vao);
+g.BindBuffer(kArrayBuffer, vbo);
+const GLsizei bytes = static_cast<GLsizei>(dverts.size() * sizeof(HwVertex));
+if (vboOffset + bytes > kVboRingBytes)
+    vboOffset = 0;
+g.BufferData(kArrayBuffer, kVboRingBytes, nullptr, kStreamDraw); // orphan：整环重新分配一次
+void *m = g.MapBufferRange(kArrayBuffer, vboOffset, bytes,
+                           0x0002 /*GL_MAP_WRITE_BIT*/ | 0x0040 /*GL_MAP_INVALIDATE_RANGE_BIT*/);
+std::memcpy(m, dverts.data(), bytes);
+g.UnmapBuffer(kArrayBuffer);
+const GLint baseVertex = vboOffset / static_cast<GLsizei>(sizeof(HwVertex));
+vboOffset += (bytes + 15) & ~15;
+// 属性指针在 ensure() 里绑定一次即可（相对 VBO 基址），下面所有 DrawArrays 增加 baseVertex：
+// g.DrawArrays(kTriangles, baseVertex, static_cast<GLsizei>(dverts.size()));
+```
+
+**预期收益**：GS 线程每帧节省 3-15ms 驱动 CPU 时间；**+5-15 fps**（CPU 受限场景收益最大），帧时间方差同步下降。
+（若运行环境确认支持 `ARB_buffer_storage`，可升级为持久映射环形缓冲，收益再增 10-20%，但必须保留 4.3 回退。）
+
+---
+
+## S2. GS：每个批次无条件调用 `glGetError()`——错误计数只在出错时自增，正常运行永远全检
+
+**位置**：`gs_hw_backend.cpp:2435-2438`
+
+**问题**：
+```cpp
+static int errorsShown = 0;
+if (errorsShown < 8)
+    if (const GLenum err = g.GetError())
+        std::fprintf(stderr, ...), ++errorsShown;
+```
+`errorsShown` 只有在**出错时**才自增——无错时它永远是 0，于是 `glGetError()` 对每一个批次、整个游戏生命周期都被调用。Windows ICD 上单次 0.5-2µs（上下文锁 + 错误队列检查），2000-5000 批/帧 = **1-8ms/帧**。
+
+**修改**：
+```cpp
+static int glErrorChecksLeft = 2000; // 只检查前 2000 批；出错后追加预算便于定位
+if (glErrorChecksLeft > 0)
+{
+    --glErrorChecksLeft;
+    if (const GLenum err = g.GetError())
+    {
+        static int errorsShown = 0;
+        if (errorsShown < 8)
+            std::fprintf(stderr, "[gs-hw] GL error 0x%x after batch %llu\n", err,
+                         (unsigned long long)stats.batches), ++errorsShown;
+        glErrorChecksLeft = 2000;
+    }
+}
+```
+
+**预期收益**：**+2-8 fps**（与 S1 叠加），是全库性价比最高的 5 行改动。
+
+---
+
+## S3. 重编译器：`register_functions.cpp` 13MB 单 TU，156,934 条逐槽赋值可游程压缩为 6,507 段循环
+
+**位置**：`PS2Recomp/ps2xRecomp/src/lib/function_table_emitter.cpp:160-172`
+
+**问题**：函数表初始化对每个槽位生成一行独立赋值（实测 156,934 行），全部塞进一个 13MB TU 的静态构造函数。这一个文件的 C++ 前端解析/语义分析完全串行，在 4 线程 i3-4170 上要编译数分钟，是构建中最大的单点瓶颈。函数在表中占连续槽位，逐条赋值 100% 可压缩。
+
+**修改**：
+```cpp
+ss << "namespace {\n";
+ss << "struct GeneratedFunctionTableInitializer {\n";
+ss << "    GeneratedFunctionTableInitializer() {\n";
+size_t i = 0;
+while (i < entries.size())
+{
+    size_t j = i;
+    while (j + 1 < entries.size() &&
+           entries[j + 1].second == entries[i].second &&
+           entries[j + 1].first == entries[j].first + 4u)
+        ++j;
+    const uint32_t first = (entries[i].first - tableBase) >> 2;
+    const uint32_t last  = (entries[j].first - tableBase) >> 2;
+    if (i == j)
+        ss << "        g_ps2RecompiledFunctionTable[" << std::dec << first << "] = "
+           << entries[i].second << "; // 0x" << std::hex << entries[i].first << "\n" << std::dec;
+    else
+        ss << "        for (uint32_t s = " << std::dec << first << "; s <= " << last
+           << "; ++s) g_ps2RecompiledFunctionTable[s] = " << entries[i].second
+           << "; // 0x" << std::hex << entries[i].first << "-0x" << entries[j].first << "\n" << std::dec;
+    i = j + 1;
+}
+ss << "    }\n";
+```
+
+**预期收益**：该 TU 从 13MB 降到约 0.3-0.5MB（**-97%**），单文件编译分钟级→秒级；`.text` 静态初始化缩小 30 倍。
+
+---
+
+## S4. 重编译器：`findContainingExternalFunction` 对全部函数 O(F) 线性扫描，且被每个外部跳转目标、每个分析遍反复调用
+
+**位置**：`PS2Recomp/ps2xRecomp/src/lib/control_flow_analyzer.cpp:49-81`；调用链 `queueExternalEntryTarget`(83) → 每个 pass 的全量遍历（`ps2_recompiler.cpp:441/2024`、`function_emitter.cpp:345`）
+
+**问题**：每个外部跳转目标都触发一次全函数线性扫描（6,500+ 函数），每个候选还做一次 `std::string::rfind("entry_")` 前缀比较；同一份分析在 3-4 个 pass 里重复执行。总复杂度约 O(pass × F × 外部目标 × F)——重编译器运行时长的第一热点，估计占总时长一半以上。
+
+**修改**（`analyze()` 入口一次性建区间索引，查询二分，前缀过滤移出查询路径）：
+```cpp
+// analyze() 开头：
+struct FnIv { uint32_t start, end; const Function *fn; };
+std::vector<FnIv> intervals;
+intervals.reserve(allFunctions->size());
+for (const auto &f : *allFunctions)
+{
+    if (!f.isRecompiled || f.isStub || f.isSkipped) continue;
+    if (f.name.rfind("entry_", 0) == 0) continue;
+    intervals.push_back({f.start, f.end, &f});
+}
+std::sort(intervals.begin(), intervals.end(),
+          [](const FnIv &a, const FnIv &b) { return a.start < b.start; });
+
+auto findContainingExternalFunction = [&](uint32_t address) -> const Function *
+{
+    if (!allFunctions || !isExecutableAddress(address))
+        return nullptr;
+    auto it = std::upper_bound(intervals.begin(), intervals.end(), address,
+        [](uint32_t v, const FnIv &iv) { return v < iv.start; });
+    if (it == intervals.begin())
+        return nullptr;
+    --it;
+    return (address < it->end) ? it->fn : nullptr;
+};
+```
+配套：`ps2_recompiler.cpp:441` 的 `discoverAdditionalEntryPointsImpl` 不动点循环里按 `function.start` 缓存 `collectInternalBranchTargets` 结果（pass 间旧函数指令不变）：
+```cpp
+static std::unordered_map<uint32_t, CodeGenerator::AnalysisResult> analysisCache;
+auto cached = analysisCache.find(function.start);
+CodeGenerator::AnalysisResult analysisResult =
+    (cached != analysisCache.end())
+        ? cached->second
+        : analysisCache.emplace(function.start,
+              codeGenerator->collectInternalBranchTargets(function, instructions, &functions)).first->second;
+```
+
+**预期收益**：单次查询 O(F)→O(log F)，分析遍数 3-4→1-2，**重编译器运行时长 -40-70%**。
+
+---
+
+## S5. VU1 JIT：`nativeTiming` 每注册一个 block 全量拷贝 ~260KB 解释器对象，随后立即清零
+
+**位置**：`PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl:99-113`
+
+**问题**：`VU1Interpreter t(*this);` 拷贝约 260KB（含 2048 对解码缓存 ~180KB + 64KB XGKICK 包缓冲），紧接着 `m_vfReady/m_viReady/m_fdiv/...` 全部清零覆盖——被拷贝的数据根本没被读。该函数在每个首次使用的 block 注册时运行于**游戏线程**：JIT 首访爆发期数百个 block × 读写 ~520KB，直接冲掉 i3-4170 上约 1/6 的 L3。已确认 `decodeInstructionPair`（const）不读任何流水线状态，默认构造即可。
+
+**修改**：
+```cpp
+void VU1Interpreter::nativeTiming(const uint8_t *code, uint32_t pc, uint32_t count, std::vector<uint8_t> &cyc)
+{
+    // Pipeline-clean state without copying ~260KB (decoded cache + XGKICK buffer):
+    // only the fields reset below are used; decodeInstructionPair (const) reads no pipeline state.
+    VU1Interpreter t(m_unit);   // m_unit 为构造参数（与真实对象同 VU 单元号），不拷贝其余状态
+    constexpr uint64_t base = 1u << 20;
+    // ……其余清零与循环体不变
+```
+（若 `m_unit` 之外还有构造期必须继承的少量字段，只显式拷贝那几个标量，勿用 `*this` 整体拷贝。）
+
+**预期收益**：每 block 注册省一次 ~260KB memcpy（约 15-25µs）+ 一次 L3 大半冲刷；对照运行时自打印的 `avgCompileUs` 指标，**单 block JIT 编译时长 -30-50%**，首访区域爆发编译期间的游戏线程卡顿明显减少。
+
+---
+
+## S6. GS：`uploadedSinceDraw` 对最长 4096 条的 `uploadLog` 做每 draw 全量线性扫描
+
+**位置**：`gs_hw_backend.cpp:1175-1181`（函数）、2596-2598（日志无界增长至 4096）、1154/2226（调用点）
+
+**问题**：每个带纹理的 draw 都调用一次；日志满时每帧 2000-5000 draw × 4096 次 = 最多 2000 万次比较/帧，**2-6ms/帧**。日志按 `seq` 递增追加，早于 `t.lastDrawSeq` 的记录可提前终止。
+
+**修改**：
+```cpp
+bool uploadedSinceDraw(const RenderTarget &t, uint32_t tbp) const
+{
+    for (size_t i = uploadLog.size(); i-- > 0;)
+    {
+        const UploadRecord &u = uploadLog[i];
+        if (u.seq <= t.lastDrawSeq)
+            return false;               // seq 单调递增：更早的上传不可能晚于本次绘制
+        if (u.lo <= tbp && tbp < u.hi)
+            return true;
+    }
+    return false;
+}
+// BeginTransfer 末尾顺带裁剪所有 target 都不再需要的旧记录：
+uint64_t minSeq = ~0ull;
+for (const RenderTarget &t : d.targets)
+    minSeq = std::min<uint64_t>(minSeq, t.lastDrawSeq ? t.lastDrawSeq : d.writeSeq);
+d.uploadLog.erase(std::remove_if(d.uploadLog.begin(), d.uploadLog.end(),
+                                 [&](const UploadRecord &u) { return u.seq <= minSeq; }),
+                  d.uploadLog.end());
+```
+
+**预期收益**：每 draw 扫描从 O(4096) 降到 O(自上次绘制以来的上传数，通常 0-3)；**+3-8 fps**。
+
+---
+
+## S7. GS：每次 TEX0/TEX2 寄存器写入都重载 CLUT 并强制 `flushPending`——批次碎片化 + 重复哈希
+
+**位置**：`gs_frontend.cpp:1559`（TEX0_1/TEX0_2）、1590（TEX2_1/TEX2_2）；`gs_hw_backend.cpp:2560-2570`
+
+**问题**：GoW 的 GIF 包频繁重写 TEX0/TEX2 且值常常相同；每次写入无条件 `LoadClut` → `flushPending()`（把可合并的顶点批切碎成更多小 draw）→ 全量重读 256 项 CLUT + FNV 遍历 512 项重算 `clutHash`，导致纹理哈希键全部换键。每帧 TEX0 写 1000-3000 次 → 25-75 万次多余 readPixel + 批次碎片。
+
+**修改**（前端去重）：
+```cpp
+// GS 类新增成员：
+GSTex0Reg m_lastClutTex0[2]{}; GSTexClutReg m_lastClutTexclut{}; bool m_clutLoaded[2]{};
+
+// TEX0_1 / TEX0_2 分支（解码 t 之后）：
+const int idx = (regAddr == GS_REG_TEX0_2) ? 1 : 0;
+if (!m_clutLoaded[idx] || std::memcmp(&t, &m_lastClutTex0[idx], sizeof(t)) != 0 ||
+    std::memcmp(&m_texclut, &m_lastClutTexclut, sizeof(m_texclut)) != 0)
+{
+    m_backend->LoadClut(t, m_texclut);
+    m_lastClutTex0[idx] = t; m_lastClutTexclut = m_texclut; m_clutLoaded[idx] = true;
+}
+// TEX2_1 / TEX2_2 分支同样处理（写完 psm/cbp/cpsm/csm/csa/cld 后）
+```
+
+**预期收益**：消除 60-90% 无效 CLUT 重载与批次碎片；与 S1 合计 **+3-8 fps**，帧时间方差明显下降。
+
+---
+
+# A 级：高收益（帧率 +0.5~3% 或 JIT/构建时长显著下降）
+
+## A1. EE：`publishSnapshot()` 每次内核状态变化全量重建 + 排序 + 加锁（38 处调用点，每帧数百次）
+
+**位置**：`Kernel/EeScheduler.cpp:1593-1656`；热路径调用点 984/1002/1119/1463/1491/1800 等
+
+**问题**：快照只服务于调试面板，但 `signalSemaphore`/`pollEventFlag`/`blockCurrent`/`makeReady` 每帧被调用几十到几百次，每次付出 3 组 vector 的 reserve+遍历+sort + 互斥锁 + 数 KB 拷贝。
+
+**修改**：脏标记 + 调度器迭代末尾统一发布：
+```cpp
+// ee_scheduler.h: bool m_snapshotDirty = false;
+inline void markSnapshotDirty() noexcept { m_snapshotDirty = true; }
+// 所有内核操作里的 publishSnapshot() → markSnapshotDirty();
+// run() 主循环末尾：
+if (m_snapshotDirty) { publishSnapshot(); m_snapshotDirty = false; }
+```
+
+**预期收益**：每帧消除 200-500 次 vector 构建/sort/锁，约 0.3-1ms/帧，**帧率 +2-5%**。
+
+---
+
+## A2. VU1：每次微码换代全量急切解码 2048 个指令对（战斗中约 650 次/秒）
+
+**位置**：`vu/ps2_vu1_core.cpp:1839-1897`（`rebuildDecodedCodeCache`）、2443-2447（`compiledProgramFor` 里的预热调用）
+
+**问题**：任何回退路径被走到时，每次换代触发 2048 个 `decodeInstructionPair`（各含两个大 switch + lane 循环，150-300 周期）≈ 55-160µs/次 × 650 次/秒 ≈ **最高 10% 的 VU1 核心时间**——恰发生在已经最慢的回退区域。而 `m_statusUnread/m_statusQuiet` 扫描只需读原始指令字 5 位 opcode。
+
+**修改**（惰性解码 + 原始字扫描）：
+```cpp
+void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize,
+                                             const PS2Memory *memory, uint64_t generation)
+{
+    m_cachedVuCode = vuCode; m_cachedMemory = memory;
+    m_cachedCodeSize = codeSize; m_cachedCodeGeneration = generation;
+    m_decodedCodeCacheValid = true;
+    std::fill(m_decodedValid.begin(), m_decodedValid.end(), false); // 新增 std::bitset<kMaxDecodedPairs>
+    m_statusUnread = m_directRegisterWrites; m_statusQuiet = true;
+    const uint32_t pairCount = std::min<uint32_t>(codeSize / 8u, kMaxDecodedPairs);
+    for (uint32_t i = 0; i < pairCount && (m_statusUnread || m_statusQuiet); ++i)
+    {
+        uint32_t lower, upper;
+        std::memcpy(&lower, vuCode + i * 8u, 4);
+        std::memcpy(&upper, vuCode + i * 8u + 4, 4);
+        if (upper & 0x80000000u) continue;                    // iBit：无 lower 指令
+        const uint32_t op = lower >> 25;
+        if (op == 0x14u || op == 0x16u || op == 0x17u) m_statusUnread = false; // FSEQ/FSAND/FSOR
+        else if (op == 0x15u) m_statusQuiet = false;          // FSSET
+    }
+    static const bool liveFlags = std::getenv("GOW_VU1C_FLAGS_VIVOS") != nullptr;
+    if (liveFlags) m_statusQuiet = false;
+}
+// getDecodedInstructionPairForPc 末尾：
+const uint32_t pairIndex = pc / 8u;
+if (pairIndex >= kMaxDecodedPairs)
+    return m_decodedScratch = decodeInstructionPair(vuCode, pc);
+if (!m_decodedValid.test(pairIndex))
+{
+    m_decodedCodeCache[pairIndex] = decodeInstructionPair(vuCode, pc);
+    m_decodedValid.set(pairIndex);
+}
+return m_decodedCodeCache[pairIndex];
+```
+同时删除 `ps2_vu1_core.cpp:2447` 的预热调用（惰性后不再需要）。
+
+**预期收益**：每次换代 55-160µs → 3-5µs；回退热点区 VU1 线程占用 **-5-10%**，直接折算帧率。
+
+---
+
+## A3. EE：GIF_STAT 读取路径 `count()+[]` 双重哈希查找 × 3 个寄存器（约 150 万次/秒的寄存器区）
+
+**位置**：`ps2_memory.cpp:2326-2340`；`ps2_memory.cpp:1004-1005`（read64 同款）；关联死代码 `ps2_memory.h:550-552`
+
+**问题**：同一 key 两次独立哈希查找，三个寄存器共 6 次（60-120ns）。guest 在 DMA 完成等待里轮询 GIF_STAT 时每次都付。且 `m_gifStatSlot` 成员声明了却从未使用——注释里"缓存槽位指针"的设计没落地。
+
+**修改**：
+```cpp
+if (address == 0x10003020u) // GIF_STAT
+{
+    auto itStat = m_ioRegisters.find(address);
+    auto itMode = m_ioRegisters.find(0x10003010u);
+    auto itCtrl = m_ioRegisters.find(0x10003000u);
+    uint32_t stat = itStat != m_ioRegisters.end() ? itStat->second : 0u;
+    const uint32_t mode = itMode != m_ioRegisters.end() ? itMode->second : 0u;
+    const uint32_t ctrl = itCtrl != m_ioRegisters.end() ? itCtrl->second : 0u;
+    // ……其余合成逻辑不变
+```
+或落地原设计：写路径设置 `m_gifStatSlot = &m_ioRegisters[0x10003020u];`（unordered_map 元素地址稳定，注释已论证），读路径优先走槽位指针；若不做则**删除死成员与注释**。
+
+**预期收益**：**帧率 +0.5-1.5%**（DMA 等待轮询高频时取上限）。
+
+---
+
+## A4. EE：每帧 14 个 pacing 事件，每个都触发全线程扫描 + 快照发布
+
+**位置**：`Kernel/EeScheduler.cpp:2017-2020`（调度）、2071-2073 → 1466-1492（处理）
+
+**问题**：pacing 事件 `id=0xFFFFFFFF` 本是无操作 token，但每个事件仍拿锁、遍历全部 EE 线程、分配 vector、sort、再 `publishSnapshot()`、置 `checkpointPending` 打断 guest 快路径一轮。60Hz 下每秒约 960 次。
+
+**修改**：
+```cpp
+case EeEventType::ExternalWake:
+    if (event.id == 0xFFFFFFFFu)
+        break; // pacing no-op token 不可等待：跳过线程扫描与快照
+    completeExternalWait(event.id, event.value, KE_OK);
+    break;
+```
+
+**预期收益**：**+0.5-1.5%**（与 A1 叠加后 pacing 不再触发快照）。
+
+---
+
+## A5. IOP：每条指令重复 `fetch32` + `nativeRanges` 线性扫描
+
+**位置**：`ps2xIOP/src/emulator/iop_emulator.cpp:449、481-482、506-507`；`iop_cpu.cpp:20`
+
+**问题**：IOP 37.5MHz R3000A，峰值每秒数千万条指令。每条指令付两次 `fetch32`（含 memcpy 与分支）+ N 次 range 比较 + 包装调用 → **0.1-0.4 个整核**，在 2 物理核上直接挤占 EE/GS。
+
+**修改**：
+```cpp
+// step() 中只取一次：
+const uint32_t instr = memory.fetch32(cpu.pc);
+const auto import = instr == 0x03E00008u ? imports.decode(cpu.pc) : std::nullopt;
+// executeInstruction 增加指令参数（iop_cpu.h/.cpp 同步改）：
+bool IopCpuCore::executeInstruction(IopCpuState &cpu, uint32_t instruction);
+// nativeRanges 加 last-hit 缓存（模块加载/卸载处置空）：
+const NativeRange *lastRange = m_lastNativeRange;
+if (!lastRange || !(physical >= lastRange->lo && physical < lastRange->hi))
+{
+    for (const NativeRange &r : nativeRanges)
+        if (physical >= r.lo && physical < r.hi) { lastRange = &r; break; }
+    m_lastNativeRange = lastRange;
+}
+```
+
+**预期收益**：IOP CPU 时间 **-10-20%**，**+1-3 fps**，加载等 IOP 密集场景更流畅。
+
+---
+
+## A6. GS：`GS_REG_FINISH` 每帧两次 GameThread→GSThread 完整往返
+
+**位置**：`gs_frontend.cpp:1795-1806`；`gs_threaded_backend.cpp:159-172、270-276、332`
+
+**问题**：`Flush()` + `Sync()` 各自 RunOnWorker（入队 + condvar 睡眠/唤醒）；而 `GSHwBackend::Sync` 内部本来就调用 `flushPending()`——第一次 `Flush()` 纯冗余。项目已有异步路径（`GOW_GS_FINISH_ASINCRONO`）却默认关闭。
+
+**修改**：
+```cpp
+case GS_REG_FINISH:
+{
+    if (m_backend)
+        m_backend->Sync(GSSyncReason::Finish);   // Sync 内部已 flushPending，一次往返即可
+    if (m_privRegs)
+        m_privRegs->csr.fetch_or(0x2);
+    break;
+}
+// gs_threaded_backend.cpp:332 把 gowFinishAsync() 默认值改为 true
+```
+
+**预期收益**：每帧省 20-100µs 往返；2 物理核上调度抖动大时 **+1-3 fps** 并显著去毛刺。
+
+---
+
+## A7. DMA：GIF 包数据全程 2-3 次整包 memcpy（worker item → arbiter 队列多拷一次）
+
+**位置**：`gs/ps2_gif_arbiter.cpp:66-78`；上游 `ps2_memory.cpp:2011-2035`（`runGsWorkerJob` 已持完整 `item.data`）
+
+**修改**：增加移动语义重载并在 worker 路径使用：
+```cpp
+// ps2_gif_arbiter.h
+void submitBuffer(GifPathId pathId, std::vector<uint8_t> &&data, bool path2DirectHl = false);
+// ps2_gif_arbiter.cpp
+void GifArbiter::submitBuffer(GifPathId pathId, std::vector<uint8_t> &&data, bool path2DirectHl)
+{
+    GifArbiterPacket pkt; pkt.pathId = pathId; pkt.path2DirectHl = path2DirectHl;
+    pkt.data = std::move(data);                      // 零拷贝
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_queue.push_back(std::move(pkt));
+}
+// runGsWorkerJob：数据后续不再需要时 arbiter->submitBuffer(GifPathId::Path3, std::move(item.data));
+```
+
+**预期收益**：每帧省 1 次全量包拷贝（2-8MB → 200-800µs 摊在双线程上），**+0.5-1.5%** 并降内存带宽压力。
+
+---
+
+## A8. VU1 JIT 正确性地雷：`avxEnabled` 只探测 AVX1，但生成的代码包含 AVX2-only 指令
+
+**位置**：`vu/ps2_vu1_x64.inl:1344-1359`（探测）、1436（`pmaxsd` = VEX.128 0F 38 3D，仅 AVX2 存在）、1740（MADD 热路径使用点）
+
+**问题**：探测只查 CPUID.1:ECX bit 28（AVX1）。i3-4170 有 AVX2 侥幸正确；任何 AVX1-only 机器（Sandy/Ivy Bridge）上自动开启后 MADD 路径直接 SIGILL。
+
+**修改**：
+```cpp
+#if defined(_MSC_VER) && !defined(__clang__)
+            int r[4];
+            __cpuid(r, 1);
+            if (!(r[2] & (1 << 27)) || !(r[2] & (1 << 28)) || (_xgetbv(0) & 6u) != 6u)
+                return false;
+            int r7[4];
+            __cpuidex(r7, 7, 0);
+            return (r7[1] & (1 << 5)) != 0;   // AVX2：本 tier 发射 VEX PMAXSD
+#else
+            return __builtin_cpu_supports("avx2") != 0;
+#endif
+```
+
+**预期收益**：i3-4170 行为不变；消除跨机器必崩地雷，使后续 AVX2 路径可安全扩展。
+
+---
+
+## A9. VU1 JIT：`translate()` 每 block 10-140 次堆分配 + 全块重复解码两遍
+
+**位置**：`ps2_vu1_x64.inl:749-755`（`std::vector L/U/infos/uinfo`）、794-799（`flushList` 闭包内临时 vector）、1131-1137（block summary 重算 `pairEffect`）、1102、2270（`emit()` 的 `use`）
+
+**问题**：n≤64 是硬上限，全部可用栈上定长数组；`pairEffect` 在主循环已算过，summary 又整块重算一遍。
+
+**修改**（要点）：
+```cpp
+uint32_t L[64], U[64];
+LowerInfo infos[64]; UpperInfo uinfo[64];
+uint32_t macW[64], clipW[64], macWN = 0, clipWN = 0;
+PairEffect effs[64];          // 主循环里 effs[i] = eff; 供 summary 复用
+// flushList 改为 (i, const uint32_t *writers, uint32_t wn, bool clip)，内部 uint32_t w[64];
+// summary 循环改为 applyPair(top, effs[i]) / applyPair(bot, effs[i])，不再调 pairEffect
+// emit() 的 Use use[64] 同理
+```
+
+**预期收益**：每 block 省 3-12µs 分配 + 一次全块重解码；**JIT 翻译阶段 -25-40%**。
+
+---
+
+## A10. 重编译器：指令注释被硬编码开启，生成代码膨胀 30-40%，每条指令的反汇编字符串常驻内存
+
+**位置**：`ps2_recompiler.cpp:1025`（`setEmitInstructionComments(true)` 无配置开关）、`function_emitter.cpp:433-442`、`r5900_decoder.cpp:218`（`includeDisassembly` 默认 true，~43 万条 × ~100B ≈ 40-50MB 无用内存）
+
+**修改**：接入 `RecompilerConfig`：
+```cpp
+// types.h: bool emitInstructionComments = false;   // config_manager 读入
+m_codeGenerator->setEmitInstructionComments(m_config.emitInstructionComments);
+// r5900_decoder.cpp: includeDisassembly = m_config.lowMemoryMode ? false : m_config.emitInstructionComments;
+```
+
+**预期收益**：128MB runner 源码 -30-40%，**runner 编译时长等比下降**；重编译器内存 -40-50MB。
+
+---
+
+## A11. 构建编排：unity build（批 32）把 13MB 文件与 31 个文件拼成超大 TU
+
+**位置**：`ps2xRuntime/CMakeLists.txt:6-8、294-299`
+
+**修改**：
+```cmake
+if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
+    foreach(runner_src IN LISTS RUNNER_SRC_FILES)
+        file(SIZE "${runner_src}" runner_src_size)
+        if(runner_src_size GREATER 262144)
+            set_source_files_properties("${runner_src}" PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+        endif()
+    endforeach()
+endif()
+```
+
+**预期收益**：消除 10-20MB 级单 TU 的串行尾部；4 线程负载更均衡，**runner 整体编译 -10-25%**（S3 实施后此项仍作保险）。
+
+---
+
+# B 级：顺手改（单项 0.1-1%，合计可观）
+
+**B1.** `EeScheduler.cpp:1363-1396` `dispatchIrq` 每次触发：堆分配 vector + 哈希遍历 + sort（每帧 20-60 次）。→ 成员 scratch 复用 `m_irqScratch.clear()`，`hasFunction` 结果在 `addIrqHandler` 时缓存。**+0.3-1%**
+
+**B2.** `EeScheduler.cpp:171/329` 调度器主循环每轮跑两次 `processPendingEvents`；`processDueDeadlines`（1912）无条件 `steady_clock::now()` + O(n) 扫描。→ 删 329 行那次；函数开头 `if (m_deadlines.empty()) { updateNextDeadline(); return; }`。**+0.3-1%**
+
+**B3.** `SIF.cpp:25-52` `sceSifSendCmd` 逐字节 `getConstMemPtr` 地址解析 + 逐字节拷贝。→ 分块 memcpy（处理 RAM 回绕）。传输提速 5-20 倍。**+0.2-0.5%**
+
+**B4.** `Pad.cpp:269-335` `scePadRead` 每帧 3 次互斥锁 + 2 次 32B 状态拷贝 + 30-40 次 raylib 输入轮询。→ 按主机帧缓存输入快照（帧号相同直接用快照）。**+0.2-0.5%**（双端口翻倍）
+
+**B5.** `sound_engine.cpp:750-753/778/811` 音频输出队列 vector 前端 `erase`（每次回调 O(剩余) memmove，停顿期最高 400KB）；`638-681` 终混 int64 标量乘。→ 环形缓冲（索引代替搬迁）+ SSE4.1 终混（`_mm_mullo_epi32`/`_mm_min_epi32`，8 帧/迭代）。音频路径 CPU **-30-60%**。**等效 +0.1-0.5%**
+
+**B6.** `MPEG.cpp:543-559/1899-1954` FMV YUV→RGBA 逐像素标量（28.7 万像素/帧×两遍）+ 每帧 1.1MB 堆分配。→ AVX2 内层（一次 8 像素）+ 复用 rgba 缓冲 + 宏块条带 memcpy。FMV 期间 **-2-5ms/帧**。
+
+**B7.** `gs_hw_backend.cpp:1311-1327` `clutFromTarget` 的 `glReadPixels` 同步回读（缓存键含 `rt->version`，动画目标几乎每帧失效 → 全管线 flush）。→ PBO + `FenceSync` 异步收割（GL 3.0+，4.3 兼容）。调色板密集场景 **+2-6 fps**。
+
+**B8.** `gs_hw_backend.cpp:1095-1101` palettes 超 4096 时一次性删除全部纹理 → 之后全部冷启动，数百 ms 单帧尖峰。→ 每次只淘汰 1/4（LRU 语义同 `evictOld`）。消除 10-200ms 尖峰。
+
+**B9.** `ps2_vu1_native.inl:733-741` `codeChanged` 每次换代 2048 次 8 字节 `memcmp` 函数调用。→ `std::memcpy(&a,...)` 读 uint64 直接比较（编译为单条 64 位 load）。换代 6-11µs → 2-4µs。**+0.3-0.6%**
+
+**B10.** `ps2_vu1_jit.inl:240-241/293` 后台编译线程永久 `detach`、`for(;;)` 无退出条件（退出期 UB 风险）；`ps2_vu1_x64.inl:1251/1281` 1GB 代码区常驻 RWX。→ 加 `std::atomic<bool> m_quit` 可 join 退出；写入完成后 `VirtualProtect(..., PAGE_EXECUTE_READ)`（W^X）。稳定性/卫生项。
+
+**B12.** `ps2_recompiler.cpp:1416/1638` 输出 worker 按值拷贝 `CodeGenerator`（全部符号/改名/重定位映射深拷贝 ×3 worker）。→ 共享只读表抽成 `shared_ptr`。峰值内存 **-100-200MB**。
+
+---
+
+# 资源泄漏与逻辑冗余核查结论
+
+**未发现实质泄漏**（逐项核查）：GL 纹理/FBO 的 `evictOld`/`destroy`/`palettes`/`presentTex` 均有删除配对；`GSThreadedBackend` worker 析构 Drain+join；Rabbitizer init/destroy 成对；DWARF DIE 逐个 dealloc；ELF 数据零拷贝持有；DMA 缓冲池复用。VU1 代码区/块表永不释放是注释声明的设计，不计。
+
+**真实问题**：B10 的 detach 线程 + RWX 页（卫生）；A3 的 `m_gifStatSlot` 死成员（未落地的设计）；B8 的全删尖峰（非泄漏但同类抖动）。
+
+**逻辑冗余**：S4 的 3-4 遍重复分析；A9 的 `pairEffect` 重算；`ps2_recompiler.cpp` 三份 `findContainingFunction` 拷贝中恒真的 `any_of` 逐指令验证（指令按 4 字节连续解码，地址落在区间内必存在——删掉即可，入口发现 pass 提速约一个数量级）；`Function::callers/callees` 主流程未填充的死重成员。
+
+---
+
+# 实施顺序与预期总收益
+
+| 阶段 | 内容 | 预期 |
+|---|---|---|
+| 1 | S1+S2+S6+S7（GS 纯局部改动，互不依赖） | 帧率 **+10-25%**，帧时间方差显著下降 |
+| 2 | S3+A10+A11+B12（构建链） | 全量构建 **-40-60%**（约 15min → 6-10min @4线程） |
+| 3 | S4 + any_of 删除（重编译器运行） | 重编译阶段 **-60-80%** |
+| 4 | S5+A8+A9+B9（VU1 JIT） | JIT 编译 **-30-50%**，回退区帧率 +5-10% |
+| 5 | A1-A7（EE 调度/DMA/IOP） | 再 +3-8% |
+| 6 | B 级按需 | 合计 +1-3% |
+
+综合预期（以 README 实测机器 A 基准 55-60 fps 折算到 2C/4T 更紧的预算）：**战斗场景从 44-55 fps 区间推向稳定 55-60 fps；JIT 首访爆发期卡顿基本消失；全流程构建时长约减半。**
+
+全部改动仅使用 i3-4170 具备的能力（SSE4.2/AVX2/FMA、OpenGL 4.3），不引入 AVX-512、`glBufferStorage`（除非带扩展检测回退）、GPU 上传堆等现代高开销特性。
+
+---
+
+# 实施状态（2026-10-29）
+
+以下发现已直接升级到 `engine/runtime` 源码，并按项目约定生成补丁（`git apply --check -R` 反向校验、
+HEAD+01-38 正向全量重放均通过，重放结果与工作树逐字节一致）：
+
+| 发现 | 补丁 | 实现要点 |
+|---|---|---|
+| S1+S2+S6+S7 | `32-gs-draw-overhead.patch` | 环形 VBO（每批一次 MapBufferRange，回绕才 orphan；超大批次后恢复环容量）+ 单元 0 采样参数按对象去重（texParamEpoch 由全部外部设置/删除点失效）+ glGetError 预算制 + uploadLog 按 seq 反向扫描 + LoadClut 备忘录（寄存器相同且无传输即跳过 flush 与 256 项重读） |
+| S3 | `33-function-table-run-length.patch` | 函数表初始化游程压缩（157k 语句 → ~6.5k 循环）；需重跑 recomp 阶段 |
+| S4 | `34-cfa-external-entry-index.patch` | 外部入口包含函数查询改为 start 排序区间 + upper_bound 二分（索引按函数向量身份重建；函数区间不相交，单次探测等价原 max-start 语义） |
+| S5 | `35-vu1-nativetiming-nocopy.patch` | nativeTiming 用同 VU 单元的新对象替代 ~260KB 拷贝（直写标志显式继承；时序输出位相同） |
+| A8 | `36-vu1-jit-avx2-probe.patch` | avxEnabled 增加 CPUID.7 EBX.AVX2 检查（修复 AVX1-only 机器 SIGILL 地雷） |
+| A3 | `37-gif-stat-single-lookup.patch` | GIF_STAT 三个寄存器 count+[] 双哈希 → 单次 find() |
+| A4 | `38-pacing-noop-skip.patch` | 每场 14 个 pacing no-op 事件跳过线程扫描与快照发布 |
+
+报告中未实施的项（A1 publishSnapshot 脏标记、A2 惰性微码解码、A5-A11、B 级）保持原状，待上表
+通过实机测量（`build.cmd -Stages configure,build`、`GOW_PERF_DIAG=1`、patch 33 需重跑 recomp）后分批跟进。
+`engine/README.md` 补丁表已同步 31-38 行。
+
+===== END FILE =====

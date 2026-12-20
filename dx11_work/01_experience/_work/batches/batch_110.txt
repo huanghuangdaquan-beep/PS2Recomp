@@ -1,0 +1,760 @@
+﻿===== FILE: r11_b4r_g1-p0_report.md | Size=70890 | Hash=0631A6644C78 =====
+# B4R · 第11轮 G1（P0 只读）证据与设计包：统一帧 ID / `vif1_worker` 拆分 / 帧计数核验 / IOP JALR / 工作区复核
+
+- 子代理：B4R（战区：运行时/平台/脚本；唯一可写范围：`ps2_runtime.cpp`、`ps2_memory.cpp`、`Kernel/EeScheduler.cpp`、`diag/DiagSampler.h`、`platform/**`、`ps2xIOP/**`（不含 tests）、`scripts/run.ps1`、`_diag/capture_game.ps1`、根 `.bat`（仅获批后））
+- 日期：2026-12-18（G1 只读设计，本步不改任何源码/配置/构建产物）
+- 方法：纯静态只读 + 对既有日志做只读复算；**未运行任何 exe/测试/编译/脚本**（未运行 `ps2EntryRunner.exe`、既有测试 exe、`_diag/test_frame_accounting.py` 或任何会写临时文件/调编译器的脚本），未做任何 git 写操作；本报告仅写 `_diag/r11_b4r_g1-p0_report.md`。
+- 路径缩写：`lib` = `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib`；`iop` = `ApeEscape3_Recomp/PS2Recomp/ps2xIOP`；`_diag` = `zhz3/_diag`。所有行号均按 2026-12-18 当前落盘源码。
+- 台账口径：未实测项一律标「待验证」；所有结论附 `file:line` 与原文摘录；不把旧轮/旧 exe 数据当本轮基线。
+
+---
+
+## 〇、四项结论摘要
+
+1. **P5 设计（§一）**：`vif1_worker_busy`（`g_waitTicks[4]`）**包含 GS 反压等待**，调用链为 `vif1Worker` `lib/ps2_memory.cpp:1135` → `ps2_gs_async_batch(false)` → `gsFlushPending()`（`lib/gs/ps2_gif_arbiter.cpp:450-457, 269-296`）→ `st.cvIdle.wait(... queuedBytes < kGsAsyncMaxBytes)`（`ps2_gif_arbiter.cpp:282`）；且 `s_vif1Process` 内部还在 `lib/ps2_vif1_interpreter.cpp:1810/2494/2573/2637/3004/3213/4412` 多次 `ps2_gs_async_batch(false)`。另有 VU1 轮转等待 `vpWaitCond`（`ps2_vif1_interpreter.cpp:1788/1805`）也计入 busy。故 `vif1_worker_busy` 不能当“VIF1 纯计算”。本报告给出统一帧 ID（`PS2X_FRAME_TRACE`，默认 OFF）与 `vif1_worker` 拆分（`PS2X_VIF1_SPLIT`，默认 OFF；B4R-only 一阶 + B3 二阶段钩子）的完整插桩点、字段名、接口边界与判定阈值。
+2. **帧计数修复核验（§二）**：已落盘源码中 `new_fps` 的口径是**呈现线程观测到“锁存新序号”变化的次数/真实窗口秒数**（`hasNewFrame` → `s_fpsCounter`，`lib/ps2_runtime.cpp:9703, 9767-9768, 10784-10786`），既不是生产端 kick，也不是成功呈现；`present_attempts` 是“呈现尝试”（含 250ms 重呈现）。`[ft]` 跳首样本、保留 ≥1s 长帧（首个实测样本即 8897.5 ms）。`window_ms` 是 `steady_clock` 真实经过毫秒。第10轮数字逐项复算**完全吻合**，但该 57 窗日志是 `_diag/r7_duo_fix_sync2_err.log`（非 `r9_g1_obs3_err.log`；r9 仍是旧 `[fps]` 格式且早于当前源码 mtime）。0.33–2.21/s 只能作为“presenter 观测新帧速率”量级证据，**不能单独充当“3 帧”精确真相**；缺 `Δg_hostPresentSeq`、coalesce/drop、成功呈现分项等证据（见 §2.5）。
+3. **IOP JALR 静态核验（§三）**：先锁存 `rs` → 写 `rd` → 目标用锁存值；`writeRegister` 丢弃 `rd=0`；`gpr[0]` 在 `lib/../iop_cpu.cpp:469/485` 强制清零（`iop/src/emulator/core/iop_cpu.cpp:13-19, 144-151, 469-498`）；工作树 diff 证实旧实现 `write(rd ? rd : 31u, pc+8)` 已改。`iop/tests/iop_emulator_tests.cpp:952-979` 已覆盖 `rd∈{0,16,31}`、`rd=rs`、延迟槽与零寄存器（静态核验；**未运行**，运行由 B5 执行）。
+4. **工作区复核（§四）**：快照时点 B5 正在并发做 G0-0 卫生（`.gitignore` 等变化），根仓 `7 M + 11 ??`、子模块 `30 M + 3 ??`（20:31:38 快照；20:27 更早快照为根 6 M+12 ??、子模块 24 M+4 ??）。我负责的关键文件 SHA256 与第10轮底稿一致（`ps2_runtime.cpp` `F5389A24…`、`ps2_memory.cpp` `5DC747D8…`、`EeScheduler.cpp` `C1653803…`、`iop_cpu.cpp` `8A03BD41…`、`run.ps1`/两个 `.bat`/`capture_game.ps1` 同 r10）。`启动游戏*.bat`、`run.ps1`、`capture_game.ps1` **均未设置** `PS2X_DX11_RUNBATCH` / `PS2X_DX11_SKIP_EMPTY`；只有 `_diag/r8_ab_matrix.ps1:89-90`、`r9_ab_matrix.ps1:128-129`、`r9_g2_drv_compare3.ps1:8` 通过 ExtraEnv 显式设置；DX11 后端默认 `runBatch_=false`、`skipEmptyMask_=0`（`lib/gs/ps2_dx11_gs_backend.cpp:2038-2053`）。
+
+---
+
+## 一、P5 设计：统一帧 ID + `vif1_worker` 纯计算 vs 等待拆分
+
+### 1.1 现有帧计数 / 计时 / 打印点清点（file:line + 原文）
+
+#### (a) 生产端（VIF1 DMA kick，EE 线程）
+
+- 定义：`lib/ps2_memory.cpp:131`
+  ```
+  std::atomic<uint64_t> g_gsFrameKicks{0};
+  ```
+- 自增点（3 处，均在 B4R 文件内）：
+  - `lib/ps2_memory.cpp:3128-3132`（VIF1 通道 DMA 请求入 `m_pendingVif1Transfers`）：
+    ```
+    else if (channelBase == 0x10009000u)
+    {
+        m_pendingVif1Transfers.push_back(pt);
+        g_gsFrameKicks.fetch_add(1, std::memory_order_release);
+    }
+    ```
+  - `lib/ps2_memory.cpp:4008-4013`（worker 路径的 source-chain job 直接入队）：
+    ```
+    if (useWorker)
+    {
+        processPendingTransfers();
+        g_gsFrameKicks.fetch_add(1, std::memory_order_release);
+        vif1EnqueueSourceChainJob(tagAddr, chcr, asr0, asr1, madr, qwc);
+        return true;
+    }
+    ```
+  - `lib/ps2_memory.cpp:4035-4039`（常规链式 VIF1 转运入队）：
+    ```
+    else if (channelBase == 0x10009000u)
+    {
+        m_pendingVif1Transfers.push_back(std::move(pt));
+        g_gsFrameKicks.fetch_add(1, std::memory_order_release);
+    }
+    ```
+- 使用方：`lib/ps2_runtime.cpp:9697` `currentGsKicks = g_gsFrameKicks.load(acquire)`；`[fps]` 的 `kicks=%llu`（累计值，10785）；`[gt]` 的 `produced` = 与上次的差（10791-10792）；`lib/Kernel/EeScheduler.cpp:2956` 用 kick 是否变化来触发锁存；`EeScheduler.cpp:2965` 无变化则 `ps2_gt_count(0,1)`（skip_nokick）。
+
+#### (b) 锁存端（`g_hostPresentSeq`，`latchHostPresentationFrame`）
+
+- 定义：`lib/gs/gs_frontend.cpp:3163` `std::atomic<uint64_t> g_hostPresentSeq{0};`（B2 战区文件，只读依赖）。
+- 自增：`lib/gs/gs_frontend.cpp:4391-4395`（在 `GS::latchHostPresentationFrame()` 内，`hasFrame` 为真、已把帧拷入 `m_hostPresentationFrame` 之后）：
+  ```
+  if (hasFrame)
+  {
+      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+      recordPresentDebugEventUnlocked(...);
+      g_hostPresentSeq.fetch_add(1, std::memory_order_release);
+  ```
+- 调用方全部在 B4R 文件内（可插桩，无需改 B2 文件）：
+  - `lib/Kernel/EeScheduler.cpp:2829`（`PresentLatchWorker` 线程：`g->latchHostPresentationFrame();`）
+  - `lib/Kernel/EeScheduler.cpp:2958-2959`（EE vblank 路径：`if (!(isPresentAsyncEnabled() && postPresentLatch(...))) m_runtime.gs().latchHostPresentationFrame();`）
+  - `lib/ps2_runtime.cpp:1952`、`1969`（`UploadFrame` 首次/无 vblank latch 路径）
+  - `lib/ps2_runtime.cpp:9792`（presenter 线程 RD takeover 路径）
+- 锁存合并/丢弃（已存在，仅 `ps2_gt_count` 计数，默认不打印）：`EeScheduler.cpp:2806-2811` 若 worker 仍 pending 则 `w->dirty=true; ps2_gt_count(1,1); return true;`（`coalesce_latch`）；`EeScheduler.cpp:2963-2966` `ps2_gt_count(0,1)`（`skip_nokick`）。`[gt]` 打印在 `ps2_runtime.cpp:10806-10811`（仅在 `ps2_gt_enabled()` 时）。
+
+#### (c) 呈现器帧计数（主循环顶层；presenter 线程）
+
+- 静态状态：`lib/ps2_runtime.cpp:9690-9695`
+  ```
+  static uint64_t s_lastPresentedGsKicks = ...max();
+  static uint64_t s_lastPresentedSeq = ...max();
+  static auto s_lastPresentTime = ...;
+  static uint32_t s_fpsCounter = 0;
+  static uint32_t s_presentAttempts = 0;
+  static auto s_lastFpsLogTime = std::chrono::steady_clock::now();
+  ```
+- 读取与判定：`lib/ps2_runtime.cpp:9697-9710`
+  ```
+  const uint64_t currentGsKicks = g_gsFrameKicks.load(std::memory_order_acquire);
+  const uint64_t currentPresentSeq = g_hostPresentSeq.load(std::memory_order_acquire);
+  const auto now = std::chrono::steady_clock::now();
+  const auto timeSinceLastPresent = duration_cast<milliseconds>(now - s_lastPresentTime).count();
+  const bool vblankLatchOn = isVblankLatchEnabled();
+  constexpr int64_t kIdleRepresentMs = 250;
+  const bool hasNewFrame = vblankLatchOn ? (currentPresentSeq != s_lastPresentedSeq)
+                                          : (currentGsKicks != s_lastPresentedGsKicks); // FIX-PACE1
+  ...
+  const bool shouldPresent = pauseToggled || hasNewFrame || levelHoldNow || (...) || (timeSinceLastPresent >= kIdleRepresentMs);
+  ```
+- 计数：`lib/ps2_runtime.cpp:9763-9768`（`if (shouldPresent)` 内）
+  ```
+  s_lastPresentedGsKicks = currentGsKicks;
+  s_lastPresentedSeq = currentPresentSeq;
+  s_lastPresentTime = now;
+  ++s_presentAttempts;
+  if (hasNewFrame)
+      ++s_fpsCounter;
+  ```
+- 被跳过（被合并）的锁存序号：`lib/ps2_runtime.cpp:9728-9732`
+  ```
+  if (currentPresentSeq != s_lastPresentedSeq)
+  {
+      cadOnPresent(now);
+      if (ps2_gt_enabled() && s_lastPresentedSeq != ...max() && currentPresentSeq > s_lastPresentedSeq + 1u)
+          ps2_gt_count(3, currentPresentSeq - s_lastPresentedSeq - 1u);
+  ```
+  → 仅 `PS2X_GT=1` 时统计 `coalesce` 丢帧。
+- 打印与复位：`lib/ps2_runtime.cpp:10780-10786`、`11004-11006`
+  ```
+  const auto timeSinceLastFpsLog = duration_cast<milliseconds>(now - s_lastFpsLogTime).count();
+  if (timeSinceLastFpsLog >= 1000)
+  {
+      uint32_t currentFps = static_cast<uint32_t>(s_fpsCounter * 1000.0 / timeSinceLastFpsLog);
+      ps2xSafeLog("[fps] FPS: %u (observed new frames/sec), kicks=%llu, vsyncTick=%llu new_fps=%.3f present_attempts=%u window_ms=%lld\n",
+                  currentFps, (unsigned long long)currentGsKicks, ...,
+                  s_fpsCounter * 1000.0 / timeSinceLastFpsLog, s_presentAttempts, static_cast<long long>(timeSinceLastFpsLog));
+  ...
+      s_fpsCounter = 0;
+      s_presentAttempts = 0;
+      s_lastFpsLogTime = now;
+  }
+  ```
+  注：`FPS:` 列为 `uint32_t` 截断（0.999→0，1.000→1），会误导；小数 `new_fps` 才可用。
+- `[gt]` 的 produced/attempts：`lib/ps2_runtime.cpp:10791-10792, 10806-10811`。
+- 成功/失败呈现：runtime 无“成功呈现”计数；`ps2xSdlPresent()` 声明为 `void`（`lib/ps2_runtime.cpp:55`），DX11 侧 `ps2x_dx11_present_rgba` 返回 1/0（`lib/platform/ps2_dx11_present.cpp:566-571, 717-733, 768`），`lib/platform/ps2_sdl_platform.cpp:2591-2622` 成功时提前 `return`，失败落入 Vulkan 回退或（`vkSkipped` 时）丢弃并打印 `[sdl-present] ... frame dropped`（2627-2641）。**现状不改 `void` 签名则 runtime 看不到成功/失败**（设计见 §1.3）。
+- `lib/ps2_runtime.cpp:2358` `ps2_diag::DiagSampler::onFrame(...)`（DiagSampler 的 `[stats] fps` 是 `onFrame` 调用次数/秒，`lib/diag/DiagSampler.h:297, 310-316`，属 #04，不是成功呈现）。
+
+#### (d) `[ft]` 长帧统计（presenter 观测新序号时）
+
+`lib/ps2_runtime.cpp:9733-9761` 原文（节选，已在 §2.2 完整引用）：
+```
+static std::vector<float> s_ft;
+static auto s_ftPrev = now;
+static bool s_ftHasPrevious = false;
+static auto s_ftLog = now;
+...
+const float ms = duration<float, milli>(now - s_ftPrev).count();
+...
+s_ftPrev = now;
+const bool hadPreviousFrame = s_ftHasPrevious;
+s_ftHasPrevious = true;
+if (hadPreviousFrame) { s_ft.push_back(ms); s_ftOver17 += ms > 16.7f; ... }
+if (duration_cast<milliseconds>(now - s_ftLog).count() >= 5000 && !s_ft.empty()) { ... ps2xSafeLog("[ft] n=%zu p50=... max=..."); s_ft.clear(); ... s_ftLog = now; }
+```
+
+#### (e) `[wait]`（EE 侧 fence 每秒节拍 + `g_waitTicks[]`）
+
+- 台账定义：`lib/ps2_memory.cpp:626-628`
+  ```
+  // PROBE-KF: wait/busy ticks: 0 vif1 fence wait, 1 vif1 enqueue wait, 2 gs fence wait, 3 gs backpressure wait, 4 vif1 worker busy, 5 fence waits (count)
+  std::atomic<uint64_t> g_waitTicks[8]{};
+  extern "C" uint64_t ps2x_ft2_waitTicks(int idx) { ... }
+  ```
+  实际还用了 [6]=vif1 worker idle（见下）。[7] 未使用。
+- 写入点：
+  - [0] EE 等 VIF1 排空：`lib/ps2_memory.cpp:1431-1432`（`ps2_vif1_sync_lag` 的 `cvIdle.wait` 1431）与 `1538-1539`（`ps2_vif1_fence`）；[5] fence 次数（1432/1539）。
+  - [1] 入队等待：`lib/ps2_memory.cpp:1331-1336`（`vif1EnqueueJob`：`cvSpace.wait(... st.q.empty() || queuedBytes+size<=16MB)`）与 `1351-1356`（`vif1EnqueueSourceChainJob`）。
+  - [2] GS fence 等待：`lib/gs/ps2_gif_arbiter.cpp:433-438`（`ps2_gs_async_fence()`：`cvIdle.wait(... q.empty() && !busy)` 后 `g_waitTicks[2]`）。
+  - [3] GS 反压等待：`lib/gs/ps2_gif_arbiter.cpp:282-286`（`gsFlushPending()`：`cvIdle.wait(... queuedBytes < kGsAsyncMaxBytes)` 后 `g_waitTicks[3]`）与 `600-607`（`GifArbiter::drain()` 提交路径同型 wait/加 3）。
+  - [4] worker busy：`lib/ps2_memory.cpp:1096` `wkT0=__rdtsc()`；`1136`（非空 job）与 `1145`（空 job）`g_waitTicks[4].fetch_add(__rdtsc() - wkT0, ...)`。
+  - [6] worker idle：`lib/ps2_memory.cpp:1083-1087`（`cvWork.wait(lock, [&]{ return !st.q.empty(); })` 后 `g_waitTicks[6] += vwIdle`）。
+- 打印节拍：`lib/ps2_memory.cpp:1526-1613`（在 `ps2_vif1_fence()` 末尾，仅 `PS2X_VIF1_ASYNC=1` 且非 worker 线程；`++s_calls & 0xFFF == 0` 且 `ms>=1000` 才打印，`ms` = `now - s_waitBase.t0` 真实毫秒，`tpm` 用该窗首尾 `__rdtsc` 标定；`v[5]` 原样、其余 `/tpm` 转 ms）：
+  ```
+  // 1608
+  v[i] = (i == 5) ? (double)(cur - prev) : (double)(cur - prev) / tpm;
+  // 1612-1613
+  ps2xSafeLog("[wait] window_ms=%.0f EE ms: vif1_fence=%.0f (n=%.0f) vif1_enqueue=%.0f gs_fence=%.0f gs_backpressure=%.0f | vif1_worker_busy=%.0f vif1_worker_idle=%.0f\n", ms, v[0], v[5], v[1], v[2], v[3], v[4], v[6]);
+  ```
+- 同节拍还有 `[gsq]`（1698-1703）、`[gsq2]`（1704-1710）与 `[fsite]`（1711-1723）。**`[wait]` 窗口由 EE 的 fence 调用节拍驱动，实测可为 4–22 s（见 §1.2 数字），不是 1 s 窗，不能与 `[fps]` 1 s 窗直接配平**。
+
+#### (f) `[gsq2] submit_ms`
+
+- 打印：`lib/ps2_memory.cpp:1704-1710`
+  ```
+  uint64_t f[3], k[4];
+  ps2_gs_front_stats(f);
+  ps2_gs_vk_stats(k);
+  ps2xSafeLog("[gsq2] draws=%llu build_ms=%.0f submit_ms=%.0f | vk_lock_wait_ms=%.0f (n=%llu) present_hold_ms=%.0f (n=%llu)\n",
+      (unsigned long long)f[2], (double)f[0] / tpm, (double)f[1] / tpm, (double)k[0] / tpm, (unsigned long long)k[1], (double)k[2] / tpm, (unsigned long long)k[3]);
+  ```
+- 取值：`lib/gs/gs_frontend.cpp:3046` `out[0]=g_gqBuild.exchange(0); out[1]=g_gqSubmit.exchange(0); out[2]=g_gqDraws.exchange(0);`（**exchange 读即清零**）。
+  - `g_gqBuild`：`lib/gs/gs_frontend.cpp:7436-7452`，仅 `const bool lean = isGsLeanEnabled(); ... if (!lean) g_gqBuild.fetch_add(__rdtsc() - gqT0, ...)`；`isGsLeanEnabled()` 定义于 `gs_frontend.cpp:3431-3439`：`const bool on = !(e && e[0] == '0');`（未设置或非 `0` 即 ON）→ 默认即 lean，故 `[gsq2]` 的 `build_ms` 默认恒为 0（不表示 build 无耗时，只表示该计时器被 lean 旁路）。
+  - `g_gqSubmit`：`lib/gs/gs_frontend.cpp:8549-8554`：
+    ```
+    const uint64_t gqS0 = __rdtsc(); // PROBE-GQ2
+    m_backend->SubmitRun(m_runState, m_runPrims.data(), m_runPrims.size());
+    gs_r9diag::zpktFlush(static_cast<uint32_t>(m_runPrims.size())); // R9-B2
+    gs_r9diag::splitRunSubmit(static_cast<uint32_t>(m_runPrims.size())); // R9-B2
+    g_gqSubmit.fetch_add(__rdtsc() - gqS0, std::memory_order_relaxed);
+    g_gqDraws.fetch_add(m_runPrims.size(), std::memory_order_relaxed);
+    ```
+    → `submit_ms` **含 `zpktFlush`/`splitRunSubmit` 两次诊断调用**（台账 #05，B2 领地；不是纯 `SubmitRun`）；`draws` 是 `m_runPrims.size()` 累计（图元数），不是 DX11 `Draw` 次数。
+  - `vk_lock_wait_ms`/`present_hold_ms`：`lib/gs/ps2_vk_gs_backend.cpp:52`（Vulkan 后端统计；DX11 路径日志中为 0，见 r7 日志 706 行）。
+
+#### (g) `[dx11]` 打印/计时点（B1R 领地文件，仅只读定位）
+
+- 开关与默认：`lib/gs/ps2_dx11_gs_backend.cpp:2032-2053`
+  ```
+  statEvery_ = 10u; ... getenv("PS2X_DX11_STAT_EVERY") ...
+  skipEmptyMask_ = 0u; ... getenv("PS2X_DX11_SKIP_EMPTY") ... (v==1?0xF:v&0xF)
+  dynamicRing_ = false; ... getenv("PS2X_DX11_DYNAMIC_RING")
+  runBatch_ = false; if (getenv("PS2X_DX11_RUNBATCH") && rb[0]=='1') runBatch_ = true;
+  ```
+  启动横幅：`2202-2204` `[dx11] GS raster backend created (batch=... skipEmptyMask=0x%x ... runBatch=%d ...)`。
+- 计时累加（每条图元/每条 run）：`4151-4154` `dCycPush_ += t1-t0; dCycUpd_ += t2-t1; dCycBind_ += t3-t2; dCycDraw_ += t4-t3;`；run 级 `upd`：`2475-2477` `upT0/upT1` 后 `dCycUpd_ += upT1 - upT0;`。
+- 打印：`5800-5907` `dumpStats()`：`ms[4]` 为**自后端创建以来的累计 ms**（5818-5822 用累计 `dCyc*_` / `tscHz_`），`rateMs[4]` 为**距上次 dump 的 ms/s**（5807-5816，`dtSec` 用 `nowTsc-lastDumpTsc_`）；dump 节拍 `if ((callNo % statEvery_) == 0u) dumpStats("periodic", callNo, s_empty);`（`2739-2746`，默认每 10 次 present 一次，**不是 1 s 窗**）；`presents=%u/empty=%u` 为累计 present 序号/空帧数（5835-5836 行格式串）。
+- 行格式关键字段：`presents empty gpuPrims gpuDraws avgBatch cpuPrims skipEmpty ... ovl full ext stDiff push ppages pushSkip binds ... cycMs{push upd bind draw} cycRate{push upd bind draw}ms/s sp tr area runCalls runPrims ... why=`（5834-5877）。**解读注意**：`cycMs` 累计、`cycRate` 为 10-present 间隔；`runCalls` 是 `SubmitRun` 调用数（`dRunCalls_`，5870），`gpuDraws` 是实际 `Draw/DrawInstanced` 次数（579-586 字段）。
+
+#### (h) 其它已有时间线探针（可复用、避免重复造轮）
+
+- `[ft2]`/`[hitch]`：`PS2X_FT2=1`；事件环 `lib/ps2_memory.cpp:982-1055`（16 类事件 `VBLANK/DMA1_KICK/JOB_START/.../GS_FRAME_DONE/PRESENT/COPY_DONE`，含 `tid`），`gs_frontend.cpp:3180-3247` 在 `latchHostPresentationFrame` 的 present 点调用 `ft2OnPresent()`（`gs_frontend.cpp:5777` 调用点）。
+- `[vw]`：`PS2X_VW=1`（B3 文件 `lib/ps2_vif1_interpreter.cpp:47-186`），由 `vif1Worker` 每 job 调 `ps2xVwJob(idle, outside, proc)`（`ps2_memory.cpp:1174`）；`proc` = `s_vif1Process` 跨度（`vwP1-vwP0`），`outside` = 其余非 idle 部分（含 chain walk、flush 反压、drain）。`[vw] outside` 与 `[wait] vif1_worker_busy` 可交叉校验，但 `[vw]` 会把反压算进 `outside`。
+- `[tl]`：`PS2X_TL=1`（`lib/ps2_memory.cpp:968-981`、1686-1697），job 级 queue/dur/lead。
+
+---
+
+### 1.2 结论：`vif1_worker_busy` 是否包含 `gs_backpressure` 等待 —— **包含**
+
+**调用链证据（逐行）**
+
+1. worker 取 job 后打点：`lib/ps2_memory.cpp:1096` `const uint64_t wkT0 = __rdtsc(); // PROBE-KF`。
+2. 非空 job 路径：`lib/ps2_memory.cpp:1128-1138`
+   ```
+   if (!workBuf.empty()) // PERF-GC
+   {
+       ps2_gs_async_batch(true); // PERF-GB
+       vwP0 = vwOn ? __rdtsc() : 0ull; // PROBE-VW
+       s_vif1Process(workBuf.data(), static_cast<uint32_t>(workBuf.size()));
+       vwP1 = vwOn ? __rdtsc() : 0ull; // PROBE-VW
+       if (g_ps2Ft2On) ps2_ft2_ev(3, ft2Seq++);
+       ps2_gs_async_batch(false); // PERF-GB: hand the job's GIF packets to the GS queue under one lock
+       g_waitTicks[4].fetch_add(__rdtsc() - wkT0, std::memory_order_relaxed);
+       if (s_vif1DrainArbiter)
+           s_vif1DrainArbiter();
+   }
+   ```
+3. `ps2_gs_async_batch(false)` → `gsFlushPending()`：`lib/gs/ps2_gif_arbiter.cpp:450-457`
+   ```
+   extern "C" void ps2_gs_async_batch(bool on)
+   {
+       if (!gsAsyncEnabledFast()) return;
+       if (!on) gsFlushPending();
+       t_gsBatch = on;
+   }
+   ```
+4. `gsFlushPending()` 的反压等待并计入 `g_waitTicks[3]`：`lib/gs/ps2_gif_arbiter.cpp:269-296`
+   ```
+   void gsFlushPending()
+   {
+       gsCoalesceSeal();
+       if (t_gsPending.empty()) return;
+       GsAsyncState &st = gsAsync();
+       std::unique_lock<std::mutex> lock(st.m);
+       for (auto &d : t_gsPending)
+       {
+           const uint64_t kfT1 = __rdtsc(); // PROBE-KF
+           ++st.idleWaiters;
+           const bool ft2Blk = g_ps2Ft2On && st.queuedBytes >= kGsAsyncMaxBytes;
+           ...
+           st.cvIdle.wait(lock, [&] { return st.queuedBytes < kGsAsyncMaxBytes; }); // backpressure
+           ...
+           --st.idleWaiters;
+           if (__rdtsc() - kfT1 > 20000ull) g_gsqBlocked.fetch_add(1, ...);
+           g_waitTicks[3].fetch_add(__rdtsc() - kfT1, std::memory_order_relaxed);
+           st.queuedBytes += d.size();
+           ...
+       }
+       ...
+   }
+   ```
+   → `ps2_gs_async_batch(false)`（1135 行）只要 `t_gsPending` 非空，就会在 `st.cvIdle.wait`（282 行）等 GS 消费者腾出 8 MiB 队列空间；这段墙钟在 1136 行被计进 `g_waitTicks[4]`。
+5. **同样的等待还从 `s_vif1Process` 内部发生**（B3 文件，只读定位）：`lib/ps2_vif1_interpreter.cpp:1810-1811`（`ps2_gs_async_batch(false); ps2_gs_async_batch(true);`，注释 1804 明说 flush 以保跨线程顺序），以及 `2494-2495`、`2573-2574`、`2637-2638`、`3004-3005`、`3213-3214`、`4412-4413` 同型 flush。这些 flush 的反压等待发生在 `s_vif1Process` 内（1132 行），同样落进 `g_waitTicks[4]`。
+6. **busy 内还含未在 `g_waitTicks` 单列的等待**：
+   - VU1/GPU 轮转等待：`ps2_vif1_interpreter.cpp:1785-1791`（`vpWaitCond([&]{ return s_vpSlots[(k-1)&255].done.load(acquire) == k; })`）、`1805-1807`（`vpWaitCond([&]{ return s_vpTurnDone.load(acquire) == ev.t; })`）——既不在 [3] 也不在 [0]/[1]/[2]。
+   - `st.m`/GS `st.m` 互斥锁竞争等待、`ps2xVwJob` 前 `ft2` 打点等。
+   - source-chain job 的 `s_vif1WalkChain(...)`（1102 行，链拷贝/预扫描）也在 `wkT0` 之后。
+7. **不在 busy 内**：
+   - `cvWork.wait` 空闲等 EE 入队（1083-1087）单独计 [6]（`vif1_worker_idle`）。
+   - `s_vif1DrainArbiter()`（1137-1138，绑定于 `ps2_memory.cpp:2556/3148/4437` → `m_gifArbiter->drain()`）在 1136 行累加 [4] **之后**执行；其内部若 `t_gsPendingBytes >= 1MB` 会调用 `gsFlushPending()`（`ps2_gif_arbiter.cpp:578-579`），等待会计入 [3] 但**不计入 [4]**。
+   - 空 job 路径（1140-1146）同样累加 [4]（仅含 `wkT0` 到分支的极小开销）。
+8. **`g_waitTicks[3]` 不是 worker 专属**：`gsFlushPending`/`GifArbiter::drain` 也会被 EE 线程（如 `ps2_memory.cpp:5006/5087` 的 `ps2_gs_async_fence` 之前、GIF DMA 等）与 PresentLatchWorker（`ps2_gif_arbiter.cpp:474` `ps2_gs_async_wait_ticket` 调 `gsFlushPending`）调用；所以 [3] 是跨线程汇总，[4]−[3] 只是“非反压 busy”的**近似上界**，不能当精确计算时间。
+
+**数值旁证（既有日志；仅用于说明量级，均非本轮洁净基线）**
+
+| 日志:行 | `window_ms` | `vif1_fence` | `gs_backpressure`([3]) | `vif1_worker_busy`([4]) | `vif1_worker_idle`([6]) | busy−backpressure |
+|---|---:|---:|---:|---:|---:|---:|
+| `_diag/r9_g1_obs3_err.log:2999` | 4138 | 3867 | 3740 | 3944 | 195 | 204 (5.2% 窗) |
+| `_diag/r7_duo_fix_sync2_err.log:1016` | 13729 | 13527 | 13430 | 13592 | 137 | 162 (1.2% 窗) |
+| `_diag/r7_duo_fix_sync2_err.log:847` | 13985 | 13798 | 13708 | 13857 | 129 | 149 (1.1% 窗) |
+| `_diag/r7_duo_fix_sync2_err.log:704` | 21944 | 6516 | 6433 | 6640 | 15288 | 207 (0.9% 窗) |
+| `_diag/r7_long240_err.log:2304` | 16029 | 15787 | 15677 | 15857 | 167 | 180 (1.1% 窗) |
+
+→ 多窗中 `vif1_worker_busy ≈ gs_backpressure + 150~200 ms`（≈窗长 1%；且 [3] 还是跨线程总量，所以 worker 自身非反压 busy ≤ 该差值）。这直接支持 G0 §1.2「`vif1_worker_busy` 是下游反压症状，不能当计算量」；但**精确“纯计算”需要 §1.4 的拆分**。另外注意 `r9_g1_obs3_err.log` 的 mtime（2026-12-17 17:50）早于当前 `ps2_runtime.cpp`（23:55）与 `gs_frontend.cpp`（20:53），其数值仅作历史量级参考，不得与当前源码基线混用。
+
+---
+
+### 1.3 统一帧 ID 设计（`PS2X_FRAME_TRACE`，默认 OFF）
+
+**目标**：给每个“可呈现的新画面”一个统一 ID，串起「生成(kick) → 锁存请求 → 锁存完成 → 提交/上传 → 呈现 attempt → 成功/失败/丢弃」的线程与时间戳，并输出可直接复算的窗口计数；取代目前混用的 `kicks` / `new_fps` / `present_attempts` / `[gt] produced`。
+
+**ID 方案（不改 B2/B1R 文件，仅读既有原子量）**
+
+- **统一帧 ID `fid := 锁存完成时的 g_hostPresentSeq 值`**（`gs_frontend.cpp:3163/4395`，锁存成功才递增）。理由：
+  1. 它已在 `latchHostPresentationFrame` 成功后单调整递增；
+  2. 所有 `latchHostPresentationFrame()` 调用点都在 B4R 文件（`EeScheduler.cpp:2829, 2958-2959`；`ps2_runtime.cpp:1952, 1969, 9792`），可在返回后用 `g_hostPresentSeq` 的前后差值识别“本次调用是否产出新 fid”，无需修改 gs_frontend.cpp；
+  3. 呈现侧已经读它做 `hasNewFrame`（9703）。
+- **生成序号 `kick_seq := g_gsFrameKicks`**（`ps2_memory.cpp:131`），在 B4R 自己的 3 个自增点可记录 `kick_tsc/tid`。kick 与 fid 非 1:1（实测 57 s 内 kicks 1→280，而 presenter 观测新帧 126），窗口只记录 `kick_delta`、`last_kick_age_ms`（`latch_t - last_kick_t`），**不**虚构逐帧 kick→latch 映射；精确映射需 B2 在 `g_hostPresentSeq` 自增处携带最近 kick 序号（列为可选后续，不在 P5 首版）。
+- **呈现 attempt 序号 `attempt_seq`**：presenter 线程本地自增（每次 `if (shouldPresent)`），记录 `fid` 与 `is_new = hasNewFrame`；与 `fid` 的差集即重复呈现/合并。
+- **drop 分类**（互斥口径）：
+  - `drop_coalesce`：`Δfid` 中未被任何 present attempt 观察到的部分（等价于在每次新观测时累加 `currentPresentSeq - s_lastPresentedSeq - 1`，即 9731-9732 现行逻辑，但**不再依赖 `PS2X_GT`**，改为帧跟踪自带原子计数）。
+  - `drop_latch_coalesce`：`postPresentLatch` 的 `w->dirty=true` 合并（`EeScheduler.cpp:2806-2811`）与 `skip_nokick`（`2963-2966`）——锁存请求被合并，未生成新 fid。
+  - `drop_latch_empty`：`latchHostPresentationFrame()` 已执行但 `g_hostPresentSeq` 未前进（无有效帧/空帧）。
+  - `drop_present_fail` / `drop_present_novk`：平台层 present 返回 0 后回退失败或 `vkSkipped` 直接丢帧（`platform/ps2_sdl_platform.cpp:2627-2641`、`ps2_dx11_present.cpp:733` 返回 0）。
+  - `present_ok_dx11` / `present_ok_vk` / `present_ok_other`：成功呈现分后端计数（DX11 由 `ps2x_dx11_present_rgba==1` 判；Vulkan 回退走完平台层后计；raylib `EndDrawing()` 无返回值，只能标 `other` 并注明“无失败信号/待验证”）。
+  - `repeat_present`：`hasNewFrame==false` 的 `shouldPresent`（250ms 重呈现/levelHold/pause），单列，不计入新帧吞吐。
+
+**数据结构（全部在 B4R 文件；零动态分配、无锁、默关闭）**
+
+- 定义位置建议：`lib/ps2_memory.cpp`（已有 `g_waitTicks`/`g_vif1Audit*` 全局诊断区 620-674，与链接可见性一致），对外 `extern "C"` 接口：
+  ```cpp
+  // 仅设计，未落地。实现放 lib/ps2_memory.cpp（B4R）
+  extern "C" bool     ps2x_fid_on();                                  // 读 PS2X_FRAME_TRACE（默认关）
+  extern "C" void     ps2x_fid_kick(uint64_t kickSeq);                // 3 个 kick 自增点后调用
+  extern "C" void     ps2x_fid_latch_req(uint32_t site, int coalesced); // 锁存请求/合并
+  extern "C" void     ps2x_fid_latch_done(uint32_t site);             // latchHostPresentationFrame 返回后调用
+  extern "C" void     ps2x_fid_submit(uint64_t fid, uint64_t t0, uint64_t t1); // 上传跨度
+  extern "C" void     ps2x_fid_present_begin(uint64_t fid, int isNew, uint64_t t0);
+  extern "C" void     ps2x_fid_present_end(int result);               // 0=fail,1=dx11_ok,2=vk_ok,3=other_ok,4=drop_novk
+  extern "C" void     ps2x_fid_platform_take(uint64_t out[8]);        // 平台层成功/失败/丢弃/后端计数
+  ```
+- 环形记录（256 槽，`fid & 255` 索引，仅诊断读）：
+  ```
+  struct FrameFidRec {
+      std::atomic<uint64_t> fid{0};          // 统一帧 ID
+      std::atomic<uint64_t> kickSeqAtLatch;  // 锁存时 g_gsFrameKicks 快照
+      std::atomic<int64_t>  tKickNs, tLatchReqNs, tLatchDoneNs, tSubmit0Ns, tSubmit1Ns, tPresent0Ns, tPresent1Ns;
+      std::atomic<uint32_t> latchSite, latchTid, presentTid, kickTid;
+      std::atomic<uint32_t> presentOpen;     // 尚未结束的 present 计数（用于检测重入/挂死）
+      std::atomic<int32_t>  presentResult;   // 最近一次 present 结果枚举
+      std::atomic<uint32_t> presents;        // 该 fid 被呈现次数（>1 = 重呈现）
+  };
+  ```
+  写入按 `store(release)`，读端在 1 Hz 窗口里 `load(acquire)`；不同字段由不同线程写（latch 线程写 latch 字段、presenter 线程写 submit/present 字段），无锁、无等待、不改变任何调度/时序。
+
+**插桩点（精确 file:line）**
+
+| 生命周期 | 文件:行 | 插入动作 | 线程 |
+|---|---|---|---|
+| 生成 kick | `lib/ps2_memory.cpp:3131`、`4011`、`4038`（各自 `fetch_add` 之后） | `ps2x_fid_kick(g_gsFrameKicks.load(relaxed))`；仅记录 `tKick/Tid` | EE 线程 |
+| 锁存请求 | `lib/Kernel/EeScheduler.cpp:2956-2962`（`if (kick 变化 || 30 vblank)`）、`2806-2811`（`w->pending` 合并点） | 请求处 `ps2x_fid_latch_req(site=5, coalesced=0)`；合并处 `ps2x_fid_latch_req(site=4, coalesced=1)`；另 `2965` skip 处记 `skip_nokick` | EE(vblank) / PresentLatch |
+| 锁存完成 | `lib/Kernel/EeScheduler.cpp:2829` 之后（worker）、`:2958-2959` 调用之后；`lib/ps2_runtime.cpp:1952`、`1969`、`9792` 调用之后 | `ps2x_fid_latch_done(site)`：读 `g_hostPresentSeq`；若比上次大，分配/填充 `FrameFidRec`（fid、kick 快照、时间戳、tid、site）；若未变计 `latch_empty` | vblank/EE、PresentLatch、presenter |
+| 提交/上传 | `lib/ps2_runtime.cpp:9774`（`presT0`）→ `UploadFrame(...)` 返回后（`9811` 后 / `9800` 后；`UploadFrame` 内 `2348` 才是真正上传） | `ps2x_fid_submit(currentPresentSeq, presT0, nowAfterUpload)`（用 `steady_clock::now()`） | presenter |
+| 呈现 attempt 开始 | `lib/ps2_runtime.cpp:9766`（`++s_presentAttempts`）记 fid/isNew；实际调用前：`:10168` `EndDrawing()` 之前、`:10697` `ps2xSdlPresent()` 之前、`:10634` `rdgfx_vk::endFrame()` 之前 | `ps2x_fid_present_begin(currentPresentSeq, hasNewFrame, now)` | presenter |
+| 呈现结果 | `lib/platform/ps2_sdl_platform.cpp:2591-2622`（DX11 成功/失败）、`:2627-2641`（drop_novk）、Vulkan 路径末尾；`lib/platform/ps2_dx11_present.cpp:566-571, 733, 768`（已有 1/0 返回值，不改） | 平台层 `static std::atomic<uint64_t> g_fidPlat[4]`（attempt/success_dx11/success_vk/drop），在 `ps2x_dx11_present_rgba` 返回处按返回值累加；`ps2xSdlPresent` 返回前对最后一个 begin 的 fid 调 `ps2x_fid_present_end(result)`；runtime 在 `EndDrawing()` 后调 `ps2x_fid_present_end(3)` | presenter |
+| 1 Hz 窗口输出 | `lib/ps2_runtime.cpp:10781-10786` 之后（同一 `if (timeSinceLastFpsLog>=1000)` 块；仅 trace on 时追加） | 读全局计数与平台 `out[8]`，输出 `[fid]` 行（见下） | presenter |
+
+**开关与默认值**
+
+- `PS2X_FRAME_TRACE`：`unset`/`0` = **OFF（默认）**。OFF 时：仅每窗口 1 次静态 bool 判断；平台层不累加；`[fps]` 行与所有既有日志逐字节不变（保持基准可比）。
+- `=1`：每窗口输出 1 行 `[fid]`（低开销：每 present 约 2–4 次 relaxed 原子加，无分配、无锁、无 I/O 增量仅 1 行/秒）。
+- `=2`：另在每个窗口末把该窗涉及 fid 的 `FrameFidRec` 以 `[fid:ev]` 逐条打印（调试用；最多 256 条/窗，仍无热路径格式开销）。
+
+**窗口日志字段（`[fid]`，全部按同一 `window_ms` 复算；`tpm` 可用 `window_ms` 标定）**
+
+```
+[fid] window_ms=%lld kick_total=%llu kick_delta=%llu latch_total=%llu latch_delta=%llu
+      new_frame_tput=%.3f new_obs=%u new_obs_fps=%.3f repeat_present=%u present_attempts=%u
+      present_ok_dx11=%llu present_ok_vk=%llu present_ok_other=%llu present_fail=%llu present_drop=%llu
+      drop_coalesce=%llu drop_latch_coalesce=%llu drop_latch_empty=%llu
+      latch_sites{runtime_init=... runtime_takeover=... sched_inline=... sched_worker=...}=%llu/%llu/%llu/%llu
+      submit_ms{last=%.2f max=%.2f} present_ms{last=%.2f max=%.2f} latch_to_present_ms{last=%.2f max=%.2f}
+      kick_age_ms{last=%.2f} threads{kick=%u latch=%u present=%u}
+```
+
+**口径与对账不变量（验收必须成立，否则插桩判错）**
+
+1. `Σ window_ms` 覆盖从首个 trace 窗口到最后一个窗口的墙钟（<1 个主循环迭代误差，与 §2.3 同边界约定）。
+2. `Σ latch_delta = g_hostPresentSeq(末) − g_hostPresentSeq(首)`；`Σ kick_delta = g_gsFrameKicks(末) − g_gsFrameKicks(首)`。
+3. `present_attempts = new_attempts + repeat_present`；`present_attempts` 的结果分项（dx11_ok + vk_ok + other_ok + fail + drop）在窗口边界容差 ≤1 个跨窗 present 下相等。
+4. `drop_coalesce = latch_delta − Σ(每次新观测的 seq 步长计数 1)…` 按定义 `Σ_new_obs (Δseq_at_obs − 1)` + 窗末尚未被观测的末段；日志同时给出 `latch_delta` 与 `new_obs` 的差供核对（跨窗不完美等号是预期，需在 `[fid]` 同行输出 `unobserved_tail = latch_total_at_end − last_presented_seq` 以闭合）。
+5. **主吞吐口径切换**：`new_frame_tput = latch_delta / (window_ms/1000)`（符合 G0「新画面序号增量/真实秒数」）；`new_obs_fps`（=旧 `new_fps`）降级为辅证，若两者长期差异 >10%，按 `latch_delta` 口径报告并在注释写明 coalesce。
+6. `[ft]` 之外新增 `[ft_latch]`（trace=1 时同窗输出）：用 `tLatchDone` 相邻差计算 `p50/p95/p99/max`，覆盖所有成功锁存（不只是 presenter 观测到的），用于显示合并窗口内的真实锁存节拍（呈现代价导致观测丢失时不被掩盖）。
+
+**依赖边界（不越界）**
+
+- B4R 只改自己的文件；对 `gs_frontend.cpp`（B2）只读 `g_hostPresentSeq`；对 `ps2_gif_arbiter.cpp`（B2）只读 `ps2_gs_async_*` 语义；对 `ps2_dx11_gs_backend.cpp`（B1R）只读 `[dx11]` 行，不碰其计数器。
+- 若需 `GS_FRAME_DONE` 级生产 ID 或逐帧 kick↔latch 映射，需 B2 在 `gs_frontend.cpp:4395` 附近携带 kick/帧序号；本设计首版不依赖，列为可选增强（待总指挥批准后另行向 B2 提出）。
+
+---
+
+### 1.4 `vif1_worker` 纯计算 vs 等待拆分（`PS2X_VIF1_SPLIT`，默认 OFF）
+
+**原则**：保留既有 `[wait]` 行逐字节不变（避免破坏历史日志解析）；拆分结果以**新行 `[vsplit]`** 在 `lib/ps2_memory.cpp:1612-1613` 的 `[wait]` 之后输出（同一 EE fence 检查点、同一 `ms/tpm` 窗口），开关 `PS2X_VIF1_SPLIT=1`（默认 unset/0 = OFF，纯观测）。
+
+**一阶（B4R-only，无需 B3 改动即可跑）**
+
+在 `vif1Worker()`（`lib/ps2_memory.cpp:1077-1175`）的以下点新增 `thread_local`/plain 计数（仅 worker 线程写，窗口读时用 relaxed atomic 或经验证的单写者快照；为简单用 `std::atomic<uint64_t>` relaxed，仅 split on 时累加）：
+
+| 字段（窗口输出，ms） | 定义 | 打点 file:line |
+|---|---|---|
+| `vif1_worker_busy_ms` | 既有 [4] 同值（对账用） | 1096 起点；1136/1145 终点（沿用） |
+| `vif1_worker_copy_ms` | source-chain `s_vif1WalkChain(...)` 跨度（含 1103-1122 的发布/通知） | 1096→1122（仅 `job.isSourceChain` 分支） |
+| `vif1_worker_proc_ms` | `s_vif1Process(...)` 跨度 = **compute 上界（含解释器内部等待）** | 1131 `vwP0` 同点起，1133 `vwP1` 同点止（改用 split 自己的 `__rdtsc()`，不依赖 `vwOn`） |
+| `vif1_worker_own_flush_ms` | worker 自身 `ps2_gs_async_batch(false)`（1135）跨度 = **worker 自身 GS 反压等待上界**（含 `st.m` 锁时间与少量入队） | 1135 前后 |
+| `vif1_worker_drain_ms` | `s_vif1DrainArbiter()`（1137-1138）跨度（**在 busy 外**，其中若有 flush 可再反压） | 1137 前后 |
+| `vif1_worker_misc_ms` | `busy − copy − proc − own_flush`（其它：ft2 事件、g_waitTicks 原子加、worker 内二次锁 `st.m` 等） | 派生（同窗口 tick 换算后相减，钳非负） |
+| `vif1_worker_idle_ms` | 既有 [6] | 沿用 1087 |
+| `vif1_worker_jobs` | 窗内 worker 处理 job 数 | 1077 循环内计数 |
+| `vif1_worker_flush_n` | 窗内 `own_flush` 实际发生次数（`workBuf` 非空且 `t_gsPending` 可能非空） | 1135 前 |
+| `vif1_worker_compute_ub_ms` | = `proc_ms`（一阶上界，**不是纯计算**） | 派生 |
+
+一阶的判定力：若 `compute_ub ≤ 10% window_ms`（且 `own_flush ≥ 80% window_ms`），则即使把解释器内部所有等待都算成计算，上游仍无杠杆；否则进入二阶。
+
+**二阶（需 B3 配合；接口只增不改，B3 在其文件内插入 1 行级调用）**
+
+B4R 在 `lib/ps2_memory.cpp` 定义并导出：
+```cpp
+// 仅设计，未落地；B4R 侧定义。slot: 0=vpWailCond(GPU turn/prev slot), 1=interp flush(gsFlushPending), 2=其它等待
+extern "C" void ps2x_vif1_split_add(int slot, uint64_t tscTicks);
+```
+- B3 在 `lib/ps2_vif1_interpreter.cpp:1788`、`1805` 的 `vpWaitCond(...)` 前后记 `__rdtsc()`，差值为 `slot=0`（`vif1_wait_vu_turn`）；
+- B3 在 `1810`、`2494`、`2573`、`2637`、`3004`、`3213`、`4412` 的 `ps2_gs_async_batch(false)` 前后记差值，调 `slot=1`（`vif1_wait_interp_flush`，其内部含 GS 反压；与 `own_flush` 合并为 `vif1_worker_wait_gsbp_ms`）；
+- 该钩子只在 `PS2X_VIF1_SPLIT=1` 且 `t_onVif1Worker` 时累加（B3 侧用 `extern "C" bool ps2x_vif1_split_on();` 或直接让 `ps2x_vif1_split_add` 内部早退；为热路径最小化，建议 B3 在函数入口缓存 `static const bool on = ...` 并包 `if (on)`）。
+- `vif1_wait_other`、`vif1_wait_lock`（可选，对 `st.m` 加锁计时）归 B4R。
+
+**`[vsplit]` 输出字段（同 `[wait]` 窗）**
+
+```
+[vsplit] window_ms=%.0f jobs=%llu flushes=%llu | vif1_worker_busy=%.0f vif1_worker_compute_ub=%.0f vif1_worker_proc=%.0f vif1_worker_copy=%.0f vif1_worker_own_flush=%.0f vif1_worker_drain=%.0f vif1_worker_misc=%.0f | tier2: vif1_worker_compute=%.0f vif1_worker_wait_vu_turn=%.0f vif1_worker_wait_interp_flush=%.0f vif1_worker_wait_total=%.0f | vif1_worker_idle=%.0f
+```
+- tier2 未启用（B3 钩子未编译/未开启）时，`vif1_worker_compute`/`wait_vu_turn` 字段输出 `N/A`（按 #11/#04 口径不写 0 冒充）。
+- 定义：`vif1_worker_compute = proc − wait_vu_turn − wait_interp_flush − wait_other`；`vif1_worker_wait_total = own_flush + wait_vu_turn + wait_interp_flush + wait_other + drain`（`drain` 在 busy 外，注明“不可与 busy 直接相加”）。
+
+**与 B3 既有 `[vw]` 的分工**：`[vw]`（`PS2X_VW=1`）是 B3 的 VU1 解释器内部按 VIF 操作码的细分（unpack/direct/mscal/...）；`[vsplit]` 是 B4R 线程级“计算 vs 等待”总账。两者可同时在跑，字段不得同名；`[vw] proc` 与 `vsplit vif1_worker_proc` 应同量级，`[vw] outside` ≈ `busy − proc`（含 own_flush/copy/drain），可作交叉校验。
+
+**判定标准（写入 G1.5 P5 结论口径）**
+
+- 取一段连续 ≥20 s 的**战斗稳态**（场景标记由人工/固定输入轨迹给出，不用加载/过场/失焦；`new_frame_tput` 同步记录），以 `[vsplit]`/`[wait]` 同窗数据计算：
+  - `compute_share = vif1_worker_compute_ms / window_ms`（无 B3 钩子时用 `compute_ub`）；
+  - `gsbp_share = gs_backpressure / window_ms`、`busy_share = vif1_worker_busy / window_ms`。
+- **判【上游无杠杆】**（等效 G0 的“纯计算 ≈5%”）：`compute_ub_share ≤ 10%`（或二阶 `compute_share ≤ 10%`），且 `gsbp_share ≥ 80%`，且同窗 `new_frame_tput < 10 FPS`；此时正式写入结论「VIF1/VU1 上游计算在 GS 提速前无杠杆」。若二阶 `compute_share ≈ 5%` 则更强地成立。
+- **灰区**：`compute_ub_share ∈ (10%, 30%]` 且一阶无法排除内部等待 → 必须上 B3 二阶钩子再判；不得拿 `compute_ub` 直接宣布无杠杆或有杠杆。
+- **判【上游有杠杆】**：二阶 `compute_share > 10%` 或 `compute_ms` 与 `new_frame_tput` 同窗同向波动（≥3 窗）；按 P0 纪律仍先做 GS 提速（G0 §8），上游项仅登记不抢占。
+- 反证要求：所有判定必须与 `latch_delta`/`present_ok` 同窗对齐；仅凭旧 `new_fps` 或裸 `busy` 不成立。
+
+---
+
+## 二、核验已落盘的 `ps2_runtime.cpp` 帧计数修复
+
+### 2.1 `new_fps` 口径判定（原文）
+
+原文见 `lib/ps2_runtime.cpp`：
+
+```
+9697  const uint64_t currentGsKicks = g_gsFrameKicks.load(std::memory_order_acquire);
+9698  const uint64_t currentPresentSeq = g_hostPresentSeq.load(std::memory_order_acquire);
+9699  const auto now = std::chrono::steady_clock::now();
+...
+9703  const bool hasNewFrame = vblankLatchOn ? (currentPresentSeq != s_lastPresentedSeq) : (currentGsKicks != s_lastPresentedGsKicks); // FIX-PACE1
+...
+9710  const bool shouldPresent = pauseToggled || hasNewFrame || levelHoldNow || (holdAlphaNow > 0.001f && holdAlphaNow < 0.999f) || (timeSinceLastPresent >= kIdleRepresentMs);
+...
+9715  if (shouldPresent)
+...
+9728      if (currentPresentSeq != s_lastPresentedSeq)
+...
+9763      s_lastPresentedGsKicks = currentGsKicks;
+9764      s_lastPresentedSeq = currentPresentSeq;
+9765      s_lastPresentTime = now;
+9766      ++s_presentAttempts;
+9767      if (hasNewFrame)
+9768          ++s_fpsCounter;
+...
+10780 const auto timeSinceLastFpsLog = std::chrono::duration_cast<std::chrono::milliseconds>(now - s_lastFpsLogTime).count();
+10781 if (timeSinceLastFpsLog >= 1000)
+10782 {
+10783     uint32_t currentFps = static_cast<uint32_t>(s_fpsCounter * 1000.0 / timeSinceLastFpsLog);
+10784     ps2xSafeLog("[fps] FPS: %u (observed new frames/sec), kicks=%llu, vsyncTick=%llu new_fps=%.3f present_attempts=%u window_ms=%lld\n",
+10785                 currentFps, (unsigned long long)currentGsKicks, ..., 
+10786                 s_fpsCounter * 1000.0 / timeSinceLastFpsLog, s_presentAttempts, static_cast<long long>(timeSinceLastFpsLog));
+...
+11004     s_fpsCounter = 0;
+11005     s_presentAttempts = 0;
+11006     s_lastFpsLogTime = now;
+```
+
+判定：
+- **不是“生产端新帧”**：生产端 `g_gsFrameKicks` 只在 VIF1 DMA kick 自增（`ps2_memory.cpp:3131/4011/4038`），`[fps]` 只把它累计值作为 `kicks=` 打印；在 `vblankLatchOn`（默认 on，见 r7 日志第 11 行 `[vl2] vblank latch: on`）时 `hasNewFrame` 用的是 `g_hostPresentSeq`，与 kicks 无关。
+- **是“锁存新序号”层，但是“presenter 观测到变化”的事件计数**：`hasNewFrame = (currentPresentSeq != s_lastPresentedSeq)`，在 `shouldPresent` 分支内每次观测只 +1。若两次 present 迭代之间锁存了 N>1 帧，它只 +1（少计）；如果 presenter 被卡 8.9 s，期间多次锁存只被算 1 次。`s_fpsCounter` **不是** `Δg_hostPresentSeq`。`currentPresentSeq > s_lastPresentedSeq+1` 的合并量只在 `ps2_gt_enabled()` 时经 `ps2_gt_count(3, delta)` 记（9731-9732），默认不打印。
+- **不是“成功呈现”**：`s_presentAttempts` 在 `if (shouldPresent)` 内无条件 +1（含 250 ms 重呈现、levelHold、pause 等，`hasNewFrame==false` 也计）；没有成功/失败/丢弃计数。`ps2xSdlPresent()` 返回 `void`（`ps2_runtime.cpp:55`），失败不可见。
+- 因此口径准确定义为：**presenter 观测到“锁存新序号”变化的次数 / 真实窗口秒数**（日志自称 `observed new frames/sec`，此时与实现一致；但不要把它当 `Δ锁存序号/秒` 或成功呈现）。
+- 附带问题：`currentFps` 为 `uint32_t` 截断，`FPS: 0` 可能实际 `0.999`（见 r7 日志 87 行 `FPS: 0 ... new_fps=0.999`）；标题栏 `10999` 行同样用截断 `FPS`。建议 G2 只保留小数 `new_fps`/新 `[fid]` 口径，避免误读。
+
+### 2.2 `[ft]` 如何保留 ≥1s 长帧并跳首样本（原文）
+
+`lib/ps2_runtime.cpp:9727-9761`：
+```
+9727  // PERF-MB: delivered-frame cadence ([ft] line every 5 s). A locked 60 means p99 well under 16.7 ms and no interval over 20 ms.
+9728  if (currentPresentSeq != s_lastPresentedSeq)
+9729  {
+9730      cadOnPresent(now); // PROBE-T85
+9731      if (ps2_gt_enabled() && s_lastPresentedSeq != std::numeric_limits<uint64_t>::max() && currentPresentSeq > s_lastPresentedSeq + 1u) // PROBE-GT
+9732          ps2_gt_count(3, currentPresentSeq - s_lastPresentedSeq - 1u);
+9733      static std::vector<float> s_ft;
+9734      static auto s_ftPrev = now;
+9735      static bool s_ftHasPrevious = false;
+9736      static auto s_ftLog = now;
+9737      static uint32_t s_ftOver17 = 0, s_ftOver20 = 0, s_ftOver34 = 0;
+9738      const float ms = std::chrono::duration<float, std::milli>(now - s_ftPrev).count();
+9739      if (g_ps2Ft2On) ps2_ft2_ev(13, currentPresentSeq); // PROBE-FT2: PRESENT
+9740      s_ftPrev = now;
+9741      // Keep long stalls; only the initial sample has no prior frame.
+9742      const bool hadPreviousFrame = s_ftHasPrevious;
+9743      s_ftHasPrevious = true;
+9744      if (hadPreviousFrame)
+9745      {
+9746          s_ft.push_back(ms);
+9747          s_ftOver17 += ms > 16.7f;
+9748          s_ftOver20 += ms > 20.0f;
+9749          s_ftOver34 += ms > 33.4f;
+9750      }
+9751      if (std::chrono::duration_cast<std::chrono::milliseconds>(now - s_ftLog).count() >= 5000 && !s_ft.empty())
+9752      {
+9753          std::vector<float> v(s_ft);
+9754          std::sort(v.begin(), v.end());
+9755          const auto at = [&](double q) { return v[std::min<size_t>(v.size() - 1, static_cast<size_t>(q * static_cast<double>(v.size())))]; };
+9756          ps2xSafeLog("[ft] n=%zu p50=%.1f p95=%.1f p99=%.1f max=%.1f ms | over16.7=%u over20=%u over33.4=%u\n", v.size(), at(0.50), at(0.95), at(0.99), v.back(),
+9757                      s_ftOver17, s_ftOver20, s_ftOver34);
+9758          s_ft.clear();
+9759          s_ftOver17 = s_ftOver20 = s_ftOver34 = 0;
+9760          s_ftLog = now;
+9761      }
+9762  }
+```
+- **跳首样本**：`hadPreviousFrame` 首次为 false，不 push；只有第 1→2 个新序号观测之间的间隔才作为第一个样本（`9742-9750`）。注意 `s_ftPrev` 在首次即被设为 `now`（9740），所以第一个被保留的样本是真实“第一帧→第二帧”间隔，而不是 0。
+- **保留 ≥1s 长帧**：`hadPreviousFrame` 成立后**无上限过滤**，`ms` 直接 push；r7 日志实证：`_diag/r7_duo_fix_sync2_err.log:385` `[ft] n=1 p50=8897.5 ... max=8897.5 ms`（首个打印窗只含 1 个样本，正是 8.9 s 长帧；没有被丢掉）；后续 `:574` `n=109 ... max=946.2 ms`、`:663` `n=3 ... max=3056.7`、`:753` `max=2309.4`、`:868` `max=4109.8`、`:972` `max=5832.8` 等，>1 s 样本均在。
+- **口径限制（应写入结论）**：`[ft]` 只在 `shouldPresent && currentPresentSeq != s_lastPresentedSeq` 分支内采样，所以它度量的是“presenter **观测到**新锁存序号之间的间隔”；被合并的中间锁存在此不可见（只剩一个更大的间隔）。且 5 s 的 `[ft]` 打印判定只在有新序号观测时才执行——长时间无新帧时不会按 5 s 主动打印，而是在下一个新帧到来时一次性补报。若要真实锁存节拍，用 §1.3 的 `[ft_latch]`（按 `latch_done` 时间戳）。
+- **与 `[ft]` 样本数对账**：该日志 57 窗求和 `new_obs≈126`（见 2.4）→ 可得间隔 `126−1=125`，跳过首样本 → 至多 124 个样本；该日志 `[ft]` 8 行 `n` 合计 = `1+109+3+3+2+2+2+2 = 124`，与“126 观测 − 首样本 − 末尾未满 5 s 或截断”吻合（最后未刷出的余量存在，故只是≤124 的一致性佐证）。
+
+### 2.3 `window_ms` 是否真实耗时
+
+- `window_ms` 取自 `timeSinceLastFpsLog = duration_cast<milliseconds>(now - s_lastFpsLogTime)`（`10780`），其中 **`now` 是本次主循环迭代顶部的 `steady_clock::now()`**（`9699`），`s_lastFpsLogTime` 是上次输出 `[fps]` 时在同一位置存入的 `now`（`11006`）。`steady_clock` 单调，因此 `window_ms` 是**同一循环相位点之间的真实墙钟毫秒**，不是固定 1000，也不是帧数换算；实测 57 窗合计 57,029 ms 对应 57 次 `[fps]`（见 2.4）。
+- 但需注明两个边界效应（不等于“墙钟失真”，而是窗口归属）：
+  1. 窗口起点/终点是**循环顶部**的 `now`；从本次 `now` 到本次迭代末尾（含 present/阻塞）的时间**不计入本窗**，而是落在下一次迭代顶部的 `now` 与本次 `now` 之差里（即计入下一窗）。若最后一次迭代在下次顶部前被退出/杀死，尾部时间不打印。
+  2. 打印发生在本次迭代底部（`10781`），但用的是顶部采样的 `now`；如果本次迭代本身耗时很长，`[fps]` 行会迟到，但 `window_ms` 不会把它算进去（归属下一窗）。因此单窗 `window_ms` 可以小于两次 `[fps]` 打印的墙钟间隔，但跨窗总和（去掉尾部）≈真实总时长。
+  3. 首窗从 `s_lastFpsLogTime` 静态初始化为进程启动附近（`9695`）到第一次循环顶部 `now` 超 1000 ms 的位置，包含启动/加载；比较吞吐时应剔除加载窗（G0 要求区分加载/失焦/过场/战斗）。
+- 结论：**`window_ms` 是真实耗时**（非名义值），但应理解为“主循环顶部相邻相位点之间的墙钟”，且加载首窗/尾部残窗需单列。
+
+### 2.4 对照第10轮数字（只读复算）
+
+数据来源：`_diag/r7_duo_fix_sync2_err.log`（mtime 2026-12-18 00:12；57 行新格式 `[fps]`；与之同名 `_diag/r7_duo_fix_sync2_out.log:3` 显示该次运行 `(batch=on max=256 statEvery=10 skipEmptyMask=0x0 dynRing=0 runBatch=0 tscHz=3699993496)`）。复算（仅 awk 读取，无任何写入）：
+
+| 指标 | 第10轮数字 | 本轮复算 | 吻合 |
+|---|---|---:|---|
+| `[fps]` 行数 | 57 | 57 | 是 |
+| `Σ window_ms` | 57,029 | 57,029 | 是 |
+| `new_fps=0` 窗数 | 35 | 35 | 是 |
+| `new_fps≠0` 窗数 | 22 | 22 | 是 |
+| 全段平均新帧率 | ≈2.21 新帧/s | `Σ new_fps = 125.919`；`×1000/57029 = 2.2080`（整数帧合计 ≈126） | 是 |
+| 第613行起 42 窗 | 42 窗 ≈42.022 s 仅 ≈14 新帧 ≈0.33/s | 42 窗，42022 ms，`Σ new_fps = 13.990`，=0.3329/s | 是 |
+
+补充事实（同一日志，只读）：
+- `[fps]` 末行 `kicks=280`（首行 `kicks=1`）；`Σ present_attempts = 327`（每窗重置后的和；≈5.73 次/秒，远高于新帧率，主要是 250 ms 空闲重呈现）。
+- 首条 `[fps]`（第 87 行）：`FPS: 0 ... kicks=1 ... new_fps=0.999 present_attempts=4 window_ms=1001`（整数列截断误导的实例）。
+- `[ft]` 8 行，样本合计 124；首行 `n=1 max=8897.5 ms`（见 2.2）。
+- `[wait]` 仅 3 行（第 704/847/1016 行；窗口 21944/13985/13729 ms），因 fence 检查点节拍远大于 1 s；**不能与 57 个 1 s `[fps]` 窗直接配平**。
+- 该日志**没有** `[gt]` 行（`PS2X_GT` 未开），也没有 `[vw]` 行（`PS2X_VW` 未开），没有 `latched_delta/coalesce` 字段。
+- **重要区分**：第10轮常引用的 `_diag/r9_g1_obs3_err.log`（240 s 窗、presents=270）是**旧格式** `[fps] FPS: 3 (GS frames/sec), kicks=1, vsyncTick=13`（如 71 行），无 `new_fps/present_attempts/window_ms`；其 `[wait]` 最后一行（2999 行）为 `window_ms=4138 ... vif1_fence=3867 ... gs_backpressure=3740 | vif1_worker_busy=3944 vif1_worker_idle=195`，且该文件 mtime（12-17 17:50）早于当前 `ps2_runtime.cpp`（23:55）与 `gs_frontend.cpp`（20:53），**属旧 exe/旧源码**。r7 与 r9 数据不得混用（G0 §4 P1）。
+
+### 2.5 判定：0.33–2.21 区间能否作为“3 帧”真相？仍缺哪些证据
+
+- **能证明的**：在 `r7_duo_fix_sync2` 这一次运行（`runBatch=0, skipEmptyMask=0x0`）中，presenter 观测新帧速率全段 ≈2.21/s、尾部 42 s ≈0.33/s，处于 1–2 FPS 量级、远低于 10 FPS 目标，且尾部接近“3 秒 1 帧”的冻结态；与“长帧 2.3–8.9 s、画面更新极慢”一致，支持把“只有 3 帧”的观感定性为**新帧吞吐塌陷**。
+- **不能单独证明的**：不能把它当作“到底产出了几帧”的精确真相，原因：
+  1. 分子是**presenter 观测事件数**（`s_fpsCounter`），不是 `Δg_hostPresentSeq`：presenter 卡住期间若锁存了多帧，会被合并为 1 次（少计）；日志无 `Δseq` 字段。
+  2. 该 run 未开 `PS2X_GT`，没有 `coalesce_latch` 计数（`ps2_gt_count(1/3)`）；未知“少计”规模。
+  3. 它来自 `r7_duo_fix_sync2`（00:12，exe 00:04，`runBatch=0`），**不是** r9 的 240 s `runBatch=1 skipEmptyMask=0x4` 硬件 survey 会话，不能与 r9 的“presents=270/240 s”或“3 帧”表述直接拼接；两套开关下 GS 提交时间/帧节奏本身可能不同。
+  4. 无“成功呈现”计数：`present_attempts` 只说明尝试，平台层 DX11/Vulkan 成败未入日志；无法区分“锁存了但没呈现”与“呈现失败丢帧”。
+  5. 无绝对起止序号与场景标记：无法核对 `g_hostPresentSeq` 全程增量、无法区分加载/过场/战斗窗。
+  6. exe 与当前源码的字节一致性未独立验证（仅 mtime 顺序：`ps2_runtime.cpp` 23:55 < exe 00:04 < 日志 00:12）；须等 G0-0 卫生后的洁净基线重编。
+- **仍缺的证据（按优先级）**：
+  1. 同一冻结源码 + 同一 exe（SHA256 入档）+ 固定战斗存档/输入轨迹下，一次采集同时含 `Δg_hostPresentSeq`、`Δg_gsFrameKicks`、`[fid]` 的 `latch_delta / new_frame_tput / new_obs / coalesce / present_ok / fail/drop`（即 §1.3 的统一帧 ID 输出）；
+  2. `[gt]` 的 `produced/latched/coalesce_latch/skip_nokick`（PS2X_GT=1）与 `[fid]` 对账；
+  3. 平台呈现成功率（DX11 成功/失败回退、Vulkan 回退、`PS2X_DX11_SKIP_VK` 丢弃）；
+  4. 场景分段标记（加载/失焦/过场/战斗）与真实墙钟总时长（窗口首尾 + 尾部残窗）；
+  5. 明确记录生效开关清单（当前 r7 与 r9 的关键差别就是 `RUNBATCH/SKIP_EMPTY`，日志只在 stdout 横幅/effectiveEnv JSON 里，容易漏）。
+
+---
+
+## 三、IOP JALR 静态核验（只读，未运行任何 exe）
+
+### 3.1 源码与逻辑
+
+文件：`ApeEscape3_Recomp/PS2Recomp/ps2xIOP/src/emulator/core/iop_cpu.cpp`（工作树 `M`，SHA256 `8a03bd41d16dc6ccf2b82b0b37fe974f2410ec0f96cbf54ba4fd14a5ecb3bf68`，与第10轮底稿一致；未运行）。
+
+- 零寄存器丢弃：`:13-19`
+  ```
+  void IopCpuCore::writeRegister(IopCpuState &cpu, uint32_t reg, uint32_t value, uint32_t &writtenReg)
+  {
+      if (reg == 0u)
+          return;
+      cpu.gpr[reg] = value;
+      writtenReg = reg;
+  }
+  ```
+  `write` lambda：`:91-94` `auto write = [&](uint32_t reg, uint32_t value) { writeRegister(cpu, reg, value, writtenReg); };`
+- JALR 实现：`:144-151`
+  ```
+  case 0x09:
+  {
+      const uint32_t branchTarget = cpu.gpr[rs];
+      write(rd, pc + 8u);
+      newBranch = true;
+      newBranchTarget = branchTarget;
+      break;
+  }
+  ```
+  顺序 = **先锁存 `cpu.gpr[rs]` → 写 `rd = pc+8`（经 `writeRegister`，`rd==0` 被丢弃）→ 分支目标用锁存值**。因此：`rd==0` 不写任何寄存器（尤其不再写 `r31`）；`rd==rs` 时目标仍是旧 `rs`，写入新值不破坏目标；`rd∈{1..31}` 写对应寄存器。
+- 指令收尾的零寄存器保护与延迟槽/分支提交：`:469-498`
+  ```
+  469  cpu.gpr[0] = 0u;
+  470  if (cpu.exception) return !cpu.stopped;
+  473  if (cpu.pendingLoad)
+  475      if (cpu.pendingLoadReg != 0u && cpu.pendingLoadReg != writtenReg)
+  476          cpu.gpr[cpu.pendingLoadReg] = cpu.pendingLoadValue;
+  477      cpu.pendingLoad = false;
+  479  if (scheduledLoad) { cpu.pendingLoad = true; ... }
+  485  cpu.gpr[0] = 0u;
+  487  if (wasDelaySlot) { cpu.pc = priorBranchTarget; cpu.branchPending = false; }
+  492  else { cpu.pc = nextPc; cpu.branchPending = newBranch; cpu.branchTarget = newBranchTarget; }
+  ```
+- **工作树 diff 证明修复已落盘但未提交**（`git diff -- ps2xIOP/src/emulator/core/iop_cpu.cpp`）：
+  ```
+  -                write(rd ? rd : 31u, pc + 8u);
+  +            {
+  +                const uint32_t branchTarget = cpu.gpr[rs];
+  +                write(rd, pc + 8u);
+                   newBranch = true;
+  -                newBranchTarget = cpu.gpr[rs];
+  +                newBranchTarget = branchTarget;
+  +                break;
+  +            }
+  ```
+  旧实现 `rd=0` 会写 `r31`（破坏返回地址）且先写后读（`rd==rs` 时读到新值）——两处都已修正。
+
+### 3.2 测试覆盖（`ps2xIOP/tests/iop_emulator_tests.cpp`，工作树 `M`，未运行）
+
+- 测试夹具 `writeJalrIrx(...)`：`:185-221`
+  - 指令序列 `:193-208`：`sw ra,0x200(t2)` 保存原 ra；`jalr rd,t0`（`0x01000009 | (linkRegister<<11)`，`:200`）；`:201` 延迟槽 `addiu v0,zero,7`；`:202` 下一条 `addiu v0,zero,99`（必须被跳过）；`:203` `sw ra,0x204(t2)`；`:204` `sw s0,0x208(t2)`；`:205` `sw zero,0x20c(t2)`（记录 `$zero`）。
+  - `sourceIsLink=true` 分支 `:209-216`：`jalr s0,s0`（`code[6]=0x02008009`，`:213`），`code[7]=addiu s0,s0,1` 延迟槽（观察新 s0 且不改锁存目标），目标处 `addiu v0,zero,7`。
+- 覆盖断言：
+  - **`rd=0/16/31`**：`:952-968` `for (const uint32_t linkRegister : {0u, 16u, 31u})`；`startResult == 7` 且 `handled`（`:956-958`）= 分支到 `rs` 且延迟槽执行、下一条跳过；`:963-964` `registers[1]`（新 ra）`== (rd==31 ? pc+8 : 原 ra)` —— 覆盖 `rd=0` 不写 ra；`:965-966` `registers[2]`（s0）`== (rd==16 ? pc+8 : 0x1234)` —— 覆盖 `rd=0/31` 不误写 s0；`:967` `registers[3]==0` —— `sw zero` 读到的零寄存器仍为 0（经 `gpr[0]=0` 强制）。
+  - **`rd=rs`**：`:970-979` `writeJalrIrx(host, 0x100u, 16u, true)`（rd=rs=16）；断言 `startResult==7`（跳到旧 s0 且延迟槽执行）；`:978-979` `sameRegisters[1] == sameRegisters[0]`（ra 未被破坏）且 `sameRegisters[2] == 0x00010021`（= 新 s0 `0x10020 + 1`，证明目标取旧 s0、链接写先于延迟槽）。
+  - **延迟槽**：上述 `startResult==7`（延迟槽 `addiu v0,7` 生效、跳过 `addiu v0,99`）在 `:957-958` 与 `:973-974` 均有断言；且 `jalr` 本身位于普通指令流（非延迟槽分支）中。
+- 结论（仅静态）：任务要求的 `rd=0/16/31`、`rd=rs`、延迟槽均**已有自动化用例覆盖**（`iop_emulator_tests.cpp:952-979` + 夹具 `:185-221`）。**未运行**；实际通过与否由 B5 运行既有测试 exe 后据日志判定。
+
+### 3.3 未覆盖 / 边界（供 B5/G2 参考，非缺陷断言）
+
+- 未覆盖用例：`rs=0`（目标为 0）、目标非对齐或越界时异常路径、`rd=0 && rs=0`、`rd` 落在 {1,5,31 以外其它} 的逐一枚举（循环只取 0/16/31，足够代表 0/临时/链接寄存器三类）；JALR 作为延迟槽内指令（`wasDelaySlot=true` 时 `newBranch` 被 `:487-491` 忽略、跳 `priorBranchTarget`）未见专门断言。
+- 测试是“装载 IRX → 跑完返回”的端到端形态，断言读取写入 `0x00010200` 的结果内存（`readMemory`），不是直接对 `IopCpuCore` 单步；对“rd=0 不写 r31”已能证伪旧 bug（若旧实现写 r31，`registers[1]` 会等于 `linkAddress` 而非 `registers[0]`；旧实现 `rd==rs` 会读新值导致目标错）。
+- 未核实 `iop_cpu.cpp` 与已构建测试 exe 的对应关系（本轮禁跑/禁编）；B5 运行时请记录 exe SHA256/mtime 与源码一致性。
+
+---
+
+## 四、工作区只读复核
+
+### 4.1 git 状态（只读；注意 B5 并发做 G0-0 卫生，状态在两次采样间变化）
+
+命令：`git -C ApeEscape3_Recomp status --porcelain`、`git -C ApeEscape3_Recomp/PS2Recomp status --porcelain`。
+
+- **快照 A（约 20:27）**：根 18 项 = 6 M + 12 ??；子模块 28 项 = 24 M + 4 ??。
+  - 根 M：`CMakeLists.txt`、`PS2Recomp`（子模块脏）、`config.toml`、`tools/clang_recomp/CMakeLists.txt`、`tools/fix_hidden_entries.py`、`tools/split_returns.txt`；?? 含 `SCAJ_201.44`、`_diag/`、`build-recomp/`、`build-test/`、`build_clang/`、`vc140.pdb` 等 12 项。
+  - 子模块 ??：`ps2xRuntime/src/lib/ae3_version_map.h`、`ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`、`ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp`、`vc140.pdb`。
+- **快照 B（2026-12-18 20:31:38 +0800，最终口径）**：根 **18 项 = 7 M + 11 ??**；子模块 **33 项 = 30 M + 3 ??**。
+  - 根：` M .gitignore`、` M CMakeLists.txt`、` M PS2Recomp`、` M config.toml`、` M tools/clang_recomp/CMakeLists.txt`、` M tools/fix_hidden_entries.py`、` M tools/split_returns.txt`；`?? SCAJ_201.44`、`_diag/`、`asia_config_raw.toml`、`build-recomp/`、`build-test/`、`build_clang/`、`config_us.toml.bak`、`renderer_failure.txt`、`tools/fix_delay_slots_asia.py`、`tools/hidden_entries_asia.txt`、`tools/opt_recomp_codegen.py`。（`vc140.pdb` 不再出现在 ??，`.gitignore` 已变为 M → 与 B5 的 G0-0 动作一致。）
+  - 子模块：`M` 新增（相对快照 A）`.gitignore`、`CMakeLists.txt`、`ps2xAnalyzer/CMakeLists.txt`、`ps2xRecomp/CMakeLists.txt`、`ps2xStudio/CMakeLists.txt`、`ps2xTest/gs_cache/CMakeLists.txt`；`??` 剩 3 项：`ae3_version_map.h`、`ps2_dx11_gs_backend.cpp`、`ps2_dx11_present.cpp`（`vc140.pdb` 已不再列出）。其余 24 项 M 列表与快照 A 相同（含我战区的 `ps2_memory.cpp`、`ps2_runtime.cpp`、`gs_frontend.cpp`、`ps2_sdl_platform.cpp`、`ps2_vif1_interpreter.cpp`、`iop_cpu.cpp`、`iop_emulator_tests.cpp` 等）。
+- **暂存区**：两次命令 `git diff --cached --name-only` 在根与子模块均**为空**（尚无 `git add` 暂存；不排除 B5 随后执行）。
+- 说明：快照 B 的 CMake/.gitignore 变动属 B5 G0-0 卫生在进行中，不在我的写范围；我的关键文件哈希（4.2）未变。`git status` 只读，未执行任何 checkout/reset/clean/commit。
+
+### 4.2 我负责关键文件 SHA256（只读 `sha256sum`；小写原文）
+
+| 文件（相对 `ApeEscape3_Recomp/` 或注明） | SHA256 | 与第10轮底稿 |
+|---|---|---|
+| `PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp` | `f5389a24db2ba8e64b741b7ebfdc7662dd9ccf25d0d13c50df01bb605c16c191` | 同（`F5389A24…`） |
+| `PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp` | `5dc747d8c50574bd1e3c227e80372ad4af7f1cee647065599b2c62197dc91d0b` | 同 |
+| `PS2Recomp/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp` | `c1653803888355848bd108222b1a02a22cb5cd09c3039de78ce17f6d44ff2b1a` | 同 |
+| `PS2Recomp/ps2xRuntime/src/lib/diag/DiagSampler.h` | `e8f2f9f09e43c7a14939d59e01dc12631dcfa685845f622158c1c7637d09893a` | 第10轮未列 |
+| `PS2Recomp/ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp` | `fa5f4eb2141ab7d60e58dee3accd609df831fdf6b9b68346708495b143a513d0` | 同 |
+| `PS2Recomp/ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp` | `b1b30bcea03d56fe3aad6d9b79fbbf3b7e14e3e55b0d1353f9cfcf0316d2afa4` | 同 |
+| `PS2Recomp/ps2xIOP/src/emulator/core/iop_cpu.cpp` | `8a03bd41d16dc6ccf2b82b0b37fe974f2410ec0f96cbf54ba4fd14a5ecb3bf68` | 同 |
+| `PS2Recomp/ps2xIOP/tests/iop_emulator_tests.cpp` | `4a461bbfd3af4b2221b923201bae7c0ab58a2d5117ee1e5f65b356fdf3594a04` | 第10轮未列（工作树 M） |
+| `PS2Recomp/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp`（B3 领地，只读引用） | `243c3cd10ee2a96ed458b5dfe5183ac65077e10d785ddb4c2e24a12f81ebc520` | — |
+| `PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp`（B2 领地，只读引用） | `24424678c84c82d257acd8e5dff340c4eacfd8f428743520f7343d814a0bd4ec` | — |
+| `PS2Recomp/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp`（B2 领地，只读引用） | `1a4626fa63815973e5940ce05c64ac902f0ef1e5b4165ce96c71b53e81916eac` | — |
+| `PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`（B1R 领地，只读引用） | `4e68912da082ea6cfdf2364fa93645875d678de2477f849316c7ebd0855d667c` | — |
+| `PS2Recomp/ps2xRuntime/src/lib/gs/ps2_vk_gs_backend.cpp`（只读引用） | `7dbe7319de119503dad8107510597a6cf6430e2fef4a4e9c9f48a2ee06888623` | — |
+| `scripts/run.ps1` | `36019ae27a0f918134370d1e135d403fd5ebd66f5f49d6abeeaa26a449a69845` | 同 |
+| `zhz3/启动游戏.bat` | `158ed05e2e6e0228fdfe986db41c3eaab6dd04a3c194ae8631194b871a8dd222` | 同 |
+| `zhz3/启动游戏_DX11.bat` | `04f62554a9ad922bec54bc8bfce7415331bf9f436bbcfdbb9da7c33ea1fccee5` | 同 |
+| `zhz3/_diag/capture_game.ps1` | `d2da777cb6043e3f4f529a00e61f3962ef821f3833f0d2df13dd89e17bd30040` | 同 |
+
+（注：根 `CMakeLists.txt` 在快照时点 `grep -n "/O1\|AE3_RECOMP_OPT_O1"` 无匹配；因 B5 并发编辑 CMake/git，G0-0 的最终状态以 B5 呈报为准。）
+
+### 4.3 启动脚本实际生效的 DX11 配置（只读）
+
+- `zhz3/启动游戏.bat`（Vulkan 软件路径，非 DX11）：
+  - `:9-16` `PS2X_FRONTEND=sdl`、`PS2X_SDL_RD=1`、`PS2X_GS_VULKAN=1`、`PS2X_GS_ASYNC=1`、`PS2X_VIF1_ASYNC=1`、`PS2X_EEDC=1`、`PS2X_ISO=C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso`、`PS2X_DEFAULT_BOOT_ELF=%CD%\SCAJ_201.44`；`:19` `VK_ICD_FILENAMES=C:\Tools\mesa\x64\lvp_icd.x86_64.json`；`:22` `PATH=C:\Tools\vulkan-sdk\Bin;%PATH%`。
+  - **未设** `PS2X_GS_DX11` / `PS2X_DX11` / `PS2X_DX11_RUNBATCH` / `PS2X_DX11_SKIP_EMPTY`；无 `setlocal`。
+- `zhz3/启动游戏_DX11.bat`（DX11 基线）：
+  - `:13-20` `PS2X_FRONTEND=sdl`、`PS2X_GS_DX11=1`、`PS2X_DX11=1`、`PS2X_GS_ASYNC=1`、`PS2X_VIF1_ASYNC=1`、`PS2X_EEDC=1`、ISO、BOOT_ELF；`:22` `PS2X_SDL_RD=0`；`:23` `if /i "%1"=="rd" set PS2X_SDL_RD=1`；`:24` `if /i "%1"=="cmp" set PS2X_GS_COMPARE=1`；`:28-29` 覆盖 `VK_ICD_FILENAMES` 并前置 `PATH`；`:44` 回显 `[DX11] PS2X_GS_DX11=1 PS2X_SDL_RD=%PS2X_SDL_RD% PS2X_GS_COMPARE=%PS2X_GS_COMPARE%`。
+  - **未设** `PS2X_DX11_RUNBATCH`、`PS2X_DX11_SKIP_EMPTY`、`PS2X_DX11_STAT_EVERY`、`PS2X_DX11_DYNAMIC_RING`、`PS2X_DX11_RING`、`PS2X_DX11_BATCH_MAX`；无 `setlocal`（`rd`/`cmp` 分支写入的环境变量会留在调用它的 cmd 会话，`cmp` 后的 `PS2X_GS_COMPARE=1` 可被后续调用继承）。
+- `ApeEscape3_Recomp/scripts/run.ps1`（153 行）：
+  - 全文**无任何 `PS2X_*`/`VK_ICD_FILENAMES` 设置**（grep 无命中）；`:89` `Start-Process -FilePath $runnerExe ... -PassThru` 直接继承当前会话环境；`:26` 默认 `$ElfPath = "SCUS_975.01"`（美版，与亚洲版 `SCAJ_201.44` 不一致）；`:74-84` `$psi` 构造后未使用（死代码）；`:120` `$process.Kill($true)`；超时路径（`:117-125`）不回传非零退出码。
+- `zhz3/_diag/capture_game.ps1`（983 行）：
+  - 隔离/基线：`:122-135` 快照并清除当前进程全部 `PS2X_*` 与 `VK_ICD_FILENAMES`；`:138-152` 基线 `$baselineEnv` 与 `启动游戏_DX11.bat` 等价：`PS2X_FRONTEND=sdl, PS2X_GS_DX11=1, PS2X_DX11=1, PS2X_GS_ASYNC=1, PS2X_VIF1_ASYNC=1, PS2X_EEDC=1, PS2X_ISO=..., PS2X_DEFAULT_BOOT_ELF=$elfPath, PS2X_SDL_RD=0, VK_ICD_FILENAMES=...`（**不含** `PS2X_GS_COMPARE`、`PS2X_DX11_RUNBATCH`、`PS2X_DX11_SKIP_EMPTY`、`PS2X_DX11_STAT_EVERY`）；`:154-159` 前置 PATH；`:161-169` 把调用者进程快照的 `PS2X_*`/`VK_ICD_FILENAMES` 重新写回（**覆盖基线**）；`:172-188` `-ExtraEnv`/`-ExtraEnvJson` 最高优先；`:190-205` 记录 `$effectiveEnv`/`$nonDefaultEnv`；`:971-972` 写入结果 JSON 的 `EffectiveEnv`/`NonDefaultEnv`。
+  - 因此：**若调用者环境未带、也未用 `-ExtraEnv` 显式传，`PS2X_DX11_RUNBATCH` 与 `PS2X_DX11_SKIP_EMPTY` 均不存在**，后端落默认 `runBatch_=false`（`ps2_dx11_gs_backend.cpp:2051-2053`）、`skipEmptyMask_=0`（`:2038-2042`）、`statEvery_=10`（`:2032-2034`）。
+  - 显式设置的仅有：`_diag/r8_ab_matrix.ps1:89-90` 与 `_diag/r9_ab_matrix.ps1:128-129`（`PS2X_DX11_SKIP_EMPTY='4'`、`PS2X_DX11_RUNBATCH='1'`）、`_diag/r9_g2_drv_compare3.ps1:8`（`{"PS2X_GS_COMPARE":"1","PS2X_DX11_CMP_DECOUPLE":"1","PS2X_DX11_CMP_DETAIL":"1","PS2X_DX11_RUNBATCH":"1","PS2X_DX11_SKIP_EMPTY":"4"}`）。
+- 日志实证：
+  - `_diag/r7_duo_fix_sync2_out.log:3`：`[dx11] GS raster backend created (batch=on max=256 statEvery=10 skipEmptyMask=0x0 dynRing=0 runBatch=0 tscHz=3699993496)`（与 57 窗 `[fps]` 同名 err 日志配套 → 该 57 窗数据是 **基础配置，runBatch=0 / skipEmpty=0**）。
+  - `_diag/r9_g1_obs3_out.log:3`：`... skipEmptyMask=0x4 dynRing=0 runBatch=1 ...`（r9_ab_matrix 显式设置）；`_diag/r8_base_out.log:3` 同（0x4 / 1）。
+  - `_diag/r7_runbatch_out.log`：`skipEmptyMask=0x4 ... runBatch=1`。
+  - 结论：**r7_duo_fix_sync2 与 r9/r8 的主开关不同**，不能把二者帧率数字直接并列比较。
+
+### 4.4 其他只读观察
+
+- `ps2_runtime.cpp` mtime 2026-12-17 23:55；`ps2_memory.cpp` 2026-12-17 16:11；`EeScheduler.cpp` 未单列（哈希同 r10）；`gs_frontend.cpp` 20:53；`iop_cpu.cpp` 23:55；`iop_emulator_tests.cpp` 2026-12-18 00:12；`build/PS2Recomp/ps2xRuntime/ps2EntryRunner.exe` mtime 2026-12-18 00:04（173,209,600 B，第10轮报告 SHA256 `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`；本轮未重算 exe 哈希，待洁净基线重编后入档）。
+- 当前会话 `env | grep -i "^PS2X_"` 为空（本 shell 未注入任何 PS2X 开关；不等同于 B5/用户交互会话环境）。
+
+---
+
+## 五、未验证项（实测闭合前不得写成已证）
+
+1. 本文所有 P5 设计**尚未编码**；任何字段/开关均未落地；`[fid]`、`[vsplit]`、`PS2X_FRAME_TRACE`、`PS2X_VIF1_SPLIT` 为设计名（G2 批准后由 B4R 在自身文件实现；B3 二阶钩子需另行呈报）。
+2. `vif1_worker` 纯计算占比、`gs_backpressure` 与 `busy` 的精确归属未在本轮实测；§1.2 的数值旁证来自旧 exe/旧源码日志（r7/r9 非洁净基线）。
+3. 第10轮 `new_fps` 数字只在 `r7_duo_fix_sync2_err.log` 复算吻合；未能证明该 run 的 exe 与当前源码逐字节一致；未找到任何在 r9 240 s 会话上产生新格式 `[fps]` 的日志。
+4. `PS2X_GS_LEAN` 默认值已读源码确认：`gs_frontend.cpp:3431-3435` 未设置/非 `0` 即 ON（因此 `[gsq2] build_ms` 默认 0 是旁路所致）。
+5. JALR 测试 exe 未运行（B5 负责）；未核测试 exe 与当前测试源码一致性。
+6. 工作区状态在 B5 并发卫生期间动态变化；§4.1 为 20:31:38 只读快照，最终以 B5 的 G0-0 完成态为准；未做任何 `git add`/暂存检查之外的仓库写操作。
+
+---
+
+## 六、纪律声明
+
+- 本步未修改任何源码/配置/构建产物/脚本；未运行任何 exe、测试、编译或会写临时文件的脚本；未执行 `git checkout/reset/clean/commit/add`；未调用总指挥（按 G1 合批要求由副总控官统一呈报）。
+- 本报告为 B4R 第11轮 G1（P0）唯一落盘产物：`_diag/r11_b4r_g1-p0_report.md`。
+
+（B4R · 2026-12-18）
+
+===== END FILE =====

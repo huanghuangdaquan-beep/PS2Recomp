@@ -1,0 +1,490 @@
+﻿===== FILE: r11_b3_g1b_report.md | Size=55496 | Hash=7884B8A93FD8 =====
+# B3 · 第11轮 G1 第2批 定稿报告（P5 VIF1 侧对齐 B4R + #15 VIF0 复核定稿）
+
+- 子代理：B3（VU1/VIF 战区，全新实例接管旧实例落盘产物）；阶段：**G1（只读证据 / 复现 / 设计）· 第2批 P1 组合批呈报**
+- 时间：2026-12-18 22:09（UTC+8）
+- **只读声明**：本步**未改任何业务源码 / 配置 / 构建产物**；未编译、未运行 `ps2EntryRunner.exe`、未跑测试或任何会写临时文件/调编译器的脚本；未执行 `git checkout/reset/clean/add/commit`；本轮仅写 `_diag/r11_b3_*`（本报告、prompt、复核脚本与转储）。
+- 接管底稿：`_diag/r11_b3_g1-p1_report.md`（旧 G1-P1 报告，46,304B）；本步对其逐项复核并在 §1.1 列出更正项。
+- 对齐依据：`_diag/r11_b4r_g1b_align_b3.md`（B4R↔B3 P5 对齐清单，14,039B，2026-12-18 22:00:41）；`_diag/r11_b4r_g1-p0_report.md`（70,890B，SHA256 `0631A6644C78C3FABEF1D909B3E4124256F32F60F5404D7A694C24AE7BEC6495`，本轮实测未变）。
+- 总指挥回执：`_diag/r11_g1a_reply_gemini.md`（第1批总评【附条件通过】，正文截断）；`_diag/r11_g1a_resume3_reply_gemini.md`（补全第2–5条，模型行 `4 Hydrogen`，其裁决经 `_diag/r11_g1a_resume4_reply_gemini.md`（`4 Neon`，COMPLETED，conv=`c_da88dbd9a9a04c43` / requestId=`r_a275c34136ffa0c8` / responseId=`rc_79a67f4f585518ba`）逐条确认有效）。
+- 与 B3 相关总指挥条款（resume3 §1 第1条 + resume4 第4条）：
+  1. **P5（`PS2X_FRAME_TRACE` + `PS2X_VIF1_SPLIT`，默认 OFF）【批准设计，附条件进入 G1.5 编码】**：必须先与 B3 合并对齐 `t_onVif1Worker` 过滤修正，且经 C1 静审、B5 CTest 门禁全绿后方可合入编码。
+  2. **严格阻塞**：B5 门禁 `ctest --output-on-failure` 全绿并获总指挥裁决前，**禁止合入任何新的运行时源码修改**（含 P4/P5 探针编码及全部 G2 优化）；基线 `ps2EntryRunner.exe` SHA256 冻结前禁止一切跑分。
+  3. 第2批合批范围含「B3 G1-P1（含与 B4R 对齐后的 `t_onVif1Worker`/P5 定稿）」。
+
+## 0. 锚定快照（本轮实测；路径前缀 `PS2Recomp/ps2xRuntime/src/lib/`）
+
+| 文件 | bytes | mtime | SHA256 | 归属 |
+|---|---:|---|---|---|
+| `ps2_vif1_interpreter.cpp` | 202,147 | 2026-12-16 22:45:04 | `243C3CD10EE2A96ED458B5DFE5183AC65077E10D785DDB4C2E24A12F81EBC520` | **B3 可写区**（本轮未动） |
+| `vu/vu1_func.inc` | 333,774 | 2026-12-17 16:13:27 | `51CB68BB1D4AC08F881D1EE60C220F45B7DEA29C06EFD46D876F4E0D866E7CDB` | **B3 可写区**（未动） |
+| `vu/ps2_vu1_core.cpp` | 364,186 | 2026-12-16 22:45:18 | `18E290C5FBDBC6FABF7FDBF1D5BC602CA7313C0EE1F67E6BB9B43FC2C5C40788` | **B3 可写区**（未动） |
+| `vu/ps2_vu1_upper.cpp` | 17,893 | 2026-12-16 22:46:29 | `809B254DCCDA00B82452FF9E03172EC6C2FEAD49FF8C4A12B95A7362AE211208` | **B3 可写区**（未动） |
+| `ps2_memory.cpp` | 245,068 | 2026-12-17 16:11:10 | `5DC747D8C50574BD1E3C227E80372AD4AF7F1CEE647065599B2C62197DC91D0B` | B4R（只读引用） |
+| `gs/ps2_gif_arbiter.cpp` | 24,331 | 2026-12-16 09:25:06 | `1A4626FA63815973E5940CE05C64AC902F0EF1E5B4165CE96C71B53E81916EAC` | B2（只读引用） |
+| `ps2_runtime.cpp` | 506,777 | 2026-12-17 23:55:03 | `F5389A24DB2BA8E64B741B7EBFDC7662DD9CCF25D0D13C50DF01BB605C16C191` | B4R（只读引用） |
+| `Kernel/EeScheduler.cpp` | 151,693 | 2026-12-16 09:25:06 | `C1653803888355848BD108222B1A02A22CB5CD09C3039DE78CE17F6D44FF2B1A` | B4R（只读引用） |
+| `include/runtime/ps2_memory.h` | 16,647 | 2026-12-16 09:25:06 | `18DBBCF8A1510E516DC0458923DDB771EB14B2DEB248971B6B5A3C6D3737BF00` | 共享头（只读引用） |
+
+四 B3 文件与旧底稿 §锚定 表逐字节一致；B4R/B2 引用文件哈希亦与旧底稿一致。本轮未发现工作区源码被并发改动。
+
+---
+
+## 1. 旧 G1-P1 报告复核结论
+
+### 1.1 相对旧底稿的更正项（逐条；均为静态复核命中，未实测运行）
+
+**A. 行号微偏移（旧底稿给的是范围，本轮按实测精确行号定稿；语义结论不变）**
+
+| 项 | 旧底稿行号 | 本轮实测行号 | 说明 |
+|---|---|---|---|
+| Vif1Worker 入口 `t_onVif1Worker = true` | `ps2_memory.cpp:1057-1062` | `1059`（`SetCurrentThreadName("Vif1Worker")` `1062`） | 旧范围 1057-1062 仍覆盖；标志赋值实测在 1059 |
+| worker 线程惰性创建 detach | `ps2_memory.cpp:1179-1183` | `1182`（`std::thread(vif1Worker).detach();`） | 范围成立，精确行 1182 |
+| `g_waitTicks[8]` 定义 / 访问器 | `626-628` | 定义 `627`；`ps2x_ft2_waitTicks` 访问器 `628` | 范围成立 |
+| `PS2X_VIF1_ASYNC` env 读取 | `806-809` | `808`（`on` lambda） | 函数体 806-810，env 行 808 |
+| `PS2X_DMA1_COPIER` env 读取 | `817-820` | `818`（`dma1CopierEnabled`）；`dma1CopierActive()` `821-823` | 范围成立 |
+| Vu1Exec 线程惰性创建 detach | `interpreter:1561-1566` | `1564`（`std::thread(vpExecThreadFunc).detach();`） | 范围成立 |
+| `PS2X_VU1_DUAL` env 读取 | `1361-1364` | `1362`（`PS2X_VU1_DUAL_VERIFY` env 在 `1352`） | 范围成立 |
+| `vpReserveRecsSlow` 函数体 | `2387-2411` | `2387-2413`（等待 `2407`；VW 记账 `2394-2395`） | 尾部实测到 2413 |
+| GsWorker 线程 detach | `arbiter:587-592` | `591`（`std::thread(gsAsyncWorker).detach();`） | 范围成立 |
+| `PS2X_GS_ASYNC` env 读取 | `128-138` | `133` | 函数体范围成立 |
+| `PS2X_GIF_COALESCE` env 读取 | `204-220` | `209` | 函数体范围成立 |
+| GameThread 线程名 | `ps2_runtime.cpp:9234-9236` | `9236`（`SetCurrentThreadName("GameThread")`） | 范围成立 |
+
+**B. 文件归属更正（#15 VIF0）**：旧底稿 §2.1 定位表未标文件名；本轮实测两函数均位于 **`ps2_vif1_interpreter.cpp`**（物理地址重载 `648-658`；`PS2Memory::processVIF0Data(const uint8_t*, uint32_t)` `660-853`），**不在** `ps2_memory.cpp`。`ps2_memory.cpp` 仅为 4 处调用点（FIFO `2545`、链数据 `4377`、scratchpad `4404`、RAM `4421`）。台账 ID15 行号 `interpreter:807-845` 与实测一致。
+
+**C. git 状态刷新**：旧底稿 §3.1 把子模块三 DX11 文件仍列为 `??` untracked；本轮实测三文件已由副总控官串行 `git add` 纳管，子模块 index 现为 **`A`**（未 commit）：
+- `ps2xRuntime/src/lib/ae3_version_map.h`（`A`）
+- `ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`（`A`）
+- `ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp`（`A`）
+
+父仓 `git status --porcelain` 实测仍为 7 `M` + 11 `??`，与旧底稿一致；子模块实测 30 `M` + 3 `A`（旧底稿记 30 `M` + 3 `??`，差异仅为纳管状态）。未执行任何 `add/checkout/reset/clean/commit`。
+
+**D. 分级口径确认（T12）**：旧底稿 §2.4 将 T12 列入【oracle 支持】闭合组；本轮核对 `r10_b3_g2-0-hw_report.md` §2（72 行）与 §11（716 行）：T12 闭合依据为 PS2Tek《VIF Commands》条文「bit 15 of IMMEDIATE … only applicable for VIF1」+《IO Regs》`VIF1_TOPS 10003CC0h` 仅 VIF1（双来源），闭合结论是「**TOPS 仅 VIF1 适用；VIF0 代码读未赋值的 `tops` 为死代码误用（HW-B3-07）**」。S2 §6.3 旧表 T12 的【暂不能判通过】为 19:02 补入条文前状态，已被 HW 刷新；本定稿沿用 HW 口径。T12 之外的窄格式行为断言仍待 oracle（见 §3.4）。
+
+### 1.2 复核命中的实质事实（旧底稿结论维持，本轮逐条回源码确认）
+
+1. 四 B3 文件哈希、B4R/B2 引用文件哈希与旧底稿一致（§0 表）。
+2. P5 全部钩子落点、等待点、计数写点行号本轮实测命中（明细见 §2.2 / §2.4 / §2.5）。
+3. #15 写入门禁 `interpreter:807`、写块 `808-842`、源字节消耗 `843`、TOPS 死代码 `809-811` 本轮实测命中（§3.1）。
+4. `recomp_source/`（父仓根 `ApeEscape3_Recomp/recomp_source`）全量检索 `10008000|10009000|1000A000` **0 命中**；通道 ID 只在 runtime DMA 分发层出现，旧底稿 §2.3 结论成立。
+
+---
+
+## 2. P5（统一帧 ID + vif1_worker 纯计算 vs 等待拆分）VIF1 侧定稿
+
+> 任务书 §4 P5：统一帧 ID 关联 CPU/提交/GPU 时间线；确认 `vif1_worker_busy` 是否包含 `gs_backpressure`，拆分纯计算 vs 等待；若纯计算 ≈5%，判定上游优化在 GS 提速前无杠杆，正式写入结论。
+> 总指挥附条件：**先与 B3 合并对齐 `t_onVif1Worker` 过滤修正；C1 静审 + B5 门禁全绿 + 总指挥裁决后方可编码**。本节全部为设计/落点定稿，**未落地代码**。
+
+### 2.1 线程 / 角色清单（Vif1Worker、Vu1Exec、GsWorker 三者不同线程，不得混称）
+
+| 角色 | 线程名（原文） | 定义 / 启动位置（实测行号） | 与 P5 相关职责 |
+|---|---|---|---|
+| EE 主线程 | `GameThread` | `ps2_runtime.cpp:9236`（`SetCurrentThreadName("GameThread")`） | 跑重编译 EE 代码；在 `ps2_vif1_fence`、`submitGifPacket`、`drain` 上与 GS 队列/worker 阻塞 |
+| **Vif1Worker** | `"Vif1Worker"` | `ps2_memory.cpp:1059`（`t_onVif1Worker = true;`）、`1062`（线程名）；惰性创建 `1182`（`std::thread(vif1Worker).detach()`） | 出队 VIF1 job →（源链时）`s_vif1WalkChain`（`1102`）→ `s_vif1Process`（=`processVIF1Data`，`interpreter:2717`）→ 批末 `ps2_gs_async_batch(false)`（`1135`）→ `s_vif1DrainArbiter()`（`1137-1138`） |
+| **Vu1Exec**（`PS2X_VIF1_PIPE` 默认 ON 时由解析线程派生） | `"Vu1Exec"` | `interpreter:2437`（线程名）、`2440`（`ps2_vif1_mark_worker_thread()`）、`2441`（`ps2_gs_async_batch(true)`）；惰性创建 `1564` | 消费 `VpEvent`：执行 VU1 微程序（`vpMscalFn` `2469-2470`）、`ps2xVu1FlushPath1()` 提交 PATH1、`VP_FLUSH` 内 `ps2_gs_async_batch(false)`（`2573`）。**与 Vif1Worker 是两个不同线程** |
+| Vu1Exec2（仅双执行器） | `"Vu1Exec2"` | `interpreter:2592`；`PS2X_VU1_DUAL` env `1362`，默认关 | 默认不启用；P5 只按默认单执行器口径设计，双执行器另注 |
+| Dma1Copier | `"Dma1Copier"` | `ps2_memory.cpp:1203-1206`；`dma1CopierActive()` `821-823`，需 `PS2X_DMA1_COPIER=1`（env `818`，默认 OFF） | 源链拷贝协作者；**不是 GS 线程**，也不是 Vif1Worker 本体；启用时源链 walk 在 copier 线程执行 |
+| **GsWorker** | `"GsWorker"` | `arbiter:300`（线程名）；启动 `591`（`std::thread(gsAsyncWorker).detach()`） | 消费 GIF 异步队列 `st.q`，逐个/分批调 `st.fn(pkt)`（GS 后端处理）；累计 `g_gsqBusy/g_gsqIdle`（`191` 定义，`335/326`、`409/408` 记账） |
+
+**结论**：`Vif1Worker`（`ps2_memory.cpp:1059`）与 `GsWorker`（`arbiter:300`）是不同线程、不同角色；`Vu1Exec` 是第三个线程。日志 `[wait]` 行 `ps2_memory.cpp:1612` 前缀写成 `EE ms:`，但其中 `vif1_worker_busy`/`vif1_worker_idle` 是 **Vif1Worker** 侧计数，`gs_backpressure` 是多线程聚合——不得把这几个数当作同一线程时间，也不得把 `vif1_worker_busy` 称为“EE 时间”。
+
+### 2.2 现有计数口径（`g_waitTicks[8]`，实测写点）
+
+定义 `ps2_memory.cpp:627`；访问器 `628`（`ps2x_ft2_waitTicks`）。注释只列 0–5；**6 = `vif1_worker_idle`**（`1087`）；索引 7 全仓 0 写入。打印点 `1612-1613`。
+
+| 索引 | 日志名 | 写点（实测行号） | 写入线程 | 测量区间（原文要点） |
+|---:|---|---|---|---|
+| 0 | `vif1_fence` | `ps2_memory.cpp:1431`（`ps2_vif1_sync_lag`，守卫 `1413`）、`1538`（`ps2_vif1_fence`，守卫 `1528`） | **EE 主线程**（两函数在 `t_onVif1Worker` 时 early-return：`1413` / `1528`） | `ps2_vif1_fence`：`1536 st.cvIdle.wait(...)`；`1538 g_waitTicks[0]` |
+| 1 | `vif1_enqueue` | `ps2_memory.cpp:1336`（`vif1EnqueueJob`）、`1356`（`vif1EnqueueSourceChainJob`） | EE 主线程（DMA/写入路径调用点） | `st.cvSpace.wait(... queuedBytes ≤ kVif1AsyncMaxBytes)`（`1333/1335/1353/1355`；上限 `kVif1AsyncMaxBytes = 16MB`，`868`） |
+| 2 | `gs_fence` | `arbiter:437`（`ps2_gs_async_fence`，`424-438`） | EE 主线程（调用点 `ps2_memory.cpp:5006/5087`） | `435 st.cvIdle.wait(lock, [&] { return st.q.empty() && !st.busy; });` |
+| 3 | **`gs_backpressure`** | `arbiter:286`（`gsFlushPending`，`269-296`）、`607`（`GifArbiter::drain` 异步入队分支，`583-616`） | **多线程聚合**：EE、Vif1Worker、Vu1Exec 均会写入（见 §2.3） | `282: st.cvIdle.wait(lock, [&] { return st.queuedBytes < kGsAsyncMaxBytes; }); // backpressure`；`604` 同形；`607: g_waitTicks[3]` |
+| 4 | **`vif1_worker_busy`** | `ps2_memory.cpp:1136`（有载荷 job）、`1145`（空载荷 job） | **仅 Vif1Worker** | `1096 wkT0 = __rdtsc()` → `1130 ps2_gs_async_batch(true)` → `1132 s_vif1Process(...)` → `1135 ps2_gs_async_batch(false)` → `1136 g_waitTicks[4]`；空载荷分支 `1142-1145`（`wkT0`→`1145`） |
+| 5 | `n`（fence 次数） | `1432` / `1539` | EE 主线程 | 与索引 0 同窗口 |
+| 6 | `vif1_worker_idle` | `ps2_memory.cpp:1087` | **Vif1Worker** | `1084 st.cvWork.wait(...)` 等 EE 入队 |
+| 7 | （未用） | — | — | 全仓无写入 |
+
+关键原文（`ps2_memory.cpp:1096-1138`，本轮实测）：
+
+```cpp
+1096: const uint64_t wkT0 = __rdtsc(); // PROBE-KF
+1099: if (job.isSourceChain) // PERF-GC
+1102:   const DmaChainWalkResult res = s_vif1WalkChain(0x10009000u, ...);
+1128: if (!workBuf.empty()) // PERF-GC
+1130:   ps2_gs_async_batch(true); // PERF-GB
+1131:   vwP0 = vwOn ? __rdtsc() : 0ull;
+1132:   s_vif1Process(workBuf.data(), static_cast<uint32_t>(workBuf.size()));
+1133:   vwP1 = vwOn ? __rdtsc() : 0ull;
+1135:   ps2_gs_async_batch(false); // PERF-GB: hand the job's GIF packets to the GS queue under one lock
+1136:   g_waitTicks[4].fetch_add(__rdtsc() - wkT0, std::memory_order_relaxed);
+1137:   if (s_vif1DrainArbiter)
+1138:       s_vif1DrainArbiter();
+```
+
+`ps2_gs_async_batch` / `gsFlushPending` 原文（`arbiter:450-457`、`269-296`，实测）：
+
+```cpp
+450: extern "C" void ps2_gs_async_batch(bool on)
+451: {
+452:     if (!gsAsyncEnabledFast()) return;
+454:     if (!on) gsFlushPending();
+456:     t_gsBatch = on;
+457: }
+269: void gsFlushPending()
+271:     gsCoalesceSeal();
+276: for (auto &d : t_gsPending)
+280:   const bool ft2Blk = g_ps2Ft2On && st.queuedBytes >= kGsAsyncMaxBytes;
+282:   st.cvIdle.wait(lock, [&] { return st.queuedBytes < kGsAsyncMaxBytes; }); // backpressure
+286:   g_waitTicks[3].fetch_add(__rdtsc() - kfT1, std::memory_order_relaxed);
+287:   st.queuedBytes += d.size();
+```
+
+`t_gsBatch` / `t_gsPending` / `t_gsPendingBytes` 为 `thread_local`（`arbiter:187-189`），即 `ps2_gs_async_batch(false)` 只冲刷**调用线程自己**的 `t_gsPending`；`kGsAsyncMaxBytes` 默认 8MB（`47-50`：`PS2X_GS_QUEUE_MB`，缺省 8）。
+
+### 2.3 静态判定：`vif1_worker_busy` 是否包含 GS / 反压等待
+
+**Vif1Worker 一个 job 的完整区间（`wkT0`→`1136`）**（调用链按实测行号）：
+
+```
+EE GameThread
+  └─ DMA1/VIF1 kick → vif1EnqueueJob / vif1EnqueueSourceChainJob (ps2_memory.cpp:1324-1360)
+        └─ vif1PushJobLocked → st.cvWork.notify_one()
+Vif1Worker (ps2_memory.cpp:1059)
+  ├─ st.cvWork.wait (1084) … 等 EE 入队 → g_waitTicks[6]（1087，不计入 busy）
+  ├─ wkT0 = rdtsc (1096)                        ←── busy 起点
+  ├─ [job.isSourceChain] s_vif1WalkChain(0x10009000, …) (1102)   … 源链遍历（含 SPR/RAM 读取）
+  ├─ ps2_gs_async_batch(true) (1130)            … 置本线程 t_gsBatch=true（arbiter:456）
+  ├─ s_vif1Process = processVIF1Data (interpreter:2717)
+  │    ├─ VIF1 命令解码 / UNPACK 写 VU1 数据 / 状态寄存器 / (vpOn 时) 向 Vu1Exec 推 VpEvent
+  │    ├─ MSCAL/XGKICK → vpPushEvent → vpPushEventWait (2098-2121，ring 满时等 Vu1Exec)
+  │    ├─ 解析中段 flush：if (vpOn) { ps2_gs_async_batch(false); ps2_gs_async_batch(true); }
+  │    │      3004-3005 (MSKPATH3)、3213-3214 (MPG)、4412-4413 (UNPACK 非 fast 收尾)
+  │    │      → gsFlushPending → cvIdle.wait (arbiter:282)  ────────────────► 等 GS 队列容量
+  │    ├─ VIF_DIRECT/DIRECTHL (3218-3292)：submitGifPacket(Path2, …, true, hl) (3262/3284)
+  │    │      → submitGifPacket (ps2_memory.cpp:4644) → ps2_vif1_fence() 在 worker 上 early-return (1528)
+  │    │      → m_gifArbiter->submit (4677) → drainImmediately=true → m_gifArbiter->drain() (4682)
+  │    │      → drain 批模式分支 (arbiter:565-580) 把 m_queue 搬入 t_gsPending；仅当 ≥1MB (578) 才 gsFlushPending
+  │    └─ 退出 processVIF1Data：VpDrainGuard (2813-2823) → vpDrain(0) (2819)
+  │           → 推 VP_FLUSH → vpFlushCv.wait (2303) ── 等 Vu1Exec 处理完（含 VU1 计算 + 其 GS 阻塞）
+  ├─ ps2_gs_async_batch(false) (1135) → gsFlushPending（本线程 t_gsPending）→ cvIdle.wait (arbiter:282)
+  ├─ g_waitTicks[4] += rdtsc - wkT0 (1136)      ←── busy 终点
+  ├─ s_vif1DrainArbiter() (1137-1138) → m_gifArbiter->drain()（此时 t_gsBatch 已 false）
+  │      → arbiter:583-616 阻塞分支：逐包 cvIdle.wait (604) → g_waitTicks[3] (607)   【在 busy 之外】
+  ├─ st.busy=false; ++doneJobs; notify cvIdle (1162-1169)
+  └─ ps2xVwJob(...) (1174, 仅 PS2X_VW=1)
+
+Vu1Exec (interpreter:2437；2440 mark_worker_thread() → 其上 t_onVif1Worker=true)
+  ├─ ps2_gs_async_batch(true) (2441)
+  ├─ VP_MSCAL → vpMscalFn (2469-2470) → m_vu1MscalCallback → VU1 运行
+  │      XGKICK → vu1_func.inc: submitPath1Batched (6950) / flushPath1Pending (6935)
+  │      → t_path1Pending 聚合 → submitGifPacket(Path1) (6943) → drain 批分支 → t_gsPending
+  ├─ VP_FLUSH (2566-2581)：ps2xVu1FlushPath1() (2567) → ps2_gs_async_batch(false) (2573)
+  │      → gsFlushPending → cvIdle.wait (arbiter:282) ──► 等 GS 队列容量（计入 g_waitTicks[3]）
+  │      → 然后 vpIdleSeq.store(ev.a) (2576) + vpFlushCv.notify_all() (2578-2579) 唤醒 Vif1Worker
+  └─ (dual 模式 VP_GIF2: 2478/2657 分支，2494-2495 同形 flush)
+```
+
+**静态判定（已证实实现事实，非实测）**：
+
+1. **`vif1_worker_busy` 包含 GS 反压等待**，两条路径：
+   - **直接**：Vif1Worker 自己在 `gsFlushPending` 里 `cvIdle.wait`（arbiter:282）——包括 job 末尾 `ps2_gs_async_batch(false)`（`ps2_memory.cpp:1135`，就在 `1136` 记账之前）、解析中段 3 处 `batch(false)/(true)`（`interpreter:3004/3213/4412`）、以及 `submitGifPacket` 内 `t_gsPendingBytes ≥ 1MB` 触发的 `gsFlushPending`（arbiter `531-532`、`578-579`）。这些等待同时累加到 `g_waitTicks[3]`。
+   - **传递**：Vif1Worker 在 `vpDrain` 的 `vpFlushCv.wait`（`interpreter:2303`）上等 Vu1Exec；Vu1Exec 在 `VP_FLUSH` 里 `ps2_gs_async_batch(false)`（`2573`）→ `gsFlushPending` → `cvIdle.wait`（arbiter:282）被 GS 队列阻塞时，Vif1Worker 的这段 `busy` 同步被拉长（而 `g_waitTicks[3]` 记在 Vu1Exec 线程上）。因此 **`vif1_worker_busy` 的 GS 阻塞份额 ≠ 单一写入点，跨两个线程**。
+2. **`vif1_worker_busy` 不包含 EE 侧 fence 等待**：`vif1_fence`（`g_waitTicks[0]`，写点 `1431/1538`）与 `gs_fence`（`[2]`，arbiter `437`）都在 EE（或任一非 worker）线程；`ps2_vif1_fence` 在 `t_onVif1Worker` 时直接 return（`1528`），`ps2_vif1_sync_lag` 同（`1413`）。所以“纯解析/VU 执行 vs **等 fence**”的拆分中，**Vif1Worker 侧不存在 fence 等待**；它的等待只有三类：等 Vu1Exec（`vpDrain`/`vpPushEventWait`/`vpReserveRecsSlow`）、等 GS 队列容量（`gsFlushPending`/`cvIdle`）、等 EE 入队（`cvWork`，记在 `[6]`，不在 busy 内）。
+3. **`gs_backpressure`（`g_waitTicks[3]`）不是 `vif1_worker_busy` 的子集，也不是超集**：
+   - 含 **EE 线程**阻塞：EE 的 PATH3 提交 `submitGifPacket(Path3, …, false)`（`ps2_memory.cpp:4312/4341/4360`）→ 之后 `m_gifArbiter->drain()`（`4370`）在 `t_gsBatch=false` 的 EE 线程上走 arbiter `583-616` 阻塞分支（`604`）。
+   - 含 **Vu1Exec 线程**阻塞（上面第 1 条“传递”），这部分与 `[4]` 部分重叠。
+   - 含 **Vif1Worker 在 busy 之外**的阻塞：`s_vif1DrainArbiter()`（`ps2_memory.cpp:1137-1138`，在 `1136` 之后）→ arbiter `604`。
+   - **不含** EE 的 `vif1_fence`（`[0]`）、`gs_fence`（`[2]`）；`ps2_gs_async_wait_ticket`（arbiter `470-482`，调用点 `Kernel/EeScheduler.cpp:2828`，PresentLatchWorker 线程）自身等待**无** `g_waitTicks` 累加，但其开头 `474 gsFlushPending()` 若该线程有 `t_gsPending` 才记入 `[3]`——该线程从未 `ps2_gs_async_batch(true)`，常态 `t_gsPending` 为空，正常不产生 `[3]` 值（静态判断）。
+4. **不能直接做 `vif1_worker_busy − gs_backpressure`**。旧底稿引用的 `_diag/r9_g1_obs3_err.log` 末窗原始行（只读摘录，旧 exe/旧 `ps2_runtime.cpp`，仅历史量级参考，**不得**作 P5 判定样本）：
+   ```
+   [wait] window_ms=4138 EE ms: vif1_fence=3867 (n=12) vif1_enqueue=0 gs_fence=0 gs_backpressure=3740 | vif1_worker_busy=3944 vif1_worker_idle=195
+   [gsq] gs_busy_ms=4119 gs_idle_ms=0 producer_blocks=22 peak_queue_kb=8437 packets=3392
+   ```
+   表面差 `3944 − 3740 = 204 ms`（≈ window 的 4.9%）**只是聚合口径的巧合**：`[3]` 是 EE+Vif1Worker+Vu1Exec 三线程聚合，`[4]` 只是 Vif1Worker；既不能把差值当“纯计算 5%”，也不能把 `[3]≈[4]` 当“全部 busy 都是反压”的证明。**必须靠 P5 探针按线程/角色拆分后下结论**（判定标准见 §2.7）。
+5. **旁证（观测事实，非因果结论）**：该 240s 日志共 33 个 `[wait]` 窗；首窗（加载期）worker 多数时间等 EE；稳态各窗 `vif1_worker_idle≈0.17–0.21s`（≈4%），`busy`/`backpressure`/`fence` 三者都≈窗口时长 90–96%，`[gsq]` `gs_idle_ms=0`、`peak_queue_kb≈8401–8437`（队列上限 `kGsAsyncMaxBytes=8MB=8192KB`；入队条件为 `queuedBytes < max` 后再加整包，允许超一个包），`producer_blocks=22–28`。静态上三者接近同值可由“EE 等 worker（fence）→ worker 等 GS 队列（cvIdle/反压）”一致解释，但**各份额仍需实测**。
+6. **其它已可静态剥离但本步未量化的项**：源链 job 的 `s_vif1WalkChain`（`1102`）在 `wkT0` 之后、计入 `[4]`；`Dma1Copier`（`PS2X_DMA1_COPIER=1` 时）在 copier 线程上做源链 walk，worker 只领缓冲区（若启用需另计）。
+
+**不能由静态分析得出的量（待 P5 实测）**：`[4]` 中 Vif1Worker 自身解析 vs 等 Vu1Exec（VU1 计算）vs 等 GS（直接+传递）各占多少；`[3]` 在 EE/Vif1Worker/Vu1Exec 间的分配；每帧归属；Vif1Worker 解析循环内是否真的发生过 `gsFlushPending` 阻塞（静态可达，实际频次未测）。
+
+### 2.4 开关、帧 ID 与一阶字段（B4R 定义，B3 只读引用；名称以 B4R 为准）
+
+- **开关（均默认 OFF）**：
+  - `PS2X_FRAME_TRACE`：unset/`0` = OFF；`=1` 每窗口输出 1 行 `[fid]`；`=2` 追加 `[fid:ev]` 逐条记录。OFF 时热路径仅一次静态 bool 判断，平台层不累加，既有日志逐字节不变。
+  - `PS2X_VIF1_SPLIT`：unset/`0` = OFF；`=1` 在既有 `[wait]` 行（`ps2_memory.cpp:1612-1613`）之后新增 `[vsplit]` 行，同一 EE fence 检查点、同一 `window_ms`/`tpm`；`[wait]` 行**逐字节不变**。
+- **帧 ID / 吞吐口径**：`fid := 锁存完成时的 g_hostPresentSeq`（`gs_frontend.cpp:3163/4395`，B2 文件只读）；`kick_seq := g_gsFrameKicks`（`ps2_memory.cpp:131`）；kick 与 fid 非 1:1（B4R 实测 57s：kicks 1→280、观测新帧 126），窗口只记 `kick_delta`/`last_kick_age_ms`，**不虚构逐帧 kick→latch 映射**（精确映射需 B2 在 `g_hostPresentSeq` 自增处携带 kick 序号，列为可选后续）。主吞吐口径 `new_frame_tput = latch_delta/(window_ms/1000)`；旧 `new_fps` 降级为辅证。
+- **一阶字段（B4R-only，落 `ps2_memory.cpp`；B3 不参与）**：`vif1_worker_busy_ms`（对账既有 `[4]`）、`vif1_worker_compute_ub_ms`（=`proc_ms`，**上界，不是纯计算**）、`vif1_worker_proc_ms`（`s_vif1Process` 跨度，`1131→1133` 同点）、`vif1_worker_copy_ms`（源链 walk，`1096→1122`）、`vif1_worker_own_flush_ms`（`1135` `ps2_gs_async_batch(false)` 跨度）、`vif1_worker_drain_ms`（`1137-1138`，**在 busy 外**）、`vif1_worker_misc_ms`、`vif1_worker_idle_ms`（`[6]`）、`vif1_worker_jobs`、`vif1_worker_flush_n`。
+- **二阶接口（设计，未落地；B4R 在 `ps2_memory.cpp` 定义并导出）**：
+  ```cpp
+  extern "C" void ps2x_vif1_split_add(int slot, uint64_t tscTicks);
+  // slot: 0=vpWaitCond(GPU turn/prev slot), 1=interp flush(gsFlushPending), 2=其它等待
+  ```
+  二阶派生（B4R 定义）：`vif1_worker_compute = proc − wait_vu_turn − wait_interp_flush − wait_other`；`vif1_worker_wait_total = own_flush + wait_vu_turn + wait_interp_flush + wait_other + drain`（`drain` 在 busy 外，注明不可与 busy 直接相加）。B3 钩子未开时 `compute`/`wait_vu_turn`/`wait_interp_flush`/`wait_total` 输出 **`N/A`**（不写 0 冒充）。
+- **与既有 `[vw]`（`PS2X_VW=1`，B3 文件）分工**：`[vw]` 是 VU1 解释器内部按 VIF 操作码细分；`[vsplit]` 是 B4R 线程级“计算 vs 等待”总账；两者可同跑，**字段不得同名**；交叉校验：`[vw] proc` ≈ `[vsplit] vif1_worker_proc`，`[vw] outside` ≈ `busy − proc`（含 `own_flush/copy/drain`）。
+
+### 2.5 B3 侧二阶钩子落点（本轮逐条实测命中；全部位于 B3 可写区）
+
+| B4R slot | B4R 字段 | `ps2_vif1_interpreter.cpp` 实测行 | 运行线程 / 路径说明 |
+|---|---|---|---|
+| 1（interp flush） | `vif1_worker_wait_interp_flush` | `1810`（`vpRunVerifyX1`：`if (!s_cap.empty() && vpGif1Cb) …; ps2_gs_async_batch(false);`，**仅 `PS2X_VU1_DUAL_VERIFY`/dual 路径**） | dual / verify |
+| 1 | 同上 | `2494`（`VP_GIF2` 的 `if (dualOn)` 分支，`2495` 紧随 `batch(true)`） | dual / Vu1Exec |
+| 1 | 同上 | `2573`（`VP_FLUSH`，**默认路径每 job 至少一次；运行在 Vu1Exec 线程**；`2574` 紧随 `batch(true)`） | **Vu1Exec** |
+| 1 | 同上 | `2637`（`Vu1Exec2` 的 `VP_FLUSH`，`2638` 紧随 `batch(true)`） | dual |
+| 1 | 同上 | `3004`（MSKPATH3，`3005` 紧随 `batch(true)`） | Vif1Worker |
+| 1 | 同上 | `3213`（MPG，`3214` 紧随 `batch(true)`） | Vif1Worker |
+| 1 | 同上 | `4412`（VIF1 UNPACK 非 fast 收尾，`4413` 紧随 `batch(true)`） | Vif1Worker |
+| 0（vu turn） | `vif1_worker_wait_vu_turn` | B4R 原拟 `1788`、`1805`（`vpWaitCond`） | **注意：1788/1805 均在 `vpRunVerifyX0/X1` 双执行器 verify 路径内（`PS2X_VU1_DUAL`/`VERIFY` 默认 OFF，env `1352/1362`），默认单执行器路径不经过**；默认路径同类等待见 §2.6 D2（`vpDrain`） |
+
+统一包裹形式（仅 B3 文件内；`splitOn` 入口 `static const bool` 缓存，仿 `g_vpStatOn` `2242`；仅 `PS2X_VIF1_SPLIT=1` 时调用）：
+
+```cpp
+const uint64_t t0 = splitOn ? __rdtsc() : 0ull;
+ps2_gs_async_batch(false);
+ps2_gs_async_batch(true);
+if (t0) ps2x_vif1_split_add(1, __rdtsc() - t0);
+```
+
+`ps2_gs_async_batch(false)` 内部即 `gsFlushPending`（arbiter:454-455）→ `cvIdle.wait`（`282`）含 GS 反压。
+
+### 2.6 与 B4R 对齐后的定稿要点（D1/D2/D3；待总指挥/副总控官择一定稿，编码前 B3/B4R 均不落码）
+
+**D1（关键，总指挥附条件所指的 `t_onVif1Worker` 过滤修正）**：
+- **证据（本轮只读复核命中）**：
+  - `ps2_memory.cpp:1059`：`vif1Worker()` 入口 `t_onVif1Worker = true;`（同函数 `1062` 线程名）。
+  - `ps2_memory.cpp:1379`：`extern "C" void ps2_vif1_mark_worker_thread() { t_onVif1Worker = true; }` —— 与 worker 入口复用**同一** `t_onVif1Worker` 标志。
+  - `interpreter:2440`：Vu1Exec 线程 `ps2_vif1_mark_worker_thread();`（`2437` 线程名）→ **Vu1Exec 上 `t_onVif1Worker == true`**。
+- **后果**：默认路径 `2573`（Vu1Exec 的 `VP_FLUSH`）的 `ps2_gs_async_batch(false)` 等待若按 B4R §1.4 原拟「`PS2X_VIF1_SPLIT=1` 且 `t_onVif1Worker` 时累加」进入 `wait_interp_flush`，它**不在** Vif1Worker 的 `proc`（`1131→1133` 跨度）里；`vif1_worker_compute = proc − wait_vu_turn − wait_interp_flush − wait_other` 会把不属于 `proc` 的 exec 线程等待也减掉（**过减**，极端可减为负/0）。
+- **定稿选项（待裁决，二选一）**：
+  - **(a)** B4R 在 `ps2_memory.cpp` 为 Vif1Worker 循环线程加**独立**标识（`thread_local` 标志，或比较 worker 线程 ID）；`ps2x_vif1_split_add` 内部只接受该线程，**不复用** `t_onVif1Worker`；
+  - **(b)** Vu1Exec 线程的 flush 等待另置 slot（建议 slot 3），**不**作 `proc` 减项，作为「Vu1Exec GS 阻塞」单独输出（衔接 D3）。
+- **B3 立场**：倾向 **(a)**——过滤责任放在 B4R 导出接口内部，B3 钩子只负责在 Vif1Worker 线程调用点记 rdtsc 差值；exec 线程等待无论走 (b) 还是 D3 单列，都不得进入 Vif1Worker 的 `proc` 减项。
+
+**D2：默认路径 `proc` 内还有二阶未列的等待；不扣除则 `compute` 仍含大量等待**（全部位于 B3 文件，需 B4R 增 slot 号或复用 slot 2）：
+
+| 等待点 | 文件:行（本轮实测） | 路径说明 | 建议 slot |
+|---|---|---|---|
+| `vpDrain` 的 `vpFlushCv.wait` | `interpreter:2285-2311`（wait `2303`） | 默认路径每 job 末由 `VpDrainGuard`（`2813-2823`，`2819 vpDrain(0)`）触发；等 Vu1Exec 处理完本 job 全部 `VpEvent`（含 VU1 微程序执行 + Vu1Exec 的 `VP_FLUSH` flush/GS 阻塞）才返回；**默认路径 `proc` 内最大等待项** | 建议新增 slot 3=`wait_vu_drain`，从 `compute` 扣除 |
+| `vpPushEventWait` | `interpreter:2098-2121`（VW 记账 `2121`；等待 `2115`） | 解析线程在事件环满时等 Vu1Exec 消费 | slot 2 或单列 `wait_ring` |
+| `vpReserveRecsSlow` | `interpreter:2387-2413`（`2394-2395` VW 记账；等待 `2407`） | 记录环满时等 Vu1Exec 消费 | slot 2 或单列 `wait_ring` |
+| 解析线程 `submitGifPacket(Path2, …, true, hl)` | `interpreter:3262/3284`（`VIF_DIRECT/DIRECTHL` 分支 `3218-3292`） | `drainImmediately=true`；`t_gsBatch=true` 下通常只入 `t_gsPending`，仅当 `t_gsPendingBytes ≥ 1MB`（arbiter `531-532`、`578-579`）才 `gsFlushPending` 阻塞；**频次未测** | 同法包一层计入 slot 1（Vif1Worker 的 GS 等待） |
+
+旁证可用既有 `PS2X_VW=1` 的 `blocked: ringfull/drain`，但 `[vw]` 字段不得与 `[vsplit]` 同名。
+
+**D3（可选）：Vu1Exec 执行侧三读数，是否纳入 P5 交付**：
+- B4R 二阶 `compute` 扣掉 `vpDrain` 后，本质是 **Vif1Worker 自身解析/推事件的 CPU 时间**；**VU1 微程序执行（Vu1Exec 线程）不在其中**。若 P5 要完整回答“上游计算（VIF1 解析 + VU1 执行）份额”，需在 Vu1Exec 侧增加：
+  - `vu1_exec_compute_ms`：`VP_MSCAL` 分支 `vpMscalFn(...)`（`interpreter:2469-2470`）前后 rdtsc；
+  - `vu1exec_path1_ms`：`ps2xVu1FlushPath1()`（`2567`，及 `2474/2479`）及 `flushPath1Pending`（`vu1_func.inc:6935-6948`）内 `submitGifPacket`（`6943`）耗时；
+  - `vu1exec_gsbp_ms`：`VP_FLUSH` 的 `ps2_gs_async_batch(false)`（`2573`）与 `VP_GIF2`(dual) `2494` 内的 `gsFlushPending` 阻塞。
+- **未实施 D3 时的结论边界**：「无杠杆」结论范围只限 **Vif1Worker 解析线程**；对 VU1 执行须注明「仅上界 `wait_vu_drain`，未单独量化」，不得写成「VIF1+VU1 全部上游纯计算已证 ≈5%」。
+- 现状近似：`PS2X_VIF1_PIPE_STAT=1` 的 `[vpipe] exec_busy_ms`（`interpreter:2455-2456` `BusyAcct`；`2354-2356` 打印）把 `VP_FLUSH` 的 flush/GS 阻塞**也算进 exec_busy**；`drainwait_ms`（`2340-2343`）是解析线程在 `vpDrain` 的等待——两者都不能直接当“VU1 纯计算”。`PS2X_PROF_SAMPLE=1` + `PS2X_PROF_VU1EXEC=1`（`interpreter:2438-2439`）可作采样交叉验证。
+
+### 2.7 判定标准与验收闭合前置（沿用 B4R §1.4 / B3 §1.5，对齐清单 §1.6）
+
+- **取样**：连续 ≥20 s **战斗稳态**（场景标记由人工/固定输入轨迹给出，不用加载/过场/失焦；`new_frame_tput` 同步记录）。
+- **指标**：`compute_share = vif1_worker_compute_ms / window_ms`（无 B3 钩子时用 `compute_ub`）；`gsbp_share = gs_backpressure / window_ms`；`busy_share = vif1_worker_busy / window_ms`。
+- **判【上游无杠杆】**（等效 G0“纯计算 ≈5%”）：`compute_ub_share ≤ 10%`（或二阶 `compute_share ≤ 10%`）且 `gsbp_share ≥ 80%` 且同窗 `new_frame_tput < 10 FPS` → 正式写入「VIF1/VU1 上游计算在 GS 提速前无杠杆」；二阶 `compute_share ≈ 5%` 更强成立。
+- **灰区**：`compute_ub_share ∈ (10%, 30%]` 且一阶无法排除内部等待 → 必须上 B3 二阶钩子再判；不得拿 `compute_ub` 直接宣布有/无杠杆。
+- **判【上游有杠杆】**：二阶 `compute_share > 10%` 或 `compute_ms` 与 `new_frame_tput` 同窗同向波动（≥3 窗）；按 P0 纪律仍先做 GS 提速（任务书 §8），上游项仅登记不抢占。
+- **B3 侧验收前置（合入上述判定）**：
+  1. 一阶记账闭合：同窗 `busy ≈ copy + proc + own_flush + drain + misc`；二阶开启后（按 D1 修正后）`compute + wait_vu_turn + wait_interp_flush + wait_other ≈ proc`，且 `wait_*` **仅统计 Vif1Worker 线程**；闭合误差 `|Σ − proc| / proc ≤ 5%`，否则该窗判无效，**不得**用该窗二阶 `compute` 下“≈5% / 无杠杆”结论（退回一阶 `compute_ub` 走灰区规则）。
+  2. 若未实施 D3，则“无杠杆”结论范围只限 **Vif1Worker 解析线程**；对 VU1 执行须注明“仅上界 `wait_vu_drain`，未单独量化”。
+  3. 探针默认 OFF；`[wait]` 逐字节不变；`[vsplit]`/`[fid]` 仅 G1.5 诊断，不冒充性能交付（任务书 §4 末段）；固定战斗存档/输入轨迹与 P1 洁净基线同源；`r7`/`r9` 历史日志（含 `r9_g1_obs3_err.log`，旧 exe/旧 `ps2_runtime.cpp`）只能作历史量级参考，**不得**作为 P5 判定样本。
+
+### 2.8 边界与配合项（不越界）
+
+- B3 只负责 §2.5 表与 §2.6 D2/D3 中位于 B3 文件（`ps2_vif1_interpreter.cpp`、`vu/vu1_func.inc`、`vu/ps2_vu1_core.cpp`、`vu/ps2_vu1_upper.cpp`）内的测点与语义定义；`ps2_memory.cpp`（worker 主循环、`g_waitTicks` 定义/打印、`Vif1Job`、`[vsplit]`/`[fid]` 输出与 `ps2x_vif1_split_add`）归 **B4R**；`gs/ps2_gif_arbiter.cpp`（`gsFlushPending`/`drain` 等待行为与 FT2 事件）归 **B2**；跨区改动须先呈报总指挥、由所有者实施（任务书 §5）。
+- 本步不改任何默认开关：`PS2X_VIF1_PIPE`（默认 ON）、`PS2X_VIF1_ASYNC`（env `808`，默认 OFF，基线须显式 `=1`）、`PS2X_GS_ASYNC`（env `133`，默认 OFF）、`PS2X_GIF_COALESCE`（env `209`，默认 ON）、`PS2X_DMA1_COPIER`（env `818`，默认 OFF）等一律不动。P5 结论必须在与基线相同的开关组合下取得并记录（冻结记录）。
+
+### 2.9 P5 B3 侧最小改动草图（diff 文本，仅落盘 `_diag`，不落源码；编码须过阻塞条件）
+
+> 以下为骨架草案，**未编译、未落地**；实际编码前须：B5 门禁全绿 + 总指挥裁决 + C1 静审 + D1/D2/D3 slot 定稿。
+
+**草图 1：B3 二阶钩子包裹（slot 1，7 站点同形；以 `3004` MSKPATH3 为例）**
+
+```diff
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -3001,6 +3001,9 @@
+         {
+             // MSKPATH3: batched flush + reopen (design-only)
++            const uint64_t t0 = b3SplitOn ? __rdtsc() : 0ull;
+             ps2_gs_async_batch(false);
+             ps2_gs_async_batch(true);
++            if (t0) ps2x_vif1_split_add(1, __rdtsc() - t0);
+             continue;
+         }
+```
+
+- `b3SplitOn`：函数入口缓存的 `static const bool`（读 `PS2X_VIF1_SPLIT=1`，仿 `g_vpStatOn` `2242`）；`ps2x_vif1_split_add` 由 B4R 在 `ps2_memory.cpp` 定义导出。
+- 其余 6 站点（`1810/2494/2573/2637/3213/4412`）同形包裹；`2573`/`2494` 属 Vu1Exec 线程，**是否计入 slot 1 取决于 D1 定稿**（(a) 接口内只收 Vif1Worker 线程 → 这两处差值被接口丢弃；(b) 另置 slot 3 单列 exec GS 阻塞）。
+- **D1 修正（B4R 侧，草案骨架，B3 不写）**：`ps2x_vif1_split_add` 内部不得用 `t_onVif1Worker` 过滤；须用独立的 Vif1Worker 线程标识（`thread_local` 或线程 ID 比较），或按 slot 区分线程归属。
+
+**草图 2：D2 等待包裹（待 slot 编号定稿后落地）**
+
+```diff
+@@ -2300,6 +2300,9 @@
+         const uint64_t dwT0 = vpStatOn() ? __rdtsc() : 0ull; // PROBE-MG
++        const uint64_t b3DrainT0 = b3SplitOn ? __rdtsc() : 0ull;
+         std::unique_lock<std::mutex> lock(vpFlushMutex);
+         vpFlushCv.wait(lock, [seq, dual]() { ... });
++        if (b3DrainT0) ps2x_vif1_split_add(3 /*wait_vu_drain, 待 B4R 定稿*/, __rdtsc() - b3DrainT0);
+```
+
+`vpPushEventWait`（`2115`）/ `vpReserveRecsSlow`（`2407`）环满等待同形；`submitGifPacket(Path2, …)`（`3262/3284`）内部 1MB 触发的 `gsFlushPending` 阻塞计入 slot 1。
+
+---
+
+## 3. #15 VIF0 解包问题（P1，不阻塞 P0）
+
+> 台账 ID15（`r10_issue_ledger.md:21`）：`ps2_vif1_interpreter.cpp:807-845` 高/VIF0 解包——“只在 vl=0 写 VU0，其他格式消耗不更新目标”。分级：任务书 §3 **P1 正确性**（仅在 P0 不阻塞间隙推进；逐项经总指挥批准）；§8 优先级 5（P1/P2 延后）；**不阻塞 P0**。
+
+### 3.1 当前源码定位（本轮按 §0 快照逐行复核，文件 = `ps2_vif1_interpreter.cpp`）
+
+| 项 | 实测行号 | 原文摘录 / 要点 |
+|---|---|---|
+| 函数 | `648-658`（物理地址重载 `processVIF0Data(uint32_t srcPhys, uint32_t sizeBytes)`，`657` 转调内存版）、`660-853`（`PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)`） | `660: void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)` |
+| 解码 | `666-675` | `668 cmd`；`670 pos += 4u`；`672 opcode=(cmd>>24)&0x7F`；`673 imm=cmd&0xFFFF`；`674 num=(cmd>>16)&0xFF`；`675 irq=(cmd&0x80000000)!=0` |
+| 状态寄存器 | `677-733`（STCYCL `688`、ITOP `693`、STMOD `698`、MARK `703-704`、FLUSH* `707-710` 仅 `continue`、STMASK `715`、STROW `723`、STCOL `731`） | — |
+| MPG | `735-757` | 写 `m_vu0Code` + `markVU0CodeModified()`（`741-750`）；`753 pos += mpgBytes`；独立路径，S2 §2.5/HW 未发现同类 UNPACK 缺陷 |
+| UNPACK 分支 | `758-847` | `758: else if ((opcode & 0x60u) == 0x60u)`；`760-761` vn=`(opcode>>2)&3`、vl=`opcode&3`；位宽 `763-782`（`776: bitsPerComponent = (vn == 3u) ? 4 : 16`；`781: bitsPerVector = (vl == 3u && vn == 3u) ? 16 : (components * bitsPerComponent)`）；`783 writeVectorCount`；CL/WL 兜底 `784-794`；源向量折算 `795-803`；`804-805 totalBytes` 4 字节对齐 |
+| **写入门禁** | **`807`** | `807: if (m_vu0Data && pos + totalBytes <= sizeBytes && vl == 0u)` |
+| **写块** | **`808-842`** | `809-811 vuAddr/TOPS`；`814 for (writeIndex…)`；`816-819` 地址（`cl>=wl` 时 `(vuAddr+(writeIndex/wl)*cl+cyclePos)&0x3FF`，否则 `(vuAddr+writeIndex)&0x3FF`）；`821-826` 越界跳过；`827` `!sourceAvailable || srcIndex>=sourceVectorCount` 跳过；`829 srcVec = srcBase + srcIndex*bytesPerVector`；`831-832` 读原 lane；`833-839` 按 component 逐 4 字节 `memcpy` 进 `lanes[c]`；`840` 16 字节写回 |
+| 源字节消耗 | **`843`** | `843: pos += totalBytes;`（门禁不满足时同样执行） |
+| **TOPS 死代码** | `809-811` | `811: vuAddr = (vuAddr + (vif0_regs.tops & 0x3FFu)) & 0x3FFu;`；全仓检索：`vif0_regs.tops` 仅此一处读取、**从未赋值**（VIF0 无 OFFSET/BASE/MSCAL 写 tops；`ps2_memory.cpp:604 memset(&vif0_regs, 0, …)` 后恒 0）；且 TOPS 仅 VIF1 适用（HW §10.7/§11 双条文闭合） |
+
+### 3.2 语义与风险（三层分级，沿用 S2 §2.2–2.4 / HW §2；本轮复核无变化）
+
+- **已证实实现事实（代码确实如此）**：
+  - F1 门禁带 `vl == 0u`（`807`）→ 只有 vl=0 的 32 位格式（S-32/V2-32/V3-32/V4-32）进入写块；vl=1/2/3（16/8/4/16 位等）**一律不写目标**。
+  - F2 源字节仍消耗（`843`）。
+  - F3 STMASK 写入 `vif0_regs.mask`（`715`）但写块不读 —— 无 PROTECT / row·col 常量判定。
+  - F4 USN 位（`imm & 0x4000u`）VIF0 路径不读；vl=0 也是 32 位裸拷贝（`837` 每次 4 字节）。
+  - F5 FLG/TOPS 偏移按 VIF1 口径实现（`809-811`），但 VIF0 不适用 TOPS（见 §3.1）。
+  - F6 逐向量边界截断（`821-826`：`destOff+16 > PS2_VU0_DATA_SIZE` 跳过）；无 VIF1 式跨度/越界检查与 fast/sync 分流。
+  - F7 STMOD `mode` 有写（`698`）未用；F8 STROW/STCOL 捕获（`723/731`）未用。
+  - 写块以 component 数（`vn+1`）覆写 lane 并逐分量按 4 字节取数（`829/837`）。
+- **条件性风险（当前 `vl==0u` 门禁下不触发；只有把写块扩展到窄格式才成立）**：
+  - R1 窄格式（vl≠0）不写目标、源字节照耗（F1+F2）→ 是否算硬件语义缺陷需对照 oracle；在脱离门禁前不称“已发生错位写”。
+  - R2 若复用 `829/837` 写块处理窄格式：`837` 每分量 `c*4` 字节 stride 与 16/8/4 位打包布局不符（打包数据连续压缩）→ 复用前必须重写取数。
+  - R3 掩码语义缺失（对照 VIF1 `3460-3485` act 表 `spec=1 row[f] / spec=2 col[c]`）。
+  - R4 USN 扩展缺失（窄格式未触发）。
+  - R5 V4-5（`0x6F/0x7F`，vn=3, vl=3）位宽是代码内部假设（`776/781` 的 4×4/16-bit）——**不得当 oracle**，PS2Tek/PS2SDK 无位布局定论。
+- **待验证（不能凭本仓库代码下硬件结论）**：TOPS 对 VIF0 是否适用（条文说仅 VIF1 → 该项已是 HW-B3-07 死代码）；逐向量边界检查/CL·WL 跳过与填充/CL=0·WL=0 兜底/截断输入的真实硬件语义；窄向量未列 lane 是保留旧值还是不定。
+- **同段相邻项（另列，不属 #15，详见 HW §12.1）**：HW-B3-01 VIF0/VIF1 FLUSH* 仅 `continue`（VIF0 `707-710` / VIF1 `3037-3041`）；HW-B3-07（`809-811` 死代码，低）；HW-B3-02（VIF1 侧，另属）。
+
+### 3.3 当前游戏是否命中：判断依据与复现条件（结论：**未验证**）
+
+- **已有观测（只读引用）**：
+  1. `[probe] fu dma` 启动快照：r7/r8/r9 各日志 `ch=0x10008000`（VIF0）`chcr=0x000001C5 mod=1 dir=1 tte=1 madr=0x00000000 tadr=0x01FFFCB0 qwc=0 count=0`；仅说明启动时 VIF0 通道寄存器形态，**不是**解包载荷记录。
+  2. `[dmaaudit]` 各窗 `emptyChain(v0=0,v1=0,gif=0)`（obs3 开 `PS2X_DMA_AUDIT` 时）；`ch[]` 索引口径与通道基址的对应需核实（S2 §3.1.2）。
+  3. `processVIF0Data` 函数体（`660-853`）**无任何 probe_ae/日志探针**；`recomp_source/` 无 `10008000|10009000|1000A000` 字面量（本轮全量检索 0 命中），通道 ID 在 runtime DMA 分发层。
+- **判断**：缺失探针 → “日志未见”≠“未命中”。当前**不能**断言游戏投了 VIF0 UNPACK，也**不能**断言没用；统一标 **未验证**。
+- **复现/命中验证规格（G2 设计，本步不实施）**：
+  1. 在 `processVIF0Data` 入口 / UNPACK 分支加**默认 OFF** 观测探针（新开关，建议 `PS2X_VIF0_TRACE`，待 B5/B4R 对齐命名），记录：片元计数、opcode/vn/vl/num/imm/dest/源字节、写块命中次数（`m_vu0Data` 非空、`vl==0u`、写入 lane 数）、被门禁跳过的窄格式片元数与消耗字节。
+  2. 或注入构造 VIF0 包对照 VU0 内存（测试路径归 B5，规格见 §3.4）。
+  3. 核 `[dmaaudit]` `ch[]` 索引与 `0x10008000` 的对应关系（S2 §3.1.2 遗留）。
+  4. 判定分支：若命中且有语义错误 → 先修 VIF0 + 回归，再推进依赖正确画面的优化；未命中 → 记录风险与排期（台账 ID15）。
+
+### 3.4 测试规格摘要（T1–T15 闭合/未决；只给定位与结论，全文在 S2 §6 / HW §2·§11）
+
+- 全文规格：S2 §6（`_diag/r10_b3_g1-s2_evidence_v2.md:246-338`：T1–T15 表 `313-329`，T8 注 `331`，cmd 编码 `250-251`，STCYCL 算例 `280-306`，落地纪律 `333-338`）；闭合刷新在 HW §2（`52-91`）与 §11（`707-718`）。本报告不搬全文。
+- **已闭合（【oracle 支持】，4 条 + 1 条文闭合）**：
+  - **T1**（S-32 广播四 lane）、**T2**（S-16 零扩展广播）、**T3**（S-16 符号扩展广播）、**T7**（V4-16 连续打包 + 符号扩展）。
+  - **T12**（FLG/TOPS）：双条文闭合「TOPS 仅 VIF1」；VIF0 `809-811` 读未赋值 `tops` 为死代码误用（HW-B3-07）。注意：闭合的是“TOPS 不适用 VIF1”这一条文事实，不是窄格式行为断言。
+- **现状观测 / 部分闭合（不作硬件结论）**：**T9**（mask spec 选择：VIF0 写块不读 mask/row/col）、**T11**（窄格式经当前门禁不可达/不写目标）、**T13**（`821-826` 截断）、**T14**（`num==0→256`、`827` 源不足跳过）、**T15**（mode/row/col 未接入；PS2SDK 有“addition decompression / filling data”定性，细节待 oracle）、**T10**（CL<WL/=WL/>WL 两套算法并存；VIF0 线性 `vuAddr+writeIndex` vs VIF1 负偏移回退，待 oracle 裁决）。
+- **暂不能判通过（需参考实现/真机 oracle 后才可逐位验收）**：**T4**（S-8 零扩展）、**T5**（S-8 符号扩展）、**T6**（V4-8 连续打包）、**T8**（V4-5 位布局无定论，禁止用 `776/781` 假设写期望）、**T10 参考侧**、**T13/T14 参考侧**、**T15 参考侧**。
+- **落地纪律**：测试源与 CTest 注册由 **B5** 唯一落地；G1 不新增测试源/不改 CMake；【暂不能判通过】项在 oracle 闭合前不得称“T1–T15 已可统一验收”；B5 可先搭 `oracle 支持 + 现状观测` 骨架，禁止造假桩/以代码相似性反推期望。
+
+### 3.5 候选修复：只写规格与 diff 草稿（不落源码；阻塞条件见 §3.6）
+
+**草案 A（HW-B3-07 死代码清理，低风险整洁项；获批后方可实施）**
+
+```diff
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -807,7 +807,6 @@
+             if (m_vu0Data && pos + totalBytes <= sizeBytes && vl == 0u)
+             {
+                 uint32_t vuAddr = static_cast<uint32_t>(imm & 0x3FFu);
+-                if ((imm & 0x8000u) != 0u)
+-                    vuAddr = (vuAddr + (vif0_regs.tops & 0x3FFu)) & 0x3FFu;
+                 const uint8_t *srcBase = data + pos;
+```
+
+- 依据：T12 条文闭合（TOPS 仅 VIF1）；`vif0_regs.tops` 全仓无赋值，恒 0；删除后 `imm & 0x8000u`（FLG 位）在 VIF0 无副作用语义。
+- 验收：构造 imm bit15=1 的 VIF0 UNPACK 包，确认目标地址不含 TOPS 偏移；回归既有画面零退化（`r9_pixdiff.py` RGBA 四通道）。
+- 注意：此条属整洁项，可与 #15 同批在 G2 获批后处理；若单独立项须总指挥批准。
+
+**草案 B（窄格式 UNPACK 扩展：当前**禁止**落地，仅列前置条件与骨架方向）**
+
+> 阻塞：T4/T5/T6/T8/T10/T13/T14/T15 参考语义未闭合；R2（4 字节 stride 与打包布局不符）未重写；R3/R4 掩码/USN 未接入。以下不是可实施补丁。
+
+```diff
+@@ -807,1 +807,1 @@
+-            if (m_vu0Data && pos + totalBytes <= sizeBytes && vl == 0u)
++            if (m_vu0Data && pos + totalBytes <= sizeBytes)
+```
+
+- 前置条件（全部满足后方可进入编码设计）：
+  1. 命中经默认 OFF 探针或注入测试确认游戏实际投递窄格式 UNPACK；
+  2. 窄格式/掩码/mode/row/col 的期望值已有 oracle（当前仅 T1–T3/T7 闭合，**不足以**直接扩展写块到 vl≠0）；
+  3. 取数路径按位宽重写（16/8/4/5 位打包连续布局 + 零/符号扩展），不复用 `837` 的 4 字节 stride；
+  4. 先补测试（B5）再改实现；`r9_pixdiff.py` RGBA 四通道零退化门禁（任务书 §2）。
+
+### 3.6 定级、处置建议与未验证项
+
+- **定级：P1（正确性）**，不阻塞 P0；本轮不排入 G2 默认顺序（任务书 §7 默认顺序中 P1 项在最后）。
+- **G1 结论**：维持 S2/HW 三层分级；**不做源码修改**。
+- **G2 若实施**：必须满足（a）命中经默认 OFF 探针或注入测试 + oracle 确认；（b）窄格式/掩码/mode/row/col 期望值已有 oracle；（c）先补测试（B5）再改实现；（d）`r9_pixdiff.py` RGBA 四通道零退化门禁。
+- **未验证项（#15）**：
+  1. 当前游戏是否投递 VIF0 UNPACK 载荷 / 是否命中 vl==0 写块 —— **未验证**（探针缺口，§3.3）。
+  2. `[dmaaudit]` `ch[]` 索引与 `0x10008000` 的对应 —— 待核实（S2 §3.1.2）。
+  3. T4/T5/T6/T8/T10/T13/T14/T15 的硬件参考语义 —— 待 oracle。
+  4. VIF0 `processVIF0Data` 的 `[probe]`/审计覆盖（是否有别的日志间接证明命中）—— 本步未穷举全部 r7/r8/r9 日志；未见直接证据。
+  5. VIF0 FIFO（`ps2_memory.cpp:2541-2545`，`physAddr==0x10004000`）与 scratchpad/RAM 三路（调用点 `4377/4404/4421`）中实际哪一路被游戏使用 —— 未验证。
+
+---
+
+## 4. 工作区只读复核（本轮实测；未做任何写操作）
+
+- 父仓 `git status --porcelain`：7 `M`（`.gitignore`、`CMakeLists.txt`、`PS2Recomp`、`config.toml`、`tools/clang_recomp/CMakeLists.txt`、`tools/fix_hidden_entries.py`、`tools/split_returns.txt`）+ 11 `??`（`SCAJ_201.44`、`_diag/`、`asia_config_raw.toml`、`build-recomp/`、`build-test/`、`build_clang/`、`config_us.toml.bak`、`renderer_failure.txt`、`tools/fix_delay_slots_asia.py`、`tools/hidden_entries_asia.txt`、`tools/opt_recomp_codegen.py`）。
+- 子模块 `PS2Recomp`：30 `M` + 3 `A`（三 DX11 文件已纳管，未 commit）；B3 四主文件在 `M` 列表中（`ps2_vif1_interpreter.cpp`、`vu/ps2_vu1_core.cpp`、`vu/ps2_vu1_upper.cpp`、`vu/vu1_func.inc`），均为第10轮前既有改动，本轮未动。
+- 本轮未执行 `git add/checkout/reset/clean/commit`；未编译、未运行 exe、未跑测试。
+- 四 B3 文件 SHA256 见 §0，与旧底稿逐字节一致。
+
+## 5. 与总指挥回执的对应及阻塞声明
+
+- 第1批总评（`r11_g1a_reply_gemini.md`）：G0-0 卫生【对/通过】；B1R/B2/B4R G1-P0 设计包【对/通过】；B5 门禁【未闭合，按第3条指令收口】；准予重启全新 6 子代理并推进第2批（B5 闭环 + B3 P1 + C1 红队）合批呈报。
+- 补全条款（`r11_g1a_resume3_reply_gemini.md` 第2–5条；`r11_g1a_resume4_reply_gemini.md` Neon 确认有效）中与 B3 相关：
+  1. P5 设计【批准设计，附条件】：**必须先与 B3 合并对齐 `t_onVif1Worker` 过滤修正**（本报告 §2.6 D1 定稿选项待裁决），且经 C1 静审、B5 门禁全绿后方可合入编码。
+  2. 严格阻塞：B5 门禁全绿并获总指挥裁决前，禁止合入任何新运行时源码修改（含 P4/P5 探针编码及 G2 优化）；基线 exe SHA256 冻结前禁止跑分。
+  3. 第2批时序：获批后再依次编码实跑 P4 与 P5，收口 G1.5 并锁定 G2 顺序。
+- **本步边界声明**：B3 本轮仅只读复核与设计定稿；§2.9 / §3.5 全部为 `_diag` 内 diff 草图，未写入源码；`ps2_vif1_interpreter.cpp`、`vu/vu1_func.inc`、`vu/ps2_vu1_core.cpp`、`vu/ps2_vu1_upper.cpp` 本轮零改动。
+- **本步回执（G1 第2批 B3 切片）**：`_diag/r11_b3_g1b_reply_gemini.md`（4 Neon，COMPLETED，`r_84aa2665c454bf28` / `rc_d4d8cdc32f2b69bc`）：P5 定稿【对/通过】附 C1 锚点校准前置；D1 选 (a)；D2 采纳；D3 不纳入首版；#15【对/通过】，草案 A 延后 P1、草案 B 严禁落地；放行 G1.5 准备，编码仍受 B5 门禁全绿 + C1 锚点校准 + 总指挥裁决阻塞。裁决全文与条件见 §7。
+
+## 6. 未验证项汇总（本报告内）
+
+1. `vif1_worker_busy` 中 GS 反压（直接 / 经 Vu1Exec 传递）与纯解析 / VU1 计算的**份额**：静态确定“包含”，**数值未测**（需 P5 探针 + 洁净基线）。
+2. `g_waitTicks[3]` 在 EE / Vif1Worker / Vu1Exec 的分配：静态只确定“多线程聚合”，**未测**；需 B2/B4R 在 arbiter 侧加角色维度。
+3. Vif1Worker 解析循环内 `submitGifPacket`/中段 flush 是否实际触发 `cvIdle.wait`（静态可达，**频次未测**）。
+4. D1 过滤方案择一（(a) 独立线程标识 / (b) exec 等待另置 slot 3）、D2 新增 slot 编号、D3 是否纳入本轮 P5 交付：待总指挥/副总控官裁决；定稿前 B3/B4R 均不落探针代码。
+5. #15：当前游戏是否命中 VIF0 解包（**未验证**）；`[dmaaudit]` 索引口径待核；T4/T5/T6/T8/T10/T13/T14/T15 参考侧待 oracle。
+6. 本报告未运行任何 exe/测试/编译器；所有性能与命中结论待 G1.5 洁净基线与受控实跑证实。
+
+## 7. 通道送达状态（已回填）
+
+- 呈报 prompt：`_diag/r11_b3_g1b_prompt_gemini.md`
+- 回执文件：`_diag/r11_b3_g1b_reply_gemini.md`
+- 通道尝试记录（启动器 `C:\Users\nb\.local\bin\agx.cmd`，会话 `c_da88dbd9a9a04c43`）：
+  - 第 1 次：22:08:40，EXIT=0，回执 3,574B；**未命中**有效回执判据（未匹配 `实际响应模型: 4 Neon` / `COMPLETED` / `模型输出:` 非空组合）；回执文本被第 2 次覆盖，未留存，不臆造内容。
+  - 间隔 ≥20s 后第 2 次：22:09:32，EXIT=0，回执 1,816B；**命中判据**：`实际响应模型: 4 Neon` + `执行阶段: ROUTED -> STREAMING -> COMPLETED` + `模型输出:` 非空；会话坐标 `conversationId=c_da88dbd9a9a04c43` / `requestId=r_84aa2665c454bf28` / `responseId=rc_d4d8cdc32f2b69bc`（出 369 tok，总 22.3s）。**送达成功，回执真实，未伪造。**
+- **总指挥裁决要点（4 Neon，原文见回执）**：
+  1. **P5 VIF1 侧定稿：【对 / 通过】**（附 C1 纠偏-2 锚点校准前置）：线程归属、`vif1_worker_busy` 含反压判定、判定阈值与 ≤5% 闭合前置无走偏；**编码前**须与 B4R 按 C1 实测行号（`ps2_memory.cpp:773/841`、`ps2_vif1_interpreter.cpp:1315/1318/1326/1374/1516/2285`、`ps2_gif_arbiter.cpp:282/435/479/604`）核平最终落点表。本轮已抽样复核上述 C1 锚点：arbiter `282/435/479/604` 与本轮 §2.2/§2.3 等待点一致；interpreter `2285` = `vpDrain`；memory `841` = `t_onVif1Worker` 定义；其余为 CV/作业序号内部锚点，供编码前落点表核平使用。
+  2. **D1 定稿：选 (a)**——B4R 新增独立 Vif1Worker 线程标识（不复用 `t_onVif1Worker`）。
+  3. **D2 采纳**：`slot 3=wait_vu_drain`、`slot 2=wait_ring_or_other`；Path2 1MB flush 归 `slot 1`。
+  4. **D3：暂不纳入 P5 首版**；按 §2.6 D3 末段结论边界执行（“无杠杆”结论只限 Vif1Worker 解析线程，VU1 执行仅给上界 `wait_vu_drain`）。
+  5. **#15 VIF0：【对 / 通过】**。确认 P1 不阻塞 P0；草案 A（删 `809-811` TOPS 死代码）方向认可，**延后 P1 落地**；草案 B（窄格式扩展）**当前严禁落地**。
+  6. **放行与阻塞**：【批准】B3 切片进入 G1.5 后续准备；编码继续等待 B5 CTest 门禁全绿 + C1 复核校准锚点表 + 总指挥裁决；后续由副总控官统一合批呈报，B3 不再单发。
+
+（B3 · 第11轮 G1 第2批 定稿报告 结束；本步未改源码，仅写 `_diag/r11_b3_*`。）
+
+===== END FILE =====

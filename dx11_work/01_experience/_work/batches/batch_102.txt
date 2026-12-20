@@ -1,0 +1,478 @@
+﻿===== FILE: r10_g2_c1_g2-c1-s2b_report.md | Size=33607 | Hash=531F756F6392 =====
+# C1 G2-C1-S2b 红队复核报告（三份 HW 静态审计 + 其余 G2-0 产物，独立复算）
+
+- 代理：C1（Critic 红队，源码只读）；阶段：G2-0；时间：2026-12-18（UTC+8），19:1x。
+- 边界：只读源码与既有产物；C1 未编译、未配置 CMake、未运行任何 exe、未做 git 写操作；可写范围仅 `_diag\r10_g2_c1_*` 与 `_diag\r10_c1_verify\**`。
+- 通道状态：Gemini 4 Neon 仍 DOWN（1060 Precondition check failed，`r10_gemini_watch.log` 末次 19:17:38 DOWN；此前 19:01:37/19:04:45/19:11:17/19:14:27 均 DOWN，无 READY 记录）。按副总控官 19:02 纪律：**本报告不提交 Gemini**；通道 READY 后由 C1 本人重提 S2/S3 并逐字核验 4 项判据。
+- 方法：不看结论看源码；关键数字由 `r10_c1_verify\` 下脚本独立复算；行号/哈希抽样回磁盘核对；回执按 4 项有效判据逐条甄别。
+
+---
+
+## 一、基线锚点复核（本人当场只读实测，脚本 `g2_s2b_baseline.ps1` / `g2_s2b_baseline_out.txt`）
+
+| 锚点 | 实测值 | 与 G1 基线 |
+|---|---|---|
+| 主仓 HEAD | `cb0e586a498bfeb043decec257b64b5f9102ff4c` | 一致 |
+| 主仓 porcelain | 18 行（6 M + 12 ??） | G1 基线 17 行（6 M + 11 ??）；新增未跟踪目录 `build-test/`（副总控官授权配置中间目录，见 §6.2） |
+| 子模块 HEAD | `4a2cbbb98bcaba1cc3e288fb264cc1cf34965857` | 一致 |
+| 子模块 porcelain | 28 行（24 M + 4 ??） | G1 基线 27 行（23 M + 4 ??）；多出的 1 个 M 经时间戳/哈希比对定位为 **`ps2xTest/CMakeLists.txt`**（0a 获批改动），详见 §6.1 |
+| runner exe | `build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`，173,209,600 B，mtime 00:04:58，SHA256 `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61` | 一致；未运行、未核实与源码一致（红线延续） |
+| build 缓存开关 | `PS2X_BUILD_TEST=OFF`、`PS2X_IOP_BUILD_TESTS=OFF`、`PS2X_BUILD_RECOMP=OFF`、`PS2X_BUILD_ANALYZER=OFF`、`PS2X_BUILD_RUNTIME=ON` | 一致；无默认翻转 |
+| `ctest -N`（build/） | Total Tests: 0 | 一致；零注册 ≠ 通过 ≠ 失败 |
+
+---
+
+## 二、三份 HW 静态审计报告独立复核
+
+### 2.1 B1R — `r10_b1r_g2-0-hw_report.md`（HW-B1R-01…10，后端 `ps2_dx11_gs_backend.cpp`）
+
+**哈希/体量复算**：后端 cpp 272,023 B，SHA256 前缀 `4E68912DA082`（全值 `4E68912DA082EA6CFDF2364FA93645875D678DE2477F849316C7EBD0855D667C`），与报告一致。
+
+**行号抽样命中（回磁盘 Grep/Read）**：
+
+| 报告条目 | 关键行号 | 磁盘核对 |
+|---|---|---|
+| HW-B1R-01 RING Desc MISC/CPU_ACCESS 冲突 | 1832–1839；构造器 1503–1511 | 命中：1832–1839 `primDynamic/primUsage/primCpu/primBufBytes` + `makeStructured(... DYNAMIC/CPU_ACCESS_WRITE/SHADER_RESOURCE ...)` |
+| HW-B1R-02 无在途槽位跟踪、能力位未探测 | 1592–1597；全 TU 无 `ID3D11Query`/fence | 命中：`CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS)`；全文件 `MapNoOverwriteOnDynamicBufferSRV` 0 命中、`ID3D11Query` 0、`ID3D11Fence` 0；`fence` 仅 1 处跨文件注释（L2864） |
+| HW-B1R-03 三模式切换 cbuffer/实例槽残留 | 3979–3980；3989–3994；4016–4025；3481–3482；PS 1385 | 命中：3979 `ringFirst = ringRunBaseSlot_ + batchFirst_`；3980 `updateSlotBase(ringFirst, forceLegacyInst=true)`；3989–3994 INST_SLOT 仅设 `startInstanceLocation=batchFirst_`；3481–3482 `instWord = (forceLegacyInst || !instSlotActive_) ? 0u : 1u` |
+| HW-B1R-06 Draw(4,0) 已修口径 | 4139–4144 | 命中：`useInstancedDraw = batchEnabled_ || (instSlotActive_ && runMode_)`；分支 `DrawInstanced` / `Draw(4,0)` |
+| HW-B1R-08 超大矩形 setAll 保守阈值 | 285–296 | 命中：`(r1<r0 || c1<c0 || (r1-r0+1u)*(c1-c0+1u) > 4096u) { out.setAll(); return; }` |
+| 混合/深度/采样/雾（§2.7） | rmw 1146–1173；depth 1131–1137；writeDepth 1188–1189；sample 1035–1066；PS 公式 1385 | 命中（抽样）：PABE 1149 / FBA 1174–1175 / FBMSK 1178–1180 / 目标 Alpha 1181–1182 / 5551 1183–1184；深度比较 1131–1137；`writeDepth && !(flags&F_ZMASK)` 1188–1189 |
+
+**分级与口径**：
+- 10 条中 3 条中（01/02/03）、7 条低（04–10）；04/05/06/07 标重复台账 #06/#07/#08/#09，01/02/03/08/09/10 标未登记。
+- 报告证据分层规范：【源码实证】/【规范引用 MS Learn】/【待核验·未证明】；HW-B1R-01/02/03 的运行时命中均明确标"静态，待运行时验证"，未写成已证。
+- **笔误注记（非语义错误）**：HW-B1R-02/03/08 影响段 3 处"静念"应为"静态推断/静态观察"。
+- **未证项红线（报告 §四，C1 认同延续）**：CreateBuffer/CreateSRV/RTV/DSV 目标 GPU 实际返回与 Debug Layer 级别；`MapNoOverwriteOnDynamicBufferSRV` 支持性与在途槽位回绕安全；三模式同帧混切残留；跨 TU 后端实例持有/重建；传输/纹理页缓存/CLUT 淘汰深度；PSM 编解码边界；后缀重提重复/遗漏等价性。
+
+### 2.2 B3 — `r10_b3_g2-0-hw_report.md`（HW-B3-01…06 + T1–T15 oracle 状态）
+
+**哈希复算**：报告 §1.2 列 9 个源码文件，C1 现场重算 SHA256 **9/9 全 OK**（`ps2_vif1_interpreter.cpp` 202,147 B、`vu1_func.inc` 333,774 B、`ps2_vu1_core.cpp` 364,186 B、`ps2_vu1_upper.cpp` 17,893 B、`ps2_vu1_lower.cpp` 28,969 B、`vu0_func.inc` 57,273 B、`vu0_fast.inc` 85,704 B、`vu1_hot_ops.h` 24,645 B、`vu1_native_hand.inc` 109,121 B）。
+
+**行号抽样命中**：
+
+| 报告条目 | 关键行号 | 磁盘核对 |
+|---|---|---|
+| HW-B3-01 FLUSH 无等待/排空 | VIF0 707；VIF1 3037；源折算 3352–3360；循环推进 3701 | 抽查命中（prior 复核记录一致） |
+| HW-B3-02 PROTECT/CONST 槽仍推进源指针；act 表 3457–3485；lane 映射 3693 | 3693 `const uint32_t c = (cyclePos > 3u) ? 3u : cyclePos;` | 命中 |
+| HW-B3-03（旧档，已被 §10.3 反转）VI 截断 | ILW 138 / ISW 152 / IADDIU 164 / ISUBIU 173 / MTIR 564 / MFIR 570 / ILWR 580,596 / ISWR 602 | 命中：138 `(int32_t)(int16_t)(v & 0xFFFF)`；152 低 16 位；164 `(int16_t)(vi[is]+imm)`；173 减法；564/570/580/596/602 均命中 |
+| HW-B3-04 act 表 wl>3 复用 c=3 | 3457–3485；3693 | 命中（同上） |
+| HW-B3-05 WAITQ 空过 | lower 554；core queueQ 1699–1714 / queueP 1716–1738 / 就绪 2142–2166 | 命中：554 `case 0x3B: // WAITQ` 直接 return |
+| HW-B3-06 Upper 0x30 NOP / 外层死代码 | upper 内层 514–520；外层 523–529 | 抽查命中 |
+
+**T1–T15 oracle 状态（§2，C1 逐条读）**：
+- 【oracle 支持】5 条：T1、T2、T3、T7、T12；T12 闭合（TOPS 仅 VIF1，PS2Tek Commands / IO Regs）。
+- 【暂不能判通过】T4、T5、T8（V4-5 `0x6F/0x7F` 位布局/USN）、T13、T14、T15；T8 明确禁止以仓库内部假设（`776`/`781` 4×4/16-bit）写成期望。
+- 【现状观测】T9、T11；T10 现状观测+暂不能判通过。
+- 未发现把待 oracle 项写成已通过；口径与 G1-S2 一致。
+
+**口径漂移/注记**：
+1. **双套行号（非错误，建议标注）**：§7.2 列 ILW 116 / ISW 142 / IADDIU 158 / MTIR 556 / MFIR 567 / ILWR 578（**case 标签行**）；HW-B3-03 列 138 / 152 / 164 / 564 / 570 / 580 / 596 / 602（**截断语句行**）。磁盘核对：116=ILW `case 0x04`、138=截断语句；142=ISW `case 0x05`、152=语句；158=IADDIU `case 0x08`、164=语句。两套编号自洽，但同报告混用易误读，建议补注"case 行 / 语句行"。
+2. **HW-B3-03 定性反转（§10.3）**：报告内已撤销"PS2 VU VI 为 32 位整数、高 16 位丢失"前提，改按 PS2Tek《VU Registers》"16 16-bit integer registers"定为 16 位口径；MTIR 位模式搬运宽度、负地址折算等 3 项边界仍挂待核。**C1 未独立复核外部 PS2Tek 网页**，该 oracle 属引用型证据；旧 32 位结论在报告内已明确作废，未残留为已证。
+3. §3.4/§7.2 中 LQ 84 行号磁盘命中（`case 0x00: // LQ`）。
+
+### 2.3 B4R — `r10_b4r_g2-0-hw_report.md`（HW-B4R-01…12，IOP/runtime/脚本）
+
+**哈希复算**：报告列 15 个文件，C1 现场重算 **15/15 全 OK**（含 `iop_intrman.cpp` 3,659 B、`iop_timrman.cpp` 17,200 B、`iop_vblank.cpp` 5,509 B、`ps2_dx11_present.cpp` 30,637 B、`run.ps1` 5,704 B、`启动游戏.bat` 1,220 B、`启动游戏_DX11.bat` 1,796 B、`capture_game.ps1` 33,714 B，及 prior 复核 7 个 IOP/runtime 文件）。
+
+**行号抽样命中**：
+
+| 报告条目 | 关键行号 | 磁盘核对 |
+|---|---|---|
+| HW-B4R-01 PresentLatchWorker 静态裸指针 + detached，析构不排空/不 join | EeScheduler.cpp 2798 / 2816 / 2836 | 命中：2798 `static PresentLatchWorker *w = new PresentLatchWorker();`；2816 `std::thread([w=w]() { ... })`；2836 `}).detach();` |
+| HW-B4R-02 INTC_STAT 全链路未置位，pending 恒 false | iop_memory.cpp 读 221–222 / 写清 236–237；无 OR 置位；IOP 调度 336 | 命中：全 IOP `.cpp` grep `setInterruptStatus` 仅出现于头文件声明、reset 清零 36、写清 237；无任何 OR 置位；mask 由 `iop_intrman.cpp` 47/54 enable/disable 维护；SPU DMA 仅写 SPU2 状态 256–263，非 INTC_STAT |
+| HW-B4R-03 调度循环 `catch (...)` 静默吞异常 | iop_emulator.cpp 663 / 704 / 814 | 命中：3 处 `catch (...)` |
+| HW-B4R-09 vblank 错过多场折叠单次回调 | iop_vblank.cpp 116–117 | 命中：`missed = (currentCycle - m_nextStartCycle)/kVblankPeriodCycles + 1u; m_nextStartCycle += missed*kVblankPeriodCycles;` |
+| HW-B4R-12 COP0 分派与中断门控 | iop_cpu.cpp 319–332；iop_emulator.cpp 329–342 | 命中：322 `copRs==0x00` MFC0；324 `0x04` MTC0；326 `0x10 && funct==0x10` RFE；332 else `raiseException(10u,...)`；checkInterrupt 331 读 `cop0[12]`，332 查 IE bit0、334 查 EXL bit1，336 pending=`interruptControl()!=0 && (interruptStatus() & interruptMask())!=0` |
+
+**口径漂移/注记**：
+1. **HW-B4R-12 门控措辞偏简（建议修正）**：报告称"checkInterrupt 只查 IE/EXL，未检查 Status IM(bit15-8) 中断掩码高位"。磁盘实际：掩码判据为 `interruptStatus() & interruptMask()`，**IM 掩码来自 memory 侧副本**（`m_interruptMask`，intrman Enable/Disable 写入），并非 `cop0[12]` Status 寄存器的 IM 位。即"Status 寄存器自身的 IM 位未直接参与门控"成立，但"未检查 IM 掩码"表述不准——掩码检查存在，只是来源为内存副本。建议改为："IM 掩码由内存副本维护，Status IM 位未直接参与门控；两套来源是否等价待核。"
+2. **HW-B4R-12 头部分配混列**：条目头部把 `iop_cpu.cpp` COP0 分派（31–53、319–334）与 `iop_emulator.cpp` 中断门控（329–342）写在同一行；证据本身成立，仅归属标注可拆清。
+3. **HW-B4R-07 VK device-lost**：`ps2_vk_backend.cpp`（9,738 B）/`ps2_vk_gs_backend.cpp`（163,969 B）全目录 grep 无 `VK_ERROR_DEVICE_LOST` / deviceLost 处理；VK 路径主要包 CPU 后端。报告标低风险、待实测，口径可接受。
+4. §四未验证项与 C1 红线一致：运行时命中未实测；runner/IOP/JALR exe 未运行；exe 与源码一致性未核实；EE INTC/DMAC 挂起位保持、SIF stub、IPU HLE、标题实际 IOP DMA 通道清单未展开；子模块 23+ 处修改来源保持"原因待核实"。
+
+---
+
+## 三、其余 G2-0 产物逐项复核
+
+### 3.1 B5 G2-0A — CTest 注册落盘（唯一获批写盘项）
+
+**磁盘实测（哈希/行号/开关）**：
+
+| 文件 | 字节 | SHA256 | 关键行 |
+|---|---:|---|---|
+| 根 `CMakeLists.txt` | 4,146 | `3377FEE76B0114D76DDEB97D50F99A416C6EED55AA3A106D2AD8C2F7A5A73B73` | L5 `enable_testing()`；L23 `set(PS2X_BUILD_TEST OFF CACHE BOOL ...)`；L27 `add_subdirectory(PS2Recomp)` |
+| `PS2Recomp\ps2xTest\CMakeLists.txt` | 3,300 | `F53429363EA0B47B4D0E44F1E9FD5522F391668088C5AA6828DF0413F8479B53` | L62 `add_executable(ps2x_tests ...)`；L108 `if(BUILD_TESTING)`；L109–113 `add_test(NAME ps2x_tests COMMAND ps2x_tests WORKING_DIRECTORY ...)`；L115 `LABELS "ps2xTest;unit"`；L116 `TIMEOUT 120` |
+
+- 注册目标 `ps2x_tests` 在同文件 L62 有 `add_executable`，引用目标存在；未发现 add_test 指向缺失目标。
+- 根 `PS2X_BUILD_TEST` 缓存保持 OFF；`BUILD_TESTING` 由 `include(CTest)` 控制。
+- **门禁未闭环**：注册命令已生效（`ps2xTest` 子目录 `ctest -N` = 46 条），但 build-test 顶层 `ctest -N` 仍 Total Tests: 0（顶层无 `CTestTestfile.cmake`）；`build/` 旧目录亦 0 注册。硬门禁「顶层可列 >0 且测试真实可运行」尚未达成（见 §6.2、§7.1）。
+
+### 3.2 B5 G2-0B — N4 差额 + pixdiff/IOP smoke 基线
+
+**N4 清单复算（`g2_manifest_n4.ps1`，清单 `审查结果\逐文件清单.txt`，36,911 数据行）**：
+
+| 口径 | 复算值 | 与 B5 证据 |
+|---|---:|---|
+| `解析待核` 列非空 | 1,898 | 一致 |
+| 纯"解析待核，未定性" | 1,893 | 一致 |
+| 差额 | 5 | 一致 |
+| 拆分：C/C++ 语法树 | 1,885 | 一致 |
+| JSON 解析 | 8 | 一致 |
+| XML 解析 | 3 | 一致 |
+| 脚本文本/冲突/空文件 | 1 | 一致 |
+| Python 编译不执行 | 1 | 一致；非 C/C++ 合计 13 |
+
+5 行差额明细与磁盘清单逐行一致：`SDL.vcxproj.filters`(XML)、`range_based_execution.py`(Python)、`ps2_dx11_gs_backend.cpp`(C/C++)、`EeScheduler.cpp`(C/C++)、`ps2_runtime.cpp`(C/C++)。
+
+**pixdiff / IOP smoke 哈希与输出复算**：
+
+| 产物 | 字节 | SHA256 | 输出 |
+|---|---:|---|---|
+| `.workbuddy\iop-build\ps2_iop_emulator_tests.exe` | 286,208 | `63831F6C11F590044E4DDEA5AF044B3E0B8C6C4FA834DB56605A8FC7441CD2DB` | `ps2xIOP emulator smoke tests passed` |
+| `.workbuddy\jalr-tests\iop_emulator_tests.exe` | 825,856 | `655E0892EC770207D444CC6AB8FD56364495C31DF0CB65A8B9BFF56E3232CB59` | `ps2xIOP emulator smoke tests passed` |
+| `_diag\test_r9_pixdiff.py` | 6,501 | `BC0201421E2A03E4232EF070F4C788A89ABA24A8CB576736D0BB1944D4E2FA8E` | 6 子测试 ok，`Ran 6 tests in 1.275s`，OK |
+| `_diag\r9_pixdiff.py` | 5,982 | `D328D9363B5C1033B3FD43ACFEC5C94AEB061EBB648A40B2BD46C13F09C76E3C` | 被测；pixdiff_out 0 B（unittest 写 stderr） |
+
+- 口径认同：pixdiff 为纯函数/CLI 自测，**无双后端交叉 diff 基线**（缺口维持未证）；两 IOP exe 为 emulator smoke 冒烟，**JALR rd=0/16/31 细项未在二进制内核实**；两 smoke 不覆盖 IOP 全路径。
+- 未发现重编译：两 exe 哈希与 G1 基线逐字节一致。
+
+### 3.3 B2 G2-0 — SKIP_SCISSOR 定位 + N1/N2 口径
+
+**SKIP_SCISSOR 行号抽查（`gs_frontend.cpp`）**：
+
+| 报告位置 | 磁盘核对 |
+|---|---|
+| 开关读取 577–581 `scissorSkipOn()`，env `PS2X_GS_SKIP_SCISSOR`，默认关，仅 `'1'` 开 | 命中 |
+| 聚合门禁 595–598 `anyOn() = zpktOn()||splitOn()||skipOn()||scissorSkipOn()||persistOn()` | 命中 |
+| 早退分支 8485–8493：`scissorSkipOn() && scissorSafeEmpty` → 计数/记账/`return` | 命中 |
+| tag 遍历 6019–6024；nloop 0x7FFF / flg 58–59 / nreg 60–63；nreg==0→16（6031–6032） | 命中 |
+| 越界 return 6087–6088 / 6105–6106；前置校验 `validatePackedGifPacket` 3415–3419 | 命中 |
+| IMAGE 短包 6470–6477；EOP 位 6479–6483（仅 `ps2xRdActive()` 复位 serial） | 命中 |
+
+**N1 zpkt 复算（`g2_obs3_zpkt.ps1`，obs3 四快照 L538/1284/2006/2689）**：
+
+| 口径 | 复算值 | 与 B2 证据 |
+|---|---:|---|
+| 终值 zero / image | 33,363 / 26,546（79.57%） | 一致 |
+| 区间增量求和交叉核对 | zero 1,101+23,314+8,369+579=33,363；image 880+18,541+6,660+465=26,546 | 一致 |
+| 快照直和（口径乙，不得称逐窗） | zero 91,663 / image 72,928（79.56%） | 一致；报告已注明口径乙为旁证 |
+
+**N2 obs3 全 33 窗复算（`parse_obs_logs.ps1`）**：
+
+| 指标 | 复算区间 | 与 B2 证据 |
+|---|---:|---|
+| gsq busy / idle | 3,933–6,341 / 0–18,113 | 一致 |
+| gsq blocks / peakKb / pkts | 11–34 / 8,349–8,447 / 3,136–3,776 | 一致 |
+| gsq2 draws / submit / build_sum | 149,586–310,881 / 2,827–4,238 / 0 | 一致 |
+| wait fence / bp / busy / idle 最大值 | 4,839 / 4,700 / 4,913 / 21,906 | 一致 |
+
+- 口径认同：gsq2 `draws` 源为图元累加口径（`ps2_memory.cpp` 报告行一带），非驱动绘制调用数；窗口重置/累计语义未推断。
+- **未覆盖（报告 §E，C1 认同）**：SKIP_SCISSOR 与 COMPARE=1 基线逐帧 VRAM/寄存器 diff；退化 scissor 硬件语义；与 PERSIST_RUN/SKIPDIAG 组合交互；obs/obs2 分窗增量未重算。
+
+### 3.4 B1R G2-0 — N6 两条 + RING 追查（`r10_b1r_g2-0_report.md`）
+
+- 后端 cpp 272,023 B / 前缀 `4E68912DA082` 一致；N6-① `makeStructured` 失败链与外层 `Initialize` 2228–2260；N6-② `ringFirst=ringRunBaseSlot_+batchFirst_` 3979–3980、INST_SLOT 3989–3994、`instWord` 3481–3482；N6-③ RING Desc 1832–1839、能力探测 1592–1597、无 `MapNoOverwriteOnDynamicBufferSRV` 查询、无 Query/fence —— 抽样命中（同 §2.1）。
+- 报告证据分层与未证项清单规范；跨 TU 后端持有/重建链明确标【跨 TU 未核验】，未推断为已兜底。
+- **残留观察（HW-B1R-03 同源，未证明）**：RING 批次 `forceLegacyInst=true` 写 `instWord=0` 后，INST_SLOT 批次分支只设 StartInstanceLocation、未回写 `instWord=1`；非 run 复位在 `instSlotActive_` 时跳过 `g_slotBase` 清零。同帧混切是否串槽无运行时 trace，报告未判为正确。
+
+### 3.5 B2 G2-0-HW 报告（`r10_b2_g2-0-hw_report.md`，10 条 HW-B2-01…10）
+
+- 战区：`ps2_gif_arbiter.cpp`（24,331 B / 633 行）、`gs_frontend.cpp`（389,274 B / 8,692 行）。
+- 行号抽查命中：
+
+| 条目 | 磁盘核对 |
+|---|---|
+| HW-B2-01 单包超软上限不拦截；47–51 `strtoul` 无范围校验；282 谓词；287 `queuedBytes += d.size()` | 命中 |
+| HW-B2-02 cvIdle 收窄通知饥饿；344 / 416 通知条件 `ticketWaiters!=0 || q.empty() || queuedBytes <= cap*3/4` | 命中 |
+| HW-B2-03 submit 停表夹带两诊断钩子；8549–8553（`zpktFlush`/`splitRunSubmit` 在 `g_gqSubmit` 计时区间内） | 命中 |
+| HW-B2-04 draws 口径=图元数；8554 `g_gqDraws += m_runPrims.size()`；23 原子；3046 导出 `out[0..2]` 读时清零 | 命中 |
+| HW-B2-05 重复 include；arbiter 2–4 `probe_ae.h` ×3 | 命中；头文件 guard 下编译无害，定级低 |
+| HW-B2-06 IMAGE 短包静默截断；6470–6477 | 命中 |
+| HW-B2-07 中途越界 return 状态未回滚；6087–6088/6105–6106/6167–6171/6325–6326/6385–6386/6415–6416/6427–6428 | 代表行命中 |
+| HW-B2-08 容量 env 无范围/溢出校验；47–51 | 命中 |
+| HW-B2-09 coalesce 边界核对（非缺陷备查）；227–258 / 194–201 | 抽查命中 |
+| HW-B2-10 EOP 记账路径待核（非定论）；6479–6483 | 命中；报告明确不下结论 |
+
+- 开关矩阵：ASYNC arbiter 128–138（默认关）、BATCHPOP 145–158（默认 ON）、GIF_COALESCE 204–220（默认 ON）、QUEUE_MB 47–51（默认 8 MB）；RUNBATCH/SKIP_EMPTY 归 B1R（backend 2052/2039），战区边界标注清楚。
+- 重复判定：01/02 重复 #10；03/04 重复 #05；05/06/07/08 新增低风险；09 为 #10 补充核对；10 待核候选。
+- 未证项 §五：06/07/08/10 静态推断现实命中未复现；PERSIST_RUN reset/teardown 残留清空；后端一次 SubmitRun 驱动调用数（B1R 回传）；DMA/chain 语义（B4R/B3）；通道模型未在本机复测 HEAD/行号。
+
+### 3.6 B5 G2-0A 待裁决草案（`r10_b5_g2-0a_pending_diff_drafts.md`，D-B5-01/02）
+
+- 文件头部明确：**草案不落盘、未写任何源码**；D-B5-01 子模块内 `${CMAKE_SOURCE_DIR}/ps2x...` → `${CMAKE_CURRENT_SOURCE_DIR}/../ps2x...`；D-B5-02 PS2Recomp top-level 补 `enable_testing()`（待实测后决定）。
+- 证据行号磁盘抽查命中：`ps2xRecomp/CMakeLists.txt` L133；`ps2xAnalyzer` L30/31/53；`ps2xStudio` L145；`ps2xTest` L19/20/45–48/76–78/101；`PS2Recomp/CMakeLists.txt` L1–101 无 `enable_testing()`。
+- 边界合规：草案登记在 `_diag`，未改 CMake/源码；FetchContent 依赖（elfio/toml11/fmt/libdwarf/rabbitizer）事实备查，未改参数。
+- **待办**：草案须通道恢复后连同 0a 实测结果一并提交裁决；当前不得视为已批准改动。
+
+---
+
+## 四、G2-0 回执有效性清单（4 项判据：4 Neon / ROUTED→STREAMING→COMPLETED / 模型输出非空 / conversationId）
+
+### 4.1 有效回执（判据齐，逐字读回核对）
+
+| 回执 | 代理/步骤 | conversationId | 裁决 |
+|---|---|---|---|
+| `r10_b5_g2-0a_reply_gemini.md` | B5 / G2-0A | `c_b9ff960a3168c942` | **通过**，批准落盘执行 G2-0A（#16 CTest 注册改动） |
+| `r10_c1_g2-c1-s1_reply_gemini.md` | C1 / G2-C1-S1 | `c_53bd5c4ebfa72070` | **通过**，放行 C1 进入 G2-0 逐项复核 |
+| `r10_b1r_g2-0_reply_gemini_attempt1.md` | B1R / G2-0 | `c_21dcc14cc59f9bcc` | 判据齐，但裁决 **暂不放行——投递缺漏**（报告未上传/未内联）；**非通过**，不计内容打回 |
+
+> G1 历史有效回执（归档）：B1R `c_21dcc14cc59f9bcc`、B2 `c_7fce6fcbb02a0ced`、B3 `c_ef2d5e8ff7ad3a34`、B4R `c_73def4a3f1adb2aa`、B5 `c_b9ff960a3168c942`、Gate 终裁 `c_59dac6f675d8f047`。
+
+### 4.2 无效回执（1060，**禁止当作通过/放行**）
+
+**顶层留存 9 份 223 B 1060 回执**：
+
+| 回执文件 | 代理/步骤 | 状态 |
+|---|---|---|
+| `r10_b1r_g2-0_reply_gemini.md` | B1R / G2-0（主回执，覆盖首轮有效件） | 223 B，FAILED，code=1060；无模型输出、无 conversationId |
+| `r10_b2_g2-0_reply_gemini.md` | B2 / G2-0（主回执；另 4 轮 attempt 见 bak 目录） | 223 B，1060 无效 |
+| `r10_b3_g2-0-hw_reply_gemini.md` | B3 / G2-0-HW | 223 B，1060 无效（§8 已如实留档） |
+| `r10_b4r_g2-0-hw_reply_gemini.md` | B4R / G2-0-HW（2 轮全失败，第二轮未单独留档） | 223 B，1060 无效（§六 已如实留档） |
+| `r10_b5_g2-0b_reply_gemini.md` | B5 / G2-0B（2 轮全失败，第二轮未单独留档） | 223 B，1060 无效 |
+| `r10_c1_g2-c1-s2_reply_gemini.md` | C1 / G2-C1-S2 | 223 B，1060 无效 |
+| `r10_diagtest_g2-ping_reply_gemini.md` / `_ping2_` / `_ping3_` | DIAGTEST 通道探测 ×3 | 223 B，1060 无效 |
+
+**bak 目录内 4 份 1060 尝试记录**：`r10_b2_g2-0_reply_bak_attempt1…4\r10_b2_g2-0_reply_gemini.md`，逐份核验 code=1060、223 B。
+
+- **1060 尝试记录合计 13 份**（顶层 9 + B2 bak 4）；B4R/B5 第二轮失败依 comm 台账留档，未单独落盘。
+- **B1R HW 报告无回执文件**（`r10_b1r_g2-0-hw_reply_gemini.md` 不存在）；提交未产出有效回执，裁决状态保持未取得。
+- 除 B5 0a 外，**未发现任何 1060 失败被当作通过**；各代理报告内对无效回执均如实留档。
+- 1060 固定签名：配置头 `模型=4 Neon (pro) [e6fa609c3fa255c0]`、`执行阶段: FAILED`、`code=1060 Precondition check failed.`、无 `模型输出:` 段、无 conversationId；与 G1 阶段成功回执（18:18 前）对照，判定账号/会话侧预检故障，非 prompt/wrapper 缺陷。
+
+---
+
+## 五、独立复算数字汇总（与各代理报告一致性判定）
+
+| 项 | C1 复算结果 | 报告口径 | 判定 |
+|---|---|---|---|
+| N4 待核非空 / 纯未定性 / 差额 | 1,898 / 1,893 / 5 | 同 | 一致 |
+| N4 拆分（C++/JSON/XML/脚本/Py） | 1,885 / 8 / 3 / 1 / 1 | 同 | 一致 |
+| N1 终值 zero/image（占比） | 33,363 / 26,546（79.57%） | 同 | 一致 |
+| N1 快照直和（口径乙） | 91,663 / 72,928（79.56%） | 同；已注明非逐窗 | 一致 |
+| N2 gsq busy/idle/blocks/peakKb/pkts | 3,933–6,341 / 0–18,113 / 11–34 / 8,349–8,447 / 3,136–3,776 | 同 | 一致 |
+| N2 gsq2 draws/submit/build_sum | 149,586–310,881 / 2,827–4,238 / 0 | 同 | 一致 |
+| N2 wait fence/bp/busy/idle 峰值 | 4,839 / 4,700 / 4,913 / 21,906 | 同 | 一致 |
+| B3 源码哈希 | 9/9 OK | 同 | 一致 |
+| B4R 文件哈希 | 15/15 OK | 同 | 一致 |
+| B1R 后端 cpp 体量/前缀 | 272,023 B / 4E68912DA082 | 同 | 一致 |
+| pixdiff 测试/被测哈希 | OK / OK | 同 | 一致 |
+| 两 IOP exe 哈希 | OK / OK（与 G1 基线逐字节一致） | 同 | 一致 |
+
+---
+
+## 六、越界写盘 / 编译 / 运行盯防发现
+
+### 6.1 源码与配置写盘核对
+
+- **G1 基线 14 锚点源码哈希**：C1 现场对比，除 `ps2xTest/CMakeLists.txt`（0a 获批）外 **13 个 OK 未变**（含 `DiagSampler.h` 23,427 B / `elf_analyzer.cpp` 66,615 B，哈希与 G1 快照逐字节一致）；根 `CMakeLists.txt` 为 0a 获批改动。
+- 子模块 24 个 M 文件逐一查 mtime：除 `ps2xTest/CMakeLists.txt`（18:18:33）外，其余 mtime ≤ 12-18 00:12:36（`iop_emulator_tests.cpp` 00:12:36），**无 G2 时段源码写入**。
+- 根仓 6 个 M：`CMakeLists.txt` 18:18:29（0a）；`PS2Recomp` 子模块指针 1 B（12-16）；`config.toml`、`tools/clang_recomp/CMakeLists.txt`、`tools/fix_hidden_entries.py`、`tools/split_returns.txt` 均 12-16 遗留。
+- 未发现删除重叠保护、降级画质、静默吞异常被修改；未发现假通过（零注册未被说成通过）。
+
+### 6.2 `build-test/` 配置中间目录（副总控官授权创建，非越界写入；C1 已独立复核事实）
+
+> 归属裁定（副总控官 19:13 核录，`r10_gate_ledger.md` 19:13 条）：`build-test/` 为副总控官本人创建的配置中间目录，属串行调度授权范围，**不是代理越界写盘**。以下事实经 C1 回磁盘/日志/ctest 独立复核一致。
+
+**两轮配置记录**：
+
+1. **18:42 根 top-level 配置失败**：`cmake -S ApeEscape3_Recomp -B build-test -DPS2X_BUILD_TEST=ON -DPS2X_IOP_BUILD_TESTS=ON -DPS2X_BUILD_RECOMP=ON -DPS2X_BUILD_ANALYZER=ON` → `CMake Error at PS2Recomp/ps2xRecomp/CMakeLists.txt:133 (include): could not find .../ApeEscape3_Recomp/ps2xRuntime/cmake/ReleaseMode.cmake`。根 top-level 时 `${CMAKE_SOURCE_DIR}` 错位；同型引用：`ps2xAnalyzer:53`、`ps2xStudio:145`、`ps2xTest:101` 及 include 目录。C1 复核 L133 原文：`include("${CMAKE_SOURCE_DIR}/ps2xRuntime/cmake/ReleaseMode.cmake")`；`ReleaseMode.cmake` 实存于 `PS2Recomp/ps2xRuntime/cmake/`，根 top-level 下解析不到。对应待批草案 D-B5-01（子模块内 `CMAKE_SOURCE_DIR` → `CMAKE_CURRENT_SOURCE_DIR`）。
+2. **19:02–19:13 PS2Recomp top-level 配置成功（EXIT=0）**：日志 `_diag\r10_g2_cmake_ps2recomp.log`（10,395 B，尾行 `Configuring done (20.2s)` / `Generating done (1.5s)` / `EXIT=0`）；命令 `cmake -S PS2Recomp -B build-test -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS2X_BUILD_TEST=ON -DPS2X_BUILD_RECOMP=ON -DPS2X_BUILD_ANALYZER=ON -DPS2X_BUILD_RUNTIME=ON -DPS2X_BUILD_STUDIO=OFF` + 本地 deps 源（`build-recomp/_deps`、`build/_deps`）+ `-DVulkan_LIBRARY=C:/Tools/vulkan-sdk/Lib/vulkan-1.lib -DVulkan_INCLUDE_DIR=C:/Tools/vulkan-sdk/include`。
+
+**C1 实测注册状态（19:1x 只读 `ctest -N`）**：
+
+| 实测项 | 结果 | 说明 |
+|---|---|---|
+| `ctest -N`（build-test 顶层） | **Total Tests: 0** | 顶层无 `CTestTestfile.cmake`（实测 `build-test\CTestTestfile.cmake` 不存在）；`PS2Recomp/CMakeLists.txt` 顶层无 `enable_testing()`，对应待批草案 D-B5-02 |
+| `ctest --test-dir build-test\ps2xTest -N` | **Total Tests: 46** | `ps2x_tests` 1 条（`add_test("ps2x_tests" ...)`，LABELS `ps2xTest;unit`、TIMEOUT 120、WORKING_DIRECTORY .../ps2xTest）+ `gs_cache.*` 45 条；`ps2xTest/CTestTestfile.cmake` 含 `subdirs("gs_cache")` |
+| 业务 exe 产出 | **无** | `ps2x_tests.exe` 尚未构建完成（ctest 提示 executable 缺失）；runner exe 未变；未发现 exe 被运行 |
+| 目录产物（19:1x 快照） | 710 文件、456 个 `.obj`、18 个 `.lib`，时间戳 19:02:22–19:12:01 | 10 个 exe 全为 CompilerIdC/CXX 2 个 + LTO `boo.exe` 8 个；`.obj/.lib` 为构建进行中的编译产物；`_deps` 拉取 elfio/toml11/raylib 等 |
+
+- B5 正在 build-test 构建测试目标并真跑，**结果以 B5 回报为准**；C1 未见证测试通过。
+- 旧 `build/` 目录：cache 五项开关保持 G1 基线 OFF/ON；runner exe 未变（哈希 `F4844031…` 一致）。
+
+### 6.3 其他盯防项
+
+- `renderer_failure.txt` 19,843 B，mtime 00:11:11（G2 前遗留），内容为 12-16/17 历史失败记录，非本轮产生。
+- `.workbuddy\` 无 `frame_probe_*` 残留目录；G1 违规附件 `test_frame_accounting.py`（1,847 B，`AF89F85E…097`）禁令持续生效。
+
+---
+
+## 七、问题分级
+
+### 7.1 阻塞项（未闭环，须通道恢复后终裁/补门禁）
+
+1. **除 B5 0a 外，G2-0 各产物均无有效 Gemini 终裁**；B1R attempt1 为投递缺漏（非通过），B1R HW/B3/B4R/B2/B5 0b/C1 S2 回执均 1060 无效。
+2. **B5 0a 硬门禁「显式开关下 ctest -N > 0 且测试真实可运行」未闭合**：注册命令已生效——`ps2xTest` 子目录 `ctest -N` 可列 **46 条**（ps2x_tests 1 + gs_cache 45）；但 **build-test 顶层 `ctest -N` 仍 0**（顶层无 `CTestTestfile.cmake`，`PS2Recomp/CMakeLists.txt` 缺顶层 `enable_testing()`，D-B5-02 待批）；业务测试 exe 尚未构建完成，无真实运行记录。另根 top-level 配置曾因 `${CMAKE_SOURCE_DIR}` 错位失败（D-B5-01 待批）。
+3. **`build-test/` 归属已裁定为副总控官授权配置中间目录**（§6.2，`r10_gate_ledger.md` 19:13 条），**不计越界写入**；保留盯防项仅限：测试目标构建/真跑结果须以 B5 回报为准，未见证通过前不得记为门禁闭合。
+
+### 7.2 可疑 / 未证（静态推断，运行时闭合前不得写成已证）
+
+1. HW-B1R-03 / B1R N6-②：三模式同帧混切 cbuffer/identity VB 残留，无运行时 trace。
+2. HW-B1R-01/02：RING Desc MISC/CPU_ACCESS 规范冲突的实际 CreateBuffer 返回；`MapNoOverwriteOnDynamicBufferSRV` 设备支持性；在途槽位回绕安全。
+3. HW-B3-03 残留 3 项边界：MTIR 位模式搬运宽度、负地址折算；VI 16 位口径引用 PS2Tek，C1 未独立复核外部网页。
+4. B3 T4/T5/T8/T9/T10/T11/T13/T14/T15 oracle 未闭合；V4-5 `0x6F/0x7F` 位布局禁止内部假设写成期望。
+5. HW-B4R-01：PresentLatchWorker 静态 new/detach，reset/析构竞态未排空/未 join。
+6. HW-B4R-02：INTC_STAT 全链路未置位，pending 恒 false；IRX/游戏轮询挂起位语义未实测。
+7. HW-B4R-03：`catch (...)` 静默吞异常无日志/失效标记。
+8. HW-B4R-07：VK 后端未识别 DEVICE_LOST，无锁存/重建/通知。
+9. B2 HW-B2-06/07/08/10：IMAGE 短包截断、中途越界 return 残留、env 溢出校验、EOP 记账路径，现实命中未复现。
+10. pixdiff/IOP smoke：C1 未独立复跑；无双后端交叉 diff 基线；JALR rd=0/16/31 细项未在二进制内核实。
+11. runner exe 与当前源码快照一致性未独立核实；两 IOP exe 快照/覆盖/越界未证。
+12. 23,242 函数文件可编译性与待核条目；03 析构竞态；19/27/28 环境变量进程实效值；02 JALR 细项；SKIP_SCISSOR 逐帧 diff；跨 TU 后端持有/重建链。
+
+### 7.3 口径漂移 / 笔误注记（非阻塞）
+
+1. B3 双套行号：case 标签行（§7.2）与截断语句行（HW-B3-03）混用，建议补注。
+2. B4R-12 门控措辞：掩码来自 memory 副本而非 Status IM 位；"未检查 IM 掩码"表述不准，建议改为"IM 掩码由内存副本维护，Status IM 位未直接参与门控"。
+3. B4R-12 头部 iop_cpu.cpp 与 iop_emulator.cpp 归属混列，建议拆清。
+4. B1R HW 3 处"静念"→"静态推断/静态观察"笔误。
+5. B3/B1R/B2 报告基线段落引用 G1 快照 porcelain 17 行；当前实测 18 行（新增 build-test/），属引用基线，非口径错误。
+
+### 7.4 已核实一致项（计数）
+
+- 基线锚点 7 项全部一致（§一：HEAD×2、porcelain×2、exe、缓存开关、ctest）。
+- 哈希复算：B3 9/9、B4R 15/15、B1R 后端前缀一致；pixdiff 2 文件 OK；IOP exe 2 个 OK；N4/N1/N2 全部数字一致（§五）。
+- 行号抽样：B1R 12 组、B3 7 组、B4R 10 组、B2 10 组、B5 0a CMake 6 组，均磁盘命中。
+- 回执甄别：有效 3（含 1 条"暂不放行·投递缺漏"）；1060 无效尝试记录 13 份（顶层 9 + B2 bak 4），无把失败当通过。
+
+---
+
+## 八、待提交队列（通道 READY 后由 C1 本人重提，禁止代签/禁止把 1060 当通过）
+
+1. **G2-C1-S2**（首轮复核）：prompt `r10_g2_c1_g2-c1-s2_prompt.md`，报告 `r10_g2_c1_g2-c1-s2_report.md`；回执 1060 无效，待 READY 重提并逐字核验 4 判据。
+2. **G2-C1-S2b**（本报告）：`r10_g2_c1_g2-c1-s2b_report.md`；prompt 待通道恢复后按本报告证据内联生成；不提前提交。
+3. **G2-C1-S3**（后续轮）：随 B5 0a 门禁闭环、B3/B4R/B2/B1R HW 产物补终裁后复核。
+4. 提交通道：`& 'C:\Users\nb\Desktop\zhz3\_diag\r10_ask_commanders.ps1' -Agent C1 -Step <Step> -PromptFile '<prompt>' -Files @('<证据>')`；禁 `-IncludeGpt`、禁 chatgpt-web-mcp；wrapper 退出码只看 gemini=True。
+5. READY 判定：`r10_gemini_watch.log` 出现 `READY gemini ok`；在此之前不重试刷屏、不换号、不改 agx 配置。
+
+## 九、复核产物索引
+
+- 本报告：`_diag\r10_g2_c1_g2-c1-s2b_report.md`
+- 复算脚本/输出：`_diag\r10_c1_verify\g2_s2b_baseline.ps1` / `g2_s2b_baseline_out.txt`；`g2_baseline_snapshot.*`；`g2_cmake_audit.*`；`g2_manifest_n4.*`；`g2_obs3_zpkt.*`；`parse_manifest.*`；`parse_obs_logs.*`；`rescan_recomp_source.*`
+- 他代理被复核产物：`r10_b1r_g2-0-report.md` / `r10_b1r_g2-0-hw_report.md`；`r10_b2_g2-0_evidence.md` / `r10_b2_g2-0-hw_report.md`；`r10_b3_g2-0-hw_report.md`；`r10_b4r_g2-0-hw_report.md`；`r10_b5_g2-0a_*`；`r10_b5_g2-0b_*`；`r10_b5_g2-0a_pending_diff_drafts.md`
+
+===== END FILE =====
+===== FILE: r10_g2_c1_plan_report.md | Size=10715 | Hash=471C6D151C21 =====
+# C1 G2 红队开工报告（G2-C1-S1）：Gate 五条件映射 + G2-0 基线与盯防清单
+
+- 子代理：C1（Critic 红队，G2 只读源码；仅可写 `_diag\r10_g2_c1_*` 与 `_diag\r10_c1_verify\**`）
+- 步骤：G2-C1-S1（开工复核：G2 执行计划与 G1 Gate 终裁五条件映射；准备只读复算脚本；求放行进入 G2-0 逐项复核）
+- 时间：2026-12-18（UTC+8）
+- 通道：Gemini 4 Neon 单通道（禁 `-IncludeGpt`、禁 chatgpt-web-mcp、不等 GPT 登录；有效判据：`实际响应模型: 4 Neon`、`ROUTED -> STREAMING -> COMPLETED`、`模型输出:` 非空、`conversationId=c_…`；明确「通过」才算过）
+- 依据：`r10_deputy_g1-gate_reply_gemini.md`（G1 Gate 终裁【通过 / 附条件放行进入 G2】）、`r10_g2_execution_plan.md`（G2 计划与子任务表）、`r10_issue_ledger.md`、`r10_gate_ledger.md`（只读）。
+
+## 1. C1 G2 边界与红线
+
+- 只读源码与既有产物；唯一可写：`_diag\r10_g2_c1_*`（报告/prompt/回执）与 `_diag\r10_c1_verify\g2_*`（只读复算脚本/输出）。
+- G2-0 阶段除 B5 获批的 CMake 测试注册外均为只读；未经批准不得编译（cl/g++/任何编译器）、不得运行 `ps2EntryRunner.exe`、不得改业务语义/配置/默认开关。
+- 盯防：越界写盘、未经批准编译/运行、删重叠保护/降画质/静默降级、假通过（零注册/0 tests 说成通过）、口径漂移、未验证项写成已证、证据未内联/回执身份不齐。
+- 构建/`ctest` 运行/实跑由副总控官串行调度；C1 不自行启动 runner。
+
+## 2. G1 Gate 终裁五条件 → 闭环映射
+
+| # | Gate 条件（终裁原文要点） | 责任代理 | 闭环步骤/产物 | C1 复核点 | 状态（18:16 磁盘基线） |
+|---|---|---|---|---|---|
+| 1 | B4 违规程序性处置获认可：原 B4 弃用、探针结果剔除、B4R 隔离重做；违规事实留档 G1 附件；`test_frame_accounting.py` 禁令持续；进 G2 前确认 `.workbuddy\frame_probe_*` 无残留污染 | B4R（重做）/C1（复核） | 违规原件 `r10_b4_g1-s2_report.md` §5；B4R S2 报告/回执；G2-0 残留复查 | 残留目录、探针脚本哈希、B4R 是否再触发编译；禁令在 G2 持续 | 已复核：`.workbuddy\` 下无 `frame_probe_*` 目录；探针脚本 1,847 B `AF89F85E…6097`；B4R 回执 Gemini-only、无再编译记录；**条件 1 闭环成立** |
+| 2 | G2 首步硬门禁：B5 CTest 注册（#16）；根 `enable_testing()` + `ps2x_tests` 入册；以 **`ctest -N > 0`** 为验收入口；`PS2X_BUILD_TEST`/`PS2X_IOP_BUILD_TESTS` 默认翻转须单独报批，严禁静默翻默认；零注册/0 tests 不得说成通过 | B5（G2-0a） | 方案 `r10_b5_g2-0a_plan.md` → Gemini 批准 → 落盘 CMake → 副总控官构建 → `ctest -N > 0` 且测试真实可运行（记命令/工作目录/退出码）→ Gemini 复核 | 回执 4 项判据；CMake 改动是否限于独占测试注册段；默认值是否被翻转；`ctest -N` 实证与运行记录；配置参数是否显式（非翻默认） | 方案/prompt 已落盘，回执 0B 在途；当前磁盘：root/ps2xTest 无 `enable_testing`/`add_test`；`ctest -N` Total Tests: 0；build cache `PS2X_BUILD_TEST=OFF`、`PS2X_IOP_BUILD_TESTS=OFF`、`PS2X_BUILD_RECOMP=OFF`、`PS2X_BUILD_ANALYZER=OFF`、`PS2X_BUILD_RUNTIME=ON` |
+| 3 | C1 非阻塞注记携带清零（N1–N4、N6–N7） | B2 / B5 / B1R | 见 §2.1 分项 | 见 §2.1 | 多数 G2-0 产物尚未落盘；C1 随各代理落盘后逐项复核 |
+| 4 | 未验证项红线：G2 实测闭合前严禁写成已证（构建/二进制、DX11/GS/仲裁、VU1/VIF、运行时/脚本四类） | 各代理 + C1 | 分项编码 → 受控验证 → 裁决；C1 红队复核每轮 | 报告/回执是否把未证项写成已证；实跑证据是否内联；口径是否越界 | 延续 G1 §7 未验证清单（§4 本报告） |
+| 5 | 裁决与执行纪律：G2 延续 Gemini 4 Neon 单通道终裁；按「B5 CTest 门禁 → 分项编码 → 逐项受控验证与裁决」推进；源码/CMake/默认开关变更须先过分项方案裁决再落盘 | 副总控官调度 / 各代理 / C1 | 每步方案 → 批准 → 落盘 → 单 TU 编译(适用) → C1 静态审 → 副总控官整树构建 → 单项受控实跑 → Gemini 裁决 | 回执身份、通道单裁决、方案先行、越界写/编译/运行 | G2-0 进行中；C1 未发现提前落盘业务改动 |
+
+### 2.1 条件 3 携带项分项映射（G1 N1–N8）
+
+| 注记 | 内容 | 责任代理 | G2-0 闭环产物 | C1 复核口径 |
+|---|---|---|---|---|
+| N1 | B2 zpkt `image=26,546/zero=33,363` 为 obs3 末尾累计行口径；逐窗求和为 72,928/91,663；报告须注明口径来源 | B2 | `r10_b2_g2-0_*` | 复算 obs3 累计行与逐窗合计；检查口径标注是否到位 |
+| N2 | B2 gsq 区间（blocks 11–27、peakKb 8,377–8,447、pkts 3,328–3,596）仅前三窗；全 33 窗为 blocks 11–34、peakKb 8,349–8,447、pkts 3,136–3,776；须注明样本范围 | B2 | `r10_b2_g2-0_*` | 按全 33 窗复算区间；核对报告样本范围标注 |
+| N3 | B2 SKIP_SCISSOR 仅给验收方案，未静态定位源码门禁（`gs_frontend.cpp:597` `scissorSkipOn` 聚合）；G2 须补静态核对 | B2 | `r10_b2_g2-0_*` | 源码门禁行号/条件定位；与既有 PERSIST/SKIP_EMPTY/RUNBATCH 开关路径区分 |
+| N4 | B5 待核计数：清单 36,911 行，C1 分组「解析待核，未定性」1,893 行；B5 写 1,885+13=1,898，差额 5 行；须核清归类口径 | B5 | `r10_b5_g2-0b_*` | 重解析清单分组；对齐 1,893/1,898 差额；条目维持待核 |
+| N6 | B1R 两条 G2 复核：① `makeStructured` 返回 false 外层是否有除 `dxReady_=false` 外的早返/错误分支；② `ringFirst=ringRunBaseSlot_+batchFirst_` 与 slotCb/SV_InstanceID 在 INST_SLOT 开/关两模式偏移叠加；并追 RING CreateBuffer Desc/返回值/失败回退（静态） | B1R | `r10_b1r_g2-0_*` | 调用链源码定位；槽位偏移叠加静态推导；CreateBuffer 规范冲突登记 |
+| N7 | pixdiff 6 tests OK 与 IOP smoke 输出仅 B5 证据内联，C1 未独立重跑；G2 首次运行期独立复跑建基线 | B5 | `r10_b5_g2-0b_*` | 复跑命令/退出码/原始输出内联；环境（py-3.12 Pillow/numpy）；未复跑前维持提交者材料口径 |
+| N5/N8 | 历史 GPT 回执仅存档；B4 违规留档；探针脚本禁令持续至允许编译的受控阶段 | 副总控官/C1 | Gate 附件 | 不得把 GPT 回执计为有效通过；`test_frame_accounting.py` G2 只读阶段不得再执行 |
+
+## 3. G2-0 磁盘基线（C1 只读复核，18:16:47 快照）
+
+复算脚本与输出：`_diag\r10_c1_verify\g2_baseline_snapshot.ps1` / `g2_baseline_snapshot_out.txt`；`g2_cmake_audit.ps1` / `g2_cmake_audit_out.txt`。
+
+- **Git 基线未漂移**：主仓 HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；porcelain **17 行（6 M+11 ??）**；子模块 PS2Recomp HEAD `4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`；内部 **27 行（23 M+4 ??）**。
+- **既有二进制**：`ps2EntryRunner.exe` 173,209,600 B / 2026-12-18 00:04:58 / SHA256 `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（C1 未独立核实 exe 与当前源码一致，未运行）。
+- **基线源码哈希**：G1 快照 14 个关键源码文件大小+SHA256 复算 **14/14 一致、无变化**（`check_baseline_hashes.ps1` / `baseline_hashes_out.txt`）。
+- **CTest 注册现状**：root `CMakeLists.txt` 与 `ps2xTest/CMakeLists.txt` 均无 `enable_testing()`、无 `add_test`；`ctest -N`（build 目录）**Total Tests: 0**（零注册 ≠ 通过 ≠ 失败）。
+- **build cache 开关**：`PS2X_BUILD_TEST=OFF`、`PS2X_IOP_BUILD_TESTS=OFF`、`PS2X_BUILD_RECOMP=OFF`、`PS2X_BUILD_ANALYZER=OFF`、`PS2X_BUILD_RUNTIME=ON`；未见默认翻转。
+- **既有测试注册（静态）**：`gs_cache/CMakeLists.txt` L39 `add_test(gs_cache.…)`（LABELS gs;cache / TIMEOUT 60，父目录 `BUILD_TESTING` 成立带入）；`ps2xIOP/CMakeLists.txt` L5 OFF 选项、L49 `enable_testing()`、L52/57/61/66 四条 `add_test`（默认 OFF 不构建不注册）。
+- **探针残留**：`.workbuddy\` 无 `frame_probe_*` 临时目录；既有 `iop-build/`、`jalr-tests/` 为 G1 前预编译二进制。
+- **G2-0 产物进度**：B5 G2-0a 方案/prompt 已落盘（回执在途）；B2、B5 G2-0b、B1R G2-0 产物尚未见盘。
+
+## 4. 延续的未验证项（G2 实测闭合前不得写成已证）
+
+1. `ps2EntryRunner.exe` 与当前源码快照一致性；23,242 个生成函数文件可编译性；#01 BEQL 修复后是否触发 `recomp_source/` 重生成（重生成须单独审批）。
+2. RING `CreateBuffer`（MISC 与 CPU_ACCESS_WRITE 规范冲突）目标 GPU 实测合法性；`MapNoOverwriteOnDynamicBufferSRV` 支持性；历史 A/B 上游日志缺口复测；M2 rev3 撤销「ZMSK=0 禁回退」后双源/Z 页交接实测；PERSIST_RUN 帧对齐 VRAM+寄存器 diff 验收；`m_runPrims` reset 清空路径补验。
+3. B3 T1–T15 oracle（含 V4-5 `0x6F/7F` 位布局）闭合前不得判通过直接交 B5 落地；索引 3 / `producer_blocks` 生产者归属实测核清。
+4. 03 `EeScheduler`/`PresentLatchWorker` 析构竞态复现与所有权改造；19/27/28 环境变量进程实效值；02 JALR 细项与越界实测。
+5. pixdiff/IOP smoke 独立复跑基线（N7）；1,885（+13）解析疑点、3 大文件、360 个 >100KB 文件语义核对。
+6. SKIP_SCISSOR 源码门禁静态定位（N3）；B1R N6 两条复核项结论。
+
+## 5. C1 G2 复核计划（后续每轮 Step G2-C1-S2 等）
+
+1. **回执身份核验**：每份 G2 回执核对 4 项判据 + 明确「通过/放行」；通道单裁决；历史 GPT 回执不计通过。
+2. **证据内联与送达**：prompt/报告关键证据内联；引用源码行号、日志数字、哈希可追溯；证据文件在位。
+3. **越界与合规盯防**：改动是否限于独占范围；是否有未报批默认翻转；是否调用编译器/运行 exe；是否删重叠保护/静默降级；`ctest`/实跑是否经副总控官串行调度。
+4. **数字口径复算**：N1/N2 obs 日志重算；N4 清单分组差额；B5 扫描计数；CTest 注册清单与 `ctest -N` 实证；各报告结论不超过证据。
+5. **分级上报**：阻塞项（G2 门禁前必须处理）/ 非阻塞注记 / 已核实一致；发现违规立即列明并上报副总控官。
+
+## 6. 待裁决事项（本步 G2-C1-S1）
+
+- 请确认 C1 G2 身份、只读边界与盯防清单无误；五条件映射是否完整、有无遗漏闭环责任；G2-0 基线复核结论是否可接受；
+- **明确裁决：C1 是否放行进入 G2-0 逐项复核（随 B5/B2/B1R/B3/B4R 产物落盘逐轮审查）。**
+
+===== END FILE =====
+===== FILE: r10_g2_execution_plan.md | Size=7805 | Hash=6EF2ECE418E1 =====
+# 第10轮蜂群优化 · G2 执行计划与子任务表（副总控官 · 2026-12-18 18:14）
+
+依据：《第10轮蜂群优化任务书（G0修订2版）》§6 G2 分步、G1 Gate 终裁回执 `_diag\r10_deputy_g1-gate_reply_gemini.md`（【通过 / 附条件放行进入 G2】）、用户 17:56 指令「继续修改所有代码，重点排查 PS2 硬件」。
+通道：**仅 Gemini 4 Neon 单通道**（`_diag\r10_ask_commanders.ps1` 默认 Gemini-only；禁 `-IncludeGpt`、禁 chatgpt-web-mcp、不等 GPT 登录）。有效判据：`实际响应模型: 4 Neon`、`执行阶段: ROUTED -> STREAMING -> COMPLETED`、`模型输出:` 非空、`conversationId=c_...`；由提出步骤的子代理**本人**发起并逐字读原始回执，明确「通过/放行」才落盘或进下一步。
+
+## 一、总目标与优先级
+1. G2 = 全量修复 28 条台账 + PS2 硬件路径新一轮深度静态排查与修复；每项「方案/复现 → Gemini 批准 → 落盘 → 单 TU 编译(适用时) → C1 静态审 → 副总控官整树构建(如需) → 单项受控实跑 → 提交 Gemini 裁决」。
+2. 红线：零偷懒/零造假/零静默降级；不删重叠/保护、不降画质、不假通过；未实测闭合前保持「未证」口径；默认关的开关行为不变，翻默认须单独报批。
+3. 顺序：**G2-0 门禁与携带项清零 → PS2 硬件静态审计（只读并行）→ 分项修复（每项独立裁决）→ G2 组合验证 → G2 Gate 汇总**。
+
+## 二、G2-0 硬门禁与 C1 携带项清零（先行，只读/方案阶段）
+
+| 序 | 步骤 | 负责人 | 内容 | 产出文件 | 放行条件 |
+|---|---|---|---|---|---|
+| 1 | G2-0 | **B5** | **CTest 注册方案 + 落地**：根 `CMakeLists.txt` project() 后 `enable_testing()`；`ps2xTest/CMakeLists.txt` 为 `ps2x_tests` 增 `add_test`（含工作目录/超时/LABELS）；核 `gs_cache`、`ps2xIOP` 测试在显式开关下的传导与工作目录；必须用**显式开关**构建配置实证 `ctest -N > 0` 且测试真实可运行（记命令/工作目录/退出码）；`PS2X_BUILD_TEST`/`PS2X_IOP_BUILD_TESTS` 默认值**不翻转**（要翻须单独报批）；严禁把零注册或 0 tests 说成通过 | `r10_b5_g2-0a_*`（prompt/report/reply） | Gemini 批准方案 → 落盘 CMake → 副总控官构建 → `ctest -N > 0` 且 ctest 运行 → Gemini 复核通过 |
+| 2 | G2-0 | **B2** | SKIP_SCISSOR 源码门禁定位（`gs_frontend.cpp:597` 复核）；N1/N2 口径对齐（zpkt 累计 vs 逐窗 72,928/91,663；gsq 全 33 窗重算） | `r10_b2_g2-0_*` | Gemini 通过 |
+| 3 | G2-0 | **B5** | N4：核清待核 1,893 vs 1,885+13=1,898 的 5 行差额；独立复跑 pixdiff（6 tests 等）与 IOP smoke 建立 G2 基线 | `r10_b5_g2-0b_*` | Gemini 通过 |
+| 4 | G2-0 | **B1R** | N6 复核：`makeStructured` 返回 false 后外层调用链其他早返分支；`ringFirst=ringRunBaseSlot_+batchFirst_` 与 slotCb/SV_InstanceID 在 INST_SLOT 开/关两模式的偏移叠加；并追 RING `CreateBuffer` 实际 Desc/返回值/失败回退（静态） | `r10_b1r_g2-0_*` | Gemini 通过 |
+| 5 | G2-0 | **C1** | G2 红队开工：复核上述 4 项证据与口径，独立复算；只写 `_diag\r10_g2_c1_*` 与 `_diag\r10_c1_verify/**` | `r10_g2_c1_*` | 随各项/ Gate 汇总 |
+
+## 三、PS2 硬件深度静态审计分区（只读并行，每人同时启动；与 28 条台账合并管理）
+
+产出统一格式（每条新增缺陷）：编号（HW-<owner>-NN）、文件:行号、当前源码原文摘录、证据/推导、影响、风险等级（高/中/低）、建议修法、是否需复现/复现方式、与既有 28 条是否重复。禁止凭空猜；每条必须源码行号可定位。
+
+| 负责人 | 分区（只读核查范围） | 重点 |
+|---|---|---|
+| **B3** | `ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp`、`ps2xRuntime/src/lib/vu/**`（`ps2_vu1_core.cpp`、`ps2_vu1_upper.cpp`、`vu1_func.inc`、VU0/VU1 interpreter 全部文件）、VIF0/VIF1 unpack/延迟/掩码/循环/符号扩展 | T1–T15 oracle 闭合（T10 跨周期、S-32/S-16 四 lane 广播、STMOD/ROW、未决项分级）；VIF0 `vl==0u` 写块语义与游戏是否命中；VU1 upper/lower 流水、MAC/flag、延迟槽；VIF1 线程归属与索引 3/`producer_blocks` |
+| **B2** | `ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp`、`ps2xRuntime/src/lib/gs/gs_frontend.cpp`、GIF/DMA 链（DMA 通道、GIF packet 解析、PERSIST_RUN/SKIP_SCISSOR/RUNBATCH/SKIP_EMPTY 开关路径） | 仲裁软上限/唤醒饥饿（#10）复现方案；GIF tag/图像描述符/EOP/寄存器写入与 PSE 记忆；DMA chain 环回与标签；GS 前端停表/计数口径（#05） |
+| **B1R** | `ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp` 与同区共享头（DX11 GS 后端全部） | RING `CreateBuffer` Desc 规范冲突（MISC 与 CPU_ACCESS_WRITE）、WRITE_NO_OVERWRITE 生命周期、`MapNoOverwriteOnDynamicBufferSRV` 探测；#06 批处理、#07 回退路径、#08 `Draw(4,0)`、#09 诊断开关；M2 rev3 撤销「ZMSK=0 禁回退」；GS 显存/纹理/混合/深度/采样/着色器提交正确性 |
+| **B4R** | `ps2xRuntime/src/lib/Kernel/EeScheduler.cpp`、`ps2xRuntime/src/lib/ps2_memory.cpp`、`ps2xRuntime/src/lib/ps2_runtime.cpp`、`ps2xIOP/**`（排除 tests）、`platform/**`、`scripts/run.ps1`、根 .bat、`_diag/capture_game.ps1` | #03 生命周期、#11 内存等待口径、#04/#12–14 帧计数窗口、#02 IOP JALR、#19/#27/#28；EE 调度/中断/定时器/DMA 通道/内存映射；IOP CPU 指令集与控制流、IOP DMA；硬件复位/丢失设备/退出路径 |
+| **B5** | 静态重编译链与生成代码审计（`ps2xAnalyzer/**`、`ps2xRecompiler/**`/`ps2xRuntime/src/recomp/**` 等实际路径由 B5 自列）、`ps2xTest/**`、`ps2xIOP/tests/**`、`_diag/r9_pixdiff.py` | #01 BEQL 等 EE/VU 控制流指令重编译语义（延迟槽、likely、分支边界）、VU 微码重编译；23,242 生成函数审计口径；#16 CTest、#26 pixdiff、#17/#18 只登记 |
+| **C1** | 只读全仓 + 复算脚本 | 每轮盯违规（编译/写盘越界、删保护、假通过、口径漂移）并复算关键数字；复核所有 G2 证据 |
+
+## 四、28 条台账 G2 分项任务（获批后按依赖顺序）
+- **B5**：#16 CTest 注册（G2-0 门禁）→ #01 BEQL CFG 单测与修复（`recomp_source/` 重生成须单独审批）→ #26 pixdiff 增强（RGBA 最大差/均差分列断言、双后端交叉基线）→ 测试源/注册；#17/#18 只登记。
+- **B2**：#10 GIF arbiter（先可复现测试规格+修法）→ #05 gs_frontend 计时/计数口径（图元数/批次数/驱动调用数分开）→ N1–N3 口径。
+- **B1R**：RING 闭环 → #06 批处理（保序等价连续段，不删重叠保护）→ #07 回退路径 → #08 `Draw(4,0)` 验证 → #09 诊断开关 → M2 rev3（逐状态、未证安全含 ZMSK=0 一律保序回退 UAV）→ N6。
+- **B3**：#15 VIF0（T1–T15 闭合后按批准方案修实现）→ VIF0/VIF1/VU1 硬件语义审计发现项。
+- **B4R**：#03 EeScheduler/PresentLatchWorker 方案 → #11 → #04/#12–14 → #02 IOP JALR → #19 → #27/#28（脚本改动单独报批，不改用户原始数据/构建缓存）。
+- **C1**：G2 各步与 G2 Gate 红队复核。
+
+## 五、构建/实跑调度
+- 整树构建、`ctest` 运行、`ps2EntryRunner.exe` 实跑由**副总控官串行调度**（禁止同时运行多个 runner）；子代理仅提交命令/配置方案与产出文件供汇总。
+
+## 六、命名与台账
+- 子代理每步：`_diag\r10_<agent>_g2-0_<sub>_prompt.md` / `_report.md` / `_reply_gemini.md`；C1 用 `_diag\r10_g2_c1_*`。
+- 台账 `_diag\r10_gate_ledger.md` 仅副总控官写；新发现由各代理写自报告，副总控官核录合并进 `_diag\r10_issue_ledger.md`（G2 全量修复清单）。
+===== END FILE =====

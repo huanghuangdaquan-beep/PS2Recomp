@@ -1,0 +1,356 @@
+﻿===== FILE: r9_b2_report.md | Size=31926 | Hash=3C131E0A0CA9 =====
+# R9 蜂群 G1 · B2（GS 前端）审计与设计报告
+
+- 轮次：第 9 轮 G1（只读审计 + 纯观测开关，默认关；不改渲染结果、不翻默认、不落地语义改动）
+- 执行人：B2（GS 前端）
+- 唯一改动源文件：`ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp`
+- 报告文件：`_diag/r9_b2_report.md`
+- 日期：2026-12-17（JST）
+- 单 TU 编译：**exit=0**（见第 8 节）
+
+---
+
+## 1. 结论前置（TL;DR）
+
+1. **r8 的 `zeroPkt=29987/32210=93.1%` 不是“nloop=0 的空 GIF 包”，而是“整个 `processGIFPacket` 调用内没有任何 prim 被 append”**（`s_pktPrims==0`，`gs_frontend.cpp:227-236`；计数点 `recordAppended` 在 `gs_frontend.cpp:8285`）。包内仍可能有：PRIM 预置写、TEX/TEST/ALPHA 等寄存器写、图像上传、被现有 `SKIP_TME0/ABE` 跳过的 prim、被延迟的 display-copy、或未凑齐顶点的 strip。
+2. **每个 GIF 包无条件取锁**（`gs_frontend.cpp:5758`），且包末 RAII `RunFlush` **无条件调用 `flushPendingDraws()`**（`gs_frontend.cpp:5767`）；后者仅在 `m_runPrims` 为空时早退（`gs_frontend.cpp:8303-8305`）。因此“零 append 包”只要到达时 run 非空，就会在包末触发一次真实 `SubmitRun`（`gs_frontend.cpp:8315`）。这是“空包→锁/状态/提交”链路的静态确定部分；**每帧具体多少次、其中多少次是可推迟的无效边界，静态无法定论**，已加 `PS2X_GS_ZPKT_AUDIT=1` 观测（默认关）在运行时量化。
+3. **调用来源已静态追清**：VU1 XGKICK 直连（`ps2_vu1_core.cpp:2461`、`vu1_func.inc:7056/7073`）；VIF1 PATH1/PATH2（`ps2_vif1_interpreter.cpp:2792/2810/3262/3284`）与 PATH3 DMA（`ps2_memory.cpp:4811/4813`）经 GIF arbiter 回调到 `ps2_runtime.cpp:2757` 再进 `processGIFPacket`；native packed 走 `ps2_memory.cpp:5088 → processNativePackedGIFPacket`（`gs_frontend.cpp:6279`）。新开关按**立即调用方返回地址 RA** 分类（`raTop=`），离线可用 map/PDB 符号化；不修改任何只读调用方。
+4. **冗余 state-split 机制**：任何非顶点寄存器写都置 `m_stateDirty`（`gs_frontend.cpp:6727-6735`），下一次 kick 在 `refreshDrawBatch` 用**全字段相等** `drawStateEqual`（`gs_frontend.cpp:7414-7476`）比较，不等就 `++m_stateSerial`（`gs_frontend.cpp:7513`）；`queueDraw` 在 serial/geom 变化时 flush（`gs_frontend.cpp:8262-8269`）。现有 `PS2X_GS_REDUND`（默认开，`gs_frontend.cpp:7405-7412`）只抑制“整状态完全相同”的 serial  bump，**不做语义死字段掩码**。TME=0 时写 TEX0/TEX1/CLUT/TEXA、ABE=0 时写 ALPHA/FBA/PABE、FGE=0 时写 FOG、ATE=0 时写 ATST/AREF/AFAIL、ZTE=0 且 ZMSK=1 时写 ZBUF/ZTST、DTHE=0 时写 DIMX 等，都会制造一次可合并的 run 切分。已加 `PS2X_GS_SPLITDIAG=1`（默认关）统计 split 原因直方图、run 大小分布与可合并 flush 数。
+5. **免画削减 G1 只出设计、不改语义**：scissor 裁空 / ATST=NEVER（仅 AFAIL=KEEP 可全免）/ 全颜色掩蔽且无深度写 / alpha=0（需标准或加法混合且无深度写、alpha 测试不产生失败副作用）。观测计数开关 `PS2X_GS_SKIPDIAG=1`（默认关）已落地，**只计数不 return**；G2 独立开关名与精确插入点见第 5 节。
+6. **零写冲突**：B2 本轮只改 `gs_frontend.cpp`。前端→后端契约仍是 `SubmitRun(const GSDrawState&, const GSRunPrim*, size_t)`（`gs_backend.h`；DX11 覆写 `ps2_dx11_gs_backend.cpp:2171`）。R9-3 合并 run **不改变该接口、不改变提交顺序、不新增状态字段**；合并后 run 沿用首个 prim 的 `GSDrawState` 快照，B1 的 R9-2 环形上传（`uploadRunSlots`，`ps2_dx11_gs_backend.cpp:3830`）与 R9-1 HW_RT 判定按“每 run 一次”自然受益。详见第 6 节。
+
+---
+
+## 2. 基线量化（r8，60 渲染帧窗口）
+
+来源：`_diag/r8_b2_gs_audit_report.md`（r8 审计，`PS2X_GS_AUDIT`）。
+
+| 指标 | 数值 | 折算（/帧，60 帧） |
+|---|---:|---:|
+| `gifPkt`（processGIFPacket 调用数） | 32210 | ≈536.8 |
+| `zeroPkt`（包内 append=0） | 29987 | ≈499.8 |
+| zeroPkt 占比 | 93.1% | — |
+| 全包平均 prim/包 | 83.39 | — |
+| 平均 prim/run（r8 报告） | ≈39.6 | — |
+
+**静态可确定的每包副作用（与是否 zero 无关）**：
+
+- 取 `m_stateMutex`：`gs_frontend.cpp:5762`（`std::unique_lock`），包末解锁。
+- `gs_audit::packetBegin/End`：`gs_frontend.cpp:5763` 与 `5767`（r8 计数）。
+- 包末 `flushPendingDraws()`：`gs_frontend.cpp:5767`；空 run 早退 `8303-8305`，非空则 `SubmitRun`（`8315`）+ `g_gqSubmit/g_gqDraws`（`8318-8319`），`m_runPrims.clear()` 在 `8354`。
+- 寄存器写：包内走 `writeRegisterUnlocked`（**不**逐写 flush）；公开的 `writeRegister` 才在每次写后 flush（`gs_frontend.cpp:6638-6643`）。
+
+**静态无法确定、必须靠新开关运行时量化的量**：
+
+- 每帧 zero 包中“到达时 run 非空”的数量（`runOpen`）。
+- 其中实际触发 `SubmitRun` 的次数与 prim 数（`flush`/`flushPrims`）。
+- zero 包的构成：纯寄存器 / 图像上传 / 被 SKIP 跳过 / deferred copy / 未凑齐顶点（`nloop0/image/vreg/skipped/deferred/queued`）。
+- 调用来源 RA 分布（VU1 直连 vs arbiter/VIF1/PATH3）。
+- 冗余 split 的字段直方图与可合并 prim 数（`splitdiag`）。
+
+> 说明：r8 的 93% 是“**无 append**”比例，不等于“空 DMA 包/nloop=0”比例。`nloop==0` 的 GIF tag 仍可能通过 PRE 位写 PRIM（`gs_frontend.cpp:5804-5808`），且 tag 描述符寄存器仍被解析（`5815-5817`）。新开关同时输出 `nloop0` 与 `zero`，避免混淆。
+
+---
+
+## 3. zeroPkt 根因审计（必交③）
+
+### 3.1 计数定义与证据链
+
+1. `gs_audit::packetBegin()` 把 `s_pktPrims=0`（`gs_frontend.cpp:220-225`）。
+2. 每 append 一个 prim，`recordAppended()` 内 `++s_pktPrims`（`gs_frontend.cpp:244-249`，调用点 `8285`）。
+3. `packetEnd()`：`if (s_pktPrims==0) ++s_win.pktZero`（`gs_frontend.cpp:227-236`）。
+4. `processGIFPacket` 入口取锁并 `packetBegin`（`gs_frontend.cpp:5762-5763`）；RAII `RunFlush` 析构顺序为 **先 `flushPendingDraws()`，再 `packetEnd()`，再 `zpktEnd()`**（`gs_frontend.cpp:5767`）。
+5. `flushPendingDraws()`：`m_runPrims.empty()` 直接 return（`8303-8305`）；否则 `m_backend->SubmitRun(m_runState, m_runPrims.data(), size)`（`8315`），随后 `m_runPrims.clear()`（`8354`）。
+
+**结论**：zeroPkt 包在“run 已打开”时，会在包末强制提交当前 run；该 run 内 prim 本身是真实绘制，并非零 prim 提交（`SubmitRun` 不会在空 run 上调用）。所谓“无效”应理解为**额外的 run 边界/可推迟的提交点**，而不是“提交了空 run”。是否真的冗余，取决于下一绘制/传输/呈现路径是否本来就会 flush（见 3.4）。
+
+### 3.2 调用来源（只读文件，未修改）
+
+| 来源 | 位置 | 进入方式 |
+|---|---|---|
+| VU1 XGKICK（直接） | `ps2_vu1_core.cpp:2461` | `m_activeGs->processGIFPacket(...)` |
+| VU1 XGKICK（批量/双上下文） | `vu1_func.inc:7056`、`7073` | `gs.processGIFPacket(gif.data(), expect/len)` |
+| VIF1 PATH1 | `ps2_vif1_interpreter.cpp:2792` | `submitGifPacket(GifPathId::Path1, ...)` |
+| VIF1 PATH2（含图像/数据） | `ps2_vif1_interpreter.cpp:2810`、`3262`、`3284` | `submitGifPacket(GifPathId::Path2, ...)` |
+| PATH3 DMA | `ps2_memory.cpp:4811`（arbiter）/ `4813`（无 arbiter 直连回调） | `submitGifPacket(GifPathId::Path3, ...)` |
+| arbiter 出队回调 | `ps2_runtime.cpp:2757` | `m_gs.processGIFPacket(data, size)` |
+| Native packed GIF | `ps2_memory.cpp:5088` | `gs.processNativePackedGIFPacket(...)`（定义 `gs_frontend.cpp:6279`） |
+| 诊断回放（非游戏路径） | `probe_ae.cpp:2978/2980/2982/3157/3505` | 仅 `PS2X_PROBE_AE` 等诊断开启时 |
+
+VIF1 解释器本身**不直接**调用 `processGIFPacket`：PATH1/PATH2 经 `submitGifPacket` 进入 GIF arbiter，由 arbiter worker 在 `ps2_runtime.cpp:2757` 回调。因此前端无法仅靠参数区分 PATH1/PATH3；G1 用**立即调用方 RA 直方图**（`raTop=`）区分“VU1 直连”与“arbiter 回调”，PATH1/PATH2/PATH3 的进一步区分需要 B4/B3 在 arbiter 回调处带 path id（跨文件改动，需总指挥批准；本轮不做）。
+
+### 3.3 新增观测开关：`PS2X_GS_ZPKT_AUDIT=1`（默认关）
+
+- 缓存 `getenv`，仅在开启时增加分支与计数；关闭时热路径只有一次静态 bool 判断。
+- 每 60 个 vsync latch（可用 `PS2X_GS_R9_EVERY=N` 调整）输出一行：
+
+```
+[gs:zpkt] win=<frames> pkts=<n> zero=<n> pct=<x.xx> | \
+nloop0=<n> image=<n> vreg=<n> skipped=<n> deferred=<n> queued=<n> | \
+runOpen=<n> serialDiff=<n> flush=<n> flushPrims=<n> \
+runSizeB{0=<n> 1=<n> 2-4=<n> 5-8=<n> 9-16=<n> 17-32=<n> 33-128=<n> 129-512=<n>} | \
+lockWaitZeroCycles=<n> outsideFlush=<n> outsidePrims=<n> | raTop=<hexRA>:<n>,...
+```
+
+字段含义：
+
+- `nloop0`：含 `nloop==0` tag 的 zero 包数（区别于“无 append”）。
+- `image`：含 `GIF_FMT_IMAGE` tag；`vreg`：tag 描述符含 0x04/0x05（XYZF2/XYZ2）。
+- `skipped`：被现有 `s_gsSkipActive`（TME0/ABE 模式）早退的 prim（`gs_frontend.cpp:8226-8231`）。
+- `deferred`：被 display-copy 延迟的 prim（`gs_frontend.cpp:7000` 附近 `gs_audit::deferredCopy()`）。
+- `queued`：进入 `queueDraw` 的 prim 数（`gs_frontend.cpp:8259` 附近）。
+- `runOpen`：zero 包到达时 `m_runPrims` 非空；`serialDiff`：到达时 `m_runSerial!=m_stateSerial`。
+- `flush`/`flushPrims`：该包处理期间（含包末 RunFlush）真实 `SubmitRun` 次数与 prim 总数；`outsideFlush` 为非包上下文（图像/VRAM/呈现等）的提交。
+- `runSizeB{...}`：zero 包到达时已打开 run 的大小分布。
+- `lockWaitZeroCycles`：zero 包取锁等待 rdtsc 周期（仅开启时测量）。
+- `raTop`：zero 包立即调用方返回地址 Top8（十六进制），用 PDB/map 离线符号化；`ps2_vu1_core.cpp:2461`、`vu1_func.inc:7056/7073`、`ps2_runtime.cpp:2757` 为预期主项。
+
+实现位置：模块 `gs_r9diag`（`gs_frontend.cpp:544` 起）；包级钩子 `zpktBegin`（`621`）、`zpktTag`、`zpktQueue/Append/Skip/Deferred`、`zpktFlush`（`677`）、`zpktEnd`（`693`）；接线点：`5761-5767`（主路径，tag 钩子 `5835`）、`6283-6287`（native 路径 `ZpktGuard`）、`7651/8286/8256/7259`（入队/追加/跳过/延迟）、`8316`（SubmitRun 后）。
+
+### 3.4 G2 方案：zero 包“早退/延迟包末 flush”（**本轮不落地**）
+
+**不能整体跳过 `processGIFPacket`**，以下副作用必须保留：
+
+1. 取锁与顺序：`m_stateMutex` 是 GIF 写入与后端提交的串行点（`5758`）。
+2. PRE 位 PRIM 预置写：`5822-5825`（`writeRegisterUnlocked(GS_REG_PRIM,...)`）。
+3. 寄存器写与 `m_stateDirty`：`6645` 起、脏标记 `6733`。
+4. 图像上传 / VRAM 传输 / CLUT / clear / readback：这些入口**已各自先 flush**，例如 `UploadImage 7338`、`ClearFramebuffer 7345/7351`、`ConsumeLocalToHostBytes 7357`、`ReadVram 7393`、`WriteVram 7400`、`BeginTransfer 7020`、`TextureFlush 7042`、`LoadClut 6840/6871`、后端 `Flush 7107/7369`。
+5. EOP/RD 序列重置：`nloop==0` 的 RD 簿记（`5810-5813`）；EOP 位在 RD 路径另有处理（G2 需复核）。
+6. deferred display-copy 的顺序：`flushDeferredOrdered()`（`8357-8361`）在 `7000/7006/7011/7249/7276/8397` 被调用；延迟分支本身在 `7259` 记录。
+
+**可安全延迟的范围（建议 G2 首版只做这一档）**：
+
+- 仅当本包 `appended==0`、无 image/transfer/VRAM/CLUT/clear/readback、无 deferred-copy 待刷新、无后端 Flush 请求时，**跳过包末 RunFlush 的提交动作**（保留锁、PRIM、寄存器写与 RD 簿记）。
+- 延迟的 run 在下述任一时刻自然提交，顺序不变：
+  - 下一个 prim 的 serial/geom 切分（`8262-8269`）或 512 上限（`8287-8291`）；
+  - 任一自刷新后端操作（上面第 4 点行号）；
+  - 呈现/帧边界 `flushDeferredOrdered`（`8397` 附近，G2 需确认 `latchHostPresentationFrame` 路径一定 flush；本轮未改呈现逻辑）。
+- 必须用 `PS2X_GS_ZPKT_DEFER=1`（默认关）独立开关，先跑 `PS2X_GS_COMPARE=1` 逐帧比对；`zpkt` 观测的 `flush/flushPrims` 即“可推迟提交”的候选量。
+- 风险：若存在“不经过上述自刷新入口、却依赖包末 flush 保证先后顺序”的路径（例如某些 DMA 完成回调、host 读回、呈现取帧），延迟会改变提交时机。G2 必须先补一条“所有后端/host 消费点均自 flush”的审计（本轮已列主要入口，呈现路径待 B1/B4 联合确认），并以 COMPARE 零差异为放行条件。
+
+---
+
+## 4. 冗余 state-split run 合并设计稿
+
+### 4.1 当前切分机制（证据）
+
+1. 非顶点寄存器写置脏：`gs_frontend.cpp:6727-6735`（RGBAQ/ST/UV/XYZF2/XYZ2/XYZF3/XYZ3/FOG 不置脏，其余 default 置 `m_stateDirty=true`）。
+2. 每次 vertex kick 调 `refreshDrawBatch`（`7480`）；当 `isGsRedundOptEnabled()`（默认开，`7405-7412`）且 `drawStateEqual(batch.state,nextState)` 为真时不 bump；否则 `++m_stateSerial` 并更新 `batch.state`（`7506-7515`）。
+3. `drawStateEqual` 是**全字段逐位比较**（`7414-7476`），不区分“该字段对当前 prim 是否生效”。
+4. `queueDraw` 在 run 非空且 `m_runSerial!=m_stateSerial` 或 geom 分类变化时 flush（`8262-8269`）；run 为空时采用当前状态快照（`8272-8278`，`m_runState=` 在 `8273`）；512 prim 硬上限 flush（`8287-8291`）。
+5. 提交时后端只拿到 run 起始快照 `m_runState`（`8315`）；run 内所有 prim 共享该状态。
+
+### 4.2 “对该 run 语义无影响却触发切分”的完整字段清单
+
+| 字段组 | 比较位置（`drawStateEqual`） | 可忽略条件（对 run 内 prim） | 备注/风险 |
+|---|---|---|---|
+| TEX0/TEX1/TEX2 派生、CLAMP、TEXA、TEXCLUT、miptbp1/2、textureWidth/Height、linearFilter | `7440-7455`、`7459-7464`、`7473-7475` | `prim.tme==0`（纹理关闭） | 最典型：关纹理后游戏仍写 TEX0 准备下一 draw。**注意**：TEX0 仍可能被 B1 HW_RT 的纹理重叠/反馈判定读取；合并后 run 快照保留旧 TEX0，B1 需把“tme=0 时不采样”视为 don't-care（安全方向是保守拒绝 HW_RT 回退 UAV，不会错画）。 |
+| ALPHA（A/B/C/D/FIX） | `7456` | `prim.abe==0`（混合关闭） | ABE=0 时输出 Cs，ALPHA 不参与。 |
+| FBA | `7458` | `prim.abe==0` | FBA 仅混合公式使用；G2 需在 shader/后端确认无其他消费者。 |
+| PABE | `7465` | `prim.abe==0` | 逐像素 alpha 混合仅在 ABE 开启时有意义。 |
+| FOG R/G/B | `7470-7472` | `prim.fge==0` | 雾关闭时不参与。 |
+| TEST 的 ATE/ATST/AREF/AFAIL | `7457`（整 test） | `ATE==0` | ATE=0 时 alpha 测试整组不生效；**但** AFAIL 也随之无意义。 |
+| ZBUF zbp/psm/zmask + TEST 的 ZTE/ZTST | `7431-7433`、`7457` | `ZTE==0 && ZMSK==1` | 深度测试关且深度写屏蔽时，深度缓冲既不读也不写。若 `ZTE=0 && ZMSK=0`，深度仍会写，**不能**忽略 zbp/psm。 |
+| DIMX | `7467` | `dthe==0` | 抖动关闭时抖动矩阵不参与。 |
+| SCANMSK | `7466` | 始终（候选） | 显示扫描掩膜，理论上不影响离屏绘制；**G2 必须确认 DX11 后端/呈现不消费该字段**，否则不能合并。 |
+
+**不可忽略（任何变化都必须切 run）**：`prim.type/iip/tme/fge/abe/aa1/fst/ctxt/fix`（`7418-7426`，拓扑/插值/纹理/混合/雾/上下文）、FRAME（fbp/fbw/psm/fbmsk，`7427-7430`）、SCISSOR（`7434-7437`）、XYOFFSET（`7438-7439`）、COLCLAMP（`7469`，颜色钳制始终生效）、以及 ZTE/ZTST 从关到开等“使能位翻转”。
+
+> 现有 `PS2X_GS_REDUND` 只在**整状态完全相等**时抑制 bump（`7506`）；上表这些“语义死但位不同”的写入不会被抑制。
+
+### 4.3 新增观测开关：`PS2X_GS_SPLITDIAG=1`（默认关）
+
+每 60 帧一行（`PS2X_GS_R9_EVERY` 可调）：
+
+```
+[gs:splitdiag] win=<f> runs=<n> runPrims=<n> meanPrims=<x.xx> | \
+serialFlush=<n> capFlush=<n> geomSplit=<n> mergeableFlush=<n> mergeablePrims=<n> redundantBump=<n> | \
+flushGroups{prim=.. frame=.. zbuf=.. scissor=.. xyoff=.. tex=.. alpha=.. testAt=.. testZ=.. pabe=.. scanmsk=.. dimx=.. dthe=.. colclamp=.. fog=.. fba=..} | \
+bumpGroups{<同上 16 组>} | \
+runSizeB{0=.. 1=.. 2-4=.. 5-8=.. 9-16=.. 17-32=.. 33-128=.. 129-512=..}
+```
+
+- `serialFlush`：`queueDraw` 因 serial 变化触发的 flush（`8262-8269`）；`capFlush`：512 上限（`8287-8291`）；`geomSplit`：RD geom 分类变化（同一条件的另一支，`8262`）。
+- `mergeableFlush`/`mergeablePrims`：serial flush 时，新旧状态差异**全部落在双方共同的语义死字段集合**内的次数与该 run prim 数（G2 可合并的直接候选）。
+- `redundantBump`：`refreshDrawBatch` 中“状态不同但对已打开 run 语义等价”的 serial bump 次数（`7513-7516`）；`bumpGroups` 为对应字段直方图。
+- `runSizeB`：每次真实 `SubmitRun` 的 run 大小分布（`8316-8317` 钩子）。
+
+观测原型函数：`diffGroups`（`gs_frontend.cpp:819`）、`ignoreMask`（`876`）、`mergeable`（`896`）、`splitSerialFlush`（`933`）、`splitRedundantBump`（`957`）。
+
+### 4.4 G2 合并方案（不落地）
+
+1. 新增 `PS2X_GS_RUNMERGE=1`（默认关）。在 `refreshDrawBatch`（`7506-7515`）中，当 run 已打开（`!m_runPrims.empty()`）且 `drawStateEqual` 为假时，改用“**对当前 run 语义等价**”判定：差异组必须是 `ignoreMask(old) & ignoreMask(new)` 的子集（双方都认为该死，防止 0→1 使能翻转被错误合并）。等价则**不 bump serial、不更新 `batch.state`**（沿用现有 equal 分支行为），新 prim 继续 append 到同一 run。
+2. `queueDraw` 的 serial flush 条件（`8262`）保持不变；因为 serial 未 bump，死字段变化不会触发 flush。`m_runState` 始终是 run 首 prim 的快照（`8271-8278`），后端收到的状态与“合并前第一个 run”一致。
+3. 合并只跨“死字段”，因此 run 内所有 prim 的实际光栅化状态不变；FRAME/SCISSOR/XYOFFSET/PRIM/COLCLAMP/使能翻转等仍立即切 run。
+4. 与包末 flush 延迟（3.4）协同：先做 RUNMERGE（减少 serial 切分），再评估包末延迟；两者都必须过 `PS2X_GS_COMPARE=1`。
+5. **预期收益口径（不编造数字）**：静态无法给出 prim/run 提升。运行 `splitdiag` 后：
+   - 可减少的 run 数上界 ≈ `mergeableFlush`（另加包末延迟候选 `zpkt.flush` 中与 serial 无关的部分）；
+   - 合并后平均 prim/run ≈ `runPrims / (runs - 可合并 flush 数)`，并由 `runSizeB` 分布验证是否逼近 512 上限；
+   - r8 基线 39.6 prim/run、runCalls 巨大，说明切分频繁，但**具体提升必须以 G2 开关实测 + COMPARE 零差异为准**。
+
+---
+
+## 5. 免画削减设计稿（G1 只设计，不改语义）
+
+### 5.1 统一插入位置
+
+在 `queueDraw` 中、现有 `s_gsSkipActive` 早退块（`gs_frontend.cpp:8227-8257`，`skipGs()` 在 `8255`）**之后**、serial 切分（`8262-8269`）**之前**。观测计数已在此处：`skipNote(batch, m_vtxQueue)`（`8261`）。G2 实际早退也放这里（此时 `m_vtxQueue` 与 `batch.vertexCount` 有效，且尚未 append、尚未触发 serial flush）。
+
+> 注意：被 `s_gsSkipActive` 提前 return 的 prim 不会进入本计数；`deferred display-copy` 在更早的 vertexKick 分支（`7000` 附近）绕过 queueDraw，也不计入。这两类是“已削减/已延迟”，与下列新候选互不重叠。
+
+### 5.2 四类候选与独立开关（G2，默认全关）
+
+| 候选 | 精确条件（静态可证“不写颜色/深度、无副作用”） | G2 开关（建议） | 观测计数 |
+|---|---|---|---|
+| scissor 裁空 | scissor 退化（`x1<x0` 或 `y1<y0`），或顶点 bbox 与 `[x0,x1+1)×[y0,y1+1)` 完全不相交（换算同 `recordAppended`，`gs_frontend.cpp:264-290`） | `PS2X_GS_SKIP_SCISSOR=1` | `scissorEmpty` |
+| ATST=NEVER | `ATE=1 && ATST==0`，且 **`AFAIL==0(KEEP)`**（不写颜色也不写深度）。`AFAIL=1(FB_ONLY)/3(RGB_ONLY)` 仍写颜色，`AFAIL=2(ZB_ONLY)` 仍写深度，**不能全免** | `PS2X_GS_SKIP_ATSTNEVER=1` | `atstNever`、`atstNeverKeep`（后者为可安全跳过子集） |
+| 全掩蔽 + 无深度写 | `FRAME.fbmsk==0xFFFFFFFF`（颜色全掩）且深度不可能写：`ZMSK==1` 且不存在 `ATE && AFAIL==2(ZB_ONLY)` | `PS2X_GS_SKIP_FULLMASK=1` | `fullMaskNoDepth` |
+| alpha=0 | `ABE=1 && TME=0`（无纹理 alpha 调制）且**所有顶点 alpha==0**；混合为标准 `C=As,D=1-As`（ALPHA bits[5:4]=0,bits[7:6]=0）或加法 `C=As,D=0`（D=2）；且 alpha 测试不会产生失败侧写（`!ATE || ATST==1(ALWAYS)`）；且无深度写（同上行条件） | `PS2X_GS_SKIP_ALPHA0=1` | `alpha0`（宽口径）、`alpha0Safe`（保守可跳子集） |
+
+观测开关：`PS2X_GS_SKIPDIAG=1`（默认关），每 60 帧输出：
+
+```
+[gs:skipdiag] win=<f> draws=<n> scissorEmpty=<n> atstNever=<n> atstNeverKeep=<n> \
+fullMaskNoDepth=<n> alpha0=<n> alpha0Safe=<n>
+```
+
+实现：`skipNote`（`gs_frontend.cpp:1033` 附近）。当前**只计数，不 return**。
+
+### 5.3 COMPARE 零差异论证要点
+
+- 每类跳过都必须证明：该 prim 不产生颜色写、深度写、模板/alpha 失败副作用，也不触发纹理/VRAM 传输（draw 本身不触发传输）。
+- **scissor**：bbox 不相交是保守上界（三角形可能在 bbox 相交时仍被完全裁掉，后者静态不可知，不纳入首版）；退化 scissor 的硬件行为需在 COMPARE 中确认与“不绘制”一致。
+- **ATST=NEVER**：必须区分 AFAIL；仅 KEEP 可整 prim 跳过。ZB_ONLY 场景 G2 应走 B1 的深度-only 快速路径而非直接丢弃。
+- **全掩蔽**：`fbmsk` 全 1 只屏蔽颜色；深度写由 ZMSK 与 AFAIL 决定，必须同时排除。
+- **alpha=0**：仅在标准/加法混合下源颜色贡献为 0；若 C/D 选择 `Ad/FBA` 等因子，`As=0` 不保证结果不变，故不纳入 `alpha0Safe`。纹理开启时 alpha 可能被纹理调制，也不纳入。
+- 跳过 prim 时对 RD 簿记、`g_gqDraws`、latch prim 计数、`s_rdLatchPrims` 等统计的影响需在 G2 明确（建议保留计数或单独标记，避免 B3/B4 观测口径漂移）。
+- 放行标准：`PS2X_GS_COMPARE=1` 逐帧像素/深度/回读零差异，且开关默认仍关，由总指挥决定默认值。
+
+### 5.4 关于后端 `PS2X_DX11_SKIP_EMPTY` bit0/1/3
+
+- 后端 FillFail 枚举：`ps2_dx11_gs_backend.cpp:171-178`：bit0=`FILL_SPRITE_OUTSIDE(1)`、bit1=`FILL_SPRITE_EMPTY(2)`、bit2=`FILL_TRI_DEGEN(3)`、bit3=`FILL_TRI_BBOX_EMPTY(4)`。
+- 掩码消费：`ps2_dx11_gs_backend.cpp:2149-2160`，默认 mask=0（`PS2X_DX11_SKIP_EMPTY` 未设时不跳）；命中时只跳过 **CPU readback fallback（`cpuDraw`）**，GPU draw（`gpuDraw`，`2145`）已经执行。
+- 因此“补 bit0/1/3”（环境变量即可，无需 B2 改后端）只能省 CPU 回退，**不能省 GPU 绘制与 run 提交**；真正的免画要靠 5.2 的前端早退（B2 域）。是否在 G2 同时由 B1 调整后端 bit 默认值，由总指挥/B1 决定；B2 不写后端文件。
+
+---
+
+## 6. 零写冲突接口契约（必交④）
+
+### 6.1 B2 写入边界
+
+- 本轮**只写** `ps2xRuntime/src/lib/gs/gs_frontend.cpp`（观测模块 + 钩子）与本报告。
+- 未修改：`ps2_dx11_gs_backend.cpp`、`gs_backend.h`、`gs_types.h`、`vu1_func.inc`、`ps2_vif1_interpreter.cpp`、`ps2_memory.cpp`、`ps2_runtime.cpp`、`ps2_vu1_core.cpp` 等（均只读审计）。
+
+### 6.2 前端→后端 per-run 契约（不变）
+
+- 提交入口：`GSRasterBackend::SubmitRun(const GSDrawState &state, const GSRunPrim *prims, size_t count)`（`gs_backend.h`；DX11 覆写 `ps2_dx11_gs_backend.cpp:2171`）。
+- `GSDrawState`：`gs_types.h:233-250`（context + prim + texa/texclut/pabe/scanmsk/dimx/dthe/colclamp/fog/纹理派生尺寸）。
+- `GSRunPrim`：顶点数组 + `vertexCount`（`gs_backend.h`）。
+- 前端提交点：`flushPendingDraws()` 内 `m_backend->SubmitRun(m_runState, m_runPrims.data(), m_runPrims.size())`（`gs_frontend.cpp:8315`），提交后 `m_runPrims.clear()`（`8354`）。
+- 顺序保证：同一 `m_stateMutex` 下按 `queueDraw` 追加顺序提交；图像/VRAM/传输等操作先 flush（见 3.4 清单），保证 draw 与传输/回读顺序。
+
+### 6.3 R9-3 合并 split-run 后如何保持兼容
+
+1. **不新增/删除 `GSDrawState` 字段，不改 `SubmitRun` 签名**。合并只是“在什么时机 flush、run 内拼接多少 `GSRunPrim`”的变化。
+2. 合并后 run 的 `state` 仍是该 run **首个 prim 的快照** `m_runState`（`8271-8278`）；被忽略的死字段（如 TME=0 时的 TEX0）即使中途变化，也不更新该快照——这与“这些字段对 run 内 prim 无效果”的语义一致。
+3. **B1 R9-2 环形上传**：`uploadRunSlots`（`ps2_dx11_gs_backend.cpp:3830`，调用点 `2278`）按每次 `SubmitRun` 的 `count` 上传顶点槽位；run 变大、次数变少对其是直接利好，槽位布局与 cbuffer 契约不变。需 B1 确认 `kRunMaxPrims`（`2173`）与前端 512 上限（`8287`）的关系：当前前端 512 硬上限保证不超过后端单次上限，合并不得提高该上限。
+4. **B1 R9-1 HW_RT**：HW_RT 资格按每次 `SubmitRun` 的 state 评估。合并后有效着色状态不变；但 B1 若把“TME=0 时的 TEX0 页重叠/反馈”等死字段纳入 HW_RT 判定，会得到保守拒绝（回退 UAV），不会产生错误渲染。建议 B1 在 R9-3 开启后把这些死字段按 `ignoreMask` 口径视为 don't-care（跨文件协作项，B2 不代改）。
+5. **提交顺序**：RUNMERGE 只减少“同语义 run”之间的边界，不改变 prim 全局顺序；跨 FRAME/SCISSOR/PRIM/使能位的变化仍立即 flush，因此 draw→draw、draw→transfer、draw→present 的相对顺序不变。
+
+### 6.4 G2 预计改动点（当前工作树行号，后续轮次可能漂移）
+
+| 改动 | 位置 | 内容 |
+|---|---|---|
+| 语义等价比较 | `gs_frontend.cpp:7506-7515`（`refreshDrawBatch`） | 新增 `PS2X_GS_RUNMERGE` 分支：run 打开时用 `mergeable()` 替代全字段比较决定是否 bump |
+| 免画早退 | `gs_frontend.cpp:8261-8269`（`queueDraw`） | 在 serial 切分前插入 4 个独立开关的早退（计数已在 `skipNote`） |
+| 包末 flush 延迟 | `gs_frontend.cpp:5761-5767`（`processGIFPacket`）+ 包内传输/图像标记 | zero-append 且无传输/回读/延迟副本时跳过包末 flush；新增 `PS2X_GS_ZPKT_DEFER` |
+| 提交钩子（可选原因） | `gs_frontend.cpp:8303-8354`（`flushPendingDraws`） | 不改签名；如需区分 flush 原因，用 thread_local 原因码（zpkt 已示范） |
+| 开关与计数 | `gs_frontend.cpp:544-1130`（`gs_r9diag`） | 观测脚手架已落地；G2 仅新增行为开关与早退分支 |
+| 呈现路径复核 | `gs_frontend.cpp:8397`（`flushDeferredOrdered` 调用）及 `latchHostPresentationFrame`（`3958` 起） | 确认 present/host 取帧前必然 flush，作为包末延迟的安全网 |
+
+---
+
+## 7. 开关总表（默认值 / 输出）
+
+| 开关 | 默认 | 作用 | 输出 |
+|---|---|---|---|
+| `PS2X_GS_ZPKT_AUDIT` | 关 | zero 包来源/锁等待/包末提交观测 | `[gs:zpkt] ...` |
+| `PS2X_GS_SPLITDIAG` | 关 | run 大小、split 原因、可合并量 | `[gs:splitdiag] ...` |
+| `PS2X_GS_SKIPDIAG` | 关 | 四类免画候选计数（不早退） | `[gs:skipdiag] ...` |
+| `PS2X_GS_R9_EVERY` | 60 | 输出 cadence（帧），范围 1..100000 | — |
+| `PS2X_GS_RUNMERGE`（G2，未实现） | 关 | 语义死字段合并 run | 复用 splitdiag 计数 |
+| `PS2X_GS_ZPKT_DEFER`（G2，未实现） | 关 | zero 包末 flush 延迟 | 复用 zpkt 计数 |
+| `PS2X_GS_SKIP_SCISSOR/ATSTNEVER/FULLMASK/ALPHA0`（G2，未实现） | 关 | 四类前端早退 | 复用 skipdiag 计数 |
+
+所有 `getenv` 均为函数内 static 缓存，热路径关闭时仅一次 bool 判断；输出走 `ps2xSafeLog`（默认 stderr 路由到 NUL，需 `PS2X_VERBOSE_LOG=1` 才可见，与 r8 审计一致）。
+
+---
+
+## 8. 编译与 git 核对
+
+### 8.1 单 TU 编译
+
+命令：
+
+```powershell
+pwsh -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 `
+  -Src C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp `
+  -Tag r9b2_v1
+```
+
+结果：**exit=0**；obj=`_diag/r7_r9b2_v1.obj`（6,951,690 bytes）；log=`_diag/r7_r9b2_v1_compile.log`，无 error/warning 匹配。
+
+### 8.2 `git diff --name-only`
+
+外层仓库 `ApeEscape3_Recomp`（`PS2Recomp` 为子模块）：
+
+```
+CMakeLists.txt
+PS2Recomp
+config.toml
+tools/clang_recomp/CMakeLists.txt
+tools/fix_hidden_entries.py
+tools/split_returns.txt
+```
+
+子模块 `PS2Recomp`（`git -C .../PS2Recomp diff --name-only`）：
+
+```
+ps2xIOP/src/spu2/spu2_mixer.cpp
+ps2xIOP/src/spu2/spu2_state.cpp
+ps2xRecomp/include/ps2recomp/code_generator.h
+ps2xRecomp/src/lib/code_generator.cpp
+ps2xRecomp/src/lib/function_emitter.cpp
+ps2xRecomp/src/lib/ps2_recompiler.cpp
+ps2xRuntime/CMakeLists.txt
+ps2xRuntime/include/ps2_runtime.h
+ps2xRuntime/include/runtime/ee_scheduler.h
+ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+ps2xRuntime/src/lib/gs/gs_frontend.cpp   ← B2 本轮唯一编辑
+ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp
+ps2xRuntime/src/lib/probe_ae.cpp
+ps2xRuntime/src/lib/ps2_memory.cpp
+ps2xRuntime/src/lib/ps2_runtime.cpp
+ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+ps2xRuntime/src/lib/vu/vu1_func.inc
+ps2xRuntime/src/main.cpp
+```
+
+说明：除 `gs_frontend.cpp` 外的文件均为工作树中**先前轮次/其他 Agent 的未提交改动**，B2 本轮未编辑、未暂存、未提交、未 checkout/reset/clean。`gs_frontend.cpp` 相对 HEAD 的 diff（1235 insertions / 11 deletions）含 r8 审计模块（先前已存在）与本轮 r9 观测增量；本轮新增约 600 行 `gs_r9diag` 观测模块 + 约 20 处单行钩子，未改动任何既有分支条件或默认值。
+
+---
+
+## 9. 未验证项 / 需运行时或跨组确认
+
+1. **未运行游戏**（G1 禁止）：zero 包的实际构成、`runOpen/flush/flushPrims`、split 直方图、免画候选命中数均需 `PS2X_GS_ZPKT_AUDIT/SPLITDIAG/SKIPDIAG=1` 实跑采集；本报告不编造运行时数字。
+2. **RA 符号化**：`raTop` 输出原始返回地址，需用对应 PDB/map 离线解析；预期主项为 `ps2_vu1_core.cpp:2461`、`vu1_func.inc:7056/7073`、`ps2_runtime.cpp:2757`。PATH1/PATH2/PATH3 的精确区分需 arbiter 回调携带 path id（跨文件，待批准）。
+3. **包末 flush 延迟的呈现安全性**：`latchHostPresentationFrame`/host 取帧路径是否在所有情况下自 flush，需 B1/B4 联合确认；G2 必须以 COMPARE 零差异放行。
+4. **SCANMSK/FBA 语义**：SCANMSK 是否被 DX11 后端或呈现消费、FBA 在全部混合公式中的作用，需 B1 对照 shader 确认后才能纳入 RUNMERGE 忽略集；当前 `ignoreMask` 把 SCANMSK 标为候选（保守起见 G2 可先不合并它）。
+5. **alpha=0 与 AFAIL/纹理**：`alpha0Safe` 仅覆盖无纹理、标准/加法混合、alpha 测试不产生失败写、无深度写的子集；其余情形需 G2 逐条 COMPARE。
+6. **HW_RT 交互**：R9-3 合并后 B1 R9-1 的 tex 重叠/反馈判定若依赖“死字段”，需 B1 调整为 don't-care（安全方向为保守回退）。
+7. 行号基于本轮编辑后的工作树；其他 Agent 若继续修改 `gs_frontend.cpp`，行号会漂移，以符号名（`processGIFPacket`/`queueDraw`/`refreshDrawBatch`/`flushPendingDraws`/`drawStateEqual`）为准。
+
+===== END FILE =====

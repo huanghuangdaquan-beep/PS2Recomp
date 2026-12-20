@@ -1,0 +1,637 @@
+﻿===== FILE: r8_b5_report.md | Size=40639 | Hash=2F47E7473B9C =====
+# B5 第 8 轮阶段 1 报告：无 PCSX2 配对 A/B 自动化矩阵与日志解析
+
+- 日期：2026-12-17（UTC+8）
+- 执行者：B5（脚本/解析，不启动游戏、不改 `ApeEscape3_Recomp` 源码）
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`
+- 任务书：`C:\Users\nb\Desktop\zhz3\第8轮蜂群优化任务书.md`（§0.2、§1、§3 B5 行、§4）
+
+---
+
+## 1. 结论
+
+1. `capture_game.ps1` 已加固并**保持 `-Root/-Seconds/-Tag` 兼容**：每次运行前快照并清空全部 `PS2X_*`/`VK_ICD_FILENAMES`，再重建标准基线；支持 `-ExtraEnv`/`-ExtraEnvJson` 与调用方进程环境透传（优先级：基线 < 继承进程环境 < `-ExtraEnv`）；运行前/后清理残留 `ps2EntryRunner.exe` 并写入 summary；summary 新增 `NonDefaultEnv`、`InheritedEnv`、`ExtraEnv`、`PreRunResidual`、`PostRunResidual`、`LogBaseName`。
+2. 新增串行矩阵 `r8_ab_matrix.ps1`（382 行）：默认 10 个 tag（`r8_base/r8_nullps/r8_probe2/r8_primdiag/r8_gsaudit/r8_cpuraster/r8_dynring/r8_skipvk/r8_hwrt/r8_compare`），严格串行、每 tag 独立子进程、前后残留检查、`-Tags/-Seconds/-Root/-DryRun`，增量写 `r8_matrix_summary.json`。`-DryRun` 全量 10 tag 验证通过（exit=0），未启动游戏。
+3. 新增解析器 `r8_parse_summary.ps1`（766 行）：单 tag 详表 + 多 tag 转置对比表，覆盖 FPS 分布/中位数/稳态均值、`[ft]`、`[dx11] presents` 全字段（含 `cycMs/cycRate` 花括号组、`fb9*`、`area/runCalls/runPrims/dynMap/slotFail` 等）、`[gsq2]`、`[wait]`、`[vfunc]`、`[gs:audit]/[dx11:probe]/[dx11:present]/[dx11:primdiag]/[r8] native-hit/[stall:diag]`、COMPARE 误差行、stdout 后端创建行与 summary JSON。缺失字段一律 `N/A`，不编造。
+4. 用基线 `run_r7b_run_err.log` 回归：**24 项数值断言 + FPS 分布精确匹配全部 PASS，exit=0**（输出原样见 §6）。
+5. 三个脚本均通过 PowerShell 语法解析（`pwsh 7.6.4`，exit=0，原行见 §7）。
+6. 阶段 1 初始未做完整 10-tag/90s 实跑；总控拦截后，经明确授权完成 2 秒 direct smoke 与 1 个 tag 的矩阵端到端冒烟（见 §12），env 注入、截图、summary、残留清理均已验证。完整 A/B 矩阵仍待总控串行执行。
+
+---
+
+## 2. 交付脚本清单（文件:行号）
+
+| 文件 | 行数 | 状态 | 关键位置 |
+|---|---:|---|---|
+| `_diag\capture_game.ps1` | 827 | 修改（兼容，已修 PS5.1） | 参数块 `:3-43`；System.Drawing 加载 `:51-52`；日志命名 `:74-87`；env 快照/重置/基线/透传/ExtraEnv `:94-203`；JSON 转 hashtable `:105-117`；残留函数 `:213-251`；pre 清理 `:253-260`；post 清理+env 恢复 `:755-790`；summary 新字段/`Shots.ToArray()` `:795-823` |
+| `_diag\r8_ab_matrix.ps1` | 382 | 新增 | 参数 `:3-35`；tag 工厂 `:93-111`；默认 10 tag 表 `:113-124`；矩阵进程 env 清理 `:156-166`；残留检查 `:168-196`；dry-run 分支 `:260-280`；子进程启动/等待 `:288-320`；post 检查+summary 读取 `:322-340`；增量/最终 summary `:343-374` |
+| `_diag\r8_parse_summary.ps1` | 766 | 新增 | 参数 `:2-27`；中位数/均值 `:71-93`；dx11 花括号解析 `:95-118`；通用 kv 解析 `:120-130`；主解析 `:132-448`；单 tag 报告 `:450-590`；多 tag 表 `:592-660`；tag 文件解析/输出 `:662-700`；基线断言 `:702-766` |
+
+辅助产物（非脚本）：
+
+- `_diag\r8_baseline_parse_output.txt`：基线解析+断言完整 stdout（61 行）。
+- `_diag\r8_matrix_dryrun.txt`：全 10 tag dry-run 控制台原行（6635 字节）。
+- `_diag\r8_matrix_summary.json`：dry-run 计划 JSON（每 tag 的命令行、env、pre 残留；已验证可 `ConvertFrom-Json`）。
+- `_diag\r8_git_diff_nameonly.txt`：`git diff --name-only` 原输出。
+
+`tools\` 目录：本轮无新增脚本需要放入（矩阵/解析器均为 `_diag` 专用，且任务书允许“如需要”）。未改动 `ApeEscape3_Recomp\tools\` 下任何文件。
+
+---
+
+## 3. `capture_game.ps1` 加固细节与参数用法
+
+### 3.1 新增参数（全部可选，旧参数不变）
+
+```powershell
+# 旧参数（保持不变）
+-Root <string>          # 默认仍为 C:\Users\nb\Doubao\chats\2026-12-16\new-chat（:9）
+-Seconds <int>          # 必填（:4）
+-Tag <string>           # 必填（:7）
+-IntervalSeconds <int>  # :11
+-NoStop                 # :13
+
+# 新增
+-ExtraEnv <hashtable>   # :19  例：@{ PS2X_DX11_NULL_PS='1' }；$null 值=删除该变量
+-ExtraEnvJson <string>  # :23  矩阵子进程命令行传参用 JSON
+-LogPrefix <string>     # :29  默认 'run'（历史命名 run_<Tag>_*）；'' = <Tag>_*
+-NoRunPrefix            # :32  等价 -LogPrefix ''（矩阵使用，得到 r8_base_err.log）
+-NoKillResidual         # :37  只报告不杀残留（默认清理）
+-NoEnvRestore           # :42  结束后不恢复调用方环境（默认恢复）
+```
+
+### 3.2 环境隔离顺序（`capture_game.ps1:91-200`）
+
+1. 快照调用方全部 `PS2X_*` 与 `VK_ICD_FILENAMES`（`:116-121`），并保存 `PATH`（`:122`）。
+2. 删除快照内全部变量（`:125-128`）——**不是只删前缀，而是清空所有 `PS2X_*`**，因此任务书列举的 `PS2X_DX11_* / PS2X_GS_* / PS2X_VU1_* / PS2X_VIF1_* / PS2X_STALL_* / PS2X_EEDC*` 以及 `PS2X_ISO/PS2X_FRONTEND/...` 全部覆盖；`PS2X_STALL_*` 在当前源码中无 `getenv` 读取点（`[stall:diag]` 是日志标签而非开关），但前缀仍被清理。
+3. 写入标准基线（`:131-143`）：`PS2X_FRONTEND=sdl, PS2X_GS_DX11=1, PS2X_DX11=1, PS2X_GS_ASYNC=1, PS2X_VIF1_ASYNC=1, PS2X_EEDC=1, PS2X_ISO=..., PS2X_DEFAULT_BOOT_ELF=<elf>, PS2X_SDL_RD=0, VK_ICD_FILENAMES=...`，并前置 Vulkan bin（`:145-150`）。
+4. 重新应用调用方进程环境（`:154-162`，进程环境注入）。
+5. 应用 `-ExtraEnv`/`-ExtraEnvJson`（`:102-113`、`:165-181`），`$null` 值删除变量；优先级最高。
+6. 计算 `EffectiveEnv`（`:184-189`）与 `NonDefaultEnv`（与基线不同或基线中不存在的键，`:192-198`）。
+7. 结束后（`finally`，`:769-783`）把环境恢复为快照，保证同一进程内重复 dot-source/调用不会把上一 tag 开关带入下一次；子进程已有独立环境块，不受影响。
+
+> 说明：历史基线 `skipEmptyMask=0x4 runBatch=1` 是 r7b 当时由外部环境注入的；`capture_game.ps1` 旧基线本身未设置这两个变量。为不改变其他调用方行为，本轮**未**把它们硬编码进 capture 基线，而是由矩阵 `r8_base` 显式注入（见 §4）。直接调用 capture 且不传 `-ExtraEnv` 时，这两个开关保持源码默认（`skipEmptyMask=0`、`runBatch=0`，证据 §8）。
+
+### 3.3 残留进程清理（`capture_game.ps1:210-253`、`:748-767`）
+
+- `Get-RunnerProcessIds`（`:210-214`）枚举 `ps2EntryRunner`。
+- `Stop-RunnerResidual`（`:216-244`）：默认 `Stop-Process -Force` 并等待 500ms，返回 `FoundPids/KilledPids/RemainingPids`；`-NoKillResidual` 时只记录不杀。
+- 启动前清理（`:246-253`）：若清理后仍有残留，直接 throw，避免双开。
+- 结束后（owned 进程已退出时）再清理一次（`:748-760`）；若 `-NoStop` 保留了 owned 进程，则跳过杀进程并记录 `SkippedReason`（`:761-767`）。
+
+### 3.4 summary 新增字段（`capture_game.ps1:788-816`）
+
+`LogBaseName`、`BaselineEnv`、`InheritedEnv`、`ExtraEnv`、`ExtraEnvRemoved`、`EffectiveEnv`、`NonDefaultEnv`、`VulkanPathPrepended`、`PreRunResidual`、`PostRunResidual`。旧字段（Tag/Pid/ExitCode/Shots/截图统计等）全部保留。
+
+### 3.5 用法示例
+
+```powershell
+# 历史用法（文件名仍为 run_<Tag>_*）
+powershell -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1 `
+  -Root C:\Users\nb\Desktop\zhz3 -Seconds 120 -Tag r8_probe0
+
+# 矩阵风格：r8_<tag>_err.log / _out.log / _summary.json
+pwsh -NoProfile -File C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1 `
+  -Root C:\Users\nb\Desktop\zhz3 -Seconds 60 -Tag r8_nullps -NoRunPrefix `
+  -ExtraEnv @{ PS2X_DX11_SKIP_EMPTY='4'; PS2X_DX11_RUNBATCH='1'; PS2X_DX11_NULL_PS='1' }
+
+# 子进程/JSON 传参
+-ExtraEnvJson '{"PS2X_DX11_PERF_PROBE":"2"}'
+```
+
+---
+
+## 4. `r8_ab_matrix.ps1` 串行矩阵
+
+### 4.1 参数
+
+```powershell
+-Root <string>          # 默认 C:\Users\nb\Desktop\zhz3（:4）
+-Seconds <int>          # 默认 90（:7）；tag 可自带秒数（cpuraster=30）
+-Tags <string[]>        # 子集，逗号分隔；默认全部 10 个（:10）
+-IntervalSeconds <int>  # 默认 5（:12）
+-DryRun                 # 只打印命令/环境/残留检查，不启动游戏（:17）
+-NoStop                 # 透传 capture（:21）
+-NoKillResidual         # 透传 capture（:25）
+-TagGapSeconds <int>    # tag 间等待，默认 2（:28）
+-CaptureScript <string> # 默认同目录 capture_game.ps1（:31）
+-DiagDir <string>       # 默认 <Root>\_diag（:34）
+```
+
+### 4.2 默认 tag 表（`r8_ab_matrix.ps1:113-124`）
+
+每个 tag 都继承 `PS2X_DX11_SKIP_EMPTY=4`、`PS2X_DX11_RUNBATCH=1`（`:104-111`），再叠加各自开关：
+
+| tag | 额外环境变量 | 秒数 | 用途 |
+|---|---|---:|---|
+| `r8_base` | （仅基线 0x4/runBatch=1） | 90 | r7b 同口径基线 |
+| `r8_nullps` | `PS2X_DX11_NULL_PS=1` | 90 | 剥离 PS/UAV 原子（T1） |
+| `r8_probe2` | `PS2X_DX11_PERF_PROBE=2` | 90 | 剥离 Draw 提交（T2） |
+| `r8_primdiag` | `PS2X_DX11_PRIM_DIAG=1` | 90 | 每 60 present 图元/hash 诊断 |
+| `r8_gsaudit` | `PS2X_GS_AUDIT=1` | 90 | B2 负载真伪审计 |
+| `r8_cpuraster` | `PS2X_GS_DX11=0` | **30** | CPU 光栅 30s 对账 |
+| `r8_dynring` | `PS2X_DX11_DYNAMIC_RING=1` | 90 | R8-5 动态环 A/B |
+| `r8_skipvk` | `PS2X_DX11_SKIP_VK=1` | 90 | R8-5 跳过 Vulkan 初始化 |
+| `r8_hwrt` | `PS2X_DX11_HW_RT=1` | 90 | 阶段 2 预留（当前源码尚无此开关，见 §8） |
+| `r8_compare` | `PS2X_GS_COMPARE=1` | 90 | 阶段 2 预留 CPU 参考帧比对 |
+
+### 4.3 串行与隔离保证
+
+- 严格 `foreach` 串行（`:205` 起），每个 tag 用**全新子 `pwsh`** 跑 `capture_game.ps1`（`:291-300`），tag 间无进程内 env 残留；矩阵自身在每个 tag 前还会清理 `PS2X_DX11_/GS_/VU1_/VIF1_/STALL_/EEDC` 前缀（`:156-166`）。
+- 每 tag 前 `Invoke-ResidualCheck -When pre-run`（`:209`、`:168-196`），后 `post-run`（`:322-328`），记录 `FoundPids/KilledPids/RemainingPids`；`-DryRun` 只读不杀。
+- 子进程 stdout/stderr 落 `r8_<tag>_capture.out.log/.err.log`；capture 自身产出 `r8_<tag>_err.log/_out.log/_summary.json`。
+- 每 tag 结束增量写 `r8_matrix_summary.json`（`:343-355`），全部结束写最终版（`:358-374`），含 `ChildExitCode/DurationMs/ErrBytes/PreResidual/PostResidual/ExtraEnv/ChildSummary`。
+- 未知 tag 直接 throw 并列出合法值（`:137-141`）。
+
+### 4.4 用法
+
+```powershell
+# 只打印将执行的命令与环境（不启动游戏）
+pwsh -NoProfile -File C:\Users\nb\Desktop\zhz3\_diag\r8_ab_matrix.ps1 -DryRun
+
+# 正式串行（由总控执行；同一时刻仅 1 个游戏进程）
+pwsh -NoProfile -File C:\Users\nb\Desktop\zhz3\_diag\r8_ab_matrix.ps1 -Seconds 90
+
+# 子集 / 自定义秒数
+pwsh -NoProfile -File ...\r8_ab_matrix.ps1 -Tags r8_base,r8_nullps,r8_cpuraster -Seconds 60
+```
+
+Dry-run 原行（节选，完整见 `r8_matrix_dryrun.txt`）：
+
+```
+[r8-matrix] root=C:\Users\nb\Desktop\zhz3 tags=r8_base,r8_nullps,r8_probe2,r8_primdiag,r8_gsaudit,r8_cpuraster,r8_dynring,r8_skipvk,r8_hwrt,r8_compare dryRun=True seconds=90
+[r8-matrix] === r8_cpuraster (30s) CPU raster 30s reconciliation (GS_DX11=0)
+[r8-matrix][dry-run] ... -Tag r8_cpuraster -NoRunPrefix ... -ExtraEnvJson {"PS2X_DX11_SKIP_EMPTY":"4","PS2X_DX11_RUNBATCH":"1","PS2X_GS_DX11":"0"}
+[r8-matrix][dry-run] pre residual: found=[] remaining=[]
+[r8-matrix] summary: C:\Users\nb\Desktop\zhz3\_diag\r8_matrix_summary.json
+```
+
+`r8_matrix_summary.json` 已通过 `ConvertFrom-Json` 校验（10 个 result）。
+
+---
+
+## 5. `r8_parse_summary.ps1` 解析器
+
+### 5.1 参数
+
+```powershell
+-DiagDir <string>     # 默认 C:\Users\nb\Desktop\zhz3\_diag
+-Tags <string[]>      # r8_base 或 base 均可（自动补 r8_ 前缀）；多 tag 出对比表
+-ErrLog/-OutLog/-SummaryJson <string>  # 单 tag 显式路径（基线回归用）
+-OutFile <string>     # 报告同时写文件
+-JsonOut <string>     # 解析对象 JSON
+-CheckBaseline        # 对 r7b 常量做断言，不符 exit 1
+```
+
+### 5.2 字段与真实正则（示例行均来自 `run_r7b_run_err.log`）
+
+| 区块 | 正则（要点） | 真实示例行 |
+|---|---|---|
+| FPS | `\[fps\]\s+FPS:\s*(\d+).*?kicks=(\d+).*?vsyncTick=(\d+)` | `[fps] FPS: 3 (GS frames/sec), kicks=1, vsyncTick=26` |
+| `[ft]` | `\[ft\]\s+n=(\d+)\s+p50=([\d.]+)\s+p95=([\d.]+)\s+p99=([\d.]+)\s+max=([\d.]+)\s*ms.*?over16\.7=(\d+)` | `[ft] n=139 p50=29.0 p95=64.1 p99=536.1 max=672.8 ms \| over16.7=137 ...` |
+| `[dx11] presents` | 先抽 `cycMs\{([^}]*)\}`/`cycRate\{([^}]*)\}`，再对剩余文本做 `(\w+)=([^\s]+)` 通用 token 化 | `[dx11] presents=270 ... gpuPrims=8326506 gpuDraws=7974279 avgBatch=1.044 ... skipEmpty=24917 fb9=24917 ... ovl=7744867 ... area=2091779745 runCalls=210971 runPrims=8350888 dynMap=0 slotFail=0 ...` |
+| `[gsq2]` | `\[gsq2\]\s+draws=(\d+)\s+build_ms=([\d.]+)\s+submit_ms=([\d.]+).*?vk_lock_wait_ms=([\d.]+)\s*\(n=(\d+)\).*?present_hold_ms=([\d.]+)\s*\(n=(\d+)\)` | `[gsq2] draws=253922 build_ms=0 submit_ms=2816 \| vk_lock_wait_ms=0 (n=0) present_hold_ms=0 (n=0)` |
+| `[wait]` | `\[wait\]\s+window_ms=(\d+).*?vif1_fence=(\d+)\s*\(n=(\d+)\).*?vif1_enqueue=(\d+)\s+gs_fence=(\d+)\s+gs_backpressure=(\d+).*?vif1_worker_busy=(\d+)\s+vif1_worker_idle=(\d+)` | `[wait] window_ms=3265 EE ms: vif1_fence=3095 (n=11) ... gs_backpressure=3039 \| vif1_worker_busy=3153 vif1_worker_idle=106` |
+| `[vfunc]` | `\[vfunc\]\s+taken=(\d+)\s+fallback=(\d+)` | `[vfunc] taken=1603648 fallback=0 fb_pcs: ...` |
+| 后端创建（stdout） | `\[dx11\] GS raster backend created \(batch=(\w+)\s+max=(\d+)\s+statEvery=(\d+)\s+skipEmptyMask=0x([0-9a-fA-F]+)\s+dynRing=(\d+)\s+runBatch=(\d+)(?:\s+tscHz=(\d+))?`，另抽 R8-1 后缀 `probe=N(frameDiag=.. primDiag=.. covPx=..)` | `[dx11] GS raster backend created (batch=on max=256 statEvery=10 skipEmptyMask=0x4 dynRing=0 runBatch=1 tscHz=3700004042)` |
+| 标记计数 | `\[gs:audit\]`、`\[dx11:probe\]`、`\[dx11:present\]`、`\[dx11:primdiag\]`、`\[r8\][^\r\n]*native-hit`、`\[stall:diag\]`；末行再做 kv 字段提取 | 见 §6 输出 |
+| native-hit 地址 | `native-hit\s+(0x[0-9a-fA-F]+)`（首命中）；`[r8] native-hit-summary 0x49711c=N ...`（周期计数） | `[r8] native-hit 0x49711c`（B4 新增，当前基线无此行） |
+| COMPARE | `\[dx11cmp\]`、`\[gs:compare\]`、`differing bytes of (\d+)`、`frame size mismatch` | 源码格式：`[dx11cmp] 1234 differing bytes of 2097152`（`ps2_dx11_gs_backend.cpp:1922/1927/1935`） |
+
+口径说明：
+
+- FPS 稳态均值采用**显式启发式阈值 `FPS<=10`**（剔除菜单/影片段 15/35/38），同时输出全量均值/中位数与分布；阈值写在输出标签里，不伪装成源码口径。
+- `[ft]` 多窗口时取 **n 最大的窗口**（基线为 n=139）作为主窗口，全部窗口保留在 `FtWindows`。
+- `[gsq2]` 同时给全量 min/max/median/last 与末 3 窗 min/max（任务书 `2816/3298` 对应末 3 窗）。
+- 多 tag 表为“指标行 × tag 列”的 TSV 文本，缺失显示 `N/A`；单 tag 报告附每个区块的**原样匹配行**（截断 500 字符）。
+- 已用临时目录复制基线日志做过 3 tag（含缺失 tag）多表冒烟，缺失文件不报错、全部 N/A；临时目录已删除，`_diag` 未留假 `r8_*` 日志。
+
+---
+
+## 6. 基线解析验证（原样输出）
+
+命令：
+
+```powershell
+pwsh -NoProfile -File C:\Users\nb\Desktop\zhz3\_diag\r8_parse_summary.ps1 `
+  -Tags r7b_run `
+  -ErrLog C:\Users\nb\Desktop\zhz3\_diag\run_r7b_run_err.log `
+  -OutLog C:\Users\nb\Desktop\zhz3\_diag\run_r7b_run_out.log `
+  -CheckBaseline
+```
+
+退出码 `0`。以下为实际 stdout（同时存于 `_diag\r8_baseline_parse_output.txt`）：
+
+```
+===== r7b_run =====
+files: err=C:\Users\nb\Desktop\zhz3\_diag\run_r7b_run_err.log (182189 bytes) out=C:\Users\nb\Desktop\zhz3\_diag\run_r7b_run_out.log (26889 bytes) summary=N/A
+
+[fps] n=133 median=4 meanAll=4.789 steady(<=10)=3.961 n=129 last=4 kicks=602 vsyncTick=876
+  distribution: 2x1 3x36 4x66 5x24 7x1 10x1 15x1 35x1 38x2
+[ft] main window n=139 p50=29 p95=64.1 p99=536.1 max=672.8 over16.7=137 (windows total=22)
+[dx11] presents lines=26 last: presents=270 empty=10 gpuPrims=8326506 gpuDraws=7974279 avgBatch=1.044 cpuPrims=0 skipEmpty=24917 fb9=24917 fb9out=0 fb9empty=0 fb9degen=24917 fb9bbox=0 ovl=7744867 full=0 ext=229412 area=2091779745 runCalls=210971 runPrims=8350888 dynMap=0 slotFail=0 dynMapFail=0 slotBroken=0 why=periodic
+       cycMs{push=2581.9 upd=13462.6 bind=87.6 draw=78009.3} cycRate{push=23.9 upd=119.0 bind=0.7 draw=659.0}ms/s
+[gsq2] n=30 submit_ms min=2218 max=4615 median=3443.5 last=2816 last3min=2816 last3max=3298 drawsLast=253922
+[wait] n=30 last: window_ms=3265 vif1_fence=3095(n=11) vif1_enqueue=0 gs_fence=0 gs_backpressure=3039 vif1_worker_busy=3153 vif1_worker_idle=106
+[vfunc] lines=24 last taken=1603648 fallback=0
+[backend/out] batch=on max=256 statEvery=10 skipEmptyMask=0x4 dynRing=0 runBatch=1 tscHz=3700004042 probe=N/A frameDiag=N/A primDiag=N/A covPx=N/A
+[markers]
+  [gs:audit]       count=0 last=N/A
+  [dx11:probe]     count=0 last=N/A
+  [dx11:present]   count=0 last=N/A
+  [dx11:primdiag]  count=0 last=N/A
+  [r8] native-hit  count=0 last=N/A
+  [stall:diag]     count=14 last=[stall:diag] Same scene for 160s: cur=0x00000000 (vtable=0x00000000) FPS=4. Last 5 distinct fns: 0x003b2c00 0x003b2ef8 0x003b2ce8 0x003ac9d8 0x003b14f0.
+    fields: cur=0x00000000 vtable=0x00000000 FPS=4
+[compare] N/A (no [dx11cmp]/COMPARE lines)
+
+[matched raw examples]
+  fps : [fps] FPS: 4 (GS frames/sec), kicks=602, vsyncTick=876
+  ft : [ft] n=139 p50=29.0 p95=64.1 p99=536.1 max=672.8 ms | over16.7=137 over20=116 over33.4=30
+  dx11_presents : [dx11] presents=270 empty=10 gpuPrims=8326506 gpuDraws=7974279 avgBatch=1.044 cpuPrims=0 skipEmpty=24917 fb1=0 fb2=0 fb3=0 fb4=0 fb5=0 fb6=0 fb8=0 fb9=24917 fb9out=0 fb9empty=0 fb9degen=24917 fb9bbox=0 ovl=7744867 full=0 ext=229412 stDiff=0 push=4106 ppages=67600 pushSkip=7970174 binds=4258 bindSkip=7970021 unbinds=4258 cycMs{push=2581.9 upd=13462.6 bind=87.6 draw=78009.3} cycRate{push=23.9 upd=119.0 bind=0.7 draw=659.0}ms/s sp=3162 tr=8323344 area=2091779745 runCalls=210971 runPrims=8350888 dyn...
+  gsq2 : [gsq2] draws=253922 build_ms=0 submit_ms=2816 | vk_lock_wait_ms=0 (n=0) present_hold_ms=0 (n=0)
+  wait : [wait] window_ms=3265 EE ms: vif1_fence=3095 (n=11) vif1_enqueue=0 gs_fence=0 gs_backpressure=3039 | vif1_worker_busy=3153 vif1_worker_idle=106
+  vfunc : [vfunc] taken=1603648 fallback=0 fb_pcs: start_pcs: 1ee0_why: img: d6b2281a:1603648/1603648/0/8
+  stallDiag : [stall:diag] Same scene for 160s: cur=0x00000000 (vtable=0x00000000) FPS=4. Last 5 distinct fns: 0x003b2c00 0x003b2ef8 0x003b2ce8 0x003ac9d8 0x003b14f0.
+  backend_created : [dx11] GS raster backend created (batch=on max=256 statEvery=10 skipEmptyMask=0x4 dynRing=0 runBatch=1 tscHz=3700004042)
+
+===== baseline assertions (r7b) =====
+PASS gpuPrims=8326506: actual=8326506 expected=8326506
+PASS gpuDraws=7974279: actual=7974279 expected=7974279
+PASS avgBatch=1.044: actual=1.044 expected=1.044
+PASS ovl=7744867: actual=7744867 expected=7744867
+PASS cycRate.draw=659.0: actual=659.0 expected=659.0
+PASS cycRate.upd=119.0: actual=119.0 expected=119.0
+PASS area=2091779745: actual=2091779745 expected=2091779745
+PASS runCalls=210971: actual=210971 expected=210971
+PASS gsq2 last submit=2816: actual=2816 expected=2816
+PASS gsq2 last3 min=2816: actual=2816 expected=2816
+PASS gsq2 last3 max=3298: actual=3298 expected=3298
+PASS ft p50=29.0: actual=29 expected=29
+PASS ft p95=64.1: actual=64.1 expected=64.1
+PASS ft p99=536.1: actual=536.1 expected=536.1
+PASS ft max=672.8: actual=672.8 expected=672.8
+PASS vfunc taken=1603648: actual=1603648 expected=1603648
+PASS vfunc fallback=0: actual=0 expected=0
+PASS wait fence=3095: actual=3095 expected=3095
+PASS wait backpressure=3039: actual=3039 expected=3039
+PASS wait busy=3153: actual=3153 expected=3153
+PASS wait idle=106: actual=106 expected=106
+PASS backend mask=0x4: actual=0x4 expected=0x4
+PASS backend runBatch=1: actual=1 expected=1
+PASS backend dynRing=0: actual=0 expected=0
+PASS fps distribution exact (2:1 3:36 4:66 5:24 7:1 10:1 15:1 35:1 38:2)
+BASELINE CHECK PASSED: all assertions match run_r7b_run_err.log
+```
+
+与任务书 §0.2/§4 基线逐项一致：`gpuPrims=8326506`、`gpuDraws=7974279`、`avgBatch=1.044`、`ovl=7744867`、`cycRate draw=659.0 upd=119.0`、`area=2091779745`、`runCalls=210971`、`[gsq2] submit_ms` 末窗 2816/末 3 窗 max 3298、FPS 分布（2×1、3×36、4×66、5×24、7/10/15/35 各 1、38×2）、`[ft] n=139 p50=29.0 p95=64.1 p99=536.1 max=672.8`、`vfunc taken=1603648 fallback=0`、`[wait]` 末窗 3095/3039/3153/106。
+
+补充口径：任务书 §0.2 的 `submit_ms=2816..3998` 是稳态窗口区间；解析器对全部 30 个 `[gsq2]` 窗口给出 min=2218/max=4615（含加载段），末 3 窗为 2816/3046/3298，故“2816/3298”对应末 3 窗 min/max，已在输出标签写明。
+
+---
+
+## 7. PowerShell 语法校验（原行）
+
+命令（`pwsh 7.6.4`，`[System.Management.Automation.Language.Parser]::ParseFile`）：
+
+```
+PARSE OK: capture_game.ps1
+PARSE OK: r8_ab_matrix.ps1
+PARSE OK: r8_parse_summary.ps1
+pwsh exit=0
+```
+
+矩阵 dry-run 实跑（不启动游戏）：
+
+```
+[r8-matrix] summary: C:\Users\nb\Desktop\zhz3\_diag\r8_matrix_summary.json
+matrix dryrun exit=0
+```
+
+解析器基线回归退出码：`exit=0`（见 §6）。
+
+---
+
+## 8. 开关默认值与全仓 getenv 证据
+
+### 8.1 源码读取点（`rg getenv`，只读）
+
+- `PS2X_DX11_SKIP_EMPTY`：`PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp:1329`（默认 `skipEmptyMask_=0`；值 `1` 映射 `0xF`，否则按 1..15 掩码）。
+- `PS2X_DX11_DYNAMIC_RING`：同文件 `:1337`（默认 false）。
+- `PS2X_DX11_RUNBATCH`：同文件 `:1342`（默认 false）。
+- `PS2X_DX11_PERF_PROBE`：同文件 `:1350`（默认 0；0/1/2，显式值优先于别名）。
+- `PS2X_DX11_NULL_PS`：同文件 `:1355`（`=1` 等价 probeMode=1）。
+- `PS2X_DX11_PRIM_DIAG`：同文件 `:1364`（默认 false）。
+- `PS2X_DX11_FRAME_DIAG` / `PS2X_DX11_COVERED_PX`：`:1361`、`:1367`（B1 新增，矩阵未列但 env 重置会清空）。
+- `PS2X_GS_COMPARE`：`ps2_dx11_gs_backend.cpp:1305`（默认关；`=1` 建 CPU 参考后端，误差行 `[dx11cmp]` 见 `:1922/:1927/:1935`）；VK 后端同名读取 `ps2_vk_gs_backend.cpp:667`。
+- `PS2X_GS_AUDIT`：`PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp:68`（默认关，`=1` 开启；另有 `PS2X_GS_AUDIT_EVERY` `:77`）。
+- `PS2X_GS_DX11`：`ps2_sdl_platform.cpp:296`、`gs_frontend.cpp:2882`（平台层默认 DX11 优先；矩阵 `r8_cpuraster` 显式置 0）。
+- `PS2X_DX11_SKIP_VK`：`ps2_sdl_platform.cpp:297`。
+- `PS2X_VIF1_ASYNC`：`PS2Recomp\ps2xRuntime\src\lib\ps2_memory.cpp:751`（默认关，capture 基线置 1）。
+- `PS2X_VU1_FUNC`：`PS2Recomp\ps2xRuntime\src\lib\vu\vu1_func.inc:6584`（默认开，`=0` 关）。
+- `PS2X_EEDC`：`PS2Recomp\ps2xRuntime\src\lib\decomp\ee_gfx_decomp.cpp:48973`（capture 基线置 1）。
+- `PS2X_HW_RT`：**当前源码无 `getenv` 读取点**（阶段 2 由 B1 落地）；`r8_hwrt` 仅预置 env 与解析位，实跑前需 B1 合入。
+
+全仓 `PS2X_(DX11|GS|VU1|VIF1|STALL|EEDC)` 去重开关名（`rg -o`，PS2Recomp + recomp_source，*.cpp/*.h/*.inc）包含但不限于：`DX11_BATCH/BATCH_MAX/DYNAMIC_RING/FAIL_TEST/MAXCLUT/NODRAW/PRESENT_INTERVAL/RUNBATCH/SKIP_EMPTY/SKIP_VK/STAT_EVERY`、`GS_ASYNC/COMPARE/DX11/FAIL_TEST/LEAN/PRIM_LOG_*/QUEUE_MB/REDUND/SKIP_*/SPRITE_*/TEXDUMP/VRAM_DUMP/VULKAN` 等、`VU1_*`（约 50 个）、`VIF1_ASYNC/FAST/ISTALL/MARKQ/PIPE*`、`EEDC*`（约 10 个）。`PS2X_STALL_*` 无 getenv 命中（stall 诊断为日志标签）。capture 的重置是“全部 `PS2X_*`”，因此新增开关（如 B1/B2/B4 并行加入的 `PERF_PROBE/NULL_PS/PRIM_DIAG/GS_AUDIT/native-hit` 相关）也不会跨 tag 泄漏。
+
+### 8.2 矩阵实际注入默认值
+
+- 所有 tag：`PS2X_DX11_SKIP_EMPTY=4`、`PS2X_DX11_RUNBATCH=1`（`r8_ab_matrix.ps1:104-111`）。
+- capture 基线：`PS2X_GS_DX11=1 PS2X_DX11=1 PS2X_GS_ASYNC=1 PS2X_VIF1_ASYNC=1 PS2X_EEDC=1 PS2X_SDL_RD=0`（`capture_game.ps1:131-143`）。
+- 矩阵不设置 `PS2X_DX11_HW_RT` 之外的未列出开关；`r8_cpuraster` 用 `PS2X_GS_DX11=0` 覆盖基线（ExtraEnv 优先级最高）。
+
+---
+
+## 9. 未验证项（如实标注）
+
+1. **完整矩阵未实跑**：阶段 1 初始未启动游戏、未做 `cmake --build`；总控拦截后仅按授权执行 2 秒 direct smoke 与 `r8_base` 单 tag 2 秒矩阵冒烟（§12）。env 快照/重置/恢复、残留清理、JSON 传参、summary 落盘、截图已在该短冒烟中验证；90s 稳态日志、全部 10 个 tag 与真实 A/B 对比仍待总控串行执行。
+2. **`r8_*` 真实日志尚不存在**：解析器对 `[gs:audit]/[dx11:probe]/[dx11:present]/[dx11:primdiag]/[r8] native-hit` 的字段提取依据 B1/B2/B4 已合入的源码格式串（如 `ps2_dx11_gs_backend.cpp:3000/3036/3108`、`gs_frontend.cpp:412/464`、`sub_00497100_0x497100.cpp:50/101`）与基线缺失场景（count=0/N/A）验证；真实多字段行的 kv 解析需在首轮实跑后复核。
+3. **`PS2X_DX11_HW_RT` 未落地**：阶段 2 开关，当前构建读取不到；`r8_hwrt` 会记录 env 但日志不会出现 HW_RT 字段，解析器标 N/A。
+4. **无 PCSX2 对照**：本机未检出 PCSX2；本轮未做 GS Dump/原生命中对照，符合任务书“无 PCSX2 最小验证路径”。
+5. **FPS 稳态阈值 `<=10` 是启发式**：任务书未给严格稳态定义；解析器同时输出全量均值/中位数与分布，阈值可在脚本中调整（`r8_parse_summary.ps1` 中 `Where-Object { $_ -le 10.0 }`）。
+6. **`git diff` 范围**：`C:\Users\nb\Desktop\zhz3` 不是 git 仓库（`fatal: not a git repository`），`_diag\` 下新增/修改文件不出现在 `git diff`；`ApeEscape3_Recomp` 仓库的 diff 含并行代理/历史改动，**均非 B5 本轮修改**（B5 对该仓库仅 Read/Grep）。
+
+---
+
+## 10. `git diff --name-only`（原样）
+
+`git -C C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp diff --name-only` 输出（同时存于 `_diag\r8_git_diff_nameonly.txt`）：
+
+```
+CMakeLists.txt
+PS2Recomp
+config.toml
+tools/clang_recomp/CMakeLists.txt
+tools/fix_hidden_entries.py
+tools/split_returns.txt
+```
+
+`git -C C:\Users\nb\Desktop\zhz3 rev-parse --is-inside-work-tree`：
+
+```
+fatal: not a git repository (or any of the parent directories): .git
+```
+
+B5 本轮实际写入文件（均在 git 仓库外的 `_diag\`）：
+
+- 修改：`_diag\capture_game.ps1`
+- 新增：`_diag\r8_ab_matrix.ps1`、`_diag\r8_parse_summary.ps1`
+- 验证产物：`_diag\r8_baseline_parse_output.txt`、`_diag\r8_matrix_dryrun.txt`、`_diag\r8_matrix_summary.json`、`_diag\r8_git_diff_nameonly.txt`、`_diag\r8_b5_report.md`
+
+---
+
+## 11. 总控执行建议（阶段 2 串行）
+
+```powershell
+# 1) 构建（总控执行，B5 不跑）
+cmake --build "C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build" --target ps2EntryRunner
+
+# 2) 先 dry-run 核对命令/env（总控实际使用 Windows PowerShell 5.1）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r8_ab_matrix.ps1 -DryRun
+
+# 3) 串行实跑（默认 90s；cpuraster 自动 30s；同一时刻仅 1 个游戏进程）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r8_ab_matrix.ps1
+
+# 4) 多 tag 对比表
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r8_parse_summary.ps1 `
+  -Tags r8_base,r8_nullps,r8_probe2,r8_primdiag,r8_gsaudit,r8_cpuraster `
+  -OutFile C:\Users\nb\Desktop\zhz3\_diag\r8_compare_table.txt
+```
+
+---
+
+## 12. 总控实跑拦截后的 PS5.1 修复记录（2026-12-17）
+
+### 12.1 拦截现象与根因
+
+总控用 `powershell.exe -ExecutionPolicy Bypass -File _diag\r8_ab_matrix.ps1 ...` 实跑时，三个 tag 均在 1 秒内失败。原始错误（已备份到 `_diag\r8_base_capture.err.ps51fail.bak`）：
+
+```text
+Failed to parse -ExtraEnvJson: A parameter cannot be found that matches parameter name 'AsHashtable'.
+At C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1:111 char:9
+```
+
+根因 1：`ConvertFrom-Json -AsHashtable` 是 PowerShell 6+ 参数，Windows PowerShell 5.1 不支持。
+
+修复（`capture_game.ps1:105-117`）：
+
+```powershell
+$parsed = $ExtraEnvJson | ConvertFrom-Json
+if ($null -ne $parsed) {
+    if ($null -eq $ExtraEnv) { $ExtraEnv = @{} }
+    foreach ($prop in $parsed.PSObject.Properties) {
+        $ExtraEnv[$prop.Name] = $prop.Value
+    }
+}
+```
+
+修复后自查发现并修复两个 PS5.1 运行期问题：
+
+- 根因 2：`$shots` 是 `List[object]`，在 `[ordered]@{ Shots = @($shots) }` 中用 `@()` 枚举会触发 PS5.1 binder 的 `Argument types do not match`，错误定位在 summary 哈希表起始行。最小复现：
+
+```text
+AT_FAIL: Argument types do not match
+TOARRAY_OK count=1
+```
+
+  修复（`capture_game.ps1:822`）：`Shots = $shots.ToArray()`。
+
+- 根因 3：PS5.1 不会在所有场景下自动加载 `System.Drawing`，截图时报 `Cannot find type [System.Drawing.Bitmap]`。修复（`capture_game.ps1:51-52`）：
+
+```powershell
+# Windows PowerShell 5.1 does not always load System.Drawing for type literals.
+Add-Type -AssemblyName System.Drawing
+```
+
+`r8_ab_matrix.ps1` 与 `r8_parse_summary.ps1` 已用 PS5.1 Parser 解析；矩阵自身通过 `(Get-Process -Id $PID).Path` 选择子进程（`r8_ab_matrix.ps1:196-197`），因此 `powershell.exe` 启动时子 capture 也走 Windows PowerShell 5.1。矩阵中 `$results` 已使用 `.ToArray()`（`r8_ab_matrix.ps1:274、352、371`），解析器内 `$ftList/$gsqList/$waitList/$parsed` 也均用 `.ToArray()` 或管道枚举，未发现同类 `@($genericList)` 写法。
+
+### 12.2 PS5.1 语法解析原行
+
+命令：`powershell.exe -NoProfile -Command "[System.Management.Automation.Language.Parser]::ParseFile(...)"`
+
+```text
+PARSE OK C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1
+PARSE OK C:\Users\nb\Desktop\zhz3\_diag\r8_ab_matrix.ps1
+PARSE OK C:\Users\nb\Desktop\zhz3\_diag\r8_parse_summary.ps1
+outerExit=0
+```
+
+修复后再次解析（`_diag\r8_ps51_fix_verify.txt`）：
+
+```text
+=== post-fix PS5.1 parse 2026-12-17T11:48:04.0721450+08:00 ===
+PARSE OK capture_game.ps1
+PARSE OK r8_ab_matrix.ps1
+PARSE OK r8_parse_summary.ps1
+=== residual ===
+none
+```
+
+### 12.3 矩阵 DryRun 与解析器回归（PS5.1）
+
+```text
+matrixExit=0
+[r8-matrix] root=C:\Users\nb\Desktop\zhz3\_diag tags=r8_base dryRun=True seconds=2
+[r8-matrix] === r8_base (2s) r7b baseline: skipEmpty=0x4 runBatch=1
+[r8-matrix][dry-run] C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1 -Root C:\Users\nb\Desktop\zhz3 -Seconds 2 -Tag r8_base -NoRunPrefix -IntervalSeconds 5 -ExtraEnvJson {"PS2X_DX11_SKIP_EMPTY":"4","PS2X_DX11_RUNBATCH":"1"}
+[r8-matrix][dry-run] env: {"PS2X_DX11_SKIP_EMPTY":"4","PS2X_DX11_RUNBATCH":"1"}
+[r8-matrix][dry-run] pre residual: found=[] remaining=[]
+```
+
+解析器在 `powershell.exe` 下对基线日志回归：
+
+```text
+parserExit=0
+PASS wait backpressure=3039: actual=3039 expected=3039
+PASS wait busy=3153: actual=3153 expected=3153
+PASS wait idle=106: actual=106 expected=106
+PASS backend mask=0x4: actual=0x4 expected=0x4
+PASS backend runBatch=1: actual=1 expected=1
+PASS backend dynRing=0: actual=0 expected=0
+PASS fps distribution exact (2:1 3:36 4:66 5:24 7:1 10:1 15:1 35:1 38:2)
+BASELINE CHECK PASSED: all assertions match run_r7b_run_err.log
+```
+
+### 12.4 授权 2 秒冒烟（真实启动游戏，已收尾）
+
+第一次冒烟在修复 List 前失败，原行：
+
+```text
+captureExit=1 elapsedMs=9001
+C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1 : Argument types do not match
+    + CategoryInfo          : OperationStopped: (:) [capture_game.ps1], ArgumentException
+    + FullyQualifiedErrorId : System.ArgumentException,capture_game.ps1
+```
+
+详细错误定位：
+
+```text
+CAUGHT_TYPE=System.ArgumentException
+CAUGHT_MSG=Argument types do not match
+LINE=3
+STACK=at <ScriptBlock>, C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1: line 792
+```
+
+修复 List 后、补 `System.Drawing` 前，summary 已能写出，但截图捕获错误为：
+
+```text
+"CaptureError": "Cannot find type [System.Drawing.Bitmap]: verify that the assembly containing this type is loaded."
+```
+
+最终直接子进程冒烟（`-Seconds 2 -IntervalSeconds 1 -Tag r8b5_selftest -NoRunPrefix -ExtraEnvJson ...`）：
+
+```text
+preResidual=none
+captureExit=0 elapsedMs=5997
+CaptureMethod=PrintWindowClient
+Screenshot=C:\Users\nb\Desktop\zhz3\_diag\shot_r8b5_selftest_1s.png
+postResidual=none
+summary: Pid=14380 ExitCode= Stopped=True WindowFound=True Shots=1 LastShot=C:\Users\nb\Desktop\zhz3\_diag\shot_r8b5_selftest_1s.png
+effective SKIP_EMPTY=4 RUNBATCH=1
+extra: {"PS2X_DX11_SKIP_EMPTY":"4","PS2X_DX11_RUNBATCH":"1"}
+shotError=
+```
+
+截图文件：`_diag\shot_r8b5_selftest_1s.png`（4413 字节）。
+
+随后用矩阵真实跑 1 个 tag（`-Tags r8_base -Seconds 2`）验证 `Start-Process` JSON 传参与串行收尾：
+
+```text
+preResidual=none
+matrixExit=0 elapsedMs=10013
+[r8-matrix] root=C:\Users\nb\Desktop\zhz3\_diag tags=r8_base dryRun=False seconds=2
+[r8-matrix] === r8_base (2s) r7b baseline: skipEmpty=0x4 runBatch=1
+[r8-matrix] r8_base done exit= dur=6632ms errBytes=400 postRemaining=[]
+postResidual=none
+baseSummary: exit= stopped=True shots=1 skip=4 batch=1 extra={"PS2X_DX11_SKIP_EMPTY":"4","PS2X_DX11_RUNBATCH":"1"}
+```
+
+说明：
+
+- 矩阵最终表中 `ChildExitCode` 在该 PS5.1 重定向场景显示为空（`r8_matrix_summary.json` 中为 null/缺省），但子 capture 已正常写出完整 summary、`StoppedByScript=True`、截图成功，矩阵进程 exit=0；这是 PS5.1 `Start-Process` 重定向句柄/退出码读取的观测现象，不影响本次 JSON 修复与日志解析。后续若总控要求严格记录子进程退出码，可再改为 `-Wait` + `Refresh()` 或由 capture 显式 `exit 0`。
+- 冒烟产生并保留的文件：`r8b5_selftest_err.log`、`r8b5_selftest_out.log`、`r8b5_selftest_summary.json`、`shot_r8b5_selftest_1s.png`；首次失败尝试的 `r8b5_selftest2_err.log`、`r8b5_selftest2_out.log`（无 summary）。矩阵 2s 实跑覆盖了 `r8_base_err.log/_out.log/_summary.json`、`r8_base_capture.out.log/.err.log`、`shot_r8_base_2s.png` 与 `r8_matrix_summary.json`；原始失败 capture 日志备份为 `r8_base_capture.err.ps51fail.bak`。
+- 所有冒烟结束后均确认 `ps2EntryRunner.exe` 残留为 `none`。
+
+---
+
+## 13. 截图抓错窗口修复与 75s 实跑验证（2026-12-17）
+
+### 13.1 根因
+
+旧 `Get-BestGameWindow` 只按 `clientArea + title.Length*1000` 评分，没有排除控制台类窗口。游戏冷启动期间 SDL 窗口尚未创建（本次实测到第 71 秒才出现 `SDL_app`），控制台 `ConsoleWindowClass`（960x480、长标题）成为唯一候选并被选中；旧截图逻辑还会在 `PrintWindow` 返回黑帧时直接保存，不做非黑校验和屏幕拷贝回退。
+
+### 13.2 修改位置（`_diag\capture_game.ps1`，983 行，PS5.1 parse OK）
+
+- `:326-342`：新增 `FindWindowsForProcess(pid, visibleOnly)`，可枚举该 PID 的全部顶层窗口（含隐藏/零客户区），不再只返回可见且有客户区的窗口。
+- `:366-371`：新增 `BringToForeground`（`ShowWindow(SW_RESTORE)` + `BringWindowToTop` + `SetForegroundWindow`）。
+- `:435-509`：重写 `Get-BestGameWindow`：
+  - `:447-451` 明确排除 `ConsoleWindowClass`、`CASCADIA_HOSTING_WINDOW_CLASS`、`PseudoConsoleWindow`，并兼容 `*ConsoleWindow*`/`*PseudoConsole*`；
+  - `:487-492` 以客户区面积为主分，标题长度仅作小 tie-break，`SDL_app` 额外加权；
+  - `:500-503` 找不到可见非控制台窗口时 `Write-Warning`；
+  - 返回 `Best` 与 `Candidates`，候选含 `HandleValue/HandleText/Title/ClassName/Visible/IsConsoleClass/ClientWidth/ClientHeight/OriginX/OriginY`。
+- `:512-654`：重写 `Save-ClientScreenshot`：
+  - `:583` PrintWindow 保存后用 `Get-ImagePixelStats` + `Test-NonBlank` 校验；黑帧/裁剪失败/API 失败均记录 `FallbackReason`；
+  - `:611` 回退 `CopyFromScreen` 前先把目标窗口置前；
+  - 返回 `PrintWindowUsable/FallbackReason`，并在 `:853` 写入 `shot.CaptureFallbackReason`。
+- `:778-779、818-834`：每轮记录窗口枚举结果；每个 shot 都带 `AllWindowCandidates`，首个候选同时保留。
+- `:941-945、976-977`：summary 新增 `FirstWindowCandidates` 与 `WindowCandidates`（最后一轮候选）。
+
+`r8_ab_matrix.ps1` / `r8_parse_summary.ps1` 未改。
+
+### 13.3 75s 实跑命令与原始结果
+
+命令（总控未运行游戏，结束后无残留）：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1 `
+  -Root C:\Users\nb\Desktop\zhz3 -Seconds 75 -Tag r8_capfix -NoRunPrefix `
+  -ExtraEnvJson '{"PS2X_DX11_SKIP_EMPTY":"4","PS2X_DX11_RUNBATCH":"1"}'
+```
+
+控制台/进程结果（另存 `_diag\r8_capfix_console.txt`、`_diag\r8_capfix_verify.txt`）：
+
+```text
+preResidual=none
+captureExit=0 elapsedMs=82741
+postResidual=none
+WindowFound=True FirstWindowAtSec=71 FirstNonBlankAtSec= ActualSeconds=75
+candidates:
+  2819522 vis=True console=True 960x480 title='C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe'
+```
+
+截图轮次（5-66s 无 SDL 窗口；71/75s 已正确选中 SDL）：
+
+```text
+ 5s 0x0 class= method= nonblank=False avg=(,,) bytes=0
+11s 0x0 class= method= nonblank=False avg=(,,) bytes=0
+16s 0x0 class= method= nonblank=False avg=(,,) bytes=0
+21s 0x0 class= method= nonblank=False avg=(,,) bytes=0
+26s 0x0 class= method= nonblank=False avg=(,,) bytes=0
+31s 0x0 class= method= nonblank=False avg=(,,) bytes=0
+36s 0x0 class= method= nonblank=False avg=(,,) bytes=0
+41s 0x0 class= method= nonblank=False avg=(,,) bytes=0
+46s 0x0 class= method= nonblank=False avg=(,,) bytes=0
+51s 0x0 class= method= nonblank=False avg=(,,) bytes=0
+56s 0x0 class= method= nonblank=False avg=(,,) bytes=0
+61s 0x0 class= method= nonblank=False avg=(,,) bytes=0
+66s 0x0 class= method= nonblank=False avg=(,,) bytes=0
+71s 1600x900 class=SDL_app method=CopyFromScreen nonblank=False avg=(0.13,0.12,0.12) bytes=12404 reason=PrintWindow produced a black/blank image; falling back to CopyFromScreen; CopyFromScreen image is also black/blank
+75s 1600x900 class=SDL_app method=CopyFromScreen nonblank=False avg=(0.13,0.12,0.12) bytes=12404 reason=PrintWindow produced a black/blank image; falling back to CopyFromScreen; CopyFromScreen image is also black/blank
+```
+
+### 13.4 结论与未满足项（不编造）
+
+- **窗口选择修复已生效**：71s 后选中的是 `SDL_app`、1600x900，不再是 `ConsoleWindowClass`；控制台仅作为候选记录。
+- **截图回退链路已生效**：PrintWindow 黑帧被识别，自动回退 CopyFromScreen；PNG 中能看到桌面悬浮头像，说明屏幕拷贝本身在工作，黑色区域来自游戏尚未提交画面。
+- **75s 非黑画面目标未达成**：最后两张仅 12404 字节、`NonBlank=false`、`FirstNonBlankAtSec` 为空。游戏日志在 75s 仍处于启动加载：
+
+```text
+[fps] FPS: 3 (GS frames/sec), kicks=1, vsyncTick=63
+[prof] fps=3 ee_ms=927.77 gs_ms=0.00 xfer_ms=0.00 present_ms=8.13 prims=0 pixels=0
+[frame:no-host] copyLatched failed #21 tick=68 seq=0 vblank=1 skip=0 initial=1 uploaded=0 lastW=640 lastH=448 reason=empty-no-latched-frame snapHas=0 snapW=0 snapH=0 dispFbp=0x00000000 srcFbp=0x00000000
+```
+
+  即本次冷启动在 llvmpipe 下到 75s 仍未产生 GS 帧；r7b 真实战斗画面出现在 102s。按用户指定的 75s 单次授权，未自行延长游戏运行；建议总控后续用 120s 或直到 `FirstNonBlankAtSec` 出现再做视觉验收。
+- 说明：本轮 75s 实跑使用的是“每 shot 记录候选”改动前的版本；该诊断字段增强后仅做了 PS5.1 语法解析（`PARSE OK lines=983`），未再额外启动游戏。
+- 产物：`r8_capfix_summary.json`、`r8_capfix_err.log`、`r8_capfix_out.log`、`r8_capfix_console.txt`、`r8_capfix_verify.txt`、`shot_r8_capfix_71s.png`、`shot_r8_capfix_75s.png`。结束后 `ps2EntryRunner.exe` 残留为 `none`。
+
+===== END FILE =====

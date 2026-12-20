@@ -1,0 +1,268 @@
+﻿===== FILE: r8_b2_gs_audit_report.md | Size=26737 | Hash=0BAF8E3D49D9 =====
+# R8-B2 · gs_frontend.cpp GS 负载真伪审计（PS2X_GS_AUDIT=1）
+
+- 轮次：第 8 轮阶段 1 / B2（GS 前端图元真伪）
+- 日期：2026-12-17
+- 唯一改动源码：`ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp`
+- 编译：`r7_compile_tu.ps1 -Tag r8b2_v1` → **exit 0**，obj 6,850,349 B
+- 实跑：**未执行**（任务禁止启动游戏/采集脚本；所有"实测分布"均为待总控实跑项）
+
+---
+
+## 0. 结论速览（给总控）
+
+1. **开关默认关**：`PS2X_GS_AUDIT` 未设或非 `1` 时，每个埋点只有一次缓存 bool 判断，无分配、无日志、无计数；行为与基线逐行一致（未改任何已有开关默认值、未改任何既有分支条件）。
+2. **`[gsq2] draws` 口径已坐实**：它是 `flushPendingDraws()` 里 `g_gqDraws += m_runPrims.size()` 的**实际入 run 图元数**（`gs_frontend.cpp:7671`），不是"顶点 kick 数"，也不是 GPU 光栅数。`queueDraw` 入口数（`queued`）会比它多：`PS2X_GS_SKIP_TME0/ABE` 跳过的图元（`gs_frontend.cpp:7619` 提前 return），以及走 deferred display-copy 的 sprite（`gs_frontend.cpp:6626`，经 `backend->Submit()` 单独提交，**不进 m_runPrims、不计 gsq2**）。
+3. **重复提交/屏外/零面积/绕序/Top3/kick 分布**：源码层面**无法判定真伪**（这些是运行时数据），审计器已全部实现为精确统计（哈希为排序去重，非概率表；pass 表为动态 map，无容量溢出）。实跑 30–60s 后按 §6 判据读数。
+4. **CPU 光栅对照口径已坐实**：`PS2X_GS_DX11=0` 且未设 `PS2X_GS_VULKAN=1` 时才选 `GSCpuBackend`（`gs_frontend.cpp:2882-2901`）；`[prof] prims` 来自 CPU 后端每次 `Submit()` 的 +1（`gs_cpu_backend.cpp:937`），`pixels` 来自 `WritePixel` 裁剪后逐像素 +1（`gs_cpu_backend.cpp:1984`）及 rect/line 批量路径。DX11/Vulkan 后端不递增这两个计数器，所以基线 `[prof] prims=0 pixels=0 gs_ms=0.00` 是**口径问题，不是没画**（见 §5.4）。
+5. **"每 kick 图元数"的前端近似**：精确 XGKICK 指令边界在 VU1 解释器（B3 域，`vu1_func.inc` / `ps2_vu1_core.cpp`）；前端能拿到的最接近边界是一次 `processGIFPacket()`（XGKICK 输出经 GIF 包到达，`ps2_vu1_core.cpp:2461`），但 VIF1 GIF DMA 也走同一入口，故日志字段命名为 `gifPkt`，不冒称 XGKICK。
+
+---
+
+## 1. 改动清单（文件:行号，均为当前工作副本行号；B1/B3/B4 并行编辑可能使行号小幅漂移）
+
+文件：`PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp`（git diff 统计：**+587 / -11**，7452 行）
+
+### 1.1 新增审计模块（文件内匿名命名空间 `gs_audit`，`gs_frontend.cpp:63-531`）
+
+| 位置 | 内容 |
+|---|---|
+| `63-142` | 模块头注释：全部统计口径、坐标/绕序/帧边界定义、线程模型 |
+| `66-73` | `enabled()`：读 `PS2X_GS_AUDIT`，函数内 static 缓存，默认关 |
+| `75-86` | `everyFrames()`：读 `PS2X_GS_AUDIT_EVERY`，默认 **60**，合法区间 1–100000 |
+| `88-104` | `mix64`（splitmix64）、`floatBits/doubleBits`（memcpy 位重解释） |
+| `106-133` | `PassDesc/PassAgg/Window`：pass 描述、窗口累计器 |
+| `135-144` | 窗口/帧哈希/前 64 哈希/vsync/包计数等文件级 static 状态 |
+| `146-177` | `passKey()`：pass 签名哈希（type/fbp/fbw/psm/fbmsk/zbp/zpsm/zmask/tbp0/tpsm/tw/th/tme/abe/ATE/ATST/AREF/AFAIL/ZTE/ZTST/scissor/xyoffset） |
+| `179-199` | `primHash()`：顶点 x/y/z/u/v/s/t/q/r/g/b/a/fog + passKey，64-bit |
+| `201-239` | `queueEnter/skipGs/deferredCopy/packetBegin/packetEnd/PacketGuard` |
+| `243-335` | `recordAppended()`：append 时逐图元统计（bbox 屏外、scissor 屏外、零面积、绕序、pass 聚合、帧哈希、前 64） |
+| `337-383` | `finalizeFrame()`：帧内哈希排序去重、相邻帧前 64 多重集交集 |
+| `385-491` | `printWindow()`：一行汇总 + 最多 3 行 `pass#i` Top3；包数均值/中位数/最小/最大 |
+| `493-530` | `frameTick()`：vsyncTick 变化时结算上一渲染帧；空 vsync latch 不计帧；每 N 帧打印并清窗 |
+
+### 1.2 埋点（7 处，全部 `if (enabled())` 短路；关时仅一次缓存 bool 读取）
+
+| 行号 | 位置 | 作用 |
+|---|---|---|
+| `3352` | `GS::latchHostPresentationFrame()` 内、`buildPresentationRequestUnlocked()` 之后（函数起于 `3336`） | 帧边界：`frameTick(request.vsyncTick)` |
+| `5138` | `GS::processGIFPacket()`（起于 `5073`）取锁后；包结束在同函数 `RunFlush` 析构（`flushPendingDraws()` 之后） | 每 GIF 包图元数 |
+| `5653` | `GS::processNativePackedGIFPacket()`（起于 `5649` 附近）取锁后 `PacketGuard` | native packed GIF 快路径包统计 |
+| `6626` | `GS::vertexKick()`（起于 `6537`）deferred display-copy 分支（`s_deferredDisplayCopyBatch = batch; skipBatch=true;`） | 统计绕过 queueDraw 的延迟拷贝 |
+| `7015` | `GS::queueDraw()`（起于 `7013`）函数体第一行 | `queued` 入口计数 |
+| `7619`（return 在 `7620`） | `queueDraw()` 内 `PS2X_GS_SKIP_*` 跳过块（`7591-7623`） | `skipGs` 计数 |
+| `7643` | `queueDraw()` 内 `m_runPrims.emplace_back`（`7637`）+ 顶点拷贝循环（`7641-7642`）之后、512 上限 flush 之前 | 逐图元审计（与 gsq2 draws 同口径的 append 点） |
+
+未改动任何既有语句的条件、顺序或默认值；`git diff` 中除新增行外的 11 处删除均为"在原行后追加埋点"导致的行替换（如 `RunFlush` 析构函数体、`queueDraw` 函数头），语义不变。
+
+### 1.3 编译产物（`_diag/`，本任务 tag `r8b2_`）
+
+- `C:\Users\nb\Desktop\zhz3\_diag\r8b2_v1_compile.log`（含 `exit_code=0`、obj 字节数、时间）
+- `C:\Users\nb\Desktop\zhz3\_diag\r8b2_v1.obj`（6,850,349 B）
+- 脚本原始产物 `r7_r8b2_v1_compile.log` / `r7_r8b2_v1.obj` 同目录保留（脚本硬编码 `r7_` 前缀，已复制为 `r8b2_` 前缀）。
+
+编译命令（任务指定）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 `
+  -Src "C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp" `
+  -Tag r8b2_v1
+# stdout: exit=0 ; obj=...\r7_r8b2_v1.obj bytes=6850349
+```
+
+编译器无 warning/error 输出（日志仅回显源文件名）。
+
+---
+
+## 2. 开关默认值与开销
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `PS2X_GS_AUDIT` | **未设 = 关**；仅字符串 `"1"` 开启 | 首次调用时 `getenv` 并 static 缓存（`gs_frontend.cpp:66-73`） |
+| `PS2X_GS_AUDIT_EVERY` | `60` | 每 60 个**有图元的渲染帧**输出一窗；非法值回退 60（`75-86`） |
+
+关时：7 个埋点函数各自先查缓存 bool，不分配容器、不读顶点、不打日志；`frameTick` 在 latch 路径上多一次 `getenv` 缓存读取（static 初始化后即一次内存读）。**不改变任何既有开关默认值**（`PS2X_GS_SKIP_TME0/ABE`、`PS2X_GS_DX11`、`PS2X_GS_VULKAN`、`PS2X_GS_LEAN` 等均未触碰）。
+
+开启时的内存（仅诊断期）：帧哈希 vector 按峰值帧图元数增长（基线约 2.7 万 × 8B ≈ 220KB，容量复用）；pass 动态 map（每窗清空、bucket 保留）；GIF 包计数 vector（60 帧 × 包数，量级 MB 内）。**没有固定容量哈希表，因此不存在溢出/假数据**：重复率用帧内全量哈希排序求唯一数，是精确值；pass Top3 用动态 `unordered_map`，key 数无上限。
+
+---
+
+## 3. 输出格式（实跑后在 stderr / 采集日志中搜 `[gs:audit]`）
+
+每窗一行汇总 + 最多 3 行 pass：
+
+```
+[gs:audit] win=<frames> frames=<N> queued=<n> appended=<n> skipGs=<n> deferredCopy=<n> emptyVtx=<n> |
+  dup=<重复数>/<有顶点图元数> <pct>% uniq=<唯一哈希数> |
+  off640=<n>/<geom> <pct>% offScissor=<n>/<geom> <pct>% |
+  zeroTri=<n>/<三角形数> <pct>% degenSpr=<n>/<sprite数> |
+  wind pos=<n> neg=<n> zero=<n> posPct=<pct> |
+  prev64hit=<交集>/<比较数> <pct>% |
+  gifPkt n=<包数> mean=<均值> med=<中位数> min=<最小> max=<最大> zeroPkt=<空包数>
+[gs:audit] pass#1 n=<n> pct=<pct>% type=<primType> fbp=0x.. zbp=0x.. tbp=0x.. tpsm=.. tme=.. abe=.. atst=.. ztst=.. sc=(x0,y0,x1,y1)
+[gs:audit] pass#2 ...
+[gs:audit] pass#3 ...
+```
+
+字段口径：
+
+- **queued/appended/skipGs/deferredCopy/emptyVtx**：见 §4.1。
+- **dup**：同一渲染帧内，关键字段完全相同的图元数（`n - 唯一哈希数`）。哈希输入：每顶点 `x,y`（float 位）、`z`（double 位）、`u,v`、`s,t,q`、`r,g,b,a,fog`，加 `prim.type/fbp/zbp/tbp0/tpsm/fbmsk/zmask/tme/abe/test`（`gs_frontend.cpp:179-199`）。**不含**纹理像素内容（同 UV/同状态但纹素不同的图元会被判为相同——这是"重复提交"语义，不是"重复画面"语义；若要连纹素一起判需另做纹理哈希，当前未做，见 §7）。
+- **off640**：bbox 经 XYOFFSET 校正（`ofx/ofy` 原始寄存器为 1/16 像素，`gs_frontend.cpp:243-262`，与既有 `queueDraw` 内 `6514` 一带换算一致）后，完全落在半开区间 `[0,640)×[0,448)` 之外（`maxX<=0 || minX>=640 || maxY<=0 || minY>=448`）。**这不是真实 TV 显示窗口**：DISPLAY1/2 的 DX/DY/DW/DH 与 MAGH/MAGV 放大未解析；真实可见区可能是 512×448 或带居中偏移。另给 **offScissor**：bbox 与当前 scissor（GS 语义 x1/y1 含端点，按半开 `[x0,x1+1)` 比较）完全不相交，作为补充。
+- **zeroTri**：三角形（TRIANGLE/TRISTRIP/TRIFAN，`type=3/4/5`）叉积 `(x1-x0)*(y2-y0)-(y1-y0)*(x2-x0)==0.0f`。GS 顶点由 1/16 定点转 float，转换精确，故 float 零叉积等价于定点共线；未做 epsilon 容差（避免把"近退化"混入"严格退化"）。**degenSpr**：sprite（`type=6`）两对角点 `x,y` 完全相等。
+- **wind**：同一叉积的正/负/零计数。**GS 硬件没有背面剔除**（`GSPrimReg` 无 cull 位，CPU 光栅 `gs_cpu_backend.cpp` 也不按绕序丢弃），所以 pos/neg 比是"坐标转换/绕序异常"的诊断信号，**不是剔除率**；正常游戏通常正负混合（双面材质/不同朝向），单一符号占绝对多数本身不构成 bug 证据，需结合画面与 pass 定位。
+- **prev64hit**：相邻两个有图元渲染帧各自前 64 个 appended 哈希的多重集交集（排序后双指针，`gs_frontend.cpp:337-383`）。与 B1 的 `[dx11:present]` 字段不重复：B1 是 present 侧 GPU 计数，本字段是前端提交序列的帧间重复。
+- **gifPkt**：每个 `processGIFPacket`/native 包内 appended 图元数的均值/中位数/min/max；`zeroPkt` 为无图元包（图像上传/纯寄存器包）数。
+- **pass Top3**：按 `passKey`（状态签名，含 fbp/zbp/tbp/tex 参数/alpha-test/z-test/scissor/xyoffset）聚合的图元数占比，Top3 附人类可读字段，用于把异常比例定位到具体渲染通道。
+
+---
+
+## 4. 源码审计（文件:行号）
+
+### 4.1 `[gsq2] draws` 累加点与真实提交口径
+
+- 计数器定义：`g_gqBuild/g_gqSubmit/g_gqDraws`（`gs_frontend.cpp:23`）。注意 **build/submit 是 rdtsc 时间累加**（`g_gqBuild.fetch_add(__rdtsc()-gqT0)`，`gs_frontend.cpp:6592`；`g_gqSubmit.fetch_add(...)`，`7670`），只有 **draws 是图元计数**。
+- 唯一累加：`flushPendingDraws()`（`gs_frontend.cpp:7657`）中先 `m_backend->SubmitRun(...)`（`7669`），再 `g_gqDraws.fetch_add(m_runPrims.size(), ...)`（`7671`；`g_gqSubmit` 时间累加在 `7670`）。即 draws = 本次 flush 提交给后端的 run 内图元槽位数。
+- 统计窗口读取/清零：`ps2_gs_front_stats(uint64_t *out)` 把三个计数器 exchange 到 `out[0..2]`（`gs_frontend.cpp:2258`）；`ps2_memory.cpp:1601-1607`（B4 域，并行编辑中，行号可能漂移）周期性调用并打印 `[gsq2] draws=.. build_ms=.. submit_ms=..`。
+- 图元进入 `m_runPrims` 的唯一路径：`queueDraw()`（`gs_frontend.cpp:7013`）在状态串行变化/512 上限时先 flush，然后 `m_runPrims.emplace_back()`（`7637`）并从 `m_vtxQueue` 拷贝顶点（`7641-7642`）。`queueDraw` 函数体（7013–7646）内唯一的提前 `return` 在 `7620`（`PS2X_GS_SKIP_TME0/ABE` 跳过块，`7619` 埋点）；其余路径均会 append。
+- **不计入 gsq2 draws 的前端图元**：
+  1. `vertexKick()`（`6537`）中 deferred display-copy 分支：当目标帧缓冲与当前显示帧缓冲不一致时，把整个 batch 存入 `s_deferredDisplayCopyBatch`（`6611`）并置 `skipBatch=true`（`6613`），**不调用 queueDraw**（`6626` 埋点）；之后由 `flushDeferredDisplayCopy()`（定义 `2551`，`backend->Submit()` 在 `2558`）在 `latchHostPresentationFrame`（`3005`）或 `flushPendingDraws` 末尾（`7712`）单独提交。该路径在 CPU 后端会被 `g_profPrims` 计到（见 §5.4），但不进 `g_gqDraws`。
+  2. `PS2X_GS_SKIP_*` 跳过（`7608`）。
+  3. 未凑齐顶点的中间 kick（TRISTRIP 等需要 3 顶点，`vertexKick` 内 `needed` 逻辑）不产生 queueDraw。
+- 结论：**`[gsq2] draws` 与"实际 append 到 run 并 SubmitRun 的图元数"一致**；但它不等于"游戏发出的全部 GS 图元"（少 skip/deferred/未凑齐），也不等于 GPU 实际光栅化图元（DX11 后端可能再做裁剪/剔除/合并，B1 域）。审计器的 `appended` 与 gsq2 同口径，`queued` 是 queueDraw 入口宽口径，两者差值应≈`skipGs`（deferred 发生在 queueDraw 之前，不计入 queued，单独列 `deferredCopy`）。
+
+### 4.2 调用链、唯一入口、同址二次入队/重放
+
+- GIF 数据进入前端有两个入口，**都汇到 `queueDraw`**：
+  1. `GS::processGIFPacket()`（`gs_frontend.cpp:5073`）：GIF tag 循环 → `writeRegisterUnlocked` → `vertexKick`（`6537`）→ `queueDraw`；函数退出时 `RunFlush` 析构调 `flushPendingDraws()`（`5138` 埋点处的 RAII）。上游包括 VIF1 DMA worker（`ps2_runtime.cpp:2757` 一带）、`PS2Memory::processGIFPacket`（`ps2_memory.cpp:4546` 地址版 → 提交仲裁器/worker，`4579` 数据版）。
+  2. `GS::processNativePackedGIFPacket()`（`5649` 附近，`5653` 埋点）：native packed 快路径，直接 `writeRegisterPacked` → `vertexKick` → `queueDraw`；它不经过 `processGIFPacket`，但**不做第二次入队**。
+- XGKICK 路径：VU1 执行 XGKICK 完成后直接 `m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes)`（`ps2_vu1_core.cpp:2461`，B3 域）；`vu1_func.inc:6519/6536`（B3 域）也有 processGIFPacket 调用。即"一次 XGKICK ≈ 一次 GIF 包处理"，但 VIF1 GIF DMA 同样复用该入口，故 `gifPkt` 是 GIF 包口径。
+- **同址二次入队/重放**：在 `gs_frontend.cpp` 内未发现"同一物理地址/同一包被重复 append"的重放循环：
+  - `m_runPrims` 只在 `queueDraw` 的 append 点增长（`7637`），flush 后 `clear()`（`flushPendingDraws`，`7657` 起；空 run 在 `7659-7660` 直接返回）；
+  - deferred 批次是"移动存储 + 一次性 Submit"（`2551-2558`），提交后 `s_hasDeferredDisplayCopy=false`，未见重复提交循环；
+  - 但 **DMA 层是否把同一内存块投递两次**（VIF1 链表/仲裁器重试/`ps2_memory.cpp` 地址版与数据版是否可能双发）属于 B4 域，本次只读审计未发现前端侧证据，**不能排除 DMA 重复投递**；这正是 `dup` 哈希率要在实跑中回答的问题（若 dup 高且哈希完全相同，再向上查 B4 的投递计数）。
+- 后端提交：`SubmitRun` 默认实现逐 prim 调 `Submit`（`gs_backend.h:27-37`）；DX11 后端可覆写为批量（B1 域 `ps2_dx11_gs_backend.cpp`，本次未改、未细读）。
+
+### 4.3 帧边界 / present
+
+- `latchHostPresentationFrame()`（`gs_frontend.cpp:3336`）在锁内构造 `GSPresentationRequest`（含 `vsyncTick`，`buildPresentationRequestUnlocked`），锁外调用 `m_backend->Present(request)`（`3504`）。审计帧结算挂在锁内 request 构造之后（`3352`），与 GIF 处理互斥（同一 `m_stateMutex`），不会出现"帧结算时还有半帧图元未 append"。
+- 帧边界用 `vsyncTick` 变化；同一 vsync 的重复 latch 不重复结算；无图元的空 vsync latch 跳过（`gs_frontend.cpp:515-527`），所以"60 帧"= 60 个有图元的渲染帧，与 gsq2 的绘制窗口更可比。
+- 注意：RD takeover 非 classic 模式下 `m_backend->Present` 可能不经过 `3504`（主机帧由 `copyLatchedHostPresentationFrame` 拷贝，`4493` 一带的 `[present] n=128` 日志）；但帧结算不依赖 Present 调用，只依赖 latch/vsync，因此两种模式都覆盖。
+
+### 4.4 CPU 光栅对照口径（`PS2X_GS_DX11=0` 时 `[prof]` 从哪来）
+
+- 后端选择：`makeDefaultRasterBackend()`（`gs_frontend.cpp:2880` 起）：`PS2X_GS_DX11=1` → DX11（`2882-2890`）；否则 `PS2X_GS_VULKAN=1` → Vulkan（`2891-2898`）；**都不满足才 `std::make_unique<GSCpuBackend>()`（`2899-2901`）**。即"DX11=0"单独设置并不保证 CPU 后端，若环境里有 `PS2X_GS_VULKAN=1` 仍走 Vulkan。
+- CPU 计数：
+  - `g_profPrims` 定义于 `gs_cpu_backend.cpp:47`；每次 `GSCpuBackend::Submit()` 末尾 +1（`gs_cpu_backend.cpp:937`）。`Submit()` 在 `vertexCount==0` 或无 VRAM 时提前 return（`929`），**不计**；`SubmitRun` 基类逐 prim 调 `Submit`（`gs_backend.h:31-36`），所以 CPU 模式 prims≈实际提交图元（空批次除外）。
+  - `g_profPixels` 定义于 `gs_cpu_backend.cpp:48`；主三角形路径在 `WritePixel()` 内、scissor 裁剪通过后逐像素 +1（`1984`，无锁，注释说明单绘制线程）；rect/line 批量路径按面积/实际绘制数累加（`2647、2924、3168、3353` 等），其中部分批量路径的 `pxBefore` 采样受 `isProbe` 门控（如 `2524`），非 probe 时这些路径的像素增量可能不完整——**像素数是"CPU 实际写像素（部分路径有 probe 门控）"，不是 bbox 面积**。
+  - `[prof]` 汇总：`ps2_runtime.cpp:10819-10827` exchange 并打印 `prims/pixels`。
+- 基线实测（`_diag/run_r7b_run_err.log` 末尾）：
+  ```
+  [prof] fps=4 ee_ms=900.57 gs_ms=0.00 xfer_ms=0.68 present_ms=5.23 prims=0 pixels=0
+  [prof] fps=3 ee_ms=1112.55 gs_ms=0.00 xfer_ms=1.01 present_ms=7.51 prims=0 pixels=0
+  [prof] fps=4 ee_ms=895.89 gs_ms=0.00 xfer_ms=1.07 present_ms=6.36 prims=0 pixels=0
+  ```
+  这是 DX11 后端下的预期现象（DX11 不写 `g_profPrims/Pixels`，`gs_ms` 也只统计 CPU 后端的 `g_profGsUs`），**不能据此判断"GS 没干活"**；图元量以 `[gsq2] draws` 与本审计 `appended` 为准。
+
+---
+
+## 5. 四个疑点：源码级已有证据 vs 待实测
+
+| 疑点 | 源码级结论 | 待 `PS2X_GS_AUDIT=1` 实测 |
+|---|---|---|
+| ① 每帧 2.3–2.7 万图元是否大量重复提交 | 前端只有一个 append 入口、无重放循环（§4.2）；但 DMA 层重复投递未排除（B4）。`dup` 为精确帧内哈希重复率，`prev64hit` 为帧间重复。 | 同帧 `dup%`；若 <5% 排除"同址重复提交"；若 >15% 且 Top3 集中在某 pass，坐实代码放大并可定位（pass 行的 fbp/tbp/type/状态）。 |
+| ② 屏外图元占比 | 口径已实现：XYOFFSET 校正后对 640×448 半开矩形 + scissor 双重判定；真实 TV 显示窗口（DISPLAY DX/DY/DW/DH/放大）未解析，属已知近似。 | `off640%`/`offScissor%`；>30% 且集中在特定 fbp/pass 时，结合游戏画面判断是"正常预渲染/离屏 RT"还是坐标转换错误。注意离屏 RT（fbp 非显示缓冲）的图元 bbox 落在 640×448 外是**正常**的，需结合 fbp 是否为显示缓冲（B4/B1 的 display fbp 判定）解读。 |
+| ③ 零面积/退化占比 | 严格 float 零叉积（=定点共线）+ sprite 重合；无 epsilon。 | `zeroTri%`、`degenSpr%`；>30% 异常时看 Top3 pass 与 primType（常见于 tristrip 退化三角形、全屏 quad 被错误拆分）。 |
+| ④ 正反绕序比 + Top3 pass | GS 无背面剔除，绕序不是剔除率；Top3 按完整状态签名聚合。 | `wind pos/neg/zero` 与 `posPct`；Top3 的 type/fbp/zbp/tbp/tme/abe/atst/ztst/sc。若某 pass 绕序单边占绝对多数且与画面翻转/缺失相关，再查坐标/顶点顺序转换；否则仅作基线存档。 |
+| 附：`[gsq2]` draws 口径 | 已坐实 = flush 时 `m_runPrims.size()`（`7671`），不含 skip/deferred/未凑齐顶点；`build_ms/submit_ms` 是时间不是计数（§4.1）。 | 同窗口内 `appended` 与 gsq2 draws 应近似相等（统计窗口/帧边界不同会有小幅错位）；若持续显著不等，说明 flush 时机或 deferred 量异常，`skipGs/deferredCopy` 可解释差值。 |
+
+基线量级参考（`run_r7b_run_err.log`，任务书给定）：稳态窗 draws=253,922..295,438、submit_ms=2816..3298，约 11–12 帧/窗 → 单帧约 2.1–2.7 万 appended；`gpuPrims=8,326,506 / presents=270 ≈ 30,839 prims/present`（B1 DX11 侧口径，含后端合并/展开差异，不能与前端 draws 直接相除下结论）；`vfunc taken=1,603,648 / 270 ≈ 5,940 次 VU1/帧`（B3 口径）。
+
+---
+
+## 6. 给总控的实跑建议
+
+1. 串行实跑（B1–B5 并行改码期间不要由本代理启动）：
+   ```powershell
+   $env:PS2X_GS_AUDIT="1"
+   # 可选：$env:PS2X_GS_AUDIT_EVERY="30"   # 若想更快出窗；默认 60 渲染帧
+   # 用既有 capture_game.ps1 / runner 跑 30–60s（建议覆盖：标题/菜单 + 实际关卡战斗）
+   ```
+   日志搜 `[gs:audit]`。若 stderr 被重定向到 NUL，`ps2xSafeLog` 仍写原始 stderr 副本（`ps2_runtime.cpp:1430-1448`），基线 err 日志已证明可见；必要时加 `PS2X_VERBOSE_LOG=1`。
+2. 判读顺序：先看 `appended` 与同窗 `[gsq2] draws` 是否对得上（验证口径）；再看 `dup%`（<5% 排除重复提交，>15% 坐实放大）；然后 `off640%/offScissor%`、`zeroTri%/degenSpr%`、`wind`；最后用 `pass#1..3` 把异常比例落到具体 type/fbp/tbp/状态。
+3. 若 `dup` 高但 Top3 分散：优先怀疑 DMA/重放（B4）或 VU1 重复 kick（B3），本审计的 `gifPkt` 分布可与 B3 的 `vfunc`/`primHist` 交叉。
+4. 若 `off640` 高且集中在非显示 fbp：大概率是离屏 RT 正常绘制，不应判为 bug；需 B4 的 display-fbp 信息联合过滤。
+5. 实跑结束后可关开关（不设环境变量即可，无需回滚代码——默认关且零行为变化）；代码保留供后续轮次复用。
+
+---
+
+## 7. 未验证项 / 已知限制
+
+1. **未实跑**：所有运行时比例（dup/off/zero/wind/Top3/gifPkt 中位数）均无实测值，红队视角下本报告不声称任何"已坐实放大"。
+2. **帧边界**：以 latch 的 `vsyncTick` 变化为准；若游戏在同一 vsync 内多次 latch（EeScheduler 条件触发），只结算一次，属预期；若存在"一帧多 latch 且中间无 vsync 变化"，图元会被合并到同一渲染帧（不影响 dup 率的帧内语义，仅影响帧粒度）。
+3. **屏外口径**：未解析 DISPLAY1/2 的 DX/DY/DW/DH 与放大倍率，640×448 是标准 NTSC 帧缓冲可见区近似；scissor 判定已单独给出。离屏 RT（fbp≠显示缓冲）的屏外 bbox 是正常现象。
+4. **哈希范围**：只覆盖顶点属性与 GS 状态寄存器，**不含纹素内容、CLUT、纹理坐标之外的采样参数**；"同哈希"表示提交几何/状态完全相同，不表示画面像素相同（纹理内容变化不会改变哈希）。
+5. **kick 口径**：`gifPkt` 是 GIF 包（processGIFPacket/native）粒度，不等于 VU1 XGKICK 指令次数；VIF1 GIF DMA 也计入。精确 XGKICK→图元分布需 B3 的 VU1 侧统计。
+6. **CPU 像素计数**：部分 rect/line 批量路径受 `isProbe` 门控（`gs_cpu_backend.cpp:2524` 等），非 probe 运行时 `[prof] pixels` 可能偏小；DX11 模式下 `[prof] prims/pixels/gs_ms` 恒为 0 是已知口径，不是回归。
+7. **并行编辑漂移**：`ps2_memory.cpp`、`ps2_vu1_core.cpp`、`vu1_func.inc`、`ps2_runtime.cpp`、`gs_cpu_backend.cpp` 等为 B1/B3/B4 并行修改文件，本报告引用的行号基于 2026-12-17 11:05 前后工作副本；若总控合并后行号变化，以符号名（`ps2_gs_front_stats`、`[gsq2]`、`g_profPrims`、`processGIFPacket`）为准。
+8. 未做全量 `cmake --build`（任务禁止）；仅单 TU 编译通过。链接期/运行期问题（如未解析符号）单 TU 编译无法覆盖，但本改动只使用同文件已有的类型/函数（`GSVertex/GSDrawState/GSScissorReg/ps2xSafeLog/std::getenv` 等），无新外部依赖。
+
+---
+
+## 8. `git diff --name-only` 原始输出
+
+### 8.1 子模块 `PS2Recomp`（`git -C PS2Recomp diff --name-only`）
+
+```
+ps2xIOP/src/spu2/spu2_mixer.cpp
+ps2xIOP/src/spu2/spu2_state.cpp
+ps2xRecomp/include/ps2recomp/code_generator.h
+ps2xRecomp/src/lib/code_generator.cpp
+ps2xRecomp/src/lib/function_emitter.cpp
+ps2xRecomp/src/lib/ps2_recompiler.cpp
+ps2xRuntime/CMakeLists.txt
+ps2xRuntime/include/ps2_runtime.h
+ps2xRuntime/include/runtime/ee_scheduler.h
+ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+ps2xRuntime/src/lib/gs/gs_frontend.cpp
+ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp
+ps2xRuntime/src/lib/probe_ae.cpp
+ps2xRuntime/src/lib/ps2_memory.cpp
+ps2xRuntime/src/lib/ps2_runtime.cpp
+ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+ps2xRuntime/src/lib/vu/vu1_func.inc
+ps2xRuntime/src/main.cpp
+```
+
+其中**本代理只修改了 `ps2xRuntime/src/lib/gs/gs_frontend.cpp`**（+587/-11）；其余为 B1/B3/B4/B5 等并行子代理或既有未提交改动，本代理未触碰。
+
+### 8.2 外层仓库 `ApeEscape3_Recomp`（`git diff --name-only`）
+
+```
+CMakeLists.txt
+PS2Recomp
+config.toml
+tools/clang_recomp/CMakeLists.txt
+tools/fix_hidden_entries.py
+tools/split_returns.txt
+```
+
+`PS2Recomp` 为子模块指针变更（含上述子模块内改动）；外层其余文件非本代理修改。
+
+---
+
+## 9. 关键文件:行号速查（合并后以符号为准）
+
+- 审计模块：`gs_frontend.cpp:63-531`（开关 66-86；哈希 146-199；逐图元 243-335；帧结算 337-383；输出 385-491；帧 tick 493-530）
+- 埋点：latch/frameTick `3352`；GIF 包 `5138`；native 包 `5653`；deferred `6626`；queueDraw 入口 `7015`；skip `7619`；append `7643`
+- gsq2 计数：`g_gqDraws` 累加 `7671`；stats exchange `2258`；`[gsq2]` 打印 `ps2_memory.cpp:1605`
+- deferred 提交：`2551-2558`（Submit 在 2558），调用点 `3005、7712`
+- 后端选择：`2882-2901`；Present：`3504`
+- CPU 光栅：`gs_cpu_backend.cpp:926-943`（prims 937）、`1976-1984`（pixels 1984）；`ps2_runtime.cpp:10819-10827`
+- SubmitRun 默认循环：`gs_backend.h:27-37`
+- XGKICK→GIF：`ps2_vu1_core.cpp:2461`、`vu1_func.inc:6519/6536`（B3 域，行号可能漂移）
+
+===== END FILE =====

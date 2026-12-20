@@ -1,0 +1,439 @@
+﻿===== FILE: w1_report.md | Size=20497 | Hash=4877553F33A5 =====
+# W1 呈现管线组报告：DX11 呈现路径紫屏排查与修复
+
+- 工人：W1（呈现管线组）
+- 时间：2026-12-16
+- 授权改动文件（仅这两个）：
+  - `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp`
+  - `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp`（仅 present/upload/frame 段）
+- 纪律：未运行 `cmake --build`、未启动游戏（总控统一编译/实跑）；未改任何只读文件。
+
+---
+
+## 0. 一句话结论
+
+**DX11 呈现代码本身不可能合成出整屏洋红/紫色**：它的清屏色是黑色、纹理是 `R8G8B8A8`、后缓冲是 `B8G8R8A8`、未绑定 SRV 采样结果为 0（黑），全文件没有任何 `255,0,255` 常量。整屏紫粉最可能来自**上游喂给 `ps2xSdlUploadFrame` 的就是洋红兜底帧**——`ps2_runtime.cpp:1977-1985` 在 `copyLatchedHostPresentationFrame` 失败时整屏填 `(255,0,255,255)`；17:09 旧构建日志显示 GS `prims=0 pixels=0`、游戏卡在早期 EE，与“从未 latch 到宿主呈现帧”一致。该问题属于 GS 前端/PSM/帧供给（W2/W3/W4），**不是 DX11 交换链或着色器的通道错误**。
+
+本次仍修复了 DX11 路径上 4 个有实据的真实缺陷（它们会造成画面拉伸/黑边/旧帧残留/上传被 Vulkan staging 卡死，但**不会**造成均匀紫屏），并补齐了可区分“初始化失败 / 无帧 / 洋红兜底 / 正常帧”的日志。
+
+> 注意：17:17 构建之后没有任何带 `PS2X_DX11=1` 的运行日志（`_diag/org_repro_*.log` 是 17:26 另一次未设 DX11 环境的复现，`org_repro_err.log` 仅 400 字节、无 `[dx11p]`）。因此“紫屏=上游洋红兜底”目前是**强证据推断**，需总控按第 5 节实跑确认。
+
+---
+
+## 1. 紫屏根因证据链（只读文件，未改动）
+
+### 1.1 洋红兜底帧的产生点
+
+`PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp:1968-1999`
+
+```cpp
+if (!rt->gs().copyLatchedHostPresentationFrame(s_scratch, width, height,
+                                               &displayFbp, &sourceFbp,
+                                               &usedPreferredDisplaySource))
+{
+    if (ps2xSdlActive()) // SDL-FE
+    {
+        std::vector<uint8_t> magenta(static_cast<size_t>(FB_WIDTH) * FB_HEIGHT * 4u);
+        for (size_t i = 0; i < magenta.size(); i += 4u)
+        {
+            magenta[i + 0] = 255u;   // R
+            magenta[i + 1] = 0u;     // G
+            magenta[i + 2] = 255u;   // B
+            magenta[i + 3] = 255u;   // A
+        }
+        ps2xSdlUploadFrame(magenta.data(), FB_WIDTH, FB_HEIGHT, FB_WIDTH * 4u); // :1985
+    }
+    ...
+    return;
+}
+```
+
+`FB_WIDTH=640`、`FB_HEIGHT=512`（`ps2_runtime.cpp:1465-1466`）。
+
+### 1.2 `copyLatchedHostPresentationFrame` 失败条件
+
+`PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp:4461-4474`
+
+```cpp
+std::lock_guard<std::mutex> lock(m_presentationMutex);
+if (!m_hasHostPresentationFrame || m_hostPresentationFrame.empty())
+{
+    outPixels.clear();
+    outWidth = 0u; outHeight = 0u;
+    ...
+    return false;          // ← 从未 latch 到宿主帧
+}
+```
+
+以及行 4494-4507 的行边界校验失败也会 `return false`。即：**GS 没有产出可拷贝的宿主呈现帧时，运行时主动上传洋红**。
+
+### 1.3 另一个洋红来源：未知 PSM 的逐像素哨兵
+
+- `gs/ps2_dx11_gs_backend.cpp:382`、`:480`、`:520`：`return 0xFFFF00FFu;`
+- `gs/gs_cpu_backend.cpp:2181`、`:2239`、`:3582`
+- `gs/vk/gs_draw.frag:96`、`:193`、`:233`
+
+小端内存下 `0xFFFF00FF` 即字节 `FF 00 FF FF`（R=255,G=0,B=255,A=255）。若 GS 光栅/纹理转换走到未知 PSM 分支，画面也会是洋红。这属于 W2（DX11 光栅后端）/W3（GS 前端与 CPU 后端）范围。
+
+### 1.4 旧运行日志的旁证（17:09，旧构建，尚无 DX11 接线）
+
+`build_helpers/run_dx11p2_err.log`：
+
+- 第 35 行起连续 `[prof] fps=3~4 ... gs_ms=0.00 xfer_ms=0.00 prims=0 pixels=0`，EE 每帧约 430~570ms；
+- `[fxc] classicFrames=6 ... rgbaOk=6`（后续递增到 18），说明经典帧上传/取帧链路在跑，但 GS 没有任何图元/像素产出。
+
+这与“游戏卡在早期启动、GS 未 latch 帧 → 洋红兜底”一致。注意：该日志没有 `[frame:upload]` 尺寸变化行（该日志有门控），**不能仅凭此日志断定当时上传的就是洋红**；本次新增的 `[sdl-frame] upload ... uniform=yes rgba=(255,0,255,255) <== MAGENTA FALLBACK` 会在下一次实跑直接证实/排除。
+
+### 1.5 为什么 DX11 路径不会把正常帧“变成”均匀紫粉
+
+- 清屏色为黑：`ps2_dx11_present.cpp:446-448`（`clear={0,0,0,1}`，`ClearRenderTargetView` 清整个后缓冲，与 viewport 无关）。
+- 纹理格式 `DXGI_FORMAT_R8G8B8A8_UNORM`（`ps2_dx11_present.cpp:246`），后缓冲 `DXGI_FORMAT_B8G8R8A8_UNORM`（`:129`），D3D11 自动做 R/B 交换；CPU 帧确为 RGBA（Vulkan 源图同样是 `VK_FORMAT_R8G8B8A8_UNORM`，`ps2_sdl_platform.cpp:470`）。
+- 混合状态：本设备/上下文为该文件私有，从未调用 `OMSetBlendState`，D3D11 默认 BlendEnable=FALSE，alpha 不参与混合，PS2 帧 alpha=0 也不会透出底色。
+- 未绑定 SRV 时像素着色器采样返回 0（黑），且本次修复后 null 帧根本不 Draw（见 2.4）。
+- 全文件无 `255,0,255` / `0xFF00FF` 常量；洋红只可能来自 CPU 帧内容。
+- 通道顺序错误只会让正常画面 R/B 互换（偏色），不可能把任意非洋红画面变成**整屏均匀**洋红；且洋红 R=B 对称，通道交换对它无影响。
+
+---
+
+## 2. 本次改动清单（文件:行号，均为改后行号）
+
+### 2.1 `ps2_dx11_present.cpp`
+
+| 位置 | 改动 | 依据 |
+|---|---|---|
+| `:37-40` | 新增 `int ps2xGfxGetAspectMode();`（C++ 链接，定义在 `config/ps2x_config.cpp:459`） | DX11 几何需与 Vulkan 一致 |
+| `:71-90` | VS 增加 `cbuffer VsConstants`（`uvScale.xy`），UV 乘以裁剪系数 | 旧代码 UV 恒为 0..2，无法裁掉 640×512 帧底部 64 行黑边 |
+| `:144-155` | Feature Level 列表 11_1/11_0/10_1/10_0，仅在 `E_INVALIDARG` 时退到 11_0 起；失败打印 HRESULT | HD4400 为 FL11_0；Release 构建无 `_DEBUG`（已核对 `compile_commands.json`，无 `/D_DEBUG`、有 `/DNDEBUG`），不会因调试层缺失失败 |
+| `:159-174` | `GetBuffer`/`CreateRenderTargetView` 失败打印 hr 并返回 false（原来静默 return） | 区分初始化失败 |
+| `:210-221` | 新建 16 字节动态 VS 常量缓冲，失败有日志 | UV 裁剪需要 |
+| `:227-268` | `ensureTexture` 失败打印 hr；成功打印 `dynamic texture WxH` | 区分纹理创建失败 |
+| `:270-313` | `resizeSwapchain` 改为返回 bool：`ResizeBuffers`/`GetBuffer`/`CreateRenderTargetView` 任一失败都打印 hr 且**不更新** `swapW/H`；RTV 为空时下次仍会重建；成功打印尺寸 | 旧代码忽略 `ResizeBuffers` 返回值，失败后仍把 W/H 写成新值，导致永不重试且可能对空 RTV 清屏 |
+| `:328-340` | 新增导出 `ps2x_dx11_present_last_rect()`，返回最近一次 letterbox 目标矩形与交换链尺寸 | 供平台层同步 FEAT-PICK 鼠标映射 |
+| `:345-359` | 入口增加 `resizeSwapchain`/RTV 有效性检查，失败返回 0 让调用方回退 Vulkan | 旧代码 RTV 为空时仍 `OMSetRenderTargets(1,&null)` + Clear，存在空指针风险 |
+| `:361-386` | 仅当 `rgba && w && h` 时建纹理/Map/上传；`ensureTexture` 或 `Map` 失败打印并返回 0（回退 Vulkan）；Map 行跨距用 `mp.RowPitch`，源跨距用 `strideBytes` | 旧代码 Map 失败被静默吞掉，随后仍 Draw 旧纹理/空纹理并返回 1，调用方误以为 DX11 成功 |
+| `:388-441` | 裁剪与 letterbox 几何重写：`cropW/cropH=min(valid,frame)`；aspect 模式与 Vulkan 完全一致（2=16:9，3=1.6，4=源比例，其余含 fill=mode1 均 4:3）；`uMax/vMax=crop/frame` | 旧代码用 `validW/validH` 当视口宽高比但 UV 仍采样整幅 640×512，导致纵向压缩+底部黑带；且未实现 aspect 模式。本机 ini 为 `aspect=fill`，`fill→mode1`（`ps2x_config.cpp:299`），Vulkan 对 mode1 强制 4:3（`ps2_sdl_platform.cpp:2670-2678`） |
+| `:443-467` | 视口设为目标矩形；每帧更新 VS CB；显式 `VSSetConstantBuffers` | 与 Vulkan blit 目标矩形一致 |
+| `:469-479` | **只有本帧成功上传才 Draw**；null 帧只清黑、不采样旧纹理；Draw 后解绑 SRV | 旧代码 null 帧会用旧 SRV 再画一次（与“null=清黑”的注释及 Vulkan 无帧分支不符） |
+| `:481-495` | `Present` 失败打印 hr（一次性）；`DXGI_ERROR_DEVICE_REMOVED/RESET` 时置 `ok=false`，返回 0 回退 Vulkan | 旧代码完全忽略 Present 失败/设备丢失 |
+| `:497-525` | 记录 last rect；首帧打印 `tex/crop/valid/swap/aspect/dst/uv/interval`；无帧时节流打印 `no CPU frame ... clear+present black` | 区分“初始化成功但无帧”与“正常出帧” |
+| `:527-528` | 每 300 次 present 计数日志保留 | 原有 |
+
+### 2.2 `ps2_sdl_platform.cpp`
+
+| 位置 | 改动 | 依据 |
+|---|---|---|
+| `:51` | 新增 `extern "C" ps2x_dx11_present_last_rect` 声明 | 与 DX11 文件导出匹配 |
+| `:240-241` | `reset()` 中补 `validW=validH=0` | 旧代码重置了 frameW/H/hasFrame 却漏了裁剪区，重初始化后可能残留旧 valid 值 |
+| `:2362-2468` | `ps2xSdlUploadFrame` 重排：**先写 `cpuFrame` 并置 `hasFrame`，再 best-effort 写 Vulkan staging**；staging 失败只告警一次，不再提前 return | 旧代码 `EnsureStagingBuffer` 失败即 return（`:2370-2373` 旧行号），`cpuFrame` 根本不更新；DX11 路径只依赖 cpuFrame，却被 Vulkan staging 分配（lavapipe）卡死，表现为一直无帧/黑屏 |
+| `:2425-2467` | 新增上传诊断：前 3 帧及每 300 帧全量扫描，打印 `uniform=yes/no` 与首像素 RGBA；若为 `(255,0,255)` 明确标注 `MAGENTA FALLBACK` | 直接区分“运行时洋红兜底”与“真实 GS 内容”，日志为真实字节扫描，无臆造 |
+| `:2505-2538` | DX11 分支统一接收返回值；成功后通过 `ps2x_dx11_present_last_rect` 把目标矩形写入 `presentDstX/Y/W/H`、`presentSwapW/H`（FEAT-PICK 鼠标映射）；失败则落入原 Vulkan 流程 | 旧 DX11 分支直接 return，`presentDst*` 原子量保持 0，DX11 模式下鼠标拾取/灯效坐标映射失效（消费点 `:2260-2294`） |
+
+未改动：Vulkan 几何/blit 参考实现（`:2660-2717`）、事件循环、关闭处理、`ps2xSdlPresent` 的其余部分。
+
+---
+
+## 3. 调用链与时序核对（任务要点 3、5）
+
+- 唯一 `ps2xSdlPresent()` 调用点：`ps2_runtime.cpp:10437`；其前一行 `:10436` 正是 `ps2xSdlSetPresentRegion(presentWidth, presentHeight)`，顺序正确。
+- `presentWidth/Height` 默认 640/448（`ps2_runtime.cpp:9519-9520`），RD 接管时由 `ps2xRdGetPresentSize` 覆盖（`:9544-9546`）；上传缓冲恒为 640×512（`ps2_runtime.cpp:2210-2211`，FB 定义 `:1465-1466`）。因此 validH=448 < 纹理高 512，DX11 必须裁剪 UV（本次已修）。
+- DX11 激活时，FXC 合成分支（`ps2_runtime.cpp:10350` 条件含 `!ps2x_dx11_present_active()`）与 level-hold 分支（`:10402` 同样排除）均不进入，最终都走 `:10426-10449` 的经典 present：SetRegion→Present→`ps2xSdlForcePoll()`（`:10444`）。窗口消息/关闭仍由该 poll 处理，DX11 提前 return 不影响事件泵。
+- `ps2xSdlUploadFrame` 只写 cpuFrame（及 Vulkan staging），不直接 present；present 每帧从 cpuFrame 上传到 DX11 动态纹理（`ps2_sdl_platform.cpp:2510-2511` → `ps2_dx11_present.cpp:361-386`）。
+- `hasFrame` 初值 false（`:164`），首次上传后置 true（`:2393`）；null 帧时 DX11 清黑并 Present，`Present(interval=1)` 最多阻塞一个 vsync，不在循环里空转；present 由运行时帧节拍驱动（17:09 日志约 3-4fps 是 EE 慢，不是 present 死循环）。
+
+---
+
+## 4. 初始化/交换链合法性核对（任务要点 1）
+
+- `DXGI_FORMAT_B8G8R8A8_UNORM`、`BufferCount=2`、`DXGI_SWAP_EFFECT_DISCARD`、`SampleDesc.Count=1`、`Windowed=TRUE`、`RefreshRate=0/1`（Numerator=0/Denominator=1 表示不指定）在 Intel HD 4400（Haswell，FL11_0）Win10 上均合法。
+- Feature Level：列表含 11_1，HD4400 不支持 11_1 时 `D3D11CreateDeviceAndSwapChain` 会返回其支持的最高级别（11_0）并 S_OK；代码另在 `E_INVALIDARG` 时去掉 11_1 重试（`:148-150`）。
+- 窗口由 SDL 以 `SDL_WINDOW_VULKAN` 创建（`ps2_sdl_platform.cpp:1705`），但 Win32 HWND 本身是普通窗口；Vulkan instance/surface 在 `:1350-1370` 创建，**Vulkan swapchain 在 InitVulkan 末尾 `:1537` 就被 eager 创建**（`CreateSwapchain`）。DX11 模式下 `ps2xSdlPresent` 在 Vulkan 提交前提前 return，Vulkan 从不 Present。DXGI 与 Vulkan surface/swapchain 共用同一 HWND 在“仅一方 Present”时通常可共存，但**这是唯一无法静态排除的初始化风险**：若 `[dx11p] device+swapchain failed` 出现 HRESULT（如 `0x887A0005`/`0x887A0001`/`0x887A002D`），即指向 HWND 共享/驱动问题。
+- 依赖：`ps2xSdlActive()` 要求 Vulkan device 非空（`:1780-1783`）。bat 用 `VK_ICD_FILENAMES=C:\Tools\mesa\x64\lvp_icd.x86_64.json`（`启动游戏_DX11.bat:28`）；若 lavapipe 初始化失败，SDL 前端整体不 active，DX11 也不会运行（17:09 日志证明该环境当时可初始化）。
+
+---
+
+## 5. 建议总控实跑验证点（按顺序看 stderr）
+
+用 `启动游戏_DX11.bat` 实跑并保留完整 stderr（建议重定向到文件），预期顺序：
+
+1. `[dx11p] active check: PS2X_DX11=1`
+2. `[dx11p] present ready (fl 11_0, 1600x900, interval 1)`
+   - 若出现 `device+swapchain failed: 0x........`：记录 HRESULT，属 HWND 共享/驱动/调试层问题；当前会自动回退 Vulkan（返回 0）。
+3. `[sdl-frame] upload #1 640x512 stride=2560 ... uniform=yes rgba=(255,0,255,255) <== MAGENTA FALLBACK ...`
+   - **若出现这一行**：紫屏根因在上游（GS 未 latch 帧 / 未知 PSM），DX11 只是忠实显示。请 W2/W3/W4 沿 `copyLatchedHostPresentationFrame`（`gs_frontend.cpp:4454`）与 `0xFFFF00FF` PSM 哨兵（`ps2_dx11_gs_backend.cpp:382/480/520`）继续。
+   - 若 `uniform=no` 且首像素是正常游戏色，但屏幕仍紫：再查后缓冲/颜色空间（见第 6 节），并截图对比 Vulkan 路径。
+4. `[dx11p] first frame: tex=640x512 crop=640x448 valid=640x448 swap=1600x900 aspectMode=1 dst=200,0 1200x900 uv=(1.000,0.875)`（数值随窗口/配置变化）。
+   - 重点看 `crop` 与 `uv`：底部 64 行应被裁掉，画面不应纵向压缩或带黑底带；4:3 左右黑边居中。
+5. 拖动/最大化窗口：出现 `[dx11p] swapchain resized to WxH`，画面不拉伸、不花屏。
+6. 鼠标移动/点击：FEAT-PICK 坐标映射应正常（`presentDst*` 已同步）。
+7. 若一直只有 `[dx11p] no CPU frame (hasFrame=false)`：说明 `ps2xSdlUploadFrame` 未被调用或被前置条件挡住；本次已移除 staging 失败的提前 return，若仍无上传，问题在运行时帧供给（`UploadFrame`/RD 接管分支，`ps2_runtime.cpp:9523-9554`）。
+8. 关闭窗口：应正常退出（事件 poll 在 present 之后由 `ps2xSdlForcePoll` 执行）。
+
+---
+
+## 6. 未证实假设 / 越界发现（交总控或对应工人，本次未改）
+
+1. **Vulkan swapchain 与 DX11 共用 HWND 的初始化冲突**：Vulkan swapchain 在 `ps2_sdl_platform.cpp:1537`（InitVulkan）eager 创建。若实跑证明 DX11 建交换链失败且 HRESULT 指向窗口占用，可选修复（超出“present/upload/frame”段，需总控决策）：当 `PS2X_DX11=1` 且 `PS2X_SDL_RD=0` 时，在 InitVulkan 中跳过 `CreateSwapchain`（保留 instance/surface/device，因 rdgfx/平台层可能依赖），或在 DX11 初始化前销毁 Vulkan swapchain。需 W2/平台组评估对 rdgfx/FSR 的影响。
+2. **颜色空间差异**：Vulkan 交换链优先 `VK_COLOR_SPACE_SRGB_NONLINEAR_KHR`（`ps2_sdl_platform.cpp:622-627`），DX11 用 `B8G8R8A8_UNORM`（非 sRGB，`:129`）。两者 gamma 表现可能不同（DX11 略暗/对比不同），但不会产生紫屏；若实跑反馈颜色发暗，可评估改用 `DXGI_FORMAT_B8G8R8A8_UNORM_SRGB`（需同步 shader 输出语义）。
+3. **采样过滤**：DX11 用 `D3D11_FILTER_MIN_MAG_MIP_POINT`（`:193`），Vulkan blit 用 `VK_FILTER_LINEAR`（`ps2_sdl_platform.cpp:2716`）。放大时锐度不同，非缺陷，未改。
+4. **GS 未知 PSM 哨兵 `0xFFFF00FF`**：`ps2_dx11_gs_backend.cpp:382/480/520`、`gs_cpu_backend.cpp:2181/2239/3582`、`gs_draw.frag:96/193/233`。若 `[sdl-frame]` 显示洋红但 `copyLatched` 成功（即帧内容本身是洋红），应转 W2/W3 查 PSM 转换与 GS 帧缓冲格式。
+5. **17:26 的 `_diag/org_repro_*` 截图/日志不能代表 DX11 路径**：该次运行未设 `PS2X_DX11`（日志无 `[dx11p]`，且进程早期退出），截图中游戏窗口为黑色，未捕捉到紫屏。
+6. 旧 17:09 日志中 EE 每帧 ~480ms、GS 零图元，说明游戏当时可能根本没跑到 GS 绘制（启动卡死/异步 VIF1/EEDC 时序问题，bat 开启了 `PS2X_GS_ASYNC=1 PS2X_VIF1_ASYNC=1 PS2X_EEDC=1`）。这属于 W3/W4 范畴；即使 DX11 呈现完全正确，GS 不产出帧时用户看到的仍是洋红兜底。
+
+---
+
+## 7. 任务要点逐条回执
+
+1. 交换链参数/FL/回退/窗口共用：见第 4 节；参数合法，FL 回退已加固，HWND 共用为唯一未排除风险（第 6.1）。
+2. 纹理上传→采样→输出、全屏三角形/viewport/letterbox、D3D 状态：通道与 alpha 正确（1.5）；VS/UV/裁剪/几何已修（2.1）；blend/depth/IA/rasterizer/sampler/SRV 解绑均正确（默认 opaque、无 depth、null input layout、TRIANGLELIST、draw 后解绑 SRV）。
+3. upload/present 时序、frameW/H、validW/H、hasFrame、resize、调用频次：见第 3 节；reset 漏清 valid 已修（2.2），resize 失败处理已修（2.1）。
+4. hasFrame=false 行为：null 帧清黑并 Present，不再采样旧纹理；Present 不卡死、不空转（2.1、第 3 节）。
+5. 与 runtime 调用链匹配：SetPresentRegion 在 Present 前一行，参数 640×448 vs 上传 640×512，裁剪已对齐（第 3 节）。
+6. 日志：初始化成功/失败、纹理、resize、首帧、无帧、Present 失败、上传洋红扫描均已补齐，全部基于真实返回值/字节，无伪造。
+
+---
+
+## 8. 第二轮补充（2026-12-16 晚，文档对照审计后）
+
+> 完整内容见同目录 **`w1_doc.md`**。本节只记录对本报告结论的更正与新增改动。
+
+1. **洋红兜底结论已部分过时**：当前工作区 `ps2_runtime.cpp:1985-1996`（FIX-W4）已把“失败即整屏 255,0,255”改为：默认上传黑帧一次（`:2029-2055`），已有真实帧时保留旧帧（`:2015-2023`），洋红仅在 `PS2X_NOFRAME_MAGENTA=1` 时恢复。但 `ps2_runtime.cpp` 修改时间 18:04:06 晚于 `ps2EntryRunner.exe` 18:03:48，**当前 exe 很可能不含该修复，必须重编后再验证**。
+2. **新增 DX11 失败生命周期修复**（详见 w1_doc.md 第 5 节）：
+   - 一次性 `tried` 闩锁 → 四态机（Never/Ok/Permanent/Transient）+ 120 帧退避、最多 10 次重试（`ps2_dx11_present.cpp:48-190,224-367`）；
+   - 初始化失败释放全部部分资源（`releaseAll` `:109-128`），VS/PS/sampler/rast/CB 创建 HR 全部检查（`:296-360`）；
+   - 设备丢失/Present/Resize/Map 失败可拆链重建并限流日志（`:400-491,574-590,691-707`）；
+   - 新增 `ps2x_dx11_present_last_error()`（`:523-528`）与 `ps2x_dx11_present_shutdown()`（`:531-545`），后者在 `ps2_sdl_platform.cpp:2897-2901` 窗口销毁前调用；
+   - 平台侧 DX11 回退 Vulkan 不再静默：前 3 次/每 300 次打印 last_error（`ps2_sdl_platform.cpp:2543-2559`）；
+   - 新增诊断钩子 `PS2X_DX11_FAIL_TEST=init|shader`（`ps2_dx11_present.cpp:235-242,311-312`）。
+3. **语法检查**：两个文件经 `cl /Zs`（compile_commands.json 原参数 + vcvars64）均退出码 0；平台文件仅余既有 C4819（`:2127` 原有中文注释）。
+4. **仍未解决（超出 W1 范围）**：全工程无玩家可见 renderer failure 文案（无 MessageBox/ImGui 错误面板），对照文档 §8.11（行 870）/§15.4（行 1462-1470）缺失；GS 后端 `ps2_dx11_gs_backend.cpp:382/480/520` 洋红哨兵、`:939-941` 一次性闩锁、`:952-956` WARP 隐式软降级、`:966-984` shader 失败泄漏，建议 W2/W3 同构处理。
+
+===== END FILE =====
+===== FILE: w10_report.md | Size=17116 | Hash=4A1B01020E36 =====
+# W10 报告：电影缺失/黑屏攻坚 — VFI 路径解析 & 游戏侧 movie 路径审计
+
+- 日期：2026-12-16
+- 范围：只读审计（未改源码、未编译、未运行游戏）
+- 工程根：`C:\Users\nb\Doubao\chats\2026-12-16\new-chat`
+- 运行时：`ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib`
+- 重编译源码：`ApeEscape3_Recomp\recomp_source`（23,243 个 .cpp）
+- 日志：`_diag\run_r5final2_err.log`、`_diag\run_r5fix_err.log`
+- 实盘 ISO：`C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso`（SCAJ_201.44，2.06 GB）
+
+---
+
+## 0. 结论摘要（TL;DR）
+
+1. **`g/` 不是区域/语言前缀，也不是盘上真实目录。** 它是 `debug/hk/...` 被砍掉前 4 个字符 `debu` 后剩下的尾巴（`debug/` → `g/`）。Asia 版 ELF 里电影路径格式串是 **`debug/%s/movie/new_%s.str`**（文件偏移 `0x5945F8` / VA `0x6935F8`），全 ELF 不存在 `g/hk` 或独立的 `g/%s` 串；ISO9660 根目录也没有 `g/` 目录。
+2. **目标文件在 VFI 中确实存在**：`debug/hk/movie/new_dolby_pl2.str`，1,968,128 字节，ISO LSN 301939（DATA.BIN LSN 3413，VFI 共 3997 文件/266 目录）。US 黄金日志里同名文件 `debug/us/movie/new_dolby_pl2.str` 也成功打开（1,968,128 B，LSN 301578）。
+3. **`VfiArchive::find()` 没有任何 `debug/`↔`g/` 前缀重写或别名表**：只做小写化、反斜杠、去 `cdrom0:/host0:` 前缀、去前导斜杠/`;1`；`.sz` 回退和“按文件名”回退都救不了带目录的 `g/hk/movie/...`（文件名回退拿 basename 与整条 norm 比较，必然不等）。
+4. **日志中没有任何 movie 目录枚举**：两次运行对 movie 都只有直接 Open 失败一行（`run_r5final2_err.log:528`、`run_r5fix_err.log:514`）。任务背景里“成功打开 debug/hk/...”实际是 op 0x09/0x0B 的 Getstat/ReadPath，**不是** CID1 Open；这两次运行里唯一的 Open 就是失败的电影文件。
+5. **最小运行时解封点**：`RPC.cpp:2621`（case 0x03 调 `find` 处）或 `VfiArchive.h:596-685` 的 `find()` 内，在精确匹配失败后增加“截断前缀修复”：当 norm 以 `g/` 开头（或更一般地是 `debug/` 的 1–4 字符后缀）时，用 `debug/` + norm 重试，且仅在候选真实存在时采用。已验证候选 `debug/hk/movie/new_dolby_pl2.str` 存在。
+6. **根因仍需一次带包字节的 trace 区分**：是 Asia 版 Open 包路径偏移不同（路径实际在 `src+0x1C`，运行时读 `src+0x20`，`debu` 落在前 4 字节），还是游戏侧字符串缓冲本身被平移 4 字节（recompiled sprintf/拼接 bug）。运行时已内置 `PS2X_CID1_TRACE=1`（`RPC.cpp:2559-2576`），本次日志未开启。
+
+---
+
+## 1. VfiArchive 实现与 `find(path)` 完整逻辑
+
+文件：`ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\Kernel\Stubs\VfiArchive.h`
+
+### 1.1 数据源
+
+- `initialize()`（`VfiArchive.h:417-544`）：
+  - 通过 `IsoDisc::instance().find("DATA.BIN")` 定位 DATA.BIN（Asia 盘实测 LSN **3413**；US 为 3576）。
+  - 读 DATA.BIN 前 63 扇区（129,024 B）VFI 索引，校验 `VFI\0` magic。
+  - 解析目录树表（`m_dirs`，`VfiArchive.h:466-484`）与文件记录表（`m_files`，`487-520`）。
+  - 每个文件的完整路径由目录链 `getDirPath()`（`764-785`）拼出，再经 `normalizeGamePath()` 小写化后存入 `m_filesByPath`（`504,517`）；目录同理存入 `m_dirsByPath`（`523-532`）。
+- 即：**查找键是 VFI 索引里的真实全路径（小写）**，不依赖 ISO9660 目录树；电影 `.str` 作为普通文件记录在 DATA.BIN VFI 内（非 `.sz` 压缩）。
+
+### 1.2 路径规范化 `normalizeGamePath()`（`VfiArchive.h:335-376`）
+
+按顺序：
+
+1. 去首尾空白（空格/Tab）；
+2. `\` → `/`，大写 A–Z → 小写（**大小写不敏感**）；
+3. 去设备前缀 `cdrom0:` / `host0:` / `cdrom:` / `host:`（仅前缀匹配，`351-360`）；
+4. 去前导 `/`（`363`）；
+5. 去版本后缀 `;1`（`366-370`）；
+6. 去尾部 `/`（`373`）。
+
+**没有**：`debug/`↔其他根目录的重写、`g/` 别名、盘符映射（除上述 4 个设备前缀）、语言/区域变量替换、相对路径 `..` 解析。
+
+### 1.3 `find(path)` 回退链（`VfiArchive.h:596-685`）
+
+输入先规范化为 `norm`（`601`），`requestedWithSz` 表示是否以 `.sz` 结尾（`602`）：
+
+1. **直接匹配** `m_filesByPath[norm]`（`605-609`）。
+2. **Fallback 1**：若请求不带 `.sz`，尝试 `norm + ".sz"`；命中则读 4 字节解压头并透明 inflate（`612-655`）。
+3. **Fallback 2**：若请求带 `.sz`，尝试去掉 `.sz`（`658-665`）。
+4. **Fallback 3**：遍历 `m_files`，用 **文件 basename**（`normalizeGamePath(f.name)`）与 `norm` 比较（`668-683`）：
+   - `nName == norm` 才返回；
+   - 或无 `.sz` 时 `nName == norm+".sz"`，再递归 `find()` 去 `.sz`。
+
+### 1.4 对 `g/hk/movie/new_dolby_pl2.str` 的实际处理
+
+- 规范化结果：`g/hk/movie/new_dolby_pl2.str`（全小写、无斜杠/设备前缀可去）。
+- 直接匹配：VFI 中只有 `debug/hk/movie/new_dolby_pl2.str`，**不命中**。
+- `.sz` 回退：`g/hk/movie/new_dolby_pl2.str.sz` 不存在；Fallback 2 不适用（无 `.sz` 后缀）。
+- Fallback 3：`f.name` 是 `new_dolby_pl2.str`，而 `norm` 是带目录的完整路径，字符串不等，**永远不会命中**。
+- 返回 `nullptr` → `RPC.cpp:2622-2626` 打印 `[CID1:Open] NOT FOUND` 并回 `result=-1`。
+
+> 注意：Fallback 3 只对“裸文件名请求”有效；任何带目录的错误前缀（如本次 `g/...`）都无法靠它兜底。
+
+---
+
+## 2. 游戏侧 movie 路径构造与 `g/` 前缀来源
+
+### 2.1 recomp_source 内无字符串字面量
+
+- 对 `recomp_source`（23,243 个 .cpp/.h）做大小写不敏感搜索：`movie`、`dolby`、`new_%s`、`/movie/`、`new_dolby` **均 0 命中**。
+- 原因与既有结论一致（见 `docs/SZ_PATHS.md:8`）：重编译产物里字符串不内联，路径以 `lui/addiu` 立即数地址形式出现（如 US 版 `debug/%s/` 在 `0x006EB358`、根缓冲 `0x006493C8`）。因此无法在 .cpp 文本里直接搜到 movie 路径。
+
+### 2.2 实际运行的 Asia ELF（SCAJ_201.44）字符串实证
+
+日志首行确认：`[AE3-ASIA] Asia build detected (elf=SCAJ_201.44 size=6157436)`。
+文件：`ApeEscape3_Recomp\boot_elf_from_iso.bin`（6,157,436 B，单 LOAD 段：file off `0x1000` → VA `0x100000`）。
+
+在 `.rodata` 中扫描到（文件偏移 `0x5945F8`，VA `0x6935F8`）：
+
+```
+debug/%s/movie/new_%s.str
+```
+
+其邻近字符串为 `/etc/credit`、`credit`、`/movie`、`dolby_pl2`、`advertise`、`scene01..12` 等，与电影表（`docs/HYPOTHESES.md:140`：movie table 20B 条目，dolby_pl2 512x384）吻合。
+
+- 全 ELF **没有** `g/hk` 字面量；所有 `g/%s` 命中都是 `debug/%s`（`0x57DB5C`、`0x5945FC`、`0x59BE04`、`0x5C437C`）或 `bg/%s`（`0x596FE1`、`0x5976B9`）的子串。
+- 即：**不存在“HK/TW/JP/US 对应 g/hk、debug/hk”的区域变量映射**。`%s` 是语言 ID（本次为 `hk`，与同次运行中大量 `debug/hk/...` 请求一致），根前缀固定为 `debug`。
+
+### 2.3 `g/` 是 `debug/` 被截掉 4 字节后的残尾
+
+```
+debug/hk/movie/new_dolby_pl2.str
+^^^^
+g/hk/movie/new_dolby_pl2.str      ← 日志实际收到
+```
+
+`debug/` 共 6 字符，去掉前 4 个 `debu` 正好剩 `g/`；后续 `hk/movie/new_dolby_pl2.str` 完全正确。这不是格式串选择问题（格式串产出的是完整 `debug/%s/...`），而是**路径起点相对真实字符串平移了 4 字节**。两种可能机制：
+
+- **(A) 包偏移问题**：Asia 版 Open 请求里路径实际位于 `src+0x1C`（头部比 US 多 4 字节/布局不同），运行时固定读 `src+0x20`（`RPC.cpp:2618`），于是跳过 `debu`。此时 `src+0x1C..0x1F` 应是 ASCII `debu`。
+- **(B) 游戏侧字符串缓冲被平移**：recompiled 的 sprintf/字符串拼接/指针计算把 `debug/hk/...` 写到了缓冲 `+4`（或指针多加 4），导致 `src+0x20` 处本身就是 `g/hk/...`；此时 `src+0x1C` 是头部字段而非 `debu`。
+
+区分方法：开启 `PS2X_CID1_TRACE=1`（`RPC.cpp:2559-2576`，会打印请求前 64 字节 hex）重跑一次到电影处，检查 `src+0x1C` 是否为 `64 65 62 75`（`debu`）。本次两份日志均未开启 trace（无 `req bytes` 行）。
+
+### 2.4 谁调用 CID1 op 0x03 Open
+
+- EE 侧发送函数据 `docs/CID1_SPEC.md:157` 与 `NOTES.md:414` 为 `sub_001DBD6C_0x1dbd6c.cpp`（US 地址 `0x1DBD6C`，pending `0x06`→done `0x86`）。**该 .cpp 当前不在 `recomp_source` 树中**（Glob/Grep 均无文件，仅文档引用），因此无法直接核对其 Asia 版字段布局。
+- 运行时入口：`RPC.cpp:2616-2677`（`case 0x03`）。路径取自 `src+0x20`（`2618`），`find` 在 `2621`；`.str` 电影会把描述符起始偏移设为 `0x800`（`2648-2664`），说明 Open 成功后的流读取逻辑已就绪，卡点仅在查找。
+- 探针侧同样按 `src+0x20` 取路径：`RPC.cpp:2547`（`cmdSize > 0x20 && (opcode==0x03||0x08)`）。
+
+### 2.5 US 版 / 其他区域命名对比
+
+- US 黄金运行（PCSX2 与早期 recomp）：`debug/us/movie/new_dolby_pl2.str` 成功，size=1,968,128，LSN=301578（`docs/HANDOFF.md:48-49`；`NOTES.md:1337-1338`）。
+- Asia 实盘 VFI（本次直接解析 ISO）：`debug/hk/movie/new_dolby_pl2.str`，size=1,968,128，ISO LSN=301939；同目录还有 `new_advertise.str`、`new_million.str`、`new_play01-06.str`、`new_rc4.str`、`new_scene01-12.str`、`blank.bin/.sbt`、`scene01-11.bin/.sbt`，共 40 个条目；目录 `debug/hk/movie`（VFI dir relOff 952）。
+- 命名规则跨区域一致：`debug/<lang>/movie/new_<name>.str`（US=`us`，Asia=`hk`；JP 应为 `jp`）。**不存在 `g/<lang>/movie` 这种真实布局**。
+
+---
+
+## 3. 运行时现有路径重写 / 映射检查
+
+### 3.1 `ae3_version_map.h`
+
+文件：`PS2Recomp\ps2xRuntime\src\lib\ae3_version_map.h`（共 74 行）。
+
+- 仅含 `ae3MapCode()`（25-35）、`ae3MapData()`（39-58）两个地址重映射，以及 sreg 镜像地址辅助（61-73）。
+- **没有任何 movie、路径前缀、字符串/区域相关映射**；`g_ae3AsiaBuild` 仅用于门控 US 专属补丁。
+
+### 3.2 RPC.cpp 内的路径处理
+
+- `case 0x03`（`RPC.cpp:2616-2677`）：除 `pathPtr = src+0x20`、`find`、`.str` 偏移 `0x800` 外，**没有任何前缀修正/别名/回退路径**。
+- 全文件搜索 `debug`/`prefix`/`alias`/`rewrite`：仅命中电影扫描探针（`RPC.cpp:2944` 匹配 `new_dolby_pl2.str`）与 `.str` 扩展名判断，无路径改写。
+- 唯一的通用规范化在 `VfiArchive.h:335-376`（见 1.2），不含 `g→debug`。
+
+### 3.3 建议的最小修复（仅建议，本轮未改代码）
+
+**方案 A（推荐，运行时解封，对机制 A/B 都有效）：在 VFI 查找层增加“截断前缀修复”，且只在候选真实存在时采用。**
+
+位置：`VfiArchive.h:596-685` 的 `find()`，在直接匹配（605）失败后、`.sz` 回退之前（或所有回退都失败后）加入：
+
+```cpp
+// 仅当请求路径首段是 "debug" 被截断的残尾（如 "g/"、"ug/"）时尝试补全
+// 例：g/hk/movie/new_dolby_pl2.str -> debug/hk/movie/new_dolby_pl2.str
+```
+
+实现要点：
+
+- 取 `norm` 第一个 `/` 前的段 `seg`；若 `seg` 是 `"debug"` 的非空前缀后缀（`"g"`、`"ug"`、`"bug"`、`"ebug"`），构造 `cand = "debug/" + norm`；
+- 仅当 `m_filesByPath.count(cand)`（或其 `.sz` 变体）为真时返回该条目，避免把真实缺失文件误判为存在；
+- 命中后可打印一条 `[VFI] prefix repair: '<raw>' -> '<cand>'` 便于验证。
+
+这样 `g/hk/movie/new_dolby_pl2.str` 会命中已验证的 `debug/hk/movie/new_dolby_pl2.str`（1,968,128 B），随后 `RPC.cpp:2660` 的 `0x800` 流偏移逻辑正常生效。
+
+**方案 B（更贴近根因，针对机制 A）：Open 包偏移探测。**
+
+位置：`RPC.cpp:2618`（及探针 `2547`）。当 `src+0x20` 取出的路径 `find` 失败时，依次尝试 `src+0x1C`、`src+0x18`：若该偏移处是可打印、NUL 结尾且以已知根（`debug/`、`cdrom` 等）开头的字符串，则改用它。若 trace 证实 `debu` 在 `+0x1C`，这是最忠实的修法（同时应核对 `CID1_SPEC.md:156-169` 中“Open path at +0x18”与运行时 `+0x20` 的文档矛盾——US 黄金日志证明 `+0x20` 在 US 包上可用，说明 Asia 包布局或文档其一有差异）。
+
+**方案 C（根因修复，需 trace/反汇编）：**
+
+- 若 trace 显示 `src+0x1C` 不是 `debu`（机制 B），则问题在游戏侧电影路径构造（sprintf 目标缓冲/指针平移）。可用反汇编器定位引用 VA `0x6935F8`（`debug/%s/movie/new_%s.str`）的函数（本次简单的 lui/addiu 配对扫描未命中，说明地址经 GP/指针表或非相邻指令加载），核对其 sprintf 目标与 `%s` 语言参数；US 对应函数可经函数对齐表映射后比对。
+
+> 不建议直接做无条件 `g/→debug/` 字符串替换：应限定“残尾前缀 + 候选文件存在”，以免掩盖其他真正的 `g/` 目录（当前盘上虽不存在，但保持通用与安全）。
+
+---
+
+## 4. 日志审计：movie / EnumDir 全量结果
+
+### 4.1 `run_r5final2_err.log`（95s 终版）
+
+- 含 `movie` 的行仅：
+  - `:89/:140/:149/:226/:248` `[probe] bh tick n=1..5 ... movie=0 ...`（无关的心跳探针）；
+  - **`:528` `[CID1:Open] NOT FOUND: 'g/hk/movie/new_dolby_pl2.str'`**（唯一一次 Open，唯一 NOT FOUND）。
+- EnumDir（op 0x0A）仅 4 次，**均与 movie 无关**：
+  - `:57` `debug/hk/static` → 5 entries；
+  - `:100` `debug/hk/startup` → 7 entries；
+  - `:441` `debug/hk/etc/publogo` → 1 entry（`publogo.pck.sz`）；
+  - `:449` `debug/hk/etc/charselect` → 3 entries（`bg/character/ui.pck.sz`）。
+- 没有任何 `EnumDir ... movie` 或 `g/hk/movie` 目录枚举；游戏是直接按构造路径 Open 电影（与 US 行为一致，电影表驱动，不先列目录）。
+- 背景中“成功打开 debug/hk/static/character.pck.sz、publogo.pck.sz”实际为 Getstat/ReadPath：如 `:64-66`（character，471,725 B，startSec 1062640）、`:441-444`（publogo，5,852 B，startSec 245056）。
+
+### 4.2 `run_r5fix_err.log`
+
+- `:113/:142/:225/:255/:288` 心跳 `movie=0`；`:1936` n=100 心跳。
+- **`:514` `[CID1:Open] NOT FOUND: 'g/hk/movie/new_dolby_pl2.str'`**（同样唯一 Open/NOT FOUND）。
+- EnumDir 同样只有 static/startup/publogo/charselect（`:57/:88` 等），无 movie 枚举。
+
+### 4.3 其他日志旁证
+
+- `run_sregg2_err.log:513`、`run_r5final3_err.log:531` 同样是 `g/hk/movie/new_dolby_pl2.str` NOT FOUND（跨运行稳定复现，非偶发内存损坏）。
+- `_diag\r5_summary.md:38,47`、`critic_report_r5.md:15,208,233` 已记录该失败与黑屏关联，但此前未定位到“`g` 是 `debug` 残尾”这一事实。
+
+---
+
+## 5. 证据与可复现命令
+
+1. VFI 路径解析：`VfiArchive.h:335-376`（规范化）、`596-685`（find 回退链）、`504/517`（键构建）。
+2. Open 处理：`RPC.cpp:2547`（探针偏移）、`2616-2626`（case 0x03 + NOT FOUND）、`2648-2664`（.str 0x800 偏移）。
+3. Asia ELF 格式串：`boot_elf_from_iso.bin` 文件偏移 `0x5945F8`（VA `0x6935F8`），内容 `debug/%s/movie/new_%s.str`；ELF 头单 LOAD：off `0x1000`→vaddr `0x100000`。
+4. Asia VFI 实证（只读解析 ISO，DATA.BIN LSN 3413）：
+   - `debug/hk/movie/new_dolby_pl2.str` size=1,968,128，ISO LSN=301939；
+   - 目录 `debug/hk/movie`（266 个目录之一）；无任何 `g/` 前缀文件。
+5. US 对照：`docs/HANDOFF.md:48-49`、`NOTES.md:1337-1338`（`debug/us/movie/new_dolby_pl2.str`，1,968,128 B，LSN 301578）。
+6. Open 协议文档：`docs/CID1_SPEC.md:156-169`（声称路径在 `+0x18`）、`:386-387`（0x09 在 +0x18、0x0A 在 +0x20）；与运行时 `RPC.cpp:2618` 的 `+0x20` 存在文档/实现差异，需 trace 裁决。
+7. 区域映射：`ae3_version_map.h:39-58`（仅地址映射，无路径/电影项）。
+8. 日志：`run_r5final2_err.log:528`、`run_r5fix_err.log:514`；EnumDir 列表见 4.1/4.2。
+
+### 复现 VFI 检查（只读，不运行游戏）
+
+```powershell
+python -c "import sys; sys.path.insert(0, r'ApeEscape3_Recomp\tools\vfi'); from vfi import VfiArchive; v=VfiArchive(r'C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso', 3413); [print(f['file_size'], f['iso_lsn'], f['path']) for f in v.files if 'dolby' in f['path'].lower()]"
+```
+
+（DATA.BIN LSN 由 ISO9660 PVD 根目录解析得到；`tools/vfi/vfi.py` 默认 LSN 3576 是 US 盘，Asia 盘必须用 3413。）
+
+---
+
+## 6. 未决事项
+
+- [ ] 开启 `PS2X_CID1_TRACE=1` 重跑至电影处，确认 `src+0x1C` 是否为 `debu`（机制 A：包偏移）还是头部字段（机制 B：游戏侧缓冲平移）。
+- [ ] 若走方案 A/B 修复，需重新编译运行验证：Open 返回 fd、`.str` 从 0x800 起读、Dolby 视频是否进入解码（此前 US 黄金流程在该文件后进入 intro FMV/标题）。
+- [ ] `sub_001DBD6C`（EE Open 发送函数）源码缺失，若要做根因修复需从 Asia ELF 反汇编补回或用函数对齐表定位 Asia 对应地址。
+
+===== END FILE =====

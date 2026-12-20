@@ -1,0 +1,852 @@
+﻿===== FILE: r10_b4r_g1-s2_prompt_v1.md | Size=43038 | Hash=3A3EC6EA3C8F =====
+当前阶段/步骤：阶段3 - 子代理#B4R - 第2步（G1-S2 只读分析/设计；B4 的干净上下文替补）
+
+## 前置背景与门禁
+
+- 任务书版本：**G0修订2版**（`第10轮蜂群优化任务书（G0修订2版）.md`，唯一执行依据）。
+- B4 的 G1-S1 已于 2026-12-18 16:24:18 双通道通过；**本步不重做 S1**。
+- B4 在 G1-S2 四轮不过：v5 被 GPT 通道认定违反 G1「严禁编译」红线（运行 `_diag\test_frame_accounting.py` 触发 MSVC 编译探针），被副总控官弃用换人。B4R 只重做 G1-S2。
+- 本步铁律：**纯静态只读**。未编译、未运行任何测试 exe、未启动 `ps2EntryRunner.exe`、未写临时脚本/探针、未改源码/CMake/脚本/测试/配置、未翻默认开关、未做 git 写操作。本步所有结论来自源码只读阅读与只读命令取证；未实测项一律标待验证。
+- 附件（`-Files` 挂载；Gemini CLI 不携附件，关键证据已内联本 prompt 正文）：
+  - `_diag\r10_g0_rev2_reply_gemini.md`
+  - `_diag\r10_g0_rev2_followup_gpt61.md`
+  - `_diag\r10_g0_rev2_followup_gpt61.json`
+  - `_diag\r10_b4r_g1-s2_reply_gemini.md`（本批次 Gemini 回执，wrapper 先序生成；若尚不存在则封装跳过该附件）
+  - `_diag\r10_issue_ledger.md`
+  - `_diag\r10_b4r_g1-s2_evidence_v1.md`（唯一送审证据，含完整源码原文/行号/哈希/命令原始输出）
+- 不挂任何 bak/旧回执；本 prompt 不引用 B4 曾用 MSVC 探针得出的任何数据作为结论。
+
+## 一、基线取证（本步只读命令原始输出）
+
+### 1.1 根仓 HEAD / porcelain 17 行（6 ` M` + 11 `??`）
+
+命令：`git -C C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp rev-parse HEAD`；`git -C ... status --porcelain`；退出码 0。
+
+HEAD：`cb0e586a498bfeb043decec257b64b5f9102ff4c`
+
+porcelain 原始输出（前导字符逐字）：
+```
+ M CMakeLists.txt
+ M PS2Recomp
+ M config.toml
+ M tools/clang_recomp/CMakeLists.txt
+ M tools/fix_hidden_entries.py
+ M tools/split_returns.txt
+?? SCAJ_201.44
+?? _diag/
+?? asia_config_raw.toml
+?? build-recomp/
+?? build_clang/
+?? config_us.toml.bak
+?? renderer_failure.txt
+?? tools/fix_delay_slots_asia.py
+?? tools/hidden_entries_asia.txt
+?? tools/opt_recomp_codegen.py
+?? vc140.pdb
+```
+口径：**行数相同 ≠ 逐文件无变化**；`??` 目录内部变化被 git 折叠，未做逐文件内容比对。
+
+### 1.2 子模块状态取证
+
+- `git submodule status` 原始行（前导空格逐字）：
+```
+ 4a2cbbb98bcaba1cc3e288fb264cc1cf34965857 PS2Recomp (safe-2026-11-02-240-g4a2cbbb)
+```
+- `git ls-tree HEAD PS2Recomp`（**HEAD 树，不是索引**）：
+```
+160000 commit 4a2cbbb98bcaba1cc3e288fb264cc1cf34965857	PS2Recomp
+```
+- 子模块内 HEAD：`4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`
+- 子模块内 porcelain **27 行（23 ` M` + 4 `??`）**：
+```
+ M ps2xIOP/src/emulator/core/iop_cpu.cpp
+ M ps2xIOP/src/spu2/spu2_mixer.cpp
+ M ps2xIOP/src/spu2/spu2_state.cpp
+ M ps2xIOP/tests/iop_emulator_tests.cpp
+ M ps2xRecomp/include/ps2recomp/code_generator.h
+ M ps2xRecomp/src/lib/code_generator.cpp
+ M ps2xRecomp/src/lib/function_emitter.cpp
+ M ps2xRecomp/src/lib/ps2_recompiler.cpp
+ M ps2xRuntime/CMakeLists.txt
+ M ps2xRuntime/include/ps2_runtime.h
+ M ps2xRuntime/include/runtime/ee_scheduler.h
+ M ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+ M ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+ M ps2xRuntime/src/lib/gs/gs_frontend.cpp
+ M ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp
+ M ps2xRuntime/src/lib/probe_ae.cpp
+ M ps2xRuntime/src/lib/ps2_memory.cpp
+ M ps2xRuntime/src/lib/ps2_runtime.cpp
+ M ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+ M ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+ M ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+ M ps2xRuntime/src/lib/vu/vu1_func.inc
+ M ps2xRuntime/src/main.cpp
+?? ps2xRuntime/src/lib/ae3_version_map.h
+?? ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp
+?? ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp
+?? vc140.pdb
+```
+口径：超级工程记录指针 = 子模块检出 HEAD（均 `4a2cbbb…`）；内部 27 行为 G0 继承工作树改动。23 处修改的来源/是否与 G0 基线一致**原因待核实**，未做 diff 比对；不得断言「仅指针不一致」，也不得断言内部改动已全部核验。
+
+### 1.3 runner exe（本步未启动，仅只读元数据/哈希）
+
+路径：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`
+- 173,209,600 B；mtime 2026-12-18 00:04:58
+- SHA256：`F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`
+- exe 二进制与当前源码快照一致性**未独立核实**；本步未运行。
+
+### 1.4 ctest -N（零注册 ≠ 通过 ≠ 失败）
+
+命令：`ctest -N --test-dir C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build`；退出码 0。原始输出：
+```
+Test project C:/Users/nb/Desktop/zhz3/ApeEscape3_Recomp/build
+
+Total Tests: 0
+```
+口径：**Total Tests: 0 = 未注册任何测试**；既不证明通过，也不证明失败。
+
+### 1.5 本步复核源码哈希（与基线快照一致）
+
+| 文件（相对 `ApeEscape3_Recomp\`） | 行数 | 字节 | SHA256 |
+|---|---:|---:|---|
+| `PS2Recomp\ps2xRuntime\src\lib\ps2_runtime.cpp` | 11687 | 506777 | `F5389A24DB2BA8E64B741B7EBFDC7662DD9CCF25D0D13C50DF01BB605C16C191` |
+| `PS2Recomp\ps2xRuntime\src\lib\ps2_memory.cpp` | 5424 | 245068 | `5DC747D8C50574BD1E3C227E80372AD4AF7F1CEE647065599B2C62197DC91D0B` |
+| `PS2Recomp\ps2xRuntime\src\lib\Kernel\EeScheduler.cpp` | 3897 | 151693 | `C1653803888355848BD108222B1A02A22CB5CD09C3039DE78CE17F6D44FF2B1A` |
+| `PS2Recomp\ps2xRuntime\src\lib\diag\DiagSampler.h` | 450 | 23427 | `E8F2F9F09E43C7A14939D59E01DC12631DCFA685845F622158C1C7637D09893A` |
+| `PS2Recomp\ps2xIOP\src\emulator\core\iop_cpu.cpp` | 500 | 17764 | `8A03BD41D16DC6CCF2B82B0B37FE974F2410EC0F96CBF54BA4FD14A5ECB3BF68` |
+| `scripts\run.ps1`（仓库根 scripts） | 153 | 5704 | `36019AE27A0F918134370D1E135D403FD5EBD66F5F49D6ABEEAA26A449A69845` |
+| `启动游戏.bat`（项目根 `zhz3\`，非 ApeEscape3_Recomp 内） | 39 | 1220 | `158ED05E2E6E0228FDFE986DB41C3EAAB6DD04A3C194AE8631194B871A8DD222` |
+| `启动游戏_DX11.bat`（项目根 `zhz3\`，非 ApeEscape3_Recomp 内） | 47 | 1796 | `04F62554A9AD922BEC54BC8BFCE7415331BF9F436BBCFDBB9DA7C33EA1FCCEE5` |
+| `_diag\capture_game.ps1` | 983 | 33714 | `D2DA777CB6043E3F4F529A00E61F3962EF821F3833F0D2DF13DD89E17BD30040` |
+
+## 二、问题 02 — IOP JALR（`ps2xIOP\src\emulator\core\iop_cpu.cpp`）
+
+源码原文：
+
+解码（67-69）：
+```cpp
+const uint32_t rs = (instruction >> 21u) & 31u;
+const uint32_t rt = (instruction >> 16u) & 31u;
+const uint32_t rd = (instruction >> 11u) & 31u;
+```
+
+写寄存器助手（13-19）：
+```cpp
+void IopCpuCore::writeRegister(IopCpuState &cpu, uint32_t reg, uint32_t value, uint32_t &writtenReg)
+{
+    if (reg == 0u)
+        return;
+    cpu.gpr[reg] = value;
+    writtenReg = reg;
+}
+```
+
+JALR（funct 0x09，144-151）：
+```cpp
+case 0x09:
+{
+    const uint32_t branchTarget = cpu.gpr[rs];
+    write(rd, pc + 8u);
+    newBranch = true;
+    newBranchTarget = branchTarget;
+    break;
+}
+```
+
+零寄存器强制清零（469、485）：`cpu.gpr[0] = 0u;`（两处）。
+
+静态阅读结论（未运行测试）：
+1. 先锁存旧 rs 再写 rd：`branchTarget` 在 `write(rd, ...)` 之前从 `cpu.gpr[rs]` 取出；rd==rs 时返回地址写入不影响已锁存跳转目标。
+2. 零寄存器写入丢弃：`writeRegister` 对 `reg == 0u` 直接 return；`gpr[0]` 在 469/485 强制保持 0。
+3. 台账原记「JALR rd=0 仍写 r31 破坏返回地址」为审查时旧行号口径；**当前源码静态所见**：JALR 链接写入目标是指令编码 `rd`（非固定 r31），rd=0 写入被丢弃。当前源码该点语义是否完全正确、是否覆盖 rd=0/16/31/rd=rs 各组合，**本步未运行测试、未做用例覆盖核实**。
+
+既有测试二进制（本步未运行；仅登记元数据）：
+
+| 二进制（`.workbuddy\` 下） | 字节 | mtime | SHA256 | 本步状态 |
+|---|---:|---|---|---|
+| `iop-build\ps2_iop_emulator_tests.exe` | 286208 | 2026-12-18 00:13:00 | `63831F6C11F590044E4DDEA5AF044B3E0B8C6C4FA834DB56605A8FC7441CD2DB` | 未运行 |
+| `jalr-tests\iop_emulator_tests.exe` | 825856 | 2026-12-17 23:46:34 | `655E0892EC770207D444CC6AB8FD56364495C31DF0CB65A8B9BFF56E3232CB59` | 未运行 |
+
+历史日志：`_diag\r10_b4_g1-s2_iop_build_tests.log`、`_diag\r10_b4_g1-s2_jalr_tests.log`（各仅一行 stdout：`ps2xIOP emulator smoke tests passed`；日志未记录退出码）。
+
+未证明项：两 exe 与当前源码快照一致性**未独立核实**；历史退出码 0 **不能证明**当前 JALR 源码已通过、用例覆盖当前源码、运行期无越界写入；用例总数未枚举。测试源 `ps2xIOP/tests/**` 属 B5 唯一写者范围，本步不新增/修改用例。
+
+## 三、问题 03 — EeScheduler 生命周期（`Kernel\EeScheduler.cpp`）｜**条件风险，复现未完成**
+
+> 以下均为静态源码阅读推断。**本步未实跑启停/reset/退出压力测试，不构成已复现悬空引用，也未证明具体析构时序。**
+
+析构（443-447）：
+```cpp
+EeScheduler::~EeScheduler()
+{
+    if (s_activeScheduler == this) s_activeScheduler = nullptr;
+    requestStop();
+}
+```
+
+`requestStop`（787-792）：
+```cpp
+void EeScheduler::requestStop()
+{
+    m_stopRequested.store(true, std::memory_order_release);
+    m_checkpointPending.store(true, std::memory_order_release);
+    m_eventCv.notify_all();
+}
+```
+
+主循环 `run()`（536-542）：
+```cpp
+while (!m_stopRequested.load(std::memory_order_acquire))
+{
+    processPendingEvents();
+    if (m_stopRequested.load(std::memory_order_acquire))
+    {
+        break;
+    }
+```
+
+静态所见：析构仅清 `s_activeScheduler` 并 `requestStop()`；**无 join、无排空等待**；主循环命中停止标志即 break，未对在途事件/线程 join。
+
+调度器归属（`ps2_runtime.cpp`）：2488 `m_eeScheduler = std::make_unique<EeScheduler>(*this);`；`~PS2Runtime()`（2596-2647）：2598 清 `s_activeRuntime`；2602 `ps2xLevelHoldShutdown()`；2603 `requestStop()`；2604-2605 reset IOP/host；2610-2619 停音频；2627-2634 关 SDL/窗口；2636 清模块；2637 停 Discord。`m_eeScheduler` 为 unique_ptr 成员，在析构体之后的成员销毁阶段销毁。
+
+PresentLatchWorker（2779-2841）关键原文：
+```cpp
+struct PresentLatchWorker
+{
+    std::mutex m;
+    std::condition_variable cv;
+    bool pending = false;
+    bool dirty = false;
+    bool started = false;
+    uint64_t ticket = 0;
+    GS *gs = nullptr;
+};
+```
+```cpp
+bool postPresentLatch(GS &gs)
+{
+    static PresentLatchWorker *w = new PresentLatchWorker(); // leaked on purpose: detached worker outlives static destruction
+    const uint64_t ticket = ps2_gs_async_ticket();
+    if (!ticket)
+        return false; // async GS off or not started yet: caller latches inline
+    {
+        std::lock_guard<std::mutex> lk(w->m);
+        w->ticket = ticket;
+        w->gs = &gs;
+        if (w->pending)
+        {
+            w->dirty = true;
+            ps2_gt_count(1, 1); // PROBE-GT: coalesce_latch
+            return true;
+        }
+        w->pending = true;
+        if (!w->started)
+        {
+            w->started = true;
+            std::thread([w = w]() {
+                ThreadNaming::SetCurrentThreadName("PresentLatch"); // PERF-MB
+                std::unique_lock<std::mutex> lk2(w->m);
+                for (;;)
+                {
+                    w->cv.wait(lk2, [&] { return w->pending; });
+                    for (;;)
+                    {
+                        const uint64_t t = w->ticket;
+                        GS *g = w->gs;
+                        w->dirty = false;
+                        lk2.unlock();
+                        ps2_gs_async_wait_ticket(t);
+                        g->latchHostPresentationFrame();
+                        lk2.lock();
+                        if (!w->dirty)
+                            break;
+                    }
+                    w->pending = false;
+                }
+            }).detach();
+        }
+    }
+    w->cv.notify_one();
+    return true;
+}
+```
+
+静态所见：2798 `new` 刻意泄漏；2816-2836 detached `for(;;)`；2787/2805/2825 `GS *gs` 裸指针每次覆盖；2819-2835 **无线程退出标志**，无 stop/drain/join 路径。
+
+生命周期风险（仅静态推断，未复现）：
+1. 悬空 GS 引用可能：detached worker 在 `latchHostPresentationFrame()` 期间若 GS/backend 被 `~PS2Runtime` 销毁，裸指针 `g` 可能悬空；worker 不感知析构。
+2. 重置竞态可能：`reset()`（449 起）清空线程/事件/闹钟，但不停止该 worker；worker 仍可能在重置后向旧 GS 投递一帧。
+3. 析构顺序未同步：`~EeScheduler` 只置标志；主 EE 线程退出后 detached 线程依赖 OS 回收，静态析构期不保证同步。
+4. 票据过期可能：worker 持旧 ticket 等待，`wait_ticket` 超时/唤醒后仍可能操作已换帧的 GS。
+以上 4 条均为条件性风险假设，触发条件与实际后果未在本步验证。
+
+压力测试规格（交后续调度；本步不执行）：场景 A 连续启动→关闭→启动 ≥10 轮，观察 GS 析构后 worker 回调/AV；场景 B 运行中 reset/重引导，核对残留旧帧 latch/投递到旧对象；场景 C 关闭时记录 `~PS2Runtime` 步骤与 worker 最后一次 `latchHostPresentationFrame()` 先后。观测点：coalesce_latch 计数、`g_hostPresentSeq`、线程名 `PresentLatch`。
+
+G2 候选修复边界（仅设计，获批后才改）：worker 可停止（stop 标志 + 条件变量退出），析构/重置前排空在途 latch 并 join；`gs` 指针弱引用/句柄或代际号；析构先停 worker 再毁 GS；不改默认开关语义，保留异步合并行为。
+
+## 四、问题 04 — DiagSampler.h（`diag\DiagSampler.h`）
+
+源码原文：
+
+窗口帧计数（294-300）：
+```cpp
+static uint32_t s_statsFramesInSec = 0u;
+static std::unordered_set<uint32_t> s_statsHashesInSec;
+static uint64_t s_lastVsyncTick = rt->eeScheduler().currentVSyncTick();
+static uint32_t s_lastGifCount = 0u;
+
+s_statsFramesInSec++;
+s_statsHashesInSec.insert(windowHash);
+```
+
+窗口判定（302）：
+```cpp
+if (s_enableStats && (now - s_lastStatsTime >= std::chrono::seconds(1)))
+```
+
+`[stats]` 日志（342-356）：
+```cpp
+ps2xSafeLog("[stats] sec=%llu fps=%u vblanks=%llu gif=%u prims=[%s] FRAME_1.fbp=%u FRAME_2.fbp=%u DISPFB1=(%u,%u,0x%02x) DISPFB2=(%u,%u,0x%02x) PMODE=0x%04llx DISPLAY1=(%u,%u,%u) DISPLAY2=(%u,%u,%u) hashes=%zu non_black=%.2f%% mscal=%u xgkick=0 mpg=0 unk_op=0 unsupp_gs=0\n",
+            static_cast<unsigned long long>(elapsedSec),
+            s_statsFramesInSec,
+            ...
+            mscalCount);
+```
+
+窗口重置（359-361）：
+```cpp
+s_statsFramesInSec = 0u;
+s_statsHashesInSec.clear();
+s_lastStatsTime = now;
+```
+
+静态阅读结论：
+1. fps 未除以窗口实际秒数：`fps` 直接取窗口帧数 `s_statsFramesInSec`；窗口判定 `>=1s`，窗口漂移（>1s）时偏高。
+2. 四个未测指标恒写 0：`xgkick=0 mpg=0 unk_op=0 unsupp_gs=0` 为字面常量，未接计数器。
+3. `non_black`（168-180）为当前帧单帧比例，窗口内只采一次。
+4. 未验证：采样扰动、各指标线上实际取值。
+
+## 五、问题 11 — ps2_memory.cpp 等待标注（`lib\ps2_memory.cpp`）
+
+源码原文：
+
+waitTicks 图例（626-627）：
+```cpp
+// PROBE-KF: wait/busy ticks: 0 vif1 fence wait, 1 vif1 enqueue wait, 2 gs fence wait, 3 gs backpressure wait, 4 vif1 worker busy, 5 fence waits (count)
+std::atomic<uint64_t> g_waitTicks[8]{};
+```
+
+`ps2_vif1_fence()`（1526-1552，关键等待点）：
+```cpp
+extern "C" void ps2_vif1_fence()
+{
+    if (!vif1AsyncEnabled() || t_onVif1Worker)
+        return;
+    Vif1AsyncState &st = vifAsync();
+    if (st.pending.load(std::memory_order_acquire))
+    {
+        const uint64_t fT0 = __rdtsc(); // PROBE-KF
+        std::unique_lock<std::mutex> lock(st.m);
+        if (g_ps2Ft2On) ps2_ft2_ev(6, reinterpret_cast<uintptr_t>(_ReturnAddress())); // PROBE-FT2: FENCE_IN
+        st.cvIdle.wait(lock, [&] { return st.q.empty() && !st.busy && st.copierQ.empty() && !st.copierBusy; }); // PERF-GF
+        if (g_ps2Ft2On) ps2_ft2_ev(7, reinterpret_cast<uintptr_t>(_ReturnAddress())); // PROBE-FT2: FENCE_OUT
+        g_waitTicks[0].fetch_add(__rdtsc() - fT0, std::memory_order_relaxed);
+        g_waitTicks[5].fetch_add(1, std::memory_order_relaxed);
+        ...
+    }
+```
+
+`[wait]` 日志（1612-1613）：
+```cpp
+ps2xSafeLog("[wait] window_ms=%.0f EE ms: vif1_fence=%.0f (n=%.0f) vif1_enqueue=%.0f gs_fence=%.0f gs_backpressure=%.0f | vif1_worker_busy=%.0f vif1_worker_idle=%.0f\n", ms, v[0], v[5],
+            v[1], v[2], v[3], v[4], v[6]);
+```
+
+`[gsq]` / `[gsq2]`（1701-1702、1708-1709）：
+```cpp
+ps2xSafeLog("[gsq] gs_busy_ms=%.0f gs_idle_ms=%.0f producer_blocks=%llu peak_queue_kb=%.0f packets=%llu\n", static_cast<double>(g[0]) / tpm, static_cast<double>(g[1]) / tpm,
+            (unsigned long long)g[2], static_cast<double>(g[3]) / 1024.0, (unsigned long long)g[4]);
+...
+ps2xSafeLog("[gsq2] draws=%llu build_ms=%.0f submit_ms=%.0f | vk_lock_wait_ms=%.0f (n=%llu) present_hold_ms=%.0f (n=%llu)\n", (unsigned long long)f[2], static_cast<double>(f[0]) / tpm,
+            static_cast<double>(f[1]) / tpm, static_cast<double>(k[0]) / tpm, (unsigned long long)k[1], static_cast<double>(k[2]) / tpm, (unsigned long long)k[3]);
+```
+
+静态阅读结论：
+1. vif1_fence 等待含图形生产者占用，标签却整体记 EE 等待：`ps2_vif1_fence()` 在 EE 线程等待 VIF1 worker 收尾（队列空 + 非 busy + copierQ 空 + 非 copierBusy），其中含 worker（图形生产者）占用；`[wait]` 行把 `vif1_fence` 整体标为 EE ms。
+2. 首笔 EE fence 快照累计计数器、首窗口为真 delta（1556-1562 注释）；跨线程耗时是否可加未在源码核实；本步未追线程 ID/时间线，各等待字段实际归属线程**待核实**（台账 ID11 提示可能含图形生产者等待）。
+3. draws 口径易混：`[gsq2] draws=f[2]`，与图元提交数/真实驱动绘制数口径需 G2 厘清；`producer_blocks` 触发场景未实跑验证。
+4. 未验证：线上各等待占比、producer_blocks 场景、worker_busy/idle 实际取值。
+
+## 六、问题 12/13/14 — ps2_runtime.cpp 帧计数 / 长帧 / 可观测性
+
+### 6.1 问题 12 帧计数口径（9697-9703、9763-9768、10784-10786）
+
+源码原文：
+```cpp
+const uint64_t currentGsKicks = g_gsFrameKicks.load(std::memory_order_acquire);
+const uint64_t currentPresentSeq = g_hostPresentSeq.load(std::memory_order_acquire);
+const auto now = std::chrono::steady_clock::now();
+const auto timeSinceLastPresent = std::chrono::duration_cast<std::chrono::milliseconds>(now - s_lastPresentTime).count();
+const bool vblankLatchOn = isVblankLatchEnabled();
+constexpr int64_t kIdleRepresentMs = 250; // PERF-IR2: re-present an unchanged frame only every 250 ms
+const bool hasNewFrame = vblankLatchOn ? (currentPresentSeq != s_lastPresentedSeq) : (currentGsKicks != s_lastPresentedGsKicks); // FIX-PACE1
+```
+
+呈现尝试/新帧计数（9763-9768）：
+```cpp
+s_lastPresentedGsKicks = currentGsKicks;
+s_lastPresentedSeq = currentPresentSeq;
+s_lastPresentTime = now;
+++s_presentAttempts;
+if (hasNewFrame)
+    ++s_fpsCounter;
+```
+
+`[fps]` 日志（10783-10786）：
+```cpp
+uint32_t currentFps = static_cast<uint32_t>(s_fpsCounter * 1000.0 / timeSinceLastFpsLog);
+ps2xSafeLog("[fps] FPS: %u (observed new frames/sec), kicks=%llu, vsyncTick=%llu new_fps=%.3f present_attempts=%u window_ms=%lld\n",
+            currentFps, (unsigned long long)currentGsKicks, (unsigned long long)(m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0),
+            s_fpsCounter * 1000.0 / timeSinceLastFpsLog, s_presentAttempts, static_cast<long long>(timeSinceLastFpsLog));
+```
+
+序号自增位置（`gs_frontend.cpp` 4391-4395）：
+```cpp
+if (hasFrame)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    recordPresentDebugEventUnlocked(displayFbp != 0xFFFFFFFFu ? displayFbp : 0u, sourceFbp, width, height, usedPreferred);
+    g_hostPresentSeq.fetch_add(1, std::memory_order_release);
+```
+
+口径判定（依据行号）：
+- `hasNewFrame` 只是一次比较得到的布尔值；两次采样之间多次序号变化或 kicks 可能合并为一次计数，**不等同于全部生产者 kicks，也不等同于全部锁存事件**。
+- `new_fps` 只能称「**观察到变化的采样次数**」按窗口折算的频率：vblankLatchOn 时比 `g_hostPresentSeq`（锁存可见新帧）；latch 关闭时计生产者 kicks（`g_gsFrameKicks`）。
+- 它**不是成功呈现次数**：`g_hostPresentSeq` 在 `latchHostPresentationFrame()` 内 `hasFrame` 时自增（gs_frontend.cpp:4395），早于平台真正 present；`s_presentAttempts` 才是呈现尝试次数（含空闲 250ms 重呈现、暂停/LevelHold 呈现）。
+- 旧行首整数 `FPS`（10783）与 `new_fps` 同源计数器，仅兼容展示；不能当作平台呈现帧率。
+- 计数在实际绘制/上传之前递增（9766-9768 先于 9811 `UploadFrame`）。
+
+### 6.2 问题 13 长帧统计 `[ft]`（9728-9761，完整源码；窗口/重置/末尾区间口径据源码分析）
+
+```cpp
+if (currentPresentSeq != s_lastPresentedSeq)
+{
+    cadOnPresent(now);
+    if (ps2_gt_enabled() && s_lastPresentedSeq != std::numeric_limits<uint64_t>::max() && currentPresentSeq > s_lastPresentedSeq + 1u) // PROBE-GT
+        ps2_gt_count(3, currentPresentSeq - s_lastPresentedSeq - 1u);
+    static std::vector<float> s_ft;
+    static auto s_ftPrev = now;
+    static bool s_ftHasPrevious = false;
+    static auto s_ftLog = now;
+    static uint32_t s_ftOver17 = 0, s_ftOver20 = 0, s_ftOver34 = 0;
+    const float ms = std::chrono::duration<float, std::milli>(now - s_ftPrev).count();
+    if (g_ps2Ft2On) ps2_ft2_ev(13, currentPresentSeq); // PROBE-FT2: PRESENT
+    s_ftPrev = now;
+    // Keep long stalls; only the initial sample has no prior frame.
+    const bool hadPreviousFrame = s_ftHasPrevious;
+    s_ftHasPrevious = true;
+    if (hadPreviousFrame)
+    {
+        s_ft.push_back(ms);
+        s_ftOver17 += ms > 16.7f;
+        s_ftOver20 += ms > 20.0f;
+        s_ftOver34 += ms > 33.4f;
+    }
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - s_ftLog).count() >= 5000 && !s_ft.empty())
+    {
+        std::vector<float> v(s_ft);
+        std::sort(v.begin(), v.end());
+        const auto at = [&](double q) { return v[std::min<size_t>(v.size() - 1, static_cast<size_t>(q * static_cast<double>(v.size())))]; };
+        ps2xSafeLog("[ft] n=%zu p50=%.1f p95=%.1f p99=%.1f max=%.1f ms | over16.7=%u over20=%u over33.4=%u\n", v.size(), at(0.50), at(0.95), at(0.99), v.back(),
+                    s_ftOver17, s_ftOver20, s_ftOver34);
+        s_ft.clear();
+        s_ftOver17 = s_ftOver20 = s_ftOver34 = 0;
+        s_ftLog = now;
+    }
+}
+```
+
+窗口/重置：`s_ft`/`s_ftPrev`/`s_ftHasPrevious`/`s_ftLog` 为函数内 static；满 5s 窗口且向量非空时输出 p50/p95/p99/max 与 over16.7/20/33.4，随后 `s_ft.clear()`、计数清零、`s_ftLog=now`，下一窗口重新累计。
+
+区间计入口径（按 G0 修订2版既定复核口径）：
+- 仅在序号变化时计算相邻样本间隔 `now - s_ftPrev`；首样本无前帧跳过（`hadPreviousFrame` 为假）；其后每个区间入队。
+- 两个被观察到的新帧之间的长时间无新帧间隔，**在下一个新帧到达后**可能作为长间隔计入（跨输出边界相邻样本间隔仍可能之后计入）。
+- 窗口结束时仍未恢复的等待未必已形成样本（要等下一次序号变化才产生间隔），不计入已出队样本；**不得笼统写「无新帧空闲 gap 不计入」**。
+- 阈值比较为严格 `>`（`ms > 16.7f` 等）。
+- 区间以 latch 序号变化为锚，不等于平台 present 间隔；5 秒窗口是触发输出的时间条件，不是固定边界定时采样。
+
+### 6.3 问题 14 可观测性（10803、10806-10811、10815-10831）
+
+源码原文：
+```cpp
+ps2xSafeLog("[gt] swapchain: host_present=raylib_gl (no VkSwapchainKHR, present_mode=n/a, image_count=n/a, target_fps=60); vk_ts=%s period=%.2fns\n",
+            tsOk ? "on" : "off", tsPeriodNs);
+```
+```cpp
+ps2xSafeLog("[gt] gpu_ms avg/max frame=%.2f/%.2f present=%.2f/%.2f | produced=%llu latched=%llu present_attempts=%u | drops: skip_nokick=%llu coalesce_latch=%llu skip_empty=%llu coalesce_main=%llu | wait_ms acquire=0.00 present=%.2f fence=%.2f\n",
+            frameAvg, frameMax, presAvg, presMax,
+            (unsigned long long)produced, (unsigned long long)gtCnt[4], s_presentAttempts,
+            (unsigned long long)gtCnt[0], (unsigned long long)gtCnt[1],
+            (unsigned long long)gtCnt[2], (unsigned long long)gtCnt[3],
+            presentWaitMs, fenceMs);
+```
+```cpp
+uint64_t eeUs = g_profEeUs.exchange(0, std::memory_order_relaxed);
+...
+uint64_t gsUs = g_profGsUs.exchange(0, std::memory_order_relaxed);
+uint64_t xferUs = g_profXferUs.exchange(0, std::memory_order_relaxed);
+uint64_t presentUs = s_profPresentUs;
+...
+double ee_ms = eeUs / 1000.0;
+double gs_ms = gsUs / 1000.0;
+```
+
+静态阅读结论：
+1. 10803 swapchain 文案**写死** `host_present=raylib_gl (no VkSwapchainKHR, present_mode=n/a, image_count=n/a, target_fps=60)`，不随实际后端（DX11/VK）变化；`present_mode/image_count` 恒 n/a。
+2. 10806-10811：`produced` 为 kicks 增量（10791），`latched=gtCnt[4]`，`present_attempts` 为尝试数。
+3. 10815-10831：`gs_ms=g_profGsUs/1000`；异步 GS 后端下，若 GS worker 在本窗口未累积样本，`gs_ms=0` **不能读作后端空闲**。
+4. 10819-10821：EE 时间按 TSC 跨度归一化；窗口长度 `winUs = now - s_lastFpsLogTime`。
+
+G2 候选（仅设计）：`[gt]` 无枚举时显示 N/A；`[prof] gs_ms` 空样本标 N/A 非 0；`[fps]`/`new_fps` 标注观察到变化的采样并与平台呈现帧率分栏，`present_attempts` 改「呈现尝试」；`[ft]` 补记长间隔/末尾未完成区间口径。
+
+## 七、问题 19 — `scripts\run.ps1`
+
+源码原文：
+
+参数默认值（24-29）：
+```powershell
+param(
+    [int]$TimeoutSeconds = 15,
+    [string]$ElfPath = "SCUS_975.01",
+    [string[]]$AdditionalArgs = @(),
+    [switch]$CheckOnly
+)
+```
+
+ELF 存在性检查（46-54）：
+```powershell
+$resolvedElf = $ElfPath
+if (-not [System.IO.Path]::IsPathRooted($resolvedElf)) {
+    $resolvedElf = Join-Path $repoRoot $ElfPath
+}
+
+if (-not (Test-Path $resolvedElf)) {
+    Write-Error "Target ELF not found at: $resolvedElf"
+    exit 1
+}
+```
+
+`$psi` 构造（74-84，与 89 行实际 `Start-Process` 分离）：
+```powershell
+$psi = [System.Diagnostics.ProcessStartInfo]::new()
+$psi.FileName = $runnerExe
+$psi.WorkingDirectory = $runnerDir
+
+# Build argument string
+$argList = [System.Collections.Generic.List[string]]::new()
+$argList.Add("`"$resolvedElf`"")
+foreach ($arg in $AdditionalArgs) {
+    $argList.Add($arg)
+}
+$psi.Arguments = [string]::Join(" ", $argList)
+```
+
+超时终止与异常吞掉（117-128）：
+```powershell
+if (-not $process.HasExited) {
+    Write-Host "`n[timeout] Bounded execution timeout (${TimeoutSeconds}s) expired. Stopping process..." -ForegroundColor Yellow
+    try {
+        $process.Kill($true)
+        $process.WaitForExit(3000)
+    } catch {
+        # Process may have already terminated
+    }
+    Write-Host "[timeout] Process terminated after $([math]::Round($stopwatch.Elapsed.TotalSeconds, 2))s." -ForegroundColor Yellow
+} else {
+    Write-Host "`n[info] Process completed in $([math]::Round($stopwatch.Elapsed.TotalSeconds, 2))s with exit code: $($process.ExitCode)." -ForegroundColor Green
+}
+```
+
+静态阅读结论：
+1. 默认美版命名与实际亚洲版不一致：26 默认 `SCUS_975.01`；仓库实际 boot 为亚洲版 `SCAJ_201.44`。本步只读 `Test-Path` 核实：根目录 `SCAJ_201.44` 存在（6,157,436 B，2026-12-16 10:46:37），`SCUS_975.01` **不存在**；脚本不传版本文本、走默认即命中 51-54 ELF 缺失退出。
+2. `Kill($true)` 重载兼容疑点：120 `$process.Kill($true)`；`Kill(bool entireProcessTree)` 重载仅 .NET Core 2.1+ / .NET 5+ 提供，**Windows PowerShell 5.1（.NET Framework 4.x）无该重载**。本机当前 PowerShell 7.6.4；该调用在 PS5.1 是否重载解析失败，**未在 PS5.1 实跑验证**。
+3. 异常静默吞掉 + 退出码不回传：119-124 `catch` 仅注释；127 行仅打印 `$process.ExitCode`，脚本体结束为 0；子进程失败可能被误报为成功。
+4. 死代码（次要）：74-84 构造 `$psi`（含 `$psi.Arguments`），89 行实际 `Start-Process` 另行传参，`$psi` 未被使用。
+5. 静态核对：本步未试跑启动链（遵守 G1 不实跑 runner）。
+
+## 八、问题 27/28 — 启动脚本与 `capture_game.ps1` 生效配置（只读；实机生效值标待验证）
+
+### 8.1 脚本设置逐行原文
+
+#### 8.1.1 `启动游戏.bat`（根目录；Vulkan/lavapipe 后端）
+
+```bat
+@echo off
+chcp 65001 >nul
+rem ============================================================
+rem  ApeEscape3_Recomp 亚洲版启动脚本
+rem  前提：仓库根目录存在 SCAJ_201.44（亚洲版游戏主程序）
+rem ============================================================
+cd /d "%~dp0ApeEscape3_Recomp"
+
+set "PS2X_FRONTEND=sdl"
+set "PS2X_SDL_RD=1"
+set "PS2X_GS_VULKAN=1"
+set "PS2X_GS_ASYNC=1"
+set "PS2X_VIF1_ASYNC=1"
+set "PS2X_EEDC=1"
+set "PS2X_ISO=C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso"
+set "PS2X_DEFAULT_BOOT_ELF=%CD%\SCAJ_201.44"
+
+rem 软件 Vulkan（llvmpipe/lavapipe）：Intel HD 4400 无 Vulkan 驱动，必须走这个
+set "VK_ICD_FILENAMES=C:\Tools\mesa\x64\lvp_icd.x86_64.json"
+
+rem 让 exe 找到我们手动构建的 Vulkan 加载器（若未拷贝到 exe 旁）
+set "PATH=C:\Tools\vulkan-sdk\Bin;%PATH%"
+
+if not exist "SCAJ_201.44" (
+  echo [错误] 未找到 SCAJ_201.44，请把亚洲版游戏主程序放到：
+  echo        %CD%\SCAJ_201.44
+  pause
+  exit /b 1
+)
+
+if not exist "build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe" (
+  echo [错误] 未找到 ps2EntryRunner.exe，编译尚未完成。
+  pause
+  exit /b 1
+)
+
+".\build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe" SCAJ_201.44
+pause
+```
+
+#### 8.1.2 `启动游戏_DX11.bat`（根目录；DX11 后端）
+
+```bat
+@echo off
+chcp 65001 >nul
+rem ============================================================
+rem  ApeEscape3_Recomp 亚洲版启动脚本 — DX11 渲染后端（PS2X_GS_DX11=1）
+rem  用法：
+rem    启动游戏_DX11.bat        — DX11 GPU 光栅（PS2X_SDL_RD=0，真 GPU 画三角形/精灵）
+rem    启动游戏_DX11.bat rd     — RD 接管模式（PS2X_SDL_RD=1，与旧版一致，DX11 仅待命）
+rem    启动游戏_DX11.bat cmp    — DX11 + PS2X_GS_COMPARE=1（与 CPU 参考后端逐帧比对）
+rem  前提：仓库根目录存在 SCAJ_201.44（亚洲版游戏主程序）
+rem ============================================================
+cd /d "%~dp0ApeEscape3_Recomp"
+
+set "PS2X_FRONTEND=sdl"
+set "PS2X_GS_DX11=1"
+set "PS2X_DX11=1"
+set "PS2X_GS_ASYNC=1"
+set "PS2X_VIF1_ASYNC=1"
+set "PS2X_EEDC=1"
+set "PS2X_ISO=C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso"
+set "PS2X_DEFAULT_BOOT_ELF=%CD%\SCAJ_201.44"
+
+set "PS2X_SDL_RD=0"
+if /i "%1"=="rd" set "PS2X_SDL_RD=1"
+if /i "%1"=="cmp" set "PS2X_GS_COMPARE=1"
+
+rem PS2X_DX11=1：经典帧呈现改走 D3D11 交换链（干掉软件 Vulkan 的 ~51ms present）
+rem Vulkan（lavapipe）仍需初始化（rdgfx/平台层依赖），但 blit+Present 不再走它
+set "VK_ICD_FILENAMES=C:\Tools\mesa\x64\lvp_icd.x86_64.json"
+set "PATH=C:\Tools\vulkan-sdk\Bin;%PATH%"
+
+if not exist "SCAJ_201.44" (
+  echo [错误] 未找到 SCAJ_201.44，请把亚洲版游戏主程序放到：
+  echo        %CD%\SCAJ_201.44
+  pause
+  exit /b 1
+)
+
+if not exist "build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe" (
+  echo [错误] 未找到 ps2EntryRunner.exe，编译尚未完成。
+  pause
+  exit /b 1
+)
+
+echo [DX11] PS2X_GS_DX11=1 PS2X_SDL_RD=%PS2X_SDL_RD% PS2X_GS_COMPARE=%PS2X_GS_COMPARE%
+".\build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe" SCAJ_201.44
+pause
+```
+
+#### 8.1.3 `_diag\capture_game.ps1` 基线环境（137-159、161-197）
+
+```powershell
+# Equivalent to 启动游戏_DX11.bat, including the non-DX11 environment entries.
+$baselineEnv = [ordered]@{
+    PS2X_FRONTEND         = 'sdl'
+    PS2X_GS_DX11          = '1'
+    PS2X_DX11             = '1'
+    PS2X_GS_ASYNC         = '1'
+    PS2X_VIF1_ASYNC       = '1'
+    PS2X_EEDC             = '1'
+    PS2X_ISO              = 'C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso'
+    PS2X_DEFAULT_BOOT_ELF = $elfPath
+    PS2X_SDL_RD           = '0'
+    VK_ICD_FILENAMES      = 'C:\Tools\mesa\x64\lvp_icd.x86_64.json'
+}
+foreach ($k in $baselineEnv.Keys) {
+    Set-Item -Path ("Env:" + $k) -Value $baselineEnv[$k]
+}
+
+$vulkanBin = 'C:\Tools\vulkan-sdk\Bin'
+$vulkanPathPrepended = $false
+if (Test-Path -LiteralPath $vulkanBin) {
+    $env:PATH = "$vulkanBin;$env:PATH"
+    $vulkanPathPrepended = $true
+}
+```
+```powershell
+# Process-env injection: re-apply caller PS2X_* / VK values after baseline.
+# Caller values override baseline (documented precedence: baseline < inherited
+# process env < -ExtraEnv).
+$inheritedApplied = [ordered]@{}
+foreach ($k in $envSnapshot.Keys) {
+    if ($k -eq 'PATH') { continue }
+    Set-Item -Path ("Env:" + $k) -Value $envSnapshot[$k]
+    $inheritedApplied[$k] = $envSnapshot[$k]
+}
+...
+# Effective environment actually inherited by the game child process.
+$effectiveEnv = [ordered]@{}
+foreach ($entry in [System.Environment]::GetEnvironmentVariables('Process').GetEnumerator()) {
+    $name = [string]$entry.Key
+    if ($name -like 'PS2X_*' -or $name -eq 'VK_ICD_FILENAMES') {
+        $effectiveEnv[$name] = [string]$entry.Value
+    }
+}
+```
+
+### 8.2 脚本设置 vs 进程真实生效值（区分；实效值待验证）
+
+| 变量 | 启动游戏.bat | 启动游戏_DX11.bat | capture_game.ps1 基线 | 代码读取位置（本步核实范围） | 备注 |
+|---|---|---|---|---|---|
+| PS2X_FRONTEND | sdl（9） | sdl（13） | sdl（139） | main.cpp:248 `getenv("PS2X_FRONTEND")` | 未设时前端默认值未在本步核实 |
+| PS2X_SDL_RD | 1（10） | 0（22）；`rd` 参数→1（23） | 0（147） | main.cpp:252 `getenv("PS2X_SDL_RD")` | DX11 脚本默认 RD 关闭 |
+| PS2X_GS_VULKAN | 1（11） | 未设 | 未设 | 本步未定位读取点（未验证） | 仅 Vulkan 脚本开启 |
+| PS2X_GS_DX11 | 未设 | 1（14） | 1（140） | 本步未定位读取点（未验证） | DX11 胜出 Vulkan 分支未核 |
+| PS2X_DX11 | 未设 | 1（15） | 1（141） | 本步未定位读取点（未验证） | 经典帧呈现走 D3D11 交换链 |
+| PS2X_GS_ASYNC | 1（12） | 1（16） | 1（142） | `PS2X_GS_ASYNC` 读取点本步未定位（待核实）；EeScheduler.cpp:2792 读的是 `PS2X_PRESENT_ASYNC`（默认 on；注释注明需 `PS2X_GS_ASYNC=1`，否则 inline） | 异步 GS 相关开关；两者读取口径不同 |
+| PS2X_VIF1_ASYNC | 1（13） | 1（17） | 1（143） | ps2_memory.cpp:806-808 `vif1AsyncEnabled()` 内 `getenv("PS2X_VIF1_ASYNC")` | 异步 VIF1 开关（opt-in，默认关） |
+| PS2X_EEDC | 1（14） | 1（18） | 1（144） | 本步未定位读取点（未验证） | 未核实 |
+| PS2X_ISO | `C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso`（15/19/145） | 同左 | 同左 | `lib\Kernel\Stubs\IsoDisc.cpp:126` `getenv("PS2X_ISO")` | ISO 本步 `Test-Path=True`（2,207,350,784 B）；内容与 ELF 版本一致性未挂载/未校验 |
+| PS2X_DEFAULT_BOOT_ELF | `%CD%\SCAJ_201.44`（16/20/146） | 同左 | `$elfPath`（146，`$projectDir\SCAJ_201.44`） | **已检查范围内**：main.cpp:229-241 仅读编译宏 `PS2X_DEFAULT_BOOT_ELF`，未见 `getenv` 该变量；其他入口路径未核实 | 证据矛盾：bat/capture set 的同名环境变量在本入口不被读取；实际 ELF 来自位置参数 `SCAJ_201.44`（bat 37/45 行；capture 768 行 `-ArgumentList 'SCAJ_201.44'`） |
+| VK_ICD_FILENAMES | lvp_icd.json（19） | lvp_icd.json（28） | lvp_icd.json（148） | 浏览器/加载器侧 | DX11 脚本仍带 Vulkan ICD 覆盖（28-29 注释称 Vulkan 仍需初始化） |
+| PATH | 前置 `C:\Tools\vulkan-sdk\Bin`（22/29/157） | 同左 | 同左（157） | 进程 PATH | 根 bat 无 `setlocal`，PATH 前置退出后残留交互 cmd 会话；capture 注入继承环境时跳过 PATH（166） |
+| PS2X_GS_COMPARE | 未设 | `cmp` 参数→1（24） | 未设 | 本步未定位读取点（未验证） | 仅比对模式 |
+| 工作目录 | `%~dp0ApeEscape3_Recomp`（7） | 同左（11） | `$projectDir`（59） | — | runnerDir/项目根 |
+| 实机继承 | 子进程继承 cmd 环境 + bat 覆盖；根 bat 退出后不回滚环境 | 同左 | 快照→基线→继承→ExtraEnv；结束按 `-NoEnvRestore` 回滚（922-932） | capture_game.ps1:122-197 | capture 已落盘 EffectiveEnv/NonDefaultEnv/ExitCode/残差 |
+
+### 8.3 入口矛盾（已检查范围内）
+
+`main.cpp` 206-243 `getExecutablePath`：先扫位置参数（跳过 `--iso` 及其值、跳过 `-` 开头选项），取第一个位置参数；无位置参数时才回退编译宏 `PS2X_DEFAULT_BOOT_ELF`。本步在已检查的 `ps2xRuntime\src\main.cpp` 内**未见** `getenv("PS2X_DEFAULT_BOOT_ELF")`；同文件 `getenv` 仅用于 `PS2X_FRONTEND`（248）、`PS2X_SDL_RD`（252/255），以及 291 行通用 `envStr` 辅助函数（仅日志取值，不控制入口选择）。`PS2X_ISO` 在 `lib\Kernel\Stubs\IsoDisc.cpp:126` 经 `getenv` 读取。**其他入口路径未核实**。
+
+### 8.4 27/28 静态结论与待验证项
+
+- 27（启动游戏.bat 路径/镜像）：强制软件 Vulkan/RD、固定镜像/加载器路径，不能作 DX11 基准；ISO 存在、`SCAJ_201.44` 6,157,436 B。
+- 28（启动游戏_DX11.bat 配置污染）：两个根 bat 均无 `setlocal`，环境变量/PATH 前置作用于子进程及当前 cmd 会话，结束不回滚；连跑不同后端可能残留旧开关；正常模式未显式设置实验两开关（两 bat 与 capture 基线均**未设置** `PS2X_DX11_RUNBATCH` / `PS2X_DX11_SKIP_EMPTY`）；cmp 模式可继承比较开关。
+- 待验证（本步未实机核实）：继承环境、缺省后端、ISO/ELF 版本一致性、位置参数路径解析、真实进程生效值；`config.toml` 未见后端/启动选择键（本步未展开逐键核对，标记未验证）。
+- 跨范围提示：涉及 `main.cpp` 的修改不在 B4 69 文件清单内，仅作跨范围候选提交；仅凭 `-1073741510`（0xC000013A）退出码不得改 `main.cpp` 加 MiniDump。
+
+G2 隔离方案（设计，不改码）：根 bat 加 `setlocal`/`endlocal`；启动前校验 ISO/ELF 存在性与大小；落盘生效配置与退出码；复核 DX11 是否必须 Vulkan ICD/PATH；核实 env 版 BOOT_ELF 是否应被读取（跨范围候选）。
+
+## 九、Gate 事实附件：B4 违规记录（副总控官已核实；本步未运行该脚本、未改写为合规版本）
+
+- 文件：`_diag\test_frame_accounting.py`；1,847 B；mtime 2026-12-17 23:43:50；SHA256 `AF89F85EC2612EA748A3A713263BAC189A49B8A39006F3D5C7493132F5866097`
+- 第 36-40 行原文（逐字）：
+```python
+with tempfile.TemporaryDirectory(prefix='frame_probe_',dir=root/'.workbuddy') as d:
+ p=Path(d);(p/'probe.cpp').write_text(code,encoding='utf8')
+ cmd=f'call "{vc}" >nul && cl /nologo /EHsc /std:c++17 probe.cpp /Fe:probe.exe && probe.exe'
+ r=subprocess.run('cmd.exe /d /s /c "'+cmd+'"',cwd=p)
+ raise SystemExit(r.returncode)
+```
+- 违规事实：该脚本在 `.workbuddy\frame_probe_*` 临时目录写 `probe.cpp`，并经 `vcvars64.bat && cl /nologo /EHsc /std:c++17 probe.cpp /Fe:probe.exe && probe.exe` **调用 MSVC 编译并运行**，违反 G1「严禁编译」红线。
+- 本步处置：**未运行**该脚本；**未改写**为合规版本；不把其探针结果作为放行依据；后续复核仅纯静态源码阅读（原文+行号）。
+- 历史记录（B4 报告/回执口径，本步不复核其真伪）：该次运行退出码 0，stdout 含 `probe.cpp` / `PASS frame counter and long-frame probes`；执行时间无独立时间戳，标未知；临时目录由 `TemporaryDirectory` 自动清理；主仓 porcelain 17 行、子模块内部 27 行前后不变（行数相同不证明逐文件无变化）。
+- 合规口径（B4 v5 GPT 通道回执记录）：事后剔除不能恢复为严格只读合规；本步不得描述为「全程严格只读」；违规处置与程序性处理由副总控官/G1 Gate 裁决，不为掩盖违规重跑探针或编译。
+
+## 十、证据限定与未验证项（汇总，请裁决时逐条核对）
+
+1. `ctest -N` Total Tests: 0（退出码 0）——未注册测试，**既不证明通过也不证明失败**。
+2. 运行前后 porcelain 行数相同**不证明逐文件无变化**；`??` 目录内部变化被折叠，未做逐文件内容比对。
+3. 两个既有 IOP 测试 exe 本步**未运行**；历史退出码 0 仅为既有二进制的历史运行记录（附件/历史报告），**不证明**当前源码一致、覆盖 JALR 细项、运行期无越界写入；「二进制对应源码快照与当前一致」写**未独立核实**。
+4. 问题 03 启停/reset/退出压力测试未执行；悬空引用/析构时序为静态推断，未复现。
+5. 启动脚本真实进程生效值、ISO/ELF 一致性、缺省后端、其他入口 getenv 情况均**待验证**。
+6. 线上 FPS/长帧分布、各等待占比、producer_blocks 场景、采样扰动，本步未实跑验证。
+7. 本 prompt/证据不引用 B4 曾用 MSVC 探针得出的任何数据作为结论；B4 违规事实见第九节（Gate 事实附件）。
+
+## 十一、请裁决（Gemini 4 Neon 为唯一裁决通道）
+
+请先确认已读到以上关键证据（根 HEAD `cb0e586a…`、porcelain 17 行、子模块 `4a2cbbb…` 内部 27 行、exe SHA `F4844031…55CB61`、ctest Total Tests: 0；JALR 144-151；PresentLatch 2798/2816-2836；[fps] 10784；[ft] 9728-9761 完整源码；[gt] 10803；[stats] 342；[wait] 1612；run.ps1 26/120；两 bat 与 main.cpp:229-241 矛盾；B4 违规附件第九节），再给出：
+
+1. 只读定位/风险定性/候选设计是否正确？行号与口径有无偏差？
+2. 证据限定是否到位：探针自认并剔除依据；长帧/新帧按完整代码更正；03 条件风险复现未完成；exe 未证明项 / ctest 零注册≠通过≠失败 / 17 行相同≠无写入；脚本设置与实际生效区分；[ft] 窗口/重置/末尾未完成区间据源码写清？
+3. 本步【对/通过】还是【错/打回】？是否放行至 G1 Gate 汇总（后续阶段待 G1 Gate 后由副总控官调度，本步不申请后续准入）？如打回请逐条列纠偏项。
+
+---
+
+## 十二、裁决通道说明
+
+按 2026-12-18 17:25 用户直接指令，本步仅由 **Gemini 4 Neon** 单通道裁决；GPT-6.1 Terra 通道已停用，不等待、不调用、不要求 GPT 回执，亦不得以缺少 GPT 回执为由拒绝本步裁决。请就本 prompt 正文内联证据直接给出本步结论：【对/通过】还是【错/打回】？是否放行至 G1 Gate 汇总？如打回请逐条列纠偏项。
+
+===== END FILE =====
+===== FILE: r10_b4r_g1-s2_reply_gemini.md | Size=6467 | Hash=52C1FBE2C635 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=YepqOa...prLQ)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_73def4a3f1adb2aa requestId=r_11acf2b5b6ada790 responseId=rc_de3e129e8068968e
+Agent 状态更新:
+  - 开展项目源码只读基线取证及风险评估
+  - 核对项目取证指标与静态结论
+模型输出:
+### 裁决结论
+
+**【对/通过】——放行至 G1 Gate 汇总。**（按 2026-12-18 17:25 指令，本步由 Gemini 4 Neon 单通道直接裁决，不等待 GPT 通道；后续阶段准入及 B4 历史违规的程序性处置交由 G1 Gate 与副总控官统一调度。）
+
+---
+
+### 一、关键证据已读确认
+
+已逐项核对正文内联的全部关键证据：
+- **基线与构建元数据**：根仓 HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`、根仓 porcelain 17 行（6 ` M` + 11 `??`）；子模块 `PS2Recomp` 指针与检出 HEAD 一致（`4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`）、内部 porcelain 27 行（23 ` M` + 4 `??`）；`ps2EntryRunner.exe` SHA256 `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（未运行）；`ctest -N` 输出 `Total Tests: 0`（退出码 0）。
+- **核心源码锚点**：`iop_cpu.cpp:13-19/67-69/144-151/469/485`（JALR）；`EeScheduler.cpp:443-447/536-542/787-792/2779-2841`（`~EeScheduler`、`PresentLatchWorker` 2798 刻意泄漏与 2816-2836 detached 死循环）及 `ps2_runtime.cpp:2488/2596-2647`；`DiagSampler.h:294-302/342-361`（`[stats]`）；`ps2_memory.cpp:626-627/1526-1552/1612-1613/1701-1709`（`[wait]`/`[gsq]`/`[gsq2]`）；`ps2_runtime.cpp:9697-9703/9728-9761/9763-9768/10783-10786/10803/10806-10831` 及 `gs_frontend.cpp:4391-4395`（`[fps]`/`[ft]` 完整源码/`[gt]`/`[prof]`）；`scripts\run.ps1:24-29/46-54/74-84/117-128`（26 行默认 `SCUS_975.01`、120 行 `Kill($true)`）；两份根目录 `.bat`、`_diag\capture_game.ps1:137-197` 与 `main.cpp:206-243`（229-241 宏与环境变量矛盾）。
+- **Gate 事实附件**：第九节 `_diag\test_frame_accounting.py`（SHA256 `AF89F85EC2612EA748A3A713263BAC189A49B8A39006F3D5C7493132F5866097`，第 36-40 行 MSVC `cl` 编译运行探针原文）。
+
+---
+
+### 二、逐问核验
+
+#### 1. 只读定位、风险定性、候选设计与行号口径
+全部 7 组问题（02、03、04、11、12/13/14、19、27/28）的源码定位、行号引用与静态推断均准确，无越权改动或越界推断：
+- **问题 02（JALR）**：先锁存 `cpu.gpr[rs]` 再 `write(rd, pc + 8u)`、`writeRegister` 丢弃 `reg == 0u` 且 469/485 强制清零 `gpr[0]` 的静态结论成立；正确区分了台账旧描述与当前源码所见，并严守 B5 对 `ps2xIOP/tests/**` 的唯一写者边界。
+- **问题 03（EeScheduler / PresentLatchWorker）**：准确识别 `~EeScheduler()` 无 join/drain 与 `PresentLatchWorker` detached 死循环持裸指针 `GS *gs` 的条件性生命周期风险，压力测试规格与 G2 候选修复边界合理。
+- **问题 04 / 11（DiagSampler / ps2_memory）**：`fps` 未除实际窗口秒数（>1s 漂移偏高）、四项常量写死 0、`vif1_fence` 等待归因于 EE ms 及 `[gsq2] draws` 口径易混的判断均与原文一致。
+- **问题 12 / 13 / 14（帧计数 / `[ft]` / 可观测性）**：准确厘清 `hasNewFrame` 布尔比较合并、`g_hostPresentSeq` 自增早于平台 present、`s_presentAttempts` 含空闲重呈现、计数先于 `UploadFrame`；`[ft]` 严格 `>` 比较、首帧跳过、5s 窗口清向量但保留 `s_ftPrev` 的跨边界行为分析精准；`[gt]` 硬编码 `raylib_gl` 与 `[prof] gs_ms=0` 不能读作空闲的判断准确。
+- **问题 19 / 27 / 28（run.ps1 / 启动脚本 / capture_game.ps1）**：默认 `SCUS_975.01` 与实际 `SCAJ_201.44` 冲突、`Kill($true)` 在 PS5.1 重载风险、空 `catch` 与退出码不回传、`$psi` 死代码、根 `.bat` 缺 `setlocal` 污染环境、以及 `PS2X_DEFAULT_BOOT_ELF` 环境变量在 `main.cpp:229-241` 未被 `getenv` 读取的证据矛盾均核实到位，且明确将 `main.cpp` 标记为跨范围候选。
+
+**两条非阻塞提示（供 G1 Gate 记录 / G2 参考，不构成打回项）**：
+1. 8.2 节表格 `VK_ICD_FILENAMES` 的「代码读取位置」写为「浏览器/加载器侧」，应为「Vulkan 加载器/驱动侧」的笔误，后续文档汇总时顺手修正即可。
+2. 问题 03 的 G2 候选设计中，当前 `PresentLatchWorker` 为函数内 `static` 单例指针（`EeScheduler.cpp:2798`）；若要覆盖场景 A（反复启动→关闭→再启动），G2 改造需将其生命周期纳入 `PS2Runtime`/`EeScheduler` 实例所有权，或在 stop+join 后支持干净重建，避免第二轮启动时 `started == true` 但后台线程已退出。
+
+#### 2. 证据限定核验
+全部关键限定项均已到位，无夸大或偷换口径：
+- **探针自认与剔除**：第九节如实附具 B4 违规文件、哈希与 36-40 行原文，明确本步未运行/未改写/未引用任何探针数据，且不宣称整体历史「全程严格只读」，合规裁决口径正确。
+- **长帧/新帧更正**：`[ft]` 附完整 9728-9761 源码，明确写清窗口触发/重置、长无新帧间隔在下一新帧到达后计入、以及窗口末尾未完成等待尚未形成样本，纠正了此前笼统表述。
+- **问题 03 定性**：全程标明为条件性静态风险推断、复现未完成。
+- **构建与测试未证明项**：`ctest -N` 零注册（≠通过≠失败）、porcelain 行数相同（≠逐文件无变化，`??` 目录被折叠）、既有 IOP 测试 exe 与 `ps2EntryRunner.exe` 均未运行且源码快照一致性未独立核实，口径严谨。
+- **脚本配置 vs 实机生效**：明确区分脚本静态设定与进程真实生效值，将继承环境、缺省后端、ISO/ELF 版本一致性、其余入口 `getenv` 及线上性能占比统一标为待验证。
+
+---
+
+### 三、G1 Gate 汇总交接
+
+B4R 的 G1-S2 纯静态只读分析与证据限定已满足 **G0 修订 2 版** 要求，**予以通过并放行至 G1 Gate 汇总**。后续 G1 Gate 汇总时请一并呈报第九节 B4 历史违规事实附件，由副总控官统一完成程序性闭环与后续阶段调度。
+生成遥测: 出 1.7K tok · 端到端 25.8 t/s · 首字 66.4s · 总 51.2s
+
+===== END FILE =====

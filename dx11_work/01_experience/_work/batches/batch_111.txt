@@ -1,0 +1,419 @@
+﻿===== FILE: r11_b4r_g1b_align_b3.md | Size=14861 | Hash=523E55839460 =====
+# B4R ↔ B3 · P5（统一帧 ID / vif1_worker 拆分）对齐清单（G1.5 编码前定稿依据）
+
+- 编制：B4R（运行时/平台/脚本战区）；日期：2026-12-18（UTC+8）
+- 依据：
+  - B4R P5 设计包：`_diag/r11_b4r_g1-p0_report.md` §1.3（`PS2X_FRAME_TRACE`）、§1.4（`PS2X_VIF1_SPLIT`，一阶 B4R-only + 二阶 B3 钩子）
+  - B3 G1-P1 报告：`_diag/r11_b3_g1-p1_report.md` §1.1–1.6（线程清单、计数口径、钩子落点、两点修正建议、验收前置）
+  - 总指挥回执：`_diag/r11_g1a_resume4_reply_gemini.md`（conv=`c_da88dbd9a9a04c43`，requestId=`r_a275c34136ffa0c8`，4 Neon，COMPLETED）第 4 条：第 2 批含「B3 G1-P1（含与 B4R 对齐后的 `t_onVif1Worker`/P5 定稿）」
+- 纪律声明：本文件为只读对齐产物；**未改任何源码 / CMake / .gitignore**；未编译、未运行 `ps2EntryRunner.exe`、未跑测试；未执行 `git checkout/reset/clean/add/commit`。探针编码须待 B5 门禁全绿并获总指挥裁决后另批调度。
+
+---
+
+## 一、已对齐项（双方一致，G1.5 直接沿用，不再重开）
+
+### 1.1 开关与日志行口径
+- 统一帧 ID 开关：`PS2X_FRAME_TRACE`（unset/`0` = **默认 OFF**；`=1` 输出 `[fid]`；`=2` 追加 `[fid:ev]` 逐条记录）。
+- 拆分开关：`PS2X_VIF1_SPLIT`（unset/`0` = **默认 OFF**；`=1` 在既有 `[wait]` 行之后新增 `[vsplit]` 行）。
+- 既有 `[wait]` 行**逐字节不变**；`[vsplit]` 与 `[wait]` 同一 EE fence 检查点、同一 `window_ms`/`tpm` 窗口；两开关 OFF 时热路径仅一次静态 bool 判断，不增加 I/O。
+- 与既有 `[vw]`（`PS2X_VW=1`，B3 文件）分工：`[vw]` 是 VU1 解释器内部按 VIF 操作码细分；`[vsplit]` 是 B4R 线程级「计算 vs 等待」总账；两者可同跑，**字段不得同名**；交叉校验：`[vw] proc` ≈ `[vsplit] vif1_worker_proc`，`[vw] outside` ≈ `busy − proc`（含 own_flush/copy/drain）。
+
+### 1.2 帧 ID / 吞吐口径（B4R 定义，B3 只读引用）
+- `fid := 锁存完成时的 g_hostPresentSeq`（`gs_frontend.cpp:3163/4395`，B2 文件只读，不在 B3 可写区）。
+- `kick_seq := g_gsFrameKicks`（`ps2_memory.cpp:131`）；kick 与 fid **非 1:1**（B4R 实测 57 s：kicks 1→280、观测新帧 126），窗口只记 `kick_delta` / `last_kick_age_ms`，**不虚构逐帧 kick→latch 映射**；精确映射需 B2 在自增处携带 kick 序号，列为可选后续。
+- 主吞吐口径：`new_frame_tput = latch_delta / (window_ms/1000)`；旧 `new_fps`（presenter 观测事件数）降级为辅证。
+
+### 1.3 一阶字段（B4R-only，落 `ps2_memory.cpp`；B3 不参与）
+`[vsplit]` 窗口字段（ms/窗）：`vif1_worker_busy_ms`（对账既有 `g_waitTicks[4]`）、`vif1_worker_compute_ub_ms`（=`proc_ms`，**上界，不是纯计算**）、`vif1_worker_proc_ms`（`s_vif1Process` 跨度，1131→1133 同点）、`vif1_worker_copy_ms`（源链 walk，1096→1122）、`vif1_worker_own_flush_ms`（1135 `ps2_gs_async_batch(false)` 跨度）、`vif1_worker_drain_ms`（1137-1138，**在 busy 外**）、`vif1_worker_misc_ms`、`vif1_worker_idle_ms`（`g_waitTicks[6]`）、`vif1_worker_jobs`、`vif1_worker_flush_n`。
+
+### 1.4 二阶接口（设计，未落地；B4R 在 `ps2_memory.cpp` 定义并导出）
+```cpp
+extern "C" void ps2x_vif1_split_add(int slot, uint64_t tscTicks);
+// slot: 0=vpWaitCond(GPU turn/prev slot), 1=interp flush(gsFlushPending), 2=其它等待
+```
+二阶派生（B4R 定义）：`vif1_worker_compute = proc − wait_vu_turn − wait_interp_flush − wait_other`；`vif1_worker_wait_total = own_flush + wait_vu_turn + wait_interp_flush + wait_other + drain`（`drain` 在 busy 外，注明不可与 busy 直接相加）。B3 钩子未编译/未开启时，`compute`/`wait_vu_turn`/`wait_interp_flush`/`wait_total` 输出 **`N/A`**（不写 0 冒充）。
+
+### 1.5 写者边界（任务书 §5 单写者）
+| 归属 | 文件 | 本轮 P5 可动范围 |
+|---|---|---|
+| **B4R** | `ps2_memory.cpp`（worker 主循环、`g_waitTicks` 定义/打印、`Vif1Job`、`[vsplit]`/`[fid]` 输出、`ps2x_vif1_split_add`） | 一阶全部 + 二阶接口定义/过滤/汇总 |
+| **B3** | `ps2_vif1_interpreter.cpp`、`vu/vu1_func.inc`、`vu/ps2_vu1_core.cpp`、`vu/ps2_vu1_upper.cpp` | 仅 §1.4.2 表内钩子落点（rdtsc 包裹 + 调 `ps2x_vif1_split_add`） |
+| **B2** | `gs/ps2_gif_arbiter.cpp`（`gsFlushPending`/`drain` 等待行为、FT2 事件） | B3/B4R 只读引用，跨区改动先呈报总指挥由 B2 实施 |
+
+### 1.6 判定阈值与验收闭合前置（沿用 B4R §1.4 / B3 §1.5）
+- 取样：连续 ≥20 s **战斗稳态**（剔除加载/过场/失焦；`new_frame_tput` 同窗记录）。
+- 判【上游无杠杆】：`compute_ub_share ≤ 10%`（或二阶 `compute_share ≤ 10%`）且 `gsbp_share ≥ 80%` 且同窗 `new_frame_tput < 10 FPS` → 正式写入「VIF1/VU1 上游计算在 GS 提速前无杠杆」；二阶 `compute_share ≈ 5%` 更强成立。
+- 灰区：`compute_ub_share ∈ (10%, 30%]` 且一阶无法排除内部等待 → 必须上二阶钩子再判；不得拿 `compute_ub` 直接宣布有/无杠杆。
+- 闭合前置（B3 §1.5）：一阶 `busy ≈ copy + proc + own_flush + drain + misc`；二阶开启后 `compute + wait_vu_turn + wait_interp_flush + wait_other ≈ proc`，且 `wait_*` **仅统计 Vif1Worker 线程**；闭合误差 `|Σ − proc| / proc ≤ 5%`，否则该窗判无效，退回一阶 `compute_ub` 走灰区规则。
+- 反证要求：判定必须与 `latch_delta`/`present_ok` 同窗对齐；仅凭旧 `new_fps` 或裸 `busy` 不成立；`r7`/`r9` 历史日志（含 `r9_g1_obs3_err.log`，旧 exe/旧 `ps2_runtime.cpp`）只能作历史量级参考，**不得**作为 P5 判定样本。
+
+---
+
+## 二、待闭合分歧（G1.5 编码前必须定稿；不得各自落码）
+
+### D1（关键）：`t_onVif1Worker` 过滤会误收 Vu1Exec 线程的 flush 等待 → `compute` 过减
+**证据（本轮只读复核命中）**：
+- `ps2_memory.cpp:1059`：`vif1Worker()` 入口 `t_onVif1Worker = true;`（同函数 1062 `SetCurrentThreadName("Vif1Worker")`）。
+- `ps2_memory.cpp:1379`：`extern "C" void ps2_vif1_mark_worker_thread() { t_onVif1Worker = true; }` —— 与 worker 入口复用**同一** `t_onVif1Worker` 标志。
+- `ps2_vif1_interpreter.cpp:2440`：Vu1Exec 线程 `ps2_vif1_mark_worker_thread();`（2437 `SetCurrentThreadName("Vu1Exec")`）→ **Vu1Exec 上 `t_onVif1Worker == true`**。
+
+**后果**：默认路径 `2573`（Vu1Exec 的 `VP_FLUSH`）的 `ps2_gs_async_batch(false)` 等待若按 B4R §1.4 原拟「`PS2X_VIF1_SPLIT=1` 且 `t_onVif1Worker` 时累加」进入 `wait_interp_flush`，它**不在** Vif1Worker 的 `proc`（1131→1133 跨度）里；`vif1_worker_compute = proc − wait_vu_turn − wait_interp_flush − wait_other` 会把不属于 `proc` 的 exec 线程等待也减掉（**过减**，极端可减为负/0）。
+
+**定稿选项（待总指挥/副总控官择一）**：
+- (a) B4R 在 `ps2_memory.cpp` 为 Vif1Worker 循环线程加**独立**标识（`thread_local` 标志，或比较 worker 线程 ID）；`ps2x_vif1_split_add` 内部只接受该线程，不复用 `t_onVif1Worker`；
+- (b) Vu1Exec 线程的 flush 等待另置 slot（建议 slot 3），**不**作 `proc` 减项，作为「Vu1Exec GS 阻塞」单独输出（衔接 D3）。
+
+### D2：默认路径 `proc` 内还有二阶未列的等待；不扣除则 `compute` 仍含大量等待
+全部位于 B3 文件，需 B4R 增 slot 号或复用 slot 2：
+
+| 等待点 | 文件:行（本轮复核命中） | 路径说明 | 建议 slot |
+|---|---|---|---|
+| `vpDrain` 的 `vpFlushCv.wait` | `ps2_vif1_interpreter.cpp:2285-2311`（wait `2303`） | 默认路径每 job 末由 `VpDrainGuard`（`2813-2823`，`2819 vpDrain(0)`）触发；等 Vu1Exec 处理完本 job 全部 `VpEvent`（含 VU1 微程序执行 + Vu1Exec 的 `VP_FLUSH` flush/GS 阻塞）才返回；**默认路径 `proc` 内最大等待项** | 建议新增 slot 3=`wait_vu_drain`，从 `compute` 扣除 |
+| `vpPushEventWait` | `ps2_vif1_interpreter.cpp:2098-2121`（`vwBlk(false,…)` `2121`） | 解析线程在事件环满时等 Vu1Exec 消费 | slot 2 或单列 `wait_ring` |
+| `vpReserveRecsSlow` | `ps2_vif1_interpreter.cpp:2387-2411`（`2394-2395`） | 记录环满时等 Vu1Exec 消费 | slot 2 或单列 `wait_ring` |
+| 解析线程 `submitGifPacket(Path2, …, true, hl)` | `ps2_vif1_interpreter.cpp:3262/3284`（`VIF_DIRECT/DIRECTHL` 分支 `3218-3292`） | `drainImmediately=true`；`t_gsBatch=true` 下通常只入 `t_gsPending`，仅当 `t_gsPendingBytes ≥ 1MB`（arbiter `531-532`、`578-579`）才 `gsFlushPending` 阻塞；**频次未测** | 同法包一层计入 slot 1（Vif1Worker 的 GS 等待） |
+
+旁证可用既有 `PS2X_VW=1` 的 `blocked: ringfull/drain`，但 `[vw]` 字段不得与 `[vsplit]` 同名。
+
+### D3（可选）：Vu1Exec 执行侧三读数，是否纳入 P5 交付
+B4R 二阶 `compute` 扣掉 `vpDrain` 后，本质是 **Vif1Worker 自身解析/推事件的 CPU 时间**；VU1 微程序执行（Vu1Exec 线程）不在其中。若 P5 要完整回答「上游计算（VIF1 解析 + VU1 执行）份额」，需在 Vu1Exec 侧增加：
+- `vu1_exec_compute_ms`：`VP_MSCAL` 分支 `vpMscalFn(...)`（`interpreter:2469-2470`）前后 rdtsc；
+- `vu1exec_path1_ms`：`ps2xVu1FlushPath1()`（`2567`，及 `2474/2479`）及 `flushPath1Pending`（`vu1_func.inc:6935-6948`）内 `submitGifPacket`（`6943`）耗时；
+- `vu1exec_gsbp_ms`：`VP_FLUSH` 的 `ps2_gs_async_batch(false)`（`2573`）与 `VP_GIF2`(dual) `2494` 内的 `gsFlushPending` 阻塞。
+
+**未实施 D3 时的结论边界**：「无杠杆」结论范围只限 **Vif1Worker 解析线程**；对 VU1 执行须注明「仅上界 `wait_vu_drain`，未单独量化」，不得写成「VIF1+VU1 全部上游纯计算已证 ≈5%」。现状近似：`PS2X_VIF1_PIPE_STAT=1` 的 `[vpipe] exec_busy_ms`（`interpreter:2455-2456` `BusyAcct`；`2354-2356` 打印）把 `VP_FLUSH` 的 flush/GS 阻塞也算进 exec_busy；`drainwait_ms`（`2340-2343`）是解析线程在 `vpDrain` 的等待——两者都不能直接当「VU1 纯计算」。
+
+---
+
+## 三、本轮只读复核：B3 钩子落点行号命中表
+
+| B4R slot | 字段 | `ps2_vif1_interpreter.cpp` 行（当前磁盘快照） | 运行线程 / 路径 |
+|---|---|---|---|
+| 1（interp flush） | `vif1_worker_wait_interp_flush` | `1810`（`vpRunVerifyX1`，仅 `PS2X_VU1_DUAL_VERIFY`/dual 路径） | dual |
+| 1 | 同上 | `2494`（`VP_GIF2` 的 `if (dualOn)` 分支） | dual / Vu1Exec |
+| 1 | 同上 | `2573`（`VP_FLUSH`，默认路径每 job 至少一次） | **Vu1Exec** |
+| 1 | 同上 | `2637`（`Vu1Exec2` 的 `VP_FLUSH`） | dual |
+| 1 | 同上 | `3004`（MSKPATH3） | Vif1Worker |
+| 1 | 同上 | `3213`（MPG） | Vif1Worker |
+| 1 | 同上 | `4412`（VIF1 UNPACK 非 fast 收尾） | Vif1Worker |
+| 0（vu turn） | `vif1_worker_wait_vu_turn` | B4R 原拟 `1788`、`1805`（`vpWaitCond`） | **注意：1788/1805 均在 `vpRunVerifyX0/X1` 双执行器 verify 路径内（`PS2X_VU1_DUAL`/`VERIFY` 默认 OFF，`1361-1372`），默认单执行器路径不经过**；默认路径同类等待见 D2 `vpDrain` |
+
+统一包裹形式（仅 B3 文件内；`splitOn` 入口 `static const bool` 缓存，仿 `g_vpStatOn` `2242`；仅 `PS2X_VIF1_SPLIT=1` 时调用）：
+```cpp
+const uint64_t t0 = splitOn ? __rdtsc() : 0ull;
+ps2_gs_async_batch(false);
+ps2_gs_async_batch(true);
+if (t0) ps2x_vif1_split_add(1, __rdtsc() - t0);
+```
+`ps2_gs_async_batch(false)` 内部即 `gsFlushPending`（`arbiter:454-455`）→ `cvIdle.wait`（`282`）含 GS 反压。
+
+---
+
+## 四、冻结哈希表（2026-12-18 本轮只读快照；与 B3 报告 §锚定 / B4R 报告 §4.2 比对）
+
+| 文件（`PS2Recomp/ps2xRuntime/src/lib/`） | bytes | mtime | SHA256 | 归属 |
+|---|---:|---|---|---|
+| `ps2_vif1_interpreter.cpp` | 202,147 | 2026-12-16 22:45:04 | `243c3cd10ee2a96ed458b5dfe5183ac65077e10d785ddb4c2e24a12f81ebc520` | B3 |
+| `vu/vu1_func.inc` | 333,774 | 2026-12-17 16:13:27 | `51cb68bb1d4ac08f881d1ee60c220f45b7dea29c06efd46d876f4e0d866e7cdb` | B3 |
+| `vu/ps2_vu1_core.cpp` | 364,186 | 2026-12-16 22:45:18 | `18e290c5fbdbc6fabf7fdbf1d5bc602ca7313c0ee1f67e6bb9b43fc2c5c40788` | B3 |
+| `vu/ps2_vu1_upper.cpp` | 17,893 | 2026-12-16 22:46:29 | `809b254dccda00b82452ff9e03172ec6c2fead49ff8c4a12b95a7362ae211208` | B3 |
+| `ps2_memory.cpp` | 245,068 | 2026-12-17 16:11:10 | `5dc747d8c50574bd1e3c227e80372ad4af7f1cee647065599b2c62197dc91d0b` | B4R |
+| `ps2_runtime.cpp` | 506,777 | 2026-12-17 23:55:03 | `f5389a24db2ba8e64b741b7ebfdc7662dd9ccf25d0d13c50df01bb605c16c191` | B4R |
+| `Kernel/EeScheduler.cpp` | 151,693 | 2026-12-16 09:25:06 | `c1653803888355848bd108222b1a02a22cb5cd09c3039de78ce17f6d44ff2b1a` | B4R |
+| `platform/ps2_sdl_platform.cpp` | 157,674 | 2026-12-17 09:21:39 | `fa5f4eb2141ab7d60e58dee3accd609df831fdf6b9b68346708495b143a513d0` | B4R |
+| `platform/ps2_dx11_present.cpp` | 30,637 | 2026-12-16 22:26:40 | `b1b30bcea03d56fe3aad6d9b79fbbf3b7e14e3e55b0d1353f9cfcf0316d2afa4` | B1R（只读） |
+| `gs/ps2_dx11_gs_backend.cpp` | 272,023 | 2026-12-17 23:46:11 | `4e68912da082ea6cfdf2364fa93645875d678de2477f849316c7ebd0855d667c` | B1R（只读） |
+| `ae3_version_map.h` | 3,260 | 2026-12-16 21:06:17 | `28628d2d1ef4d8a865563bcc6dc9572f341188e45354a77d662d433293181c9f` | B1R（只读） |
+
+（注：`vu/ps2_vu1_core.cpp` SHA 末段按磁盘实测小写记录；上表 `c1653803…` 与 B4R 旧报告 §4.2 一致。）
+
+---
+
+## 五、总指挥定稿记录（2026-12-18 22:04，回执 `_diag/r11_b4r_g1b_reply_gemini.md`，4 Neon COMPLETED，requestId=`r_622904c1818f51f6`）
+
+总指挥对本对齐清单 D1/D2/D3 已裁决定稿（原文要点，未改写）：
+
+1. **D1 定稿选 (a)**：B4R 新增独立线程标识（如 `t_isVif1ParserWorker`，仅在 `ps2_memory.cpp:1059` 解析线程置位、`1379` 不复用），彻底避免 `Vu1Exec`（`2440/2573`）污染 `proc` 减项。
+2. **D2 认可采纳**：定稿 `slot 3 = wait_vu_drain`（`vpFlushCv.wait` `2303`）、`slot 2 = wait_ring_or_other`（`2098-2121` / `2387-2411` / Path2 `3262/3284`），确保闭环误差 ≤5%。
+3. **D3 暂不纳入 P5 首版**：首版只定性 Vif1Worker + `wait_vu_drain` 是否被 `gs_backpressure` 支配；仅当 `wait_vu_drain` 在无反压下仍高企时再按需追加。未纳入时结论边界按 §D3 末段执行（仅限 Vif1Worker 解析线程，VU1 执行只给上界 `wait_vu_drain`）。
+4. **编码阻塞维持**：B1R / B3 / B4R 在 B5 门禁全绿并获总指挥裁决前，继续保持运行时源码零改动；基线 `ps2EntryRunner.exe` SHA256 冻结前禁止一切跑分。
+5. **洁净基线构建纠偏**：禁止直接构建旧 `build/`；由副总控官串行新建洁净目录（如 `build-r11/`），原 `build/` 只读不动；B4R 不启动构建。
+
+（B4R · 2026-12-18）
+
+===== END FILE =====
+===== FILE: r11_b4r_g1b_report.md | Size=32455 | Hash=70CFC5FC02BC =====
+# B4R · 第11轮 G1 线 B / G1.5-P1 报告：build/ 洁净基线构建前现场取证 + B3 P5 对齐清单
+
+- 子代理：B4R（战区：运行时/平台/脚本；唯一可写范围：`ps2_runtime.cpp`、`ps2_memory.cpp`、`Kernel/EeScheduler.cpp`、`diag/DiagSampler.h`、`platform/**`、`ps2xIOP/**`（除 tests）、`scripts/run.ps1`、`_diag/capture_game.ps1`、根 `.bat`（仅获批后））
+- 日期：2026-12-18（UTC+8）；本步阶段：**G1 线 B / G1.5-P1（只读取证 + 跨区对齐，不启动构建）**
+- 依据文件：
+  - 任务书：`C:\Users\nb\Desktop\zhz3\第11轮蜂群优化任务书（G0定稿·待总指挥签字）.md`（G0 Gate 已签字放行，台账 §G0 Gate）
+  - 门禁台账：`_diag/r11_gate_ledger.md`（G0-0 卫生已完成；G1a 回执附条件通过）
+  - 旧报告：`_diag/r11_b4r_g1-p0_report.md`（P5 设计 / 帧计数核验 / JALR 静态核验 / 工作区复核）
+  - G1a 回执：`_diag/r11_g1a_reply_gemini.md`（正文第 2 条截断，第 3/4/5 条原文缺失，未编造）
+  - 补全裁决：`_diag/r11_g1a_resume3_reply_gemini.md`（4 Hydrogen，requestId=`r_4b943170e57ebb6c`）+ `_diag/r11_g1a_resume4_reply_gemini.md`（**4 Neon**，requestId=`r_a275c34136ffa0c8`，COMPLETED，确认补全裁决全部有效）
+- 执行模式：完全访问；本步**未修改任何源码 / CMake / .gitignore**；**未执行 `git checkout/reset/clean/add/commit`**；**未编译、未链接、未运行 `ps2EntryRunner.exe`、未运行测试**；未写入 `build/`。
+
+---
+
+## 〇、结论摘要
+
+1. **构建动作未启动**：按总指挥 resume4 第 3 条裁定「洁净基线构建必须由副总控官串行执行，**B4R 不得启动构建**」，本步**没有**执行 `cmake --build` / `msbuild` / `ninja`，也未触发任何重配；`build/` 目录未被本步写入。22:05:32–22:06:52 复核到 B5 正在并发构建 `build-test/`（§1.5b，非本步发起，B4R 未介入、未等待其结果）；本步全程未运行 `ps2EntryRunner.exe`。
+2. **构建前现场已冻结记录**：根仓 HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`，子模块 HEAD `4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`；根仓 `7 M + 11 ??`，子模块 `30 M + 3 A`（3 个 DX11 文件已 `git add` 纳管、未 commit）；5 个关键源码 SHA256、`build/CMakeCache.txt` 构建类型/生成器/编译器/编译标志、旧 exe 三元组（字节数/mtime/SHA256）全部入档（见 §1、§2）。
+3. **两 DX11 文件编入与无 `/O1` 证据成立（只读）**：
+   - `ps2_dx11_gs_backend.cpp`：`PS2Recomp/ps2xRuntime/CMakeLists.txt:404` 无条件编入 `ps2_runtime` 静态库；
+   - `ps2_dx11_present.cpp`：`PS2Recomp/ps2xRuntime/CMakeLists.txt:446-448` 在 `PS2X_ENABLE_SDL3 AND NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA` 条件下编入；`build/CMakeCache.txt` 中 `PS2X_ENABLE_SDL3:BOOL=ON`，条件成立；
+   - `build/build.ninja` 存在两文件的 `.obj` 编译规则，且两 `.obj` 均在 `ps2_runtime.lib` 静态库链接规则中；`build/compile_commands.json` 两文件的实际 `cl.exe` 命令行均为 `/O2 /Ob2 /DNDEBUG`，**无 `/O1`**；
+   - 当前源码树全部 `CMakeLists.txt`（排除 `build/` 目录）`/O1` 与 `AE3_RECOMP_OPT_O1` **0 命中**；`build.ninja` 内 `/O1` **0 命中**，`/O2` 409 处。
+4. **B3 对齐清单已落盘**：`_diag/r11_b4r_g1b_align_b3.md`。已对齐项（开关名/字段名/接口/写者边界/判定阈值/闭合前置）与 D1/D2/D3 分歧全部列入；**D1/D2/D3 已经总指挥定稿**（§5.2-2），编码仍待门禁全绿放行。
+5. **未决/边界**：洁净基线新 exe 尚未重编（归副总控官串行执行）；本步**未**取得新 exe 字节数/mtime/SHA256；旧 exe（`f4844031…`）早于 G0-0 卫生，按台账与总指挥裁定**不作洁净基线**。B3/B4R 探针编码在 B5 门禁全绿并获总指挥裁决前严格阻塞。
+6. **呈报结果（2026-12-18 22:04）**：本步已按标准格式送达总指挥通道，回执有效（判据核验见 §5.1）；裁决 **【对 / 通过（并触发构建路径纠偏）】**。D1/D2/D3 已获定稿（§5.2-2）；洁净基线构建改由副总控官串行新建洁净目录（如 `build-r11/`），原 `build/` 只读不动，**B4R 不启动构建**。
+
+---
+
+## 一、构建前现场记录（只读）
+
+### 1.1 仓库版本与 git 状态（命令：`git -C <repo> status --porcelain` / `git -C <repo> rev-parse HEAD`）
+
+- 父仓 `ApeEscape3_Recomp`：HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；`status --porcelain` 共 18 行 = **7 M + 11 ??**。
+  - ` M`：`.gitignore`、`CMakeLists.txt`、`PS2Recomp`、`config.toml`、`tools/clang_recomp/CMakeLists.txt`、`tools/fix_hidden_entries.py`、`tools/split_returns.txt`
+  - `??`：`SCAJ_201.44`、`_diag/`、`asia_config_raw.toml`、`build-recomp/`、`build-test/`、`build_clang/`、`config_us.toml.bak`、`renderer_failure.txt`、`tools/fix_delay_slots_asia.py`、`tools/hidden_entries_asia.txt`、`tools/opt_recomp_codegen.py`
+- 子模块 `PS2Recomp`：HEAD `4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`；`status --porcelain` 共 33 行 = **30 M + 3 A**。
+  - 暂存区（`git diff --cached --name-only`，3 项，均为 G0-0 卫生纳管的 DX11 文件，未 commit）：
+    - `ps2xRuntime/src/lib/ae3_version_map.h`
+    - `ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`
+    - `ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp`
+  - ` M` 主要项（与 B4R 旧报告 §4.1 / B3 报告 §3.1 一致）：`.gitignore`、`CMakeLists.txt`、`ps2xAnalyzer/CMakeLists.txt`、`ps2xIOP/src/emulator/core/iop_cpu.cpp`、`ps2xIOP/src/spu2/spu2_mixer.cpp`、`ps2xIOP/src/spu2/spu2_state.cpp`、`ps2xIOP/tests/iop_emulator_tests.cpp`、`ps2xRecomp/CMakeLists.txt`、`ps2xRecomp/include/ps2recomp/code_generator.h`、`ps2xRecomp/src/lib/code_generator.cpp`、`ps2xRecomp/src/lib/function_emitter.cpp`、`ps2xRecomp/src/lib/ps2_recompiler.cpp`、`ps2xRuntime/CMakeLists.txt`、`ps2xRuntime/include/ps2_runtime.h`、`ps2xRuntime/include/runtime/ee_scheduler.h`、`ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp`、`ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp`、`ps2xRuntime/src/lib/gs/gs_frontend.cpp`、`ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp`、`ps2xRuntime/src/lib/probe_ae.cpp`、`ps2xRuntime/src/lib/ps2_memory.cpp`、`ps2xRuntime/src/lib/ps2_runtime.cpp`、`ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp`、`ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp`、`ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp`、`ps2xRuntime/src/lib/vu/vu1_func.inc`、`ps2xRuntime/src/main.cpp`、`ps2xStudio/CMakeLists.txt`、`ps2xTest/CMakeLists.txt`、`ps2xTest/gs_cache/CMakeLists.txt`。
+- `git diff --stat`（父仓）：`.gitignore` +3、`CMakeLists.txt` +2、`PS2Recomp` 0、`config.toml` 10,589 行改写、`tools/clang_recomp/CMakeLists.txt` ±1、`tools/fix_hidden_entries.py` ±4、`tools/split_returns.txt` ±5；合计 7 文件，+5,307 / −5,298。
+- `git diff --stat`（子模块）：30 文件，+3,992 / −211（明细见 `_diag/r11_b4r_g1-p0_report.md` §4.1 与本轮 `git diff --stat` 输出；LF→CRLF 警告来自 `RPC.cpp`、`ps2_runtime.cpp`，未做换行符转换）。
+- 本步未做任何 git 写操作；未执行 `checkout/reset/clean`。
+
+### 1.2 关键源码 SHA256（只读 `Get-FileHash -Algorithm SHA256`，小写原文）
+
+| # | 文件（相对 `ApeEscape3_Recomp/`） | bytes | mtime | SHA256 |
+|---|---|---:|---|---|
+| 1 | `PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp` | 272,023 | 2026-12-17 23:46:11 | `4e68912da082ea6cfdf2364fa93645875d678de2477f849316c7ebd0855d667c` |
+| 2 | `PS2Recomp/ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp` | 30,637 | 2026-12-16 22:26:40 | `b1b30bcea03d56fe3aad6d9b79fbbf3b7e14e3e55b0d1353f9cfcf0316d2afa4` |
+| 3 | `PS2Recomp/ps2xRuntime/src/lib/ae3_version_map.h` | 3,260 | 2026-12-16 21:06:17 | `28628d2d1ef4d8a865563bcc6dc9572f341188e45354a77d662d433293181c9f` |
+| 4 | `CMakeLists.txt`（父仓根） | 4,142 | 2026-12-18 20:23:54 | `b8ba48149476d87d2720dacfcb6a630f9afe5a8d1e1e70410da819b523c3ced5` |
+| 5 | `PS2Recomp/ps2xRuntime/CMakeLists.txt` | 63,829 | 2026-12-18 20:24:15 | `c4e04dee23453ce2f087781b646fab1efecaab050d81d2e04a2ce6630bb91747` |
+
+核对：#1/#2/#3 与台账 §接管复核与 G0-0 卫生完成 记录的哈希逐字节一致；#4/#5 为 B5 G0-0 卫生编辑后的当前快照。
+
+### 1.3 `build/CMakeCache.txt` 构建配置（只读 `Select-String`）
+
+| 缓存变量 | 值 |
+|---|---|
+| `CMAKE_BUILD_TYPE` | `Release` |
+| `CMAKE_GENERATOR` | `Ninja` |
+| `CMAKE_CXX_COMPILER` | `C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe` |
+| `CMAKE_CXX_FLAGS` | `/DWIN32 /D_WINDOWS /EHsc` |
+| `CMAKE_CXX_FLAGS_RELEASE` | `/O2 /Ob2 /DNDEBUG` |
+| `CMAKE_CXX_FLAGS_MINSIZEREL` | `/O1 /Ob1 /DNDEBUG`（**未被当前 Release 配置使用**；`CMAKE_BUILD_TYPE=Release`） |
+| `CMAKE_C_FLAGS` | `/DWIN32 /D_WINDOWS` |
+| `CMAKE_C_FLAGS_RELEASE` | `/O2 /Ob2 /DNDEBUG` |
+| `CMAKE_EXE_LINKER_FLAGS` | `/machine:x64` |
+| `CMAKE_EXE_LINKER_FLAGS_RELEASE` | `/INCREMENTAL:NO` |
+| `PS2X_BUILD_TEST` | `BOOL=OFF`（`build/` 专注游戏整树，`build-test/` 专注 ctest；符合 G1a 第 1 条补充口径） |
+| `PS2X_ENABLE_SDL3` | `BOOL=ON`（`ps2_dx11_present.cpp` 编入条件成立） |
+| `RECOMP_ENABLE_UNITY_BUILD` | `BOOL=ON` |
+| `RECOMP_UNITY_BUILD_BATCH_SIZE` | `STRING=256`（缓存覆盖；父仓根 `CMakeLists.txt:73` 默认 32） |
+| `RECOMP_CLANG_LIB` | `FILEPATH=C:/Users/nb/Doubao/chats/2026-12-16/new-chat/ApeEscape3_Recomp/build_clang/recomp_source_clang.lib`（预编译 clang-cl `recomp_source` 静态库；见 §2.4） |
+
+### 1.4 旧 exe 对照基线（只读，**不作洁净基线**）
+
+| 项 | 值 |
+|---|---|
+| 路径 | `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe` |
+| 字节数 | **173,209,600 B** |
+| mtime | **2026-12-18 00:04:58** |
+| SHA256 | `f4844031e6bf5c4d29b084f945cda355313266bd2abc24999fd4913deb55cb61` |
+| 台账核对 | 与 `_diag/r11_gate_ledger.md` §B5 G2-0 门禁实测 记录逐字节一致；早于 G0-0 卫生（撤 `/O1`、三文件纳管、`.gitignore` 收 `vc140.pdb`），未重编，**禁止用作跑分基线**（总指挥 resume3 第 3 条：旧 `f4844031e6bf` 作废） |
+
+### 1.5 并发进程现场（只读枚举，2026-12-18 22:00–22:07）
+
+**(a) 本步开始时（22:00 前后）**：`Get-CimInstance Win32_Process` 过滤 `cmake.exe / cl.exe / link.exe / ninja.exe / MSBuild.exe / ps2EntryRunner.exe`：**0 条**；现场无并发构建、无游戏实跑进程。
+
+**(b) 22:05:32 起复核：B5 正在并发构建 `build-test/`（非本步发起；B4R 未介入、未等待其结果，仅记录；22:06:52、22:08:46 两次复核 `link.exe` LTCG 链接仍在进行）**：
+- cmd 包装：PID 11540，命令行 `C:\Windows\system32\cmd.exe /c C:\Users\nb\Desktop\zhz3\_diag\r11_b5_g1b_build.cmd`（启动 22:05:32）。
+- 构建命令：PID 14264 `cmake.exe --build build-test --parallel 8 --target ps2x_tests --target ps2_gs_texture_cache_tests --target ps2_gs_clut_cache_tests --target ps2_gs_memory_cache_tests --target ps2_iop_emulator_tests --target ps2_iop_import_tests --target ps2_iop_compatibility_tests --target ps2_iop_import_version_tests`（22:05:41）；PID 13632 `ninja.exe -j 8` 同目标集。
+- 链接现场：PID 14576 `link.exe`（MSVC 14.44.35207）链接 `ps2xTest/ps2x_tests.exe`，`/FORCE:MULTIPLE /DEBUG /LTCG /OPT:REF /OPT:ICF`，输入含 `ps2xTest/ps2_test_lib.lib`、`ps2xRecomp/ps2_recomp_lib.lib`、`ps2xAnalyzer/ps2_analyzer_lib.lib`、`ps2xRuntime/ps2_runtime.lib`、`ps2xIOP/ps2_iop.lib`、imgui/SDL3-static/vulkan-1/raylib/fmt/libdwarf/rabbitizer 等；配套 `cmake.exe -E vs_link_exe` PID 18680、cmd PID 17708。
+- 产物时间戳：`build-test/ps2x_tests.exe` 22:05:41、`.ninja_lock` 22:05:41（0 B）、`ps2_iop_import_tests.exe` 22:03:57、`.ninja_log` 22:03:57；B5 构建日志 `_diag/r11_b5_g1b_build.log` 22:05:40 起 **0 B**（构建进行中，本步未读取/未干扰）。
+- 该构建位于 `build-test/`（B5 CTest 门禁域），与父工程 `build/`（游戏整树）分目录；按串行纪律，B4R 未启动任何 `build/` 构建或实跑，也未运行 `ps2EntryRunner.exe`。
+
+**(c) `build/` 配置再生事件（非本步发起）**：`build/CMakeCache.txt`、`build.ninja`、`rules.ninja`、`compile_commands.json`、`CTestTestfile.cmake`、LTO 自测目录与各 subbuild stamp 等在 **2026-12-18 21:58:29** 被一次性重写（目录 mtime 21:58:30）；本步未执行 `cmake -S… -B…` 或 `cmake --build`。再生后配置仍绑定旧绝对路径（详见 §2.4）。
+- 另观察到常驻 `agx gateway start`（PID 18904，12:00:07 启动，127.0.0.1:18080）；本步未在其他代理构建/实跑期间执行任何写操作。
+
+---
+
+## 二、两 DX11 文件在父工程 `build/` 配置下编入与无 `/O1` 证据
+
+### 2.1 CMakeLists 逻辑（源码只读）
+
+**(a) `ps2_dx11_gs_backend.cpp` —— 无条件编入**
+`PS2Recomp/ps2xRuntime/CMakeLists.txt:393-404`（`add_library(ps2_runtime STATIC …` 源码清单）：
+```
+393  add_library(ps2_runtime STATIC
+394      src/lib/game_overrides.cpp
+395      src/lib/gs/ps2_gif_arbiter.cpp
+…
+400      src/lib/gs/gs_frontend.cpp
+401      src/lib/gs/gs_cpu_backend.cpp
+402      src/lib/gs/ps2_vk_backend.cpp
+403      src/lib/gs/ps2_vk_gs_backend.cpp
+404      src/lib/gs/ps2_dx11_gs_backend.cpp
+```
+无 `if()` 包裹；只要 `ps2_runtime` 目标被构建，该 `.cpp` 即进入编译清单。
+
+**(b) `ps2_dx11_present.cpp` —— SDL3 条件编入**
+`PS2Recomp/ps2xRuntime/CMakeLists.txt:446-449`：
+```
+446  if(PS2X_ENABLE_SDL3 AND NOT PS2X_IS_ANDROID AND NOT PS2X_IS_VITA) # SDL-PLAT
+447      target_sources(ps2_runtime PRIVATE src/lib/platform/ps2_sdl_platform.cpp) # SDL-PLAT
+448      target_sources(ps2_runtime PRIVATE src/lib/platform/ps2_dx11_present.cpp) # PERF-DX11P
+449      target_sources(ps2_runtime PRIVATE src/lib/render/rd_gfx_vk.cpp) # RDG2
+```
+`build/CMakeCache.txt`：`PS2X_ENABLE_SDL3:BOOL=ON`；缓存中无 `PS2X_IS_ANDROID` / `PS2X_IS_VITA` 开启动态（Windows 桌面构建），条件成立。
+
+**(c) 父仓根 `CMakeLists.txt` 与 `recomp_source` 链接**
+- `:20-24`：`PS2X_BUILD_RUNTIME ON`、`RECOMP/ANALYZER/TEST/STUDIO OFF`；`:27 add_subdirectory(PS2Recomp)`。
+- `:35-37`：`file(GLOB_RECURSE RECOMP_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/recomp_source/*.cpp")`；当前 `recomp_source/` 下文件总数 **23,245**（其中 `.cpp` **23,243**，另 2 个非 `.cpp`）；未改 `recomp_source` 目标。
+- `:87-95`：若存在 `ps2EntryRunner` 目标，`PS2X_HAS_RECOMPILED_GAME=1`，MSVC 下 `/FORCE:MULTIPLE`，链接 `recomp_source` 与 `ps2xRuntime`（`-Wl,--start-group … --end-group`）。
+
+### 2.2 `build/build.ninja` 规则证据（只读检索）
+
+**(a) 两文件 `.obj` 编译规则**（`build.ninja` 原文行）：
+```
+build PS2Recomp\ps2xRuntime\CMakeFiles\ps2_runtime.dir\src\lib\gs\ps2_dx11_gs_backend.cpp.obj: CXX_COMPILER__ps2_runtime_unscanned_Release C$:\Users\nb\Doubao\chats\2026-12-16\new-chat\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp || cmake_object_order_depends_target_ps2_runtime
+build PS2Recomp\ps2xRuntime\CMakeFiles\ps2_runtime.dir\src\lib\platform\ps2_dx11_present.cpp.obj: CXX_COMPILER__ps2_runtime_unscanned_Release C$:\Users\nb\Doubao\chats\2026-12-16\new-chat\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\platform\ps2_dx11_present.cpp || cmake_object_order_depends_target_ps2_runtime
+```
+
+**(b) 两 `.obj` 在 `ps2_runtime.lib` 静态库链接规则中**（同 `build.ninja` 内 `ps2_runtime.lib` 规则，节选）：
+```
+build PS2Recomp\ps2xRuntime\ps2_runtime.lib: CXX_STATIC_LIBRARY_LINKER__ps2_runtime_Release … ps2xRuntime.dir\src\lib\gs\gs_frontend.cpp.obj … ps2xRuntime.dir\src\lib\gs\ps2_vk_gs_backend.cpp.obj PS2Recomp\ps2xRuntime\CMakeFiles\ps2_runtime.dir\src\lib\gs\ps2_dx11_gs_backend.cpp.obj … PS2Recomp\ps2xRuntime\CMakeFiles\ps2_runtime.dir\src\lib\platform\ps2_sdl_platform.cpp.obj PS2Recomp\ps2xRuntime\CMakeFiles\ps2_runtime.dir\src\lib\platform\ps2_dx11_present.cpp.obj …
+```
+即两文件既被编译、又被汇入 `ps2_runtime.lib`，供 `ps2EntryRunner.exe` 链接。
+
+**(c) `ps2EntryRunner.exe` 链接规则含 `recomp_source`**（再生 `build.ninja` 第 1761 行起，节选）：
+```
+build PS2Recomp\ps2xRuntime\ps2EntryRunner.exe: CXX_EXECUTABLE_LINKER__ps2EntryRunner_Release …ps2_debug_panel.cpp.obj | PS2Recomp\ps2xRuntime\ps2_runtime.lib PS2Recomp\ps2xRuntime\rlImGui.lib PS2Recomp\ps2xRuntime\imgui.lib C$:\Users\nb\Doubao\chats\2026-12-16\new-chat\ApeEscape3_Recomp\build_clang\recomp_source_clang.lib PS2Recomp\ps2xRuntime\ps2_runtime.lib … PS2Recomp\ps2xIOP\ps2_iop.lib || …
+```
+- `recomp_source` 以**预编译 clang-cl 静态库**形式参与链接（`RECOMP_CLANG_LIB` 命中，父仓根 `CMakeLists.txt:41-48` 的 IMPORTED 分支）；`build.ninja` 内 `recomp_source.dir` 对象计数 **0**，与该分支一致。
+- 预编译库实测：`…\build_clang\recomp_source_clang.lib`，**221,304,638 B**，mtime **2026-12-17 11:29:19**（旧 chats 树内；`Test-Path` = True）。
+- 链接规则还含 `ps2_runtime.lib`、`ps2_iop.lib`、SDL3-static、vulkan-1、raylib、ffmpeg 外部库（avcodec/avformat/avutil/swresample/swscale）、imgui/rlImGui、dbghelp。
+
+### 2.3 实际编译命令行与 `/O1` 排查（只读 `compile_commands.json`）
+
+**(a) `ps2_dx11_gs_backend.cpp` 的 `cl.exe` 命令行**（`compile_commands.json` 原文，节选）：
+```
+cl.exe /nologo /TP -DGRAPHICS_API_OPENGL_33 -DPLATFORM_DESKTOP -DPS2X_ENABLE_IOP_RPC_TRACE=1 -DPS2X_HAS_FFMPEG=1 -DPS2X_HAS_IMGUI=1 -DPS2X_HAS_SDL3=1 -DPS2_RUNTIME_LOGS=1
+  -I…\ps2xRuntime\include -I…\ps2xRuntime\src\lib\Kernel -I…\build\_deps\sdl3-build\include-revision -I…\build\_deps\sdl3-src\include -I…\build\_deps\imgui-src -I…\build\_deps\raylib-src\src -I…\raylib\external\glfw\include -I…\ps2xIOP\include
+  -external:I…\vulkan-sdk\include -external:I…\ffmpeg_external\include -external:W0
+  /DWIN32 /D_WINDOWS /EHsc /O2 /Ob2 /DNDEBUG -std:c++20 -MD /GL /O2 /Zi /Ob2 /Oi /GL /Gy /Gw /GF /Zc:inline /fp:fast /DNDEBUG /arch:AVX2 /GS- /Qspectre-
+  /Fo…\ps2_dx11_gs_backend.cpp.obj /Fd…\ps2_runtime.pdb /FS -c …\ps2_dx11_gs_backend.cpp
+```
+
+**(b) `ps2_dx11_present.cpp` 的 `cl.exe` 命令行**：包含同一组定义/包含/外部包含，优化段同为 `/O2 /Ob2 /DNDEBUG … /GL /O2 /Zi /Ob2 /Oi … /arch:AVX2 /GS- /Qspectre-`，输出 `…\ps2_dx11_present.cpp.obj`。
+
+**(c) `/O1` 命中排查结果**：
+- 当前源码树全部 `CMakeLists.txt`（排除 `build/` 目录）：`/O1`、`AE3_RECOMP_OPT_O1` **0 命中**（G0-0 卫生撤回 `/O1` 已落盘；父仓根 `CMakeLists.txt:66` `recomp_source` Release 选项为 `/arch:AVX2 /GS- /Gy /Gw /GF /Oi /Qspectre-`，无 `/O1`）。
+- `build/build.ninja`：`/O1` **0 命中**；`/O2` **409** 处。
+- `compile_commands.json` 两 DX11 文件命令行：**无 `/O1`**（仅 `/O2 /Ob2`）。
+- 保留观察（不作为结论）：命令行中 `ps2_runtime` 目标仍带 `/GL`（LTCG）、`/fp:fast`、`/arch:AVX2`、`/Zi`；这些是既有运行时编译选项，本轮未改动、未在本步评判其性能影响。
+
+### 2.4 取证口径与注意事项（不得据此越界）
+
+1. **旧绝对路径绑定（21:58:29 配置再生后复核仍成立）**：
+   - `build/build.ninja`：旧 `C:/Users/nb/Doubao/chats/2026-12-16/new-chat/ApeEscape3_Recomp/…` 引用 **1,239** 处，当前 `zhz3` 路径引用 **0** 处；`cmake_ninja_workdir` 与各 `COMMAND` 的 `cd /D` 均指向旧树 `build\`。
+   - `build/compile_commands.json`：旧 `Doubao` 路径引用 **4,437** 处，当前 `zhz3` 路径 **0** 处。
+   - `build/CMakeCache.txt`：`CMAKE_HOME_DIRECTORY:INTERNAL=C:/Users/nb/Doubao/chats/2026-12-16/new-chat/ApeEscape3_Recomp`；`CMAKE_CACHEFILE_DIR:INTERNAL=…/new-chat/…/build`；`RECOMP_CLANG_LIB:FILEPATH=…/new-chat/…/build_clang/recomp_source_clang.lib`。
+   - 旧树目录当前仍存在（`Test-Path` = True）。本轮对关键源码做了新旧树逐字节比对（`Get-FileHash`），下列文件两树 **EQ**：`ps2_runtime.cpp`、`ps2_memory.cpp`、`gs_frontend.cpp`、`EeScheduler.cpp`、`ps2_sdl_platform.cpp`、`main.cpp`、`PS2Recomp/CMakeLists.txt`、`ps2xRuntime/CMakeLists.txt`、根 `CMakeLists.txt`；三 DX11 文件哈希亦与台账一致。
+2. **再生后编入/优化标志复核**：再生 `build.ninja` 中两 DX11 `.obj` 规则与 `ps2_runtime.lib` 链接规则仍在（§2.2）；`/O1` **0 命中**，`/O2` **409** 处；`CMAKE_BUILD_TYPE=Release`、`PS2X_ENABLE_SDL3=ON`、`PS2X_BUILD_TEST=OFF`、`RECOMP_ENABLE_UNITY_BUILD=ON` 与 §1.3 一致。
+3. 本步未重编，故未验证新 `.obj`/`.lib`/`.exe` 与当前源码的字节一致性；旧 exe 三元组仅作对照（§1.4，22:06 复核仍为 173,209,600 B / 2026-12-18 00:04:58 / `f4844031…`，未被链接覆盖）。
+4. `recomp_source` 预编译库（`recomp_source_clang.lib`，221,304,638 B，12-17 11:29:19）；静态 mtime 复核见 §5.3。其与当前源码是否字节一致，属副总控官重编洁净基线时的核验项，本步不下结论。
+5. **路径绑定风险已被总指挥采纳为构建纠偏依据**（§5.2-3）：禁止直接构建旧 `build/`；改由副总控官串行新建洁净目录（如 `build-r11/`），以当前 `zhz3` 树为源目录重配 Ninja Release。
+
+---
+
+## 三、B3 P5 对齐清单（交付物：`_diag/r11_b4r_g1b_align_b3.md`）
+
+### 3.1 已对齐（G1.5 直接沿用）
+
+- 开关：`PS2X_FRAME_TRACE`（默认 OFF；`=1` `[fid]`，`=2` 追加 `[fid:ev]`）、`PS2X_VIF1_SPLIT`（默认 OFF；`=1` 在 `[wait]` 后新增 `[vsplit]`）；`[wait]` 逐字节不变；`[vsplit]` 同窗同 `tpm`。
+- 帧 ID 口径：`fid := g_hostPresentSeq`（锁存完成值）；`kick_seq := g_gsFrameKicks`；kick↔fid 非 1:1，不虚构逐帧映射；主吞吐 `new_frame_tput = latch_delta/(window_ms/1000)`。
+- 一阶字段（B4R-only，`ps2_memory.cpp`）：`busy / compute_ub / proc / copy / own_flush / drain / misc / idle / jobs / flush_n`（明细见对齐清单 §1.3）。
+- 二阶接口：`extern "C" void ps2x_vif1_split_add(int slot, uint64_t tscTicks);`（slot 0=vu turn、1=interp flush、2=other）；派生 `compute = proc − wait_vu_turn − wait_interp_flush − wait_other`；B3 钩子未开时相关字段输出 `N/A`，不写 0 冒充。
+- 写者边界：B4R 拥有 `ps2_memory.cpp` worker 主循环/`g_waitTicks`/`[vsplit]`/`[fid]`/接口；B3 拥有 `ps2_vif1_interpreter.cpp`/`vu1_func.inc`/`ps2_vu1_core.cpp`/`ps2_vu1_upper.cpp` 内钩子；arbiter 归 B2；跨区改动先呈报总指挥由所有者实施。
+- 判定阈值与闭合前置：战斗稳态 ≥20 s；`compute_ub_share ≤10%`（或二阶 `compute_share ≤10%`）+ `gsbp_share ≥80%` + `new_frame_tput <10 FPS` → 判上游无杠杆；灰区 `(10%,30%]` 必须上二阶钩子；二阶闭合误差 `|Σ−proc|/proc ≤5%`，否则该窗无效退回一阶。
+
+### 3.2 分歧与总指挥定稿（定稿原文见 §5.2-2；对齐清单 §五 同步落盘）
+
+- **D1（关键）：`t_onVif1Worker` 过滤误收 Vu1Exec 线程**。证据：`ps2_memory.cpp:1059` worker 入口置 `t_onVif1Worker=true`；`ps2_memory.cpp:1379` `ps2_vif1_mark_worker_thread()` 复用同一标志；`ps2_vif1_interpreter.cpp:2440` Vu1Exec 调 `mark_worker_thread()` → 该线程 `t_onVif1Worker==true`。后果：`2573`（Vu1Exec `VP_FLUSH`）的 flush 等待若进入 `wait_interp_flush`，会从 Vif1Worker 的 `proc` 减项中**过减**。**定稿 (a)**：B4R 新增独立线程标识（如 `t_isVif1ParserWorker`，仅 `ps2_memory.cpp:1059` 解析线程置位，`1379` 不复用），彻底避免 Vu1Exec 污染 `proc` 减项。
+- **D2：默认路径 `proc` 内未入二阶 slot 的等待**。`vpDrain` 的 `vpFlushCv.wait`（`interpreter:2285-2311`，wait `2303`；默认每 job 末 `VpDrainGuard` 触发，`proc` 内最大等待项）；`vpPushEventWait`（`2098-2121`）；`vpReserveRecsSlow`（`2387-2411`）；解析线程 `submitGifPacket(Path2,…,true,hl)`（`3262/3284`，仅 `t_gsPendingBytes ≥1MB` 才 `gsFlushPending` 阻塞，频次未测）。**定稿**：`slot 3 = wait_vu_drain`（`2303`）、`slot 2 = wait_ring_or_other`（`2098-2121` / `2387-2411` / Path2 `3262/3284`），闭环误差 ≤5%。
+- **D3（Vu1Exec 侧三读数）：暂不纳入 P5 首版**。`vu1_exec_compute_ms`（`2469-2470`）、`vu1exec_path1_ms`（`2567` / `vu1_func.inc:6935-6948`）、`vu1exec_gsbp_ms`（`2573` / `2494`）仅在 `wait_vu_drain` 无反压下仍高企时按需追加。未纳入时，「无杠杆」结论范围仅限 Vif1Worker 解析线程，VU1 执行只给上界 `wait_vu_drain`，不得写成「VIF1+VU1 全部上游纯计算已证 ≈5%」。
+
+### 3.3 本轮只读复核：B3 钩子落点行号命中表（节选，全表见对齐清单 §三）
+
+| slot | 字段 | `ps2_vif1_interpreter.cpp` 行 | 线程/路径 |
+|---|---|---|---|
+| 1 | `wait_interp_flush` | `1810`、`2494`、`2573`、`2637`、`3004`、`3213`、`4412` | 1810/2494/2637 仅 dual；2573 为 Vu1Exec；3004/3213/4412 为 Vif1Worker |
+| 0 | `wait_vu_turn` | 原拟 `1788`、`1805`（`vpWaitCond`） | 均在双执行器 verify 路径（默认 OFF），默认路径不经；默认同类等待见 D2 `vpDrain` |
+
+统一包裹形式与 `splitOn` 缓存写法见对齐清单 §三；`ps2_gs_async_batch(false)` 内部即 `gsFlushPending`（`arbiter:454-455`）→ `cvIdle.wait`（`282`）含 GS 反压。
+
+### 3.4 冻结哈希（对齐清单 §四 全表；B3 四文件 + B4R 关键文件）
+
+- B3：`ps2_vif1_interpreter.cpp` `243c3cd1…ebc520`（202,147 B）；`vu/vu1_func.inc` `51cb68bb…e7cdb`（333,774 B）；`vu/ps2_vu1_core.cpp` `18e290c5…5c40788`（364,186 B）；`vu/ps2_vu1_upper.cpp` `809b254d…211208`（17,893 B）。
+- B4R：`ps2_memory.cpp` `5dc747d8…dc91d0b`（245,068 B）；`ps2_runtime.cpp` `f5389a24…16c191`（506,777 B）；`Kernel/EeScheduler.cpp` `c1653803…4ff2b1a`（151,693 B）；`platform/ps2_sdl_platform.cpp` `fa5f4eb2…513d0`（157,674 B）。
+- 只读引用：`ps2_dx11_present.cpp` `b1b30bce…2afa4`；`ps2_dx11_gs_backend.cpp` `4e68912d…5d667c`；`ae3_version_map.h` `28628d2d…181c9f`。
+
+---
+
+## 四、本步未执行 / 未验证项（无实测不写通过）
+
+1. **未启动构建**：按 resume4 第 3 条「B4R 不得启动构建」与总指挥 §5.2-4 编码阻塞维持，本步未执行 `cmake --build` / `msbuild` / `ninja` / `cmake -S… -B…` 重配；`build/` 未被本步写入（21:58:29 的配置再生非本步发起，见 §1.5c）。洁净基线新 exe 由副总控官串行在新建洁净目录（如 `build-r11/`）重编后冻结字节数/mtime/SHA256；本步**没有**新 exe 哈希可报。现场另见 B5 并发构建 `build-test/`（§1.5b），B4R 未介入、未等待其结果。
+2. 未运行 `ps2EntryRunner.exe`、未运行 ctest/既有测试 exe、未运行任何会写临时文件或调编译器的脚本；未做任何跑分。
+3. 两 DX11 文件「编入」证据来自 CMakeLists 逻辑 + `build.ninja` 规则 + `compile_commands.json` 命令行；**未在本轮重编中实测 `.obj` 生成与链接成功**。重编后须复核两 `.obj` 时间戳/哈希与 `ps2_runtime.lib`、新 exe 的包含关系。
+4. `recomp_source` 预编译库与当前源码一致性、`build/` 配置是否已反映 B5 全部 CMake 编辑：未核验，留待副总控官增量重配/重编时确认（§2.4）。
+5. D1/D2/D3 已获总指挥定稿（§5.2-2），但**编码阻塞维持**：B1R/B3/B4R 在 B5 门禁全绿并获总指挥裁决前，继续保持运行时源码零改动；本步未落任何探针代码。
+6. 旧 `r9_g1_obs3_err.log`（12-17 17:50，旧 exe/旧 `ps2_runtime.cpp`）与 `r7_duo_fix_sync2_err.log` 数据仅作历史量级参考，不得作为 P5 判定样本（沿用 B4R 旧报告 §2.5、B3 报告 §1.5）。
+
+## 五、总指挥回执记录与裁决要点（2026-12-18 22:04）
+
+### 5.1 回执坐标与有效判据核验
+- 回执文件：`_diag/r11_b4r_g1b_reply_gemini.md`（5,000 B，mtime 2026-12-18 22:04:07）；呈报 prompt：`_diag/r11_b4r_g1b_prompt_gemini.md`；发送脚本：`_diag/r11_b4r_g1b_send_gemini.ps1`（attempt=1，exit=0，`GEMINI_OK`，无 1060/curl 35 重试）。
+- 会话坐标：`conversationId=c_da88dbd9a9a04c43`；`requestId=r_622904c1818f51f6`；`responseId=rc_42543150bcbf11e2`。
+- 有效判据逐项核验：
+
+| 判据 | 回执实测 | 结论 |
+|---|---|---|
+| `实际响应模型: 4 Neon` | 命中（`实际响应模型: 4 Neon`） | 成立 |
+| `执行阶段: … COMPLETED` | 命中（`执行阶段: ROUTED -> STREAMING -> COMPLETED`） | 成立 |
+| `模型输出:` 非空 | 命中（`模型输出:` 后接 1.3K tok 裁决正文） | 成立 |
+| `conversationId=c_…` | 命中（`conversationId=c_da88dbd9a9a04c43`） | 成立 |
+
+### 5.2 总指挥对 B4R 本步裁决（原文要点，未改写）
+1. **取证证据链【对 / 通过】**：构建前现场取证与两 DX11 文件编入、无 `/O1` 证据链【对/通过】；只读边界守得很好，并成功暴露 `build/build.ninja` 与 `compile_commands.json` 仍指向旧目录 `C:/Users/nb/Doubao/chats/2026-12-16/new-chat/...` 的高危隐患。
+2. **B3 对齐 D1/D2/D3 定稿**：
+   - **D1（`t_onVif1Worker` 误收 `Vu1Exec`）：定稿选 (a)**。B4R 新增独立线程标识（如 `t_isVif1ParserWorker`，仅在 `ps2_memory.cpp:1059` 解析线程置位、`1379` 不复用），彻底避免 `Vu1Exec`（`2440/2573`）污染 `proc` 减项。
+   - **D2（默认路径 `proc` 内未入二阶 slot 的等待）：认可采纳**。定稿 `slot 3 = wait_vu_drain`（`vpFlushCv.wait` `2303`）、`slot 2 = wait_ring_or_other`（`2098-2121` / `2387-2411` / Path2 `3262/3284`），确保闭环误差 ≤5%。
+   - **D3（`Vu1Exec` 侧三读数）：暂不纳入 P5 首版**。首版只定性 Vif1Worker + `wait_vu_drain` 是否被 `gs_backpressure` 支配；仅当 `wait_vu_drain` 在无反压下仍高企时再按需追加。
+3. **洁净基线构建纠偏指令（覆盖前序“复用 `build/`”指示）**：
+   - **【禁止直接构建旧 `build/`】**：旧 `build/` 缓存绑定旧绝对路径，继续增量构建存在静默编译旧树源码或重配失败风险。
+   - **改由副总控官串行新建洁净目录（如 `build-r11/`）**：保留原 `build/` 只读不动（严禁删除/clean），以当前 `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp` 为源目录重新配置 `Ninja Release`，核实两 DX11 `.cpp` 均指向当前仓库路径、无 `/O1`；可沿用已验证存在且记录完整 SHA256 的 `RECOMP_CLANG_LIB`（`recomp_source_clang.lib`，221,304,638 B；须确认 `recomp_source` 自 2026-12-17 11:29:19 后无源码变动，并将该库路径与 SHA256 写入冻结清单），以快速链接产出洁净 `ps2EntryRunner.exe` 并冻结字节数/mtime/SHA256。
+4. **编码阻塞维持**：B1R / B3 / B4R 在 B5 门禁全绿并获总指挥裁决前，继续保持运行时源码零改动。
+5. **流程纪律**：下一次调用必须为完整**第 2 批合批呈报**（B5 G2-0 门禁全绿闭环证据 + B3 G1-P1 已按 D1/D2/D3 定稿对齐 + C1 红队静审结论 + 副总控官 `build-r11` 洁净基线冻结与（若已跑完）零改动 P1/P2/P3 实测初值）；禁止单代理零散呈报。
+
+### 5.3 只读补充观察（供副总控官重编核验，不作字节一致性结论）
+- `recomp_source/` 全目录文件 mtime 最新为 **2026-12-17 10:58:33**（`sub_00497100_0x497100.cpp`），早于 `recomp_source_clang.lib` mtime **2026-12-17 11:29:19**；静态 mtime 未见 `recomp_source` 在库构建后被改动。mtime 不等于字节级校验，库与当前源码一致性仍须副总控官按 §5.2-3 复核入档。
+
+## 六、纪律声明
+
+- 本步未修改任何源码/配置/构建产物/脚本；未执行 `git checkout/reset/clean/add/commit`；未并发构建、未实跑游戏。
+- 本报告为 B4R 第11轮 G1 线 B / G1.5-P1 唯一落盘主报告：`_diag/r11_b4r_g1b_report.md`；配套对齐清单：`_diag/r11_b4r_g1b_align_b3.md`。
+- 呈报通道：Gemini 4 Neon 单通道（conv=`c_da88dbd9a9a04c43`）；本步回执已通过 §5.1 四项判据核验。通道若后续连续 `code=1060` / `curl 35`，按任务书落盘 prompt 文件并在报告注明「未获裁决，待通道恢复」，不伪造回执、不自行放行下一步。
+
+（B4R · 2026-12-18）
+
+===== END FILE =====

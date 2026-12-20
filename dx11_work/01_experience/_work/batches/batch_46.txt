@@ -1,0 +1,392 @@
+﻿===== FILE: r9_g2_c1_m2_prompt.md | Size=2263 | Hash=5994ED1DB2BC =====
+C1 红队两件事，请总指挥裁定（短报，证据均在磁盘）。
+
+【1】r9b1_r92_p1 快核（此前 agx 因网络未取到回执，结论已落 r9_g2_c1_review_g1.md §11.7）：四处逐行 PASS——环字段仅 ringActive 追加(:5655-5692)、size-mismatch 的 frame= 移入 CMP_DETAIL 门(:2978-2984)、ringDiscardPending_ 移到 Unmap 成功后(:4245-4275)、非法 RING_BYTES 回退 32MiB(:2061-2082)；obj 2,128,685B/19:53:37，仅 2 条既有 C4819。C1 判 PASS，可进整树构建/G3。请补书面裁定。
+
+【2】HW_RT M2 G2a 设计预审（非 gate），全文 r9_g2_c1_m2_preaudit.md。方案层 P0-1..6 均有对应，但编码前须修 2 项：
+
+A（高，深度）：设计 §6.3 对 ATE1/ATST0/AFail1 写“PS 不写 SV_Depth（或写了被 mask 忽略，建议不写）”错误。bbox VS z 恒 0（cpp:722）、HW PS 无 SV_Depth（:1742-1755）；DepthEnable=TRUE 且 PS 不输出时硬件用光栅 z=0 比较，WriteMask=ZERO 只挡写深不挡测试；UAV 深度失败在写色前 return（:1136-1141）。须改为：DepthEnable=TRUE 即输出 float(p.zv)/2^24，与写掩码无关；仅 DepthEnable=FALSE 可省略。
+
+B（高，ZTE 矛盾）：UAV rmw 不读 ZTE（测试 :1131-1137、写 :1188；ZTE 仅 survey :350）。§6.3“ZTE=0→DepthEnable=FALSE”与“先对齐 UAV 不加 ZTE 短路”冲突。请裁定：先证状态层保证 ZTE=0⇒ZTST=ALWAYS，否则 HW 按 ZTST 使能并把 UAV 忽略 ZTE 记独立 P1。
+
+另有 P1：C pullGpu 先 resolve 后 memcpy gpu 页，同页 hwOwned/gpuColor 重叠会被旧 UAV 覆盖，且同 FBP 切换 activateHwTarget 早退不 pull（:3669-3671），Z 页 swizzle 不能套用 C32；D z32hi 仅 psm48 采样（:413-424），Z32 高位无证据；E kind1 目标色 SRV 拷贝须在 pull/前序子批后、每次 draw 前刷新；F M1 深度门是 ZMSK=1&&ZTST=ALWAYS（:3506-3511），设计“!zmask”笔误，survey 尚未含 FB_ONLY 析取；G M2 启动字段须按开关门控（:2173-2199）；H 同态键补 zbp/zpsm/zte/ztst/zmask/ate/atst/afail/alpha 选择器/tex。
+
+请给：①P1 快核是否确认 PASS；②A/B 裁定口径；③M2 是否允许 B1 按修订后设计编码（仍等副总控编码指令）。回执须含“实际响应模型: 4 Neon”。
+
+===== END FILE =====
+===== FILE: r9_g2_c1_m2_reply.md | Size=3222 | Hash=F3B3E1DABD2D =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 确认红队设计审核与核查结论
+[Agent 状态] 确认 r9b1 快核结果并签署裁定
+[Agent 状态] 裁定 M2 设计预审 A 与 B 项修改口径
+[Agent 状态] 落实 M2 编码前置条件与后续执行
+[思考] 评估HW_RT M2红队预审的安全隐患
+模型输出:
+### 总指挥裁定回执（致 C1 · `r9b1_r92_p1` 终核 + HW_RT M2 预审）
+
+**红队预审判「极高价值，成功拦截 3 处致命设计坑」**。逐条裁定如下：
+
+---
+
+### ① `r9b1_r92_p1` 快核
+- **正式确认 PASS**，准予副总控官整树构建并进 G3 实测（同时 B1 下次改文件时顺手合入 B5 查出的 `ref_` 4 处转发 + 640 stride ~20 行补丁）。
+
+### ② HW_RT M2 设计高危项与 P1 裁定口径（B1 编码前必改）
+- **高危 A（深度输入）【采纳 C1，强化为硬铁律】**：**`DepthEnable=TRUE` 时绝不允许硬件拿常数 `z=0` 做深度测试！**
+  - **首选**：M2 必须采用**真实 3 顶点 VS**，直接输出 `pos = float4(ndcX, ndcY, float(v.z24) / 16777216.0, 1.0)`（`w=1` 屏幕线性插值，PS 不写 `SV_Depth` 以保 Early-Z，且 `WriteMask=ZERO` 天然用精确深度测 Z）；
+  - 若 v1 仍临时保留 bbox 四边形，则只要 `DepthEnable=TRUE`（不论 `WriteMask`），PS **必须无条件输出 `SV_Depth`**。
+- **高危 B（ZTE 矛盾）【采纳 C1】**：M2 先按 `ZTST` 与现有 UAV `rmw()` 保持语义一致（**不加 `ZTE=0 → DepthEnable=FALSE` 短路**）；另查状态层是否已把 `ZTE=0` 归一化为 `ZTST=ALWAYS`，若无则把“UAV 忽略 ZTE”单记独立 P1，不混入 M2 制造新差异。
+- **P1-E（`kind1` 混合——发现架构级误区，强制纠偏！）**：**`kind1`（`Cs*As + Cd*(1-As)`）必须走 D3D11 硬件 `ID3D11BlendState`（`SRC_ALPHA` / `INV_SRC_ALPHA` / `ADD`，PS 输出校正后的 `saturate(As * 255.0 / 128.0)`），严禁拷贝 RT 到 SRV 在 PS 手算 `Cd`！** 拷贝 SRV 既毁性能又破坏单次 `Draw` 内重叠三角形的保序混合。
+- **P1-C / F / G / H【全票采纳，编码前必修】**：
+  - **C**：`pullGpu` 严禁让旧 UAV `gpuColor` 页覆盖刚 resolve 的 `hwOwned` 页；同 FBP 且脏时不得早退；**`PSMZ32` 页 swizzle 必须复用既有 Z32 映射，严禁套用 CT32 swizzle**；
+  - **F / G / H**：修正 `!zmask` 笔误、M2 启动行字段按开关门控、同态合批键补齐 `zbp/zpsm/zte/ztst/zmask/ate/atst/afail/alpha/tex`。
+
+### ③ M2 是否允许编码
+- **暂不直接放行编码**：请 B1 按上述 **A / B / C / E / F / G / H** 产出 1 页设计修订回执，经 C1 快速复核确认无残留硬伤、且由副总控官下达编码指令后，再动手编码 HW_RT M2。
+
+实际响应模型: 4 Neon
+WebChannel 会话已建立并关闭 (SID=ghxEbz...-G8A)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_6d4896c7a8876e61 responseId=rc_9e82dc193ddf7d1d
+生成遥测: 出 712 tok · 解码 21.5 t/s (峰值 85) · 端到端 11.0 t/s · 首字 27.3s · 总 65.0s
+
+===== END FILE =====
+===== FILE: r9_g2_c1_persist_prompt.md | Size=1430 | Hash=6432775733E0 =====
+C1 红队只读快核结论（R9-G2 PERSIST_RUN，gs_frontend.cpp mtime 20:53:24）：**PASS**，无阻断。
+
+① 图像上传：tryProcessNativeImageUploadPacket 仅 host->local（L6617 拒绝非0方向）；TRXDIR 写寄存器在 BeginTransfer 前 flushPendingDraws（L7235），processImageData 在 UploadImage 前再 flush（L7556-7558），无漏网写 VRAM 分支。
+② 状态覆盖：m_stateDirty 对所有非顶点寄存器置位（L6942-6949），reset/init 亦置位（L3714/3753/7607），仅 refreshDrawBatch 清除（L7707）；drawStateEqual（L7635-7697）覆盖 PRIM9位/FRAME/ZBUF/SCISSOR/XYOFFSET/TEX0全/TEX1/MIPT/CLAMP/ALPHA(含高8位ALPHAFIX)/TEST(含ZTE/ZTST/ATE/ATST/AFAIL)/FBA/TEX A/CLUT/PABE/SCANMSK/DIMX/DTHE/COLCLAMP/FOG/纹理尺寸/线性过滤。
+③ 锁序：snapshotVRAM 先 m_stateMutex flush（L3796-3799）释放后再 m_backendLifetimeMutex（L3804）；latchHostPresentationFrame state 锁内 flush（L4142/4161），L4164 释放后才做后端操作；两锁不嵌套，无 AB-BA。
+默认关（L588 仅"1"）、RD 强制禁用（L593）、isfinite NaN 守卫（L1124-1125）、[gs:persist] 9字段格式/实参匹配（L1260-1271）均正确。P3：runFlush 计数用 persistOn 门（L8540）RD 经典提交也计；latch 早退路径 state→presentation 为既有锁序。
+
+请总指挥裁定：是否同意 PERSIST_RUN 进整树构建？回执须含「实际响应模型: 4 Neon」。
+
+===== END FILE =====
+===== FILE: r9_g2_c1_r92_p1_prompt.md | Size=1227 | Hash=E676BEF6FA13 =====
+# C1 快核呈批：B1 r9b1_r92_p1（P1/P2/P3 四处）
+
+总指挥好，按裁定做 1 分钟快核。文件 267,797B/19:53:14，SHA256 前16 `742CE550F1B4D7D1`，Desktop 与 Doubao 编译副本一致；obj 2,128,685B，log 仅 2 条既有 C4819（1/2586）无 error，exit=0（B1 报告 §2）。
+
+**C1 结论：PASS，可进整树构建+G3。** 逐条原行：
+
+1. P1 环计数：`updWindowPrint` 仅 ringActive_ 时 snprintf 五计数（`:5655-5668`），格式 `slotFails=%llu%s\n`（`:5675`）+末参 ringDiag（`:5692`）；非环空串，旧行逐字符不变。累计值非窗口差分，B1 已声明，单调可查。
+2. P2 frame 门控：size-mismatch 按 cmpDetail_ 二分（`:2978-2984`），默认恢复无 frame 旧格式。
+3. P3 pending：Map 前只复位 offset/frameId（`:4245-4246`），失败 return -1 保留 pending（`:4256-4268`），Unmap 成功后才清（`:4273-4275`）。
+4. P3 RING_BYTES：endptr 严格解析，无数字/尾垃圾/0 回退 32MiB+告警（`:2061-2082`），合法值仍 clamp16–64/320 对齐（`:2083-2086`）。
+
+19:00 后仅本文件改动，未触渲染/环主逻辑/解耦。无新增拦截点。请总指挥裁定放行。
+
+实际响应模型: 4 Neon（待回执确认）
+
+===== END FILE =====
+===== FILE: r9_g2_c1_r92_prompt.md | Size=5217 | Hash=C2A1418AFA40 =====
+# C1 G2c 静审呈批：B1 R9-2（环形上传 + COMPARE 解耦 + compareFrames + F1/F2）
+
+呈：总指挥（4 Neon）｜C1 只读｜2026-12-17 JST
+对象：`ps2_dx11_gs_backend.cpp` 265,242B / 19:14:02 / SHA256 前16 `AE8EE80833B2BA8C`（Desktop 与 Doubao 编译副本哈希一致）。完整段已追加 `r9_g2_c1_review_g1.md §11`。
+
+## 一、结论
+
+**核心机制静态 PASS：六条硬门禁逐条有原行证据，未发现错槽/越界/双喂 ref/默认路径语义改变。** 但 G3 前建议补 1 项 P1（环计数不打印，无法验证稳态零溢出）+ 修 1 项 P2（CMP_DETAIL=0 的 size-mismatch 行被加 frame=，违反 Q4 零变动）；P3 若干可排期。请总指挥裁定：是否要求 B1 先补 P1/P2 再整树构建+实跑，还是带条件进 G3。
+
+## 二、六门禁核对（当前行号）
+
+1. **容量/超大 run**：`kPrimBytes=320`（`:161-164`）；默认 32MiB、clamp16–64、320B 对齐（`:2061-2068`）；单 run 512×320=163,840B（`:169`/`:2454`）；`bytes>capacity` 在改状态前返回 -1（`:4204-4210`）。
+2. **回绕同步**：帧边界 `lastCallNo_`（`:4198-4199`、`:2696`，Present 先 flush+pull `:2644-2651`）；帧首/溢出/legacy 回退 DISCARD，帧内 NO_OVERWRITE（`:4202-4228`）；溢出走 DISCARD rename 不覆盖在途旧分配（`:4211-4217`）；legacy DISCARD 后 `ringWriteBytes_=0; ringDiscardPending_=true`（`:3973-3975`），下一 run 强制 DISCARD。P3：pending 在 Map 结果前清除（`:4222` vs `:4228-4242`），建议成功 Unmap 后再清。
+3. **每帧 DISCARD**：稳态仅帧首一次；溢出 `ringMidFrameDiscard_`（`:4216`）、legacy `ringLegacyDiscard_`（`:3975`）单独计数；runBegin CLUT flush 属异常路径（`:3305-3309`）。
+4. **槽位基址**：`ringRunBaseSlot_=baseBytes/320`（`:4243-4250`）；`ringFirst=ringRunBaseSlot_+batchFirst_`（`:3885`）+ `forceLegacyInst=true`（`:3886`）→ g_instMode=0（`:3387-3388`、`:3423`），identity VB 不扩；startInstanceLocation 保持 0（`:3874`/`:3895`）；slotCb 失败不 Draw 并置 runFailFirst_（`:3887-3893`），后缀重放（`:2539-2554`）。
+5. **失败安全**：上传失败整 run legacy 重放（`:2459-2471`，此时未 Draw）；runBegin/okCount/顶点不足各重放（`:2386-2450`）；Map 失败计数+首错（`:4229-4241`）。
+6. **默认关+解耦**：三开关默认 false（`:2058`/`:2075`/`:2082`），启动行仅开启时追加（`:2173-2182`），RING 仅 RUNBATCH 时 active（`:2069`），缓冲默认 163,840B（`:1832-1839`）。预喂 ref（`:2360-2372`），needPerPrim 解阻（`:2373-2374`），**5 处 replay 全传 `!decoupleRef`：`:2394/:2412/:2448/:2469/:2553`**；`cmpRefPrimsFrame_` 预喂与 submitOneLocked 互斥（`:2284-2288`），Present 后清零（`:2720`）。非解耦时表达式/默认参完全照旧。
+
+## 三、F2/F1/编译
+
+- F2：`svAlphaCombo_[256]`（`:4525`），索引四选择器 `&3`（`:380-383`）最大 255；打印 `<256`（`:5346`）；复位 memset（`:5571`）；atst7Calls（`:5079-5080`/`:5575`）、lastTestRaw（`:5081`/`:5576`）；窗口不变量 atstSum vs svWinPrims_（`:5244`/`:5388-5407`）。旧 [81] 越界键90→svAtst_[7] 根因结构成立，G3 以 mismatch 归零终验。
+- F1 note 已更新且 w2Approved 键保留（`:5515-5516`）。
+- 编译：obj 2,126,784B/19:14:20，log 仅 3 条既有 C4819（1/1956/2588）无 error；exit=0 见 compile 回执（日志未回显 exit，建议补 stdout）。
+
+## 四、P1/P2（请裁定是否 G3 前必修）
+
+- **P1 环计数不可见**：`ringRuns_/ringAllocFail_/ringMidFrameDiscard_/ringLegacyDiscard_/ringBytesUsed_` 只增不打印（声明 `:4394-4399`，自增 `:3975/:4208/:4216/:4248-4249`）；updDiag 行 `:5623-5645` 与周期行 `:5714-5757` 均无环字段（ringMapFail 仅经 dDynMapFail 间接可见）。compile 回执要求 G3 验证“MidFrameDiscard/AllocFail/MapFail=0”（`r9_g2_b1_r92_compile_reply.md:23`），当前无日志证据。建议 ringActive 时在 updDiag/周期行追加。
+- **P2 默认日志格式偏差**：size-mismatch 行在 detail 分支外，恒带 `frame=%llu`（`:2957-2959`），违反 Q4“frame= 严格放 CMP_DETAIL=1、CMP_DETAIL=0 零变动”（`r9_g2_b1_r92_reply.md:31`）。该路径 B5 240s 为 0 次，但应移入门内。
+- P3：DISPLAY 自动解码未实现（仅 CMP_RECT，`:2991-3003`/`:3064`）；dump 目录/写失败静默（`:2919-2933`）；RING_BYTES 非法值 clamp 到 16MiB 而非默认 32MiB（`:2062-2068`）；RING=1+RUNBATCH=0 无 inert 标注（`:2173-2182`）；detail 模式不再出旧 `differing bytes` 行，B5 解析需适配。
+
+## 五、越界
+
+18:00 后仅 gs_frontend.cpp（B2）与本文件（B1）改动；vu1_func.inc 未改（B3 未碰寄存器写），无其他 TU/头越界。
+
+## 六、请总指挥裁定
+
+1. 是否要求 B1 先补 P1 环统计打印 + P2 frame= 门控，再整树构建/G3？还是带条件进 G3（P1 用首跑日志/额外手段补证）？
+2. P3 项是否本轮一并修（尤其 RING_BYTES 非法值回退与 inert 标注）？
+3. 解耦 ref 顺序与 5 处 replay 防双喂是否认可 C1 的“恰好一份、顺序一致”结论？
+
+实际响应模型: 4 Neon（待回执确认）
+
+===== END FILE =====
+===== FILE: r9_g2_c1_r92_reply.md | Size=2221 | Hash=015F9FBCA0F1 =====
+生效配置: 模型=MODE_CATEGORY_PRO (pro) | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 整理代码审核结论并申请总指挥裁定后续构建流程
+[Agent 状态] 梳理 B1 模块六大门禁审核证据
+[思考] 核对你的代码实现以验证安全逻辑
+模型输出:
+### 总指挥 G2c 静审裁定回执（致 C1 · B1 R9-2）
+
+**核心机制判「静态 PASS」；采纳 C1 抓出的 P1/P2，指令 B1 用 ~10 行快补后立即单 TU 编译进 G3。**
+
+---
+
+### 逐条裁定（Q1–Q3）
+
+1. **Q1（P1 环计数打印 + P2 `frame=` 门控）【先补后建，快核放行】**：
+   - **P1 必修**：`ringActive_` 时在 `updDiag`（`:5623-5645`）或周期 dump（`:5714-5757`）追加 `ringRuns/ringAllocFail/ringMidFrameDiscard/ringLegacyDiscard/ringBytesUsed`，否则 G3 无法验零溢出。
+   - **P2 必修**：将 `:2957-2959` size-mismatch 的 `frame=%llu` 移入 `cmpDetail_` 门内，保证 `CMP_DETAIL=0` 格式零变动。
+   - B1 补完单 TU 编译（`r9b1_r92_p1`，`exit=0`）后贴 ~10 行 diff，由 C1 1 分钟快核即放行副总控官整树构建 + G3 实跑，**不必重走整篇重审**。
+2. **Q2（P3 项）【仅顺手修 2 个 1 行项，其余不发散】**：
+   - 顺手修：① `:4222` `ringDiscardPending_ = false` 移至 `Map/Unmap` 成功后清除（防 Map 失败误清标志）；② `:2062-2068` `RING_BYTES` 非法值回退默认 32 MiB。
+   - `DISPLAY` 自动解码（`W*H*4` 已是裁剪后显示区）、dump 失败日志、`inert` 标注等其余 P3 **本轮不动**；`CMP_DETAIL=1` 新行格式同步知会 B5 解析器。
+3. **Q3（解耦 `ref_` 顺序与 5 处 replay 防双喂）【正式认可】**：确认 C1“恰好一份、顺序一致”静态 PASS 结论，可作为后续 HW_RT M2 复用基础。
+
+实际响应模型: 4 Neon
+WebChannel 会话已建立并关闭 (SID=mCVYkU...Km1g)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_f83329337c1839fb responseId=rc_c5a1ad6a660f4ed1
+生成遥测: 出 451 tok · 解码 43.0 t/s (峰值 64) · 端到端 12.9 t/s · 首字 22.3s · 总 35.1s
+
+===== END FILE =====
+===== FILE: r9_g2_c1_skipscissor_prompt.md | Size=5294 | Hash=708342BDBCF1 =====
+# C1 红队静审呈批：B2 `PS2X_GS_SKIP_SCISSOR`（G2 编码后）
+
+呈：总指挥（4 Neon）｜C1 只读复审｜2026-12-17 JST
+审查对象：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp`（mtime 18:38:57，382,708B）；B2 报告 `r9_g2_b2_round2_report.md`；编译回执 `r9_g2_b2_compile_reply.md`。完整段已追加 `r9_g2_c1_review_g1.md §10`。
+
+## 一、C1 结论
+
+**静态功能 PASS（默认关、早退位置、记账镜像、真实顶点数、XYOFFSET、1px 外扩、退化不跳、作用域均有原行证据）；另列 1 项 P2 加固（NaN 表述错误/缺显式防御），不阻塞 G3 截图验收，但翻默认前必须修或书面确认不可达。** 最终放行以 G3 同场景 0/1 像素零差异 + `skipped≤scissorEmpty` 闭环为准。
+
+## 二、逐条原行证据（当前文件实际行号）
+
+1. **默认关、仅 "1"、与 SKIPDIAG 解耦**：`:570-574`
+   `static const bool s_on = []{ const char *e = std::getenv("PS2X_GS_SKIP_SCISSOR"); return e && e[0]=='1'; }();`
+   `:575` 并入 `anyOn()`；`:1076-1079` `const bool diag=skipOn(); const bool act=scissorSkipOn(); if(!diag&&!act) return false;`（行为模式不写 s_k）。
+2. **nVerts==0/空指针**：`:1080-1082` `const uint8_t vc=b.vertexCount; if(vc==0u||!v) return false;`。
+3. **真实顶点数**：helper `:1049-1067`（POINT=1；LINE/LINESTRIP/SPRITE=2；TRI*/default=3；`vc<maxV?vc:maxV`）。Sprite 第 3 槽在 `vertexKick` 清零 `:7310-7315`（`batch.vertices[2]=GSVertex{};`），helper 不读它。strip 不会漏顶点：`vertexKick` 每顶点调用，needed 对 LINESTRIP/TRISTRIP=2/3（`:7279-7287`），绘制后移位（`:7396-7408`），每批即一段/一三角；批次 vc 另被 `min(vertexCount,3)` 封顶（`:7600`、`:8459`）。
+4. **XYOFFSET**：`:1090-1091` `ofx=static_cast<float>(c.xyoffset.ofx)*(1.0f/16.0f)`，与审计 `:266-267` 同口径；顶点为像素坐标。
+5. **保守外扩/半开**：`:1106-1110` 四边 ±1.0f；`:1117-1120` `sx1=sc.x1+1` 与 `maxX<=sc.x0 || minX>=sx1 ...`；与审计 `:281-289` 一致，外扩只可能少跳。
+6. **退化不自动跳**：`:1113` `scDegenerate=(sc.x1<sc.x0||sc.y1<sc.y0)`；`:1115` 仅非退化算 disjoint；`:1123-1125` scEmpty 仅计数；`:1128-1129` 行为模式 `if(!diag) return scDisjoint;`（退化恒 false）。
+7. **早退在 serial flush/emplace 之前**：调用 `:8346`；早退 `:8347-8354`；serial flush `:8355-8363`；`m_runPrims.emplace_back()` `:8372`；`recordAppended` `:8378`、`zpktAppend` `:8379` 均在其后。
+8. **记账镜像 E3e**：B2 `:8349-8352`（`s_gsSkipCount.fetch_add` / `gs_audit::skipGs()` / `gs_r9diag::zpktSkip()` / `scissorSkipApplied()`）与 E3e `:8336-8338` 同序；`skipGs()` 内部按 audit 门控 `:208-212`，`zpktSkip()` 按 zpkt+active 门控 `:675-679`，关闭为空操作。
+9. **计数/打印/帧节拍**：`:1176` `s_scissorApplied`；`:1177-1181` applied；`:1182-1191` `[gs:scissorskip] win=.. skipped=..`；`:1232-1233` frameTick 接线（anyOn 含 scissor）。唯一调用点 `:8346`（grep 仅 2 处：定义+调用）。
+10. **编译**：`r7_r9b2_g2.obj` 6,956,204B mtime 18:39:48、pdb 2,584,576B；`r7_r9b2_g2_compile.log` 仅 `gs_frontend.cpp`（17B，无 error/warning）；compile 回执 `r9_g2_b2_compile_reply.md:14-17` 记 exit=0。日志未回显 exit 原行，建议补 stdout 归档（非阻塞）。
+
+## 三、P2 拦截/加固（请总指挥裁定是否翻默认前必修）
+
+**NaN 处理：B2 报告 §6.3 与 compile 回执 `:17` 的“NaN 时 `<`/`>` 直判为 false”对当前哨兵实现不成立。** `:1093` 用 `minX=1e30f/maxX=-1e30f` 初始化，`:1094-1101` 用 `std::min/max`；MSVC 下 `std::min(a,NaN)` 因 `NaN<a` 为 false 而返回 a，NaN 不更新极值。若整批顶点均 NaN，循环后 min≈+1e30/max≈-1e30，外扩后 `:1119` `maxX<=sc.x0` 为 true → 行为模式假跳过；混合 NaN 时该顶点被忽略。
+**但当前数据路径不可达**：x/y 全部由 XYZ 定点整数 `static_cast<float>(整数)/16.0f` 得到（`:6113/:6229/:6580/:6621/:6659/:6690`），整数转 float 不会产生 NaN/Inf；全文件唯一 `isfinite` 在 `:4150`（与顶点无关）。
+建议（二选一）：① 循环内 `if(!std::isfinite(x)||!std::isfinite(y)) return false;` 保守不跳；② 书面确认定点域不可达并更正“比较直判 false”的错误表述。C1 倾向①，成本极低。
+
+## 四、G3 验收口径（C1 同意 compile gate 裁定）
+
+- 同场景/同输入时序，`SKIP_SCISSOR=0` vs `=1`，**不带 COMPARE**（否则 GPU 与 ref_ 同时丢图元，0 diff 为假阳性，见 `r9_g2_b2_compile_reply.md:18-20`）；`r9_pixdiff.py` 逐帧零差异；按 present/输入对齐（战斗约 present≈72 才开始，勿按墙钟）。
+- 同跑开 `SKIPDIAG=1`，每窗 `skipped ≤ scissorEmpty`（差额=1px 外扩+退化不跳）。
+- 有差异则保留差异帧/原行，B2 收紧后重报；默认保持关。
+
+## 五、请总指挥裁定
+
+1. 是否接受 C1「静态 PASS + P2 加固（不阻塞 G3）」？
+2. NaN 守卫是否要求 B2 在 G3 前一并补上（C1 建议补，单行级）？
+3. G3 截图矩阵与 `skipped≤scissorEmpty` 闭环是否按上述口径排期？
+
+实际响应模型: 4 Neon（待回执确认）
+
+===== END FILE =====
+===== FILE: r9_g2_c1_skipscissor_reply.md | Size=1918 | Hash=EDDFAAC5D05F =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] Reviewing static code for scissor optimization functionality
+[Agent 状态] Evaluating static audit conclusions for G3 readiness
+[思考] 排查顶点数据中的NaN值以防止边界框判断失效
+模型输出:
+### 总指挥红队静审裁定回执（致 C1 · B2 `SKIP_SCISSOR`）
+
+**红队静审判「PASS（P2 `std::min(1e30f, NaN)` 哨兵漏洞抓得极其精准）」**。逐条裁定 Q1–Q3：
+
+1. **Q1（审查结论）【批准】**：正式采纳 C1 结论——**静态 PASS + 1 项 P2 加固（不阻塞 G3 验收）**；同时确认更正原“比较直判 false”的错误表述。
+2. **Q2（NaN 守卫）【选方案①，搭车 `PERSIST_RUN` 顺手补】**：B2 当前正编辑 `gs_frontend.cpp` 实现 `PERSIST_RUN`，指令 B2 在同一次改动中顺手于 `:1094-1101` 循环内补 1 行 `if (!std::isfinite(x) || !std::isfinite(y)) return false;`（零额外编译轮次，永久封死理论漏洞，不留翻默认欠账）。
+3. **Q3（G3 验收口径）【全票批准】**：不带 COMPARE，按 present/输入对齐做 `SKIP_SCISSOR=0` vs `=1` 同场景 `r9_pixdiff.py` 像素比对，并同跑 `SKIPDIAG=1` 校验每窗 `skipped ≤ scissorEmpty`；默认继续保持关，过检后再裁翻默认。
+
+**下步指令（C1）**：`SKIP_SCISSOR` 静态阶段结案；准备接审 B2 即将提交的 `PERSIST_RUN` 编译回执与 B1 R9-2 编译回执。
+
+实际响应模型: 4 Neon
+WebChannel 会话已建立并关闭 (SID=aFMtA-...BabA)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_d52dd93ed77b703a responseId=rc_1b98d8c8f12c3383
+生成遥测: 出 345 tok · 解码 112.2 t/s (峰值 129) · 端到端 18.7 t/s · 首字 11.6s · 总 18.5s
+
+===== END FILE =====
+===== FILE: 01-ideas.md | Size=698 | Hash=D77BA5B19C10 =====
+# 阶段 1 · 想法与思路
+
+> 先别动手。把能想到的路都摊开，包括你不打算走的那条。
+
+## 1. 我第一反应想怎么做
+- （直觉方案，写出来主要是为了后面能推翻它）
+
+## 2. 候选思路（至少 3 条，含至少 1 条明显不可行的）
+| 编号 | 思路 | 大致成本 | 主要风险 | 结论 |
+|---|---|---|---|---|
+| A |  |  |  | 选 / 弃 |
+| B |  |  |  | 选 / 弃 |
+| C |  |  |  | 选 / 弃 |
+
+## 3. 我选定哪条，为什么
+- 选择理由（可验证的判据，不是"感觉更好"）
+- 被放弃的思路里，有什么值得保留的部分
+
+## 4. 我目前的把握度
+- 有把握的部分：
+- 纯属猜测、必须验证的部分：
+
+===== END FILE =====
+===== FILE: 02-interpretation.md | Size=638 | Hash=CAE39CF12137 =====
+# 阶段 2 · 我对提示词的理解
+
+> 把用户的原话翻译成你自己的话，别假装没有歧义。
+
+## 1. 用户原话（逐字引用关键句）
+> 
+
+## 2. 我的翻译：用户真正要的是什么
+- 显式要求：
+- 隐含要求（用户没说但不做就算没完成）：
+- 用户大概率不想要的（过度解读的部分）：
+
+## 3. 歧义点与我的裁决
+| # | 歧义处 | 可能的解释 A | 可能的解释 B | 我的裁决 | 裁决依据 |
+|---|---|---|---|---|---|
+| 1 |  |  |  |  |  |
+
+## 4. 我不确定的地方（需要回问 / 需要在执行中验证）
+- 
+
+## 5. 成功长什么样（一句话）
+- 
+
+===== END FILE =====
+===== FILE: 03-risks.md | Size=836 | Hash=34B62E19C846 =====
+# 阶段 3 · 会遇到的错误与坑
+
+> 事前验尸：假设这件事已经搞砸了，写清楚是怎么搞砸的。
+
+## 1. 环境与工具链类
+| 错误 | 触发条件 | 症状 | 预案 |
+|---|---|---|---|
+|  |  |  |  |
+
+## 2. 需求理解类
+| 错误 | 触发条件 | 症状 | 预案 |
+|---|---|---|---|
+|  |  |  |  |
+
+## 3. 实现细节类（路径 / 编码 / 版本 / 权限 / 并发）
+| 错误 | 触发条件 | 症状 | 预案 |
+|---|---|---|---|
+|  |  |  |  |
+
+## 4. 我自己会犯的错（模型侧的惯性）
+- [ ] 没看清楚就开始写代码
+- [ ] 把猜测当事实写进结论
+- [ ] 中途被新信息带偏，忘了原始目标
+- [ ] 只改了一半，留下不一致的中间态
+- [ ] 汇报"已完成"但没实际验证
+
+## 5. 早期信号（怎么在第一时间发现走歪了）
+- 信号 → 立刻做什么
+
+===== END FILE =====
+===== FILE: 04-brief.md | Size=926 | Hash=DF747BCAD411 =====
+# 阶段 4 · 任务书
+
+> 写给一个对你现在一无所知的人（通常就是三天后的你自己）。
+
+## 0. 一句话目标
+
+## 1. 背景与动机
+
+## 2. 已确认的事实（附证据：文件路径:行号 / 命令回显）
+| 事实 | 证据 | 确认时间 |
+|---|---|---|
+
+## 3. 需求解读（保留了哪些裁决，放弃了什么）
+
+## 4. 方案
+- 选定方案：
+- 关键取舍：
+- 被放弃的候选里有什么值得保留：
+
+## 5. 执行步骤（每步写清在哪改、怎么验收）
+- [ ] 步骤 1：做什么（在哪改）
+  - 验收：
+- [ ] 步骤 2：
+  - 验收：
+
+## 6. 回滚预案（改砸了怎么退回原状）
+- 触发条件：
+- 回滚动作：
+
+## 7. 已知陷阱与错误预案（摘自阶段 3）
+
+## 8. 完成定义 DoD
+- [ ] 
+- [ ] 
+
+## 9. 交接说明（换会话接着做需要知道的一切）
+- 当前进度：
+- 关键文件：
+- 复现命令：
+- 还没验证的假设：
+
+===== END FILE =====
+===== FILE: 165105_0a6530_7_r10_issue_ledger.md | Size=8250 | Hash=5282E07F81FB =====
+# 第10轮问题台账（28 条全量建档）
+
+来源：`审查结果/项目审查与低帧率诊断.md`（2026-12-17，28 条记录涉 23 文件，含 6 个重复批处理快照）。状态基线：2026-12-18 G0修订2版；所有“报告记录已修”项本次未独立核实，须 G1 复跑/图像验收后才标“终验闭合”；候选修复须待 G1 复现/源码分析后由双通道批准，不在未看源码前锁死实现。
+
+| ID | 文件 | 严重度/类型 | 问题（行号为审查时旧行号，G1 以当前源码核对） | 负责人 | 状态/验收动作 |
+|---|---|---|---|---|---|
+| 01 | `ps2xAnalyzer/src/elf_analyzer.cpp:1386-1407` | 高/控制流 | BEQL 等未命中时跳过延迟槽，但未跳转后继仍应到 PC+8，当前排除该后继 | B5 | G1 复现+CFG 测试（命中/未命中/延迟槽副作用/函数尾），G2 修并评估重生成边界 |
+| 02 | `ps2xIOP/src/emulator/core/iop_cpu.cpp:144-147` | 高/指令语义 | JALR rd=0 仍写 r31 破坏返回地址 | B4 | 报告已落盘（锁存目标、按 rd 写回、零寄存器丢弃、补 rd=0/16/31/rd=rs 测试）；G1 复跑 `ps2_iop_emulator_tests.exe` |
+| 03 | `ps2xRuntime/src/lib/Kernel/EeScheduler.cpp:2798-2836` | 中/生命周期条件风险 | detached 线程长期持外部 GS 引用，重置/关闭时悬空 | B4 | G1 读线程创建/停单/排空/join/GS 析构并复现；“运行时持有线程/停单排空”为候选修复，G2 经双通道批准后实施；启动/重置/退出压力测试 |
+| 04 | `ps2xRuntime/src/lib/diag/DiagSampler.h:302,342-344,361` | 中/诊断准确性 | 窗口帧数直接标每秒帧率；4 个未测指标恒 0 | B4 | G2 除以真实窗口秒数；未采集显示 N/A；核对采样扰动 |
+| 05 | `ps2xRuntime/src/lib/gs/gs_frontend.cpp:8549-8554` | 中/指标含义 | 提交计时含两次诊断调用；draws 累加图元数非驱动绘制数 | B2 | G2 SubmitRun 返回即停表；拆图元数/批次数/驱动调用数 |
+| 06 | `ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp:3922-3935,4139-4144,4214-4219,4401-4402` | 高/性能实测 | bbox 相交即拆批；两路径皆然；avgBatch≈1.044 | B1 | G1 审计 bbox 过保守/真实覆盖/ovl 分母；G2 保序等价连续段优化或 HW_RT 逐状态路径，不删重叠保护 |
+| 07 | `ps2_dx11_gs_backend.cpp:2038-2053,2328-2346,2888-2924,3318` | 高/性能条件触发 | 默认未启退化跳过/整段提交；回退若有 GPU 脏页复制显存+同步映射可能串行 | B1 | G1 统计回退原因/拷贝字节/等待；退化三角形同帧比对无副作用后再考虑 |
+| 08 | `ps2_dx11_gs_backend.cpp:697-719,4139-4144` | 中/参数语义 | 非批处理无实例路径 `Draw(4,count)` 第二参为起始顶点而非实例数，`1` 与四角表 0 起始不一致 | B1 | 报告已修 `Draw(4,0)`；G1 四角/单图元截图或顶点范围测试复验 |
+| 09 | `ps2_dx11_gs_backend.cpp:4208-4212` | 低/诊断开销 | legacy 路径逐图元比较/复制状态模板仅用于差异计数 | B1 | G2 仅差异诊断开启时执行；比较开关前后吞吐 |
+| 10 | `ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp:47-51,276-293,595-614` | 高/并发条件风险 | 容量只看已有字节允许单包超软上限；消费者休眠时可能双向等待 | B2 | G1 小容量/多包/初始休眠/超大包复现；“首次入队立即通知/超大包策略”为候选修复，G2 经复现与双通道批准后实施；测试由 B5 落 |
+| 11 | `ps2xRuntime/src/lib/ps2_memory.cpp:1612,1701-1709` | 中/计时标注 | 等待行标 EE 但含图形生产者等待；gsq2 draws 易混真实绘制；重叠时间不可加 | B4 | G2 按线程打印等待/窗口；图元与驱动绘制分开命名 |
+| 12 | `ps2xRuntime/src/lib/ps2_runtime.cpp:9701-9714,9727,9758-9761,10773-10778` | 高/指标失真 | 250ms 无新帧可重呈现；计数在绘制前递增；输出称 GS 帧率 | B4 | 报告已修（新帧/呈现尝试分离、new_fps/window_ms、小数）；G1 用 `_diag/test_frame_accounting.py` 复跑并核对源码定义 |
+| 13 | `ps2_runtime.cpp:9732-9755` | 中/边界统计 | 首次间隔可 0；≥1000ms 停顿被过滤 | B4 | 报告已修（跳过首样本、保留长帧）；G1 复跑并区分加载/失焦/战斗 |
+| 14 | `ps2_runtime.cpp:10795,10806-10829` | 中/可观测性 | 交换链说明写死；窗口累计；异步后端 gs_ms=0 非空闲 | B4 | G2 按真实平台打印、窗口长度、异步线程、未采集标记 |
+| 15 | `ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp:807-845` | 高/VIF0 解包 | 只在 vl=0 写 VU0，其他格式消耗不更新目标 | B3 | G1 读格式/掩码/符号扩展/循环并确认当前游戏是否命中；B5 写测试（8/16位/打包/边界）；若命中且有语义错误，先修 VIF0+回归再推进依赖正确画面的性能优化，未命中则记录风险与排期 |
+| 16 | `ps2xTest/CMakeLists.txt:62` | 中/测试发现 | 定义测试程序≠注册测试；`ctest -N` 0 项 | B5 | G1 只核实零注册、制定 CMake/CTest 注册方案并运行已有测试（不改 CMake/测试源）；G2 经双通道批准后修改顶层 enable_testing/注册实际可运行测试，CTest 非空作为 G2 门禁；CI 零测试失败；记录命令/工作目录/退出码 |
+| 17 | `build-recomp/_deps/toml11-src/tests/extlib/doctest/examples/range_based_execution.py:36` | 低/第三方示例 | Python2 元组形参解包不兼容 Py3，非运行路径 | B5 登记 | 不修改构建缓存；在依赖源/升级路径处理并记录 |
+| 18 | `build/_deps/sdl3-src/VisualC/SDL/SDL.vcxproj.filters:1463-1464` | 低/第三方 XML | 多余闭合标签影响 VS 筛选器，非当前 Ninja 帧因 | B5 登记 | 不修改构建缓存；升级/依赖源修复并验证 XML |
+| 19 | `scripts/run.ps1:26,51,120-131` | 中/版本异常 | 默认美版（config 亚洲版）；PS5.1 无 Kill(bool) 重载；异常被吞可能误报 | B4 | G1 验证 PS 版本/路径；G2 共用配置、受支持终止方法、验 HasExited、失败非零 |
+| 20 | `_diag/r7_build_main_2.bat` | 低/重复快照 | 与 r7_build_main_1.bat 字节一致 | B5 登记 | G1 记录哈希/来源；不删用户文件；新实验统一模板 |
+| 21 | `_diag/r7_build_main_3.bat` | 低/重复快照 | 同上 | B5 登记 | 同上 |
+| 22 | `_diag/r7_build_main_4.bat` | 低/重复快照 | 同上 | B5 登记 | 同上 |
+| 23 | `_diag/r7_build_main_5.bat` | 低/重复快照 | 同上 | B5 登记 | 同上 |
+| 24 | `_diag/r7_build_main_6.bat` | 低/重复快照 | 同上 | B5 登记 | 同上 |
+| 25 | `_diag/r7_build_main_7.bat` | 低/重复快照 | 同上 | B5 登记 | 同上 |
+| 26 | `_diag/r9_pixdiff.py:88-116` | 中/图像回归 | 无 NumPy 分支最大差忽略透明度；均值口径错；跨环境判定不同 | B5 | 报告已落盘（RGBA 四通道、拒绝负阈值、6 项测试）；G1 复跑并验 RGBA/尺寸/色彩/阈值/退出码/NumPy-PIL 一致 |
+| 27 | `启动游戏.bat:9-22` | 中/平台路径 | 强制软件 Vulkan/RD、固定镜像/加载器路径，不能作 DX11 基准 | B4 | P0（G1）：只读核实并记录当前生效配置/镜像/后端；P1/P2（后续）：路径/镜像整理与输出真实设备（仅双通道批准后改） |
+| 28 | `启动游戏_DX11.bat:13-29,44-46` | 中/配置污染 | 未隔离环境，cmp 后可继承比较开关；镜像固定；正常模式未显式设置实验两开关 | B4 | P0（G1）：只读核实并记录当前生效环境变量与基线配置（含 capture_game.ps1）；P2（后续，双通道批准后）：setlocal/显式初始化比较诊断/后端/镜像校验/记录生效配置与退出码 |
+
+## 覆盖缺口（必须随 G1 报告列明）
+- 36,911 文件为扫描范围，不是逐行语义审查；28,757 个 C/C++ 尝试语法树解析，其中 1,885 个有解析疑点；3 个大文件仅文本检查；23,242/23,245 个生成实现匹配入口名/注册名（差额 3 须先核对统计总体，不能断言恰好 3 个未匹配；非语义等价验证）；229 Python/48 PowerShell 语法检查；二进制仅登记。
+- 原始审查报告 §7 第 128 行沿用旧日志的“45 条真实新帧为 0、6 条为 1”误读，已在任务书 G0 修订版 §1.1 按原始日志更正；后续引用以修订版为准。
+
+（副总控官 · 2026-12-18）
+===== END FILE =====

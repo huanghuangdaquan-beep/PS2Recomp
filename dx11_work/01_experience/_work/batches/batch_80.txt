@@ -1,0 +1,621 @@
+﻿===== FILE: opt_ee_report.md | Size=16337 | Hash=86B66158F7D5 =====
+# EE 主线程热路径优化报告（蜂群 Builder #2）
+
+- 工程根：`C:\Users\nb\Doubao\chats\2026-12-16\new-chat\ApeEscape3_Recomp`
+- 诊断目录：`C:\Users\nb\Doubao\chats\2026-12-16\new-chat\_diag`
+- 日期：2026-12-16（KST）
+- 基线：i3-4170 + HD4400，fps 3-4；`[prof] ee_ms 750-980ms/窗口`；`[wait] vif1_fence=17819`；GS worker 满载。
+- 约束：仅写 5 个允许文件中的 2 个（`ps2_runtime.cpp`、`ps2_memory.cpp`）；其余 3 个（`Kernel/EeScheduler.cpp`、`probe_prof.cpp`、`probe_ae.cpp`）审计后**未改动**。未整树构建、未启动游戏、未 kill 进程。
+
+---
+
+## 1. 根因分析
+
+### 1.1 每调用：最外层 dispatch 每次都做一次 locked RMW
+
+本 fork **不存在 `callGuestFunction`**（全仓大小写不敏感 grep 0 命中）。EE 每调用入口是
+`PS2Runtime::dispatchGuestBranch`（`ps2_runtime.cpp:5901`），其函数体第一条语句就是
+`EeProfilerScope eeScope;`（`ps2_runtime.cpp:5909`）。
+
+原实现中，**每个最外层 dispatch**（`s_depth` 归零时）在析构里执行：
+
+```cpp
+const uint64_t ticks = __rdtsc() - s_start;
+g_profEeUs.fetch_add(ticks, std::memory_order_relaxed); // 每次都是 LOCK XADD
+```
+
+`g_profEeUs` 是跨线程共享的 `std::atomic`。即便用 `relaxed`，`fetch_add` 仍是
+`LOCK XADD`（带锁前缀、串行化、缓存行独占），在 i3-4170 这类弱核上，每一次 guest 调用
+都付出一次锁前缀 + 缓存行抖动。`rdtsc` 本身保留（计时必需），被消除的是**逐次原子 RMW**。
+
+> 说明：dispatch 内其它已知热点此前已优化（PERF-LL 单槽函数表、PERF-EX2
+> `dispatchAnyProbeEnabled()` 静态门控、`acctDispatch` 周期批处理、`g_lastDistinctFns`
+> 仅变化时移位、`pushDispatchPc` 64 项环）。本次不重复改动这些已优化点。
+
+### 1.2 内存读写：RDRAM 访问重复做完整地址分类 + 边界检查
+
+`PS2Memory::read8/16/32/64/128` 与 `write8/16/32/64/128` 原实现对每次访问都：
+
+1. `isScratchpad(address)`（一次范围判断）；
+2. `translateAddress(address)`（内部再次判断 scratch / uncached mirror / KSEG0/1 /
+   KSEG2/3 TLB / kuseg，并可能走 TLB 查表）；
+3. 命中 RDRAM 后再经 `loadScalar/storeScalar/inRange` 做宽度边界检查。
+
+而绝大多数普通 guest 数据访问落在 kuseg 直窗 `0x00000000..0x01FFFFFF`、uncached mirror
+`0x20000000..0x3FFFFFFF`、KSEG0/1 `0x80000000..0xBFFFFFFF`。这些地址的物理偏移可由
+一次掩码直接得到，无需 scratch 判断、无需 TLB、无需重复分支。
+
+注意：JIT 生成代码对非 special 地址已通过头文件 `ps2_runtime_macros.h` 的
+`FAST_READ*/FAST_WRITE*` 直接 mask 访问 RDRAM；`PS2Memory::read/write*` 的调用方主要是
+解释器、DMA、探针、内部 IO/镜像路径。本次优化的是这些**仍走 `PS2Memory` 的访问**，不改变
+JIT 快路径本身。
+
+### 1.3 EeScheduler / probe 热路径：审计后确认已批处理或已门控，无安全可砍点
+
+- `Kernel/EeScheduler.cpp`
+  - `checkpointDue()`（`:810`）已有 PERF-EX1 打包 TLS（`:812`）、PERF-KM 缓存运行线程；
+    周期累计 `kCkptBatch`（`:866`，默认 1024，可用 `PS2X_CKPT_BATCH` 覆盖），批量路径
+    `:871-882`，未到批次不做 checkpoint/account。
+  - `accountCycles()`（`:953`）合并 `g_acctPending`，仅在 `g_profCounts` 时 rdtsc。
+  - `m_checkpointPending` / `m_stopRequested` 的 `acquire` load（`:874`、`:885-886` 等）是
+    事件/停止响应所必需的同步语义，**禁止改成 relaxed**。
+  - 热路径无 `this_thread::yield`；`sleep_for` 仅出现在 vblank/level-hold 冷等待循环
+    （`:2690`、`:2744`），不在每指令/每调用路径。
+- `probe_prof.cpp`
+  - `getenv` 仅在采样线程启动 / 链过滤 / opt-out：`:841`、`:987`、`:989`、`:1054`；
+    `snprintf/strlen` 全部位于符号解析、PDB 路径、采样报告格式化等冷路径（`:94`、`:102`、
+    `:162`、`:224`、`:536` 等）。逐调用计时实际在 `ps2_runtime.cpp` 的 `EeProfilerScope`，
+    已在 1.1 处理。
+- `probe_ae.cpp`
+  - **不在 `build/compile_commands.json` 中（0 次出现），本构建不编译该 TU**，无法按规定
+    单文件编译验证，故不改动。
+  - 其开关 `probe_ae::isEnabled()` 在只读头 `include/probe_ae.h:20-27` 用函数局部 static
+    缓存 `PS2X_PROBE_AE`（默认关）；所有热回调（如 `write32` 内 `onGsPrivRegister`）调用点
+    均先 `if (probe_ae::isEnabled())`，无逐调用 getenv/格式化。
+
+结论：这三个文件不存在“可安全消除且不改变同步/诊断语义”的新热点；为凑改动而改
+acquire/release、抑制默认诊断输出或改未编译 TU，均违反任务约束，故保持原样。
+
+---
+
+## 2. 改动清单（文件 + 最终行号）
+
+### 2.1 `PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp`
+
+| 位置 | 内容 |
+|---|---|
+| `:5473-5478` | 新增文件级常量 `g_eeProfFastEnabled`（一次性 `getenv("PS2X_EE_FAST")`，默认开；`=0` 关闭）。文件级 `static const bool`，无函数内 static 初始化守卫，避免每次析构额外检查。 |
+| `:5480-5523` | `EeProfilerScope`：新增 `kFlushScopes=256`、thread_local `s_pendingTicks/s_pendingScopes`；`flushPending()`（`:5493-5501`）把累计 TSC 一次性 `fetch_add`；最外层析构（`:5508-5522`）在快模式下累加并每 256 次 flush，`PS2X_EE_FAST=0` 时走原逐次 `fetch_add`（`:5517-5520`）。 |
+| `:10731` | `[prof]` 窗口 `g_profEeUs.exchange(0)`（`:10732`）**之前**调用 `EeProfilerScope::flushPending()`，保证本线程窗口边界前的累计值入账。 |
+| 上下文 `:5901-5909` | `dispatchGuestBranch` 入口构造 `EeProfilerScope`（未改）。 |
+
+### 2.2 `PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp`
+
+| 位置 | 内容 |
+|---|---|
+| `:225-231` | 匿名命名空间新增 `g_ps2MemFastEnabled`（一次性 `getenv("PS2X_MEM_FAST")`，默认开；`=0` 关闭）。 |
+| `:233-264` | 新增 `ps2FastRdamOffset(address, phys)`：`translateAddress()` + `phys<PS2_RAM_SIZE` 的**严格子集**。仅对 kuseg 直窗、uncached mirror、KSEG0/1（掩码后仍在 32MB 内）返回物理偏移；其余一律 `false`，原路径不变。含宽度安全不变量注释。 |
+| `:1829` | `read8` 快路径（`m_rdram[fastPhys]`）。 |
+| `:1869` | `read16` 快路径（`memcpy`）。 |
+| `:1928` | `read32` 快路径（位于对齐检查、GS CSR/GS 寄存器处理之后）。 |
+| `:1979` | `read64` 快路径。 |
+| `:2023` | `read128` 快路径（`_mm_loadu_si128`）。 |
+| `:2061` | `write8` 快路径（**不**调 `markModified`，与原 write8 一致）。 |
+| `:2112` | `write16` 快路径（**不**调 `markModified`）。 |
+| `:2185` | `write32` 快路径：先 `markModified(address,4)` 再 `memcpy`（GS 处理之后）。 |
+| `:2256` | `write64` 快路径：`markModified(address,8)` 后写入。 |
+| `:2320` | `write128` 快路径：`markModified(address,16)` 后 `_mm_storeu_si128`（GS 128 拆分、VIF0/VIF1 FIFO、IPU 探针之后不可达，见 §5.2）。 |
+
+每个快路径均为：
+
+```cpp
+uint32_t fastPhys = 0u;
+if (g_ps2MemFastEnabled && ps2FastRdamOffset(address, fastPhys)) [[likely]]
+{
+    // 与原 RDRAM 分支完全相同的写入/读取与 markModified 顺序
+    return ...;
+}
+// 以下为原始 isScratchpad + translateAddress + 各分支，逐字保留
+```
+
+未改动任何头文件、`gs_*`、`vu/**`、`vif1`、`spu2`。
+
+---
+
+## 3. 环境变量回退开关（默认开启）
+
+| 变量 | 默认 | 设为 `0` 的行为 |
+|---|---|---|
+| `PS2X_EE_FAST` | 开（未设置或非 `0` 即开） | `EeProfilerScope` 恢复**每次最外层 dispatch 一次** `g_profEeUs.fetch_add`，与改动前逐指令一致。 |
+| `PS2X_MEM_FAST` | 开 | 10 个 `read/write*` 恢复原 `isScratchpad()` + `translateAddress()` + `load/storeScalar` 路径。 |
+
+两个开关都在进程启动时由文件级 static 初始化器读取一次，**热路径内无 `getenv`、无 strlen/snprintf、无 mutex、无日志格式化**。设置方式（启动前）：
+
+```powershell
+$env:PS2X_EE_FAST="0"; $env:PS2X_MEM_FAST="0"
+```
+
+---
+
+## 4. 真实单 TU 编译验证
+
+方法：从 `build/compile_commands.json` 取对应条目（JSON 内路径为正斜杠，匹配用
+`*/ps2_memory.cpp`、`*/ps2_runtime.cpp`），用 `vcvars64.bat`（MSVC
+`14.44.35207`）+ 原 `cl` 命令，仅把 `/Fo`、`/Fd` 改到 `_diag\opt_ee_<name>.obj/.pdb`，
+`/c` 单文件编译；未做整树构建、未链接。
+
+- 编译器/关键选项：`cl.exe /nologo /TP /O2 /Ob2 /DNDEBUG -std:c++20 -MD /GL /Zi
+  /arch:AVX2 /GS- /Qspectre- /fp:fast /DNDEBUG`，含原全部 `-I` 与宏
+  （`GRAPHICS_API_OPENGL_33`、`PS2_RUNTIME_LOGS=1` 等）。
+- 批处理：`_diag/opt_ee_build_ps2_memory.bat`、`_diag/opt_ee_build_ps2_runtime.bat`。
+- 日志：`_diag/opt_ee_build_ps2_memory.log`、`_diag/opt_ee_build_ps2_runtime.log`。
+
+最终结果（2026-12-16 22:56–22:57 KST，最终源码）：
+
+```
+=== BUILD ps2_memory ===  EXIT ps2_memory=0
+ps2_memory.cpp
+clean: no C warnings/errors
+
+=== BUILD ps2_runtime ===  EXIT ps2_runtime=0
+ps2_runtime.cpp
+clean: no C warnings/errors
+```
+
+日志全文仅源文件名回显（`ps2_memory.cpp` / `ps2_runtime.cpp`，各 16/17 字节），无
+`warning C` / `error C` / `fatal error`。产物：
+
+| 文件 | 大小 | 时间 |
+|---|---|---|
+| `_diag/opt_ee_ps2_memory.obj` | 5,204,735 B | 22:57:00 |
+| `_diag/opt_ee_ps2_memory.pdb` | 2,043,904 B | 22:56:59 |
+| `_diag/opt_ee_ps2_runtime.obj` | 18,291,074 B | 22:57:55 |
+| `_diag/opt_ee_ps2_runtime.pdb` | 4,378,624 B | 22:57:54 |
+
+> 过程中一次前台编译因该 shell 的 `PATH` 被裁剪（连 `cmd.exe` 都不在 PATH，导致
+> vcvars 内 `where` 失败、`INCLUDE` 未设置，报 `stddef.h/crtdbg.h` 找不到）而 exit 2；
+> 补回 `System32` 后重跑即 exit 0。该失败与代码无关，最终日志已被成功编译覆盖。
+
+---
+
+## 5. 正确性论证
+
+### 5.1 EE 计时批处理（`PS2X_EE_FAST`）
+
+1. **计时口径不变**：仍在最外层 dispatch（`s_depth` 由 1→0）用同一次 `__rdtsc()` 差值；
+   嵌套 scope（`s_depth>0`）不重复计时，与原逻辑一致。
+2. **聚合值不丢**：快模式把每次 ticks 累加到 thread_local `s_pendingTicks`，满 256 次或
+   `[prof]` 窗口 exchange 前一次性 `fetch_add`。`g_profEeUs` 的累计总量与逐次相加相同；
+   `fetch_add` 仍为 `relaxed`（计数器无顺序依赖，与原内存序一致）。
+3. **窗口边界**：`[prof]` 块在 exchange 前于同一 EE 线程调用 `flushPending()`
+   （`:10731`），正常情况下窗口内计数全部入账。若该日志块运行在非 EE 线程，EE 线程
+   残留至多 255 次外层 dispatch 的 ticks，会顺延到下一窗口（**不丢失**，仅窗口归属轻微
+   偏移，量级为微秒级 TSC）。游戏运行期间 EE 线程不退出，不存在线程退出丢计数。
+4. **回退**：`PS2X_EE_FAST=0` 时析构走原 `fetch_add` 分支，逐指令行为与改动前完全一致。
+
+### 5.2 内存快路径（`PS2X_MEM_FAST`）
+
+`ps2FastRdamOffset` 是原 `translateAddress()` 中 RDRAM 判定的严格子集：
+
+- kuseg `address < 0x02000000`：原 `translateAddress` 直接返回 `address`，且
+  `phys<PS2_RAM_SIZE` 成立 → 快路径 `phys=address`。
+- uncached mirror `0x20000000..0x3FFFFFFF`：原逻辑 `address & PS2_RAM_MASK`
+  （`0x01FFFFFF`），掩码结果必在 32MB 内 → 一致。
+- KSEG0/1 `0x80000000..0xBFFFFFFF`：原逻辑 `address & PS2_RAM_MASK`，再由
+  `phys<PS2_RAM_SIZE` 决定是否 RDRAM；助手在掩码后显式判断 `phys < PS2_RAM_SIZE`，
+  越界（如 `0x82000000`）返回 false 走原路径。
+- 其余（scratchpad `0x70000000`/`0xF0000000`、IO `0x10000000`、VU `0x11000000`、
+  GS priv `0x12000000`、`0x02000000..0x0FFFFFFF` 空洞、KSEG2/3 TLB）一律 false，
+  原 `isScratchpad/translateAddress/TLB/VU fence/IO/GS` 路径逐字保留。
+
+**宽度越界/异常语义**：所有多字节访问器在快路径之前已做自然对齐检查（read/write16
+`&1`、32 `&3`、64 `&7`、128 `&15`）；`PS2_RAM_SIZE=0x02000000` 是 1/2/4/8/16 的整数倍，
+mirror/KSEG 掩码保留低地址位（对齐位），因此基址在 RDRAM 内时整段宽度必然落在分配内，
+不会越过末尾。任何理论上的越界/未对齐情形都会因对齐异常先抛出或因助手返回 false 而
+进入原 `loadScalar/storeScalar/inRange` 边界检查（保留原异常文本与行为）。
+
+**副作用与顺序保持**：
+
+- GS CSR 原子 RMW（`writeCsrHalf`）、GS 普通寄存器写入与 `probe_ae::onGsPrivRegister`
+  探针都在快路径**之前**（read32 `:1906-1920`、write32 `:2155-2177`、write128
+  `:2303-2310`），GS 地址不可能被误判为 RDRAM。
+- `markModified` 仅在 write32/64/128 的 RDRAM 分支调用（`address,4/8/16`），write8/16
+  原本不调用，快路径同样不调用；调用发生在写入之前，顺序与原分支一致。
+- write128 的 VIF0/VIF1 FIFO（`0x10004000/0x10005000`）、IPU 探针（`0x10007000/
+  0x10007010`）均为 IO 物理地址，RDRAM 快路径不可能命中；快路径只在物理 RDRAM 时
+  提前返回，等价于原 RAM 分支返回，IO 合并回退（`isIoRegister`）在 RAM 分支之后，
+  对 RDRAM 不可达。
+- read/write8 原本无 GS 分支，快路径也未新增 GS 处理，保持原行为。
+- 快路径无 TLB 遍历、无 VIF1 fence、无 IO/GS 访问、无锁、无日志，因此不会改变任何
+  同步/重入/副作用顺序。
+
+### 5.3 未改文件
+
+`EeScheduler.cpp` 的 acquire/release 同步语义、`probe_prof.cpp` 的冷路径格式化与采样、
+`probe_ae.cpp`（未参与本构建）均未触碰，不存在静默降级或 TODO/占位符。
+
+---
+
+## 6. 预期收益（定性，未编造数字）
+
+- **EE 每调用**：消除每个最外层 dispatch 一次的 `LOCK XADD`（在 i3-4170 上锁前缀与缓存行
+  独占开销相对明显），改为线程内累加、每 256 次或窗口边界一次原子写；`rdtsc` 仍保留。
+  预期降低 EE 主线程每调用固定税与 `g_profEeUs` 缓存行争用。
+- **内存访问**：对仍走 `PS2Memory::read/write*` 的解释器/DMA/探针/内部访问，省掉重复的
+  scratch 判断、`translateAddress`（含潜在 TLB）与部分边界分支；普通 RDRAM 访问变为
+  一次范围/掩码判断 + 直接拷贝。
+- **不声称的部分**：JIT 生成代码的热 load/store 已走 `FAST_READ/WRITE*` 宏，本次不直接
+  加速 JIT 主循环；`vif1_fence=17819` 与 GS worker 满载属于 VU/GS 同步与 GPU 瓶颈，
+  本改动不解决该等待。具体 fps / `ee_ms` 改善幅度必须在真机 A/B（`PS2X_EE_FAST=0`、
+  `PS2X_MEM_FAST=0` 对照）测量，本环境按约束未启动游戏，故不提供百分比。
+
+建议测量：同一存档/同一路径，分别在默认与两个 `=0` 下记录 `[prof] ee_ms`、fps、
+`[wait] vif1_fence`，并确认无新增异常/崩溃、`[prof]` 窗口数值在误差范围内一致。
+
+---
+
+## 7. 风险与回滚
+
+- **风险等级：低**。两处均为“快路径是原路径严格子集 + 环境变量一键回退”，且只改诊断
+  计数聚合方式与内存地址分类的实现形式，不改 guest 语义、地址分类结果、同步原语。
+- **唯一可观察差异**：`[prof] ee_ms` 窗口在跨线程日志或未到 256 次批次时可能有至多
+  255 次外层 dispatch 的 TSC 归属偏移（不丢计数）；`PS2X_EE_FAST=0` 可立即恢复逐次
+  原子计数。
+- **运行时回滚**：启动前设 `PS2X_EE_FAST=0` / `PS2X_MEM_FAST=0`，无需重编译。
+- **源码回滚**：仅 `ps2_runtime.cpp`、`ps2_memory.cpp` 两个文件被修改，可直接还原这两个
+  文件到改动前版本；`_diag/opt_ee_*` 为编译验证产物，不影响源码树。
+
+---
+
+## 8. 编译产物与复现命令
+
+- 批处理：`_diag/opt_ee_build_ps2_memory.bat`、`_diag/opt_ee_build_ps2_runtime.bat`
+- 日志：`_diag/opt_ee_build_ps2_memory.log`、`_diag/opt_ee_build_ps2_runtime.log`
+- 目标：`_diag/opt_ee_ps2_memory.obj/.pdb`、`_diag/opt_ee_ps2_runtime.obj/.pdb`
+- 复现：在 `build` 目录执行对应 bat（内部 `call vcvars64.bat` 后运行 compile_commands.json
+  中的原 `cl` 命令，仅替换 `/Fo`、`/Fd`）。两 TU 均 exit 0、无 warning/error。
+
+===== END FILE =====
+===== FILE: opt_extra_report.md | Size=19096 | Hash=927425E9E475 =====
+# Builder #4 额外热点扫荡报告（SPU2 / SDL 呈现 / GS 前端）
+
+- 工程根：`C:\Users\nb\Doubao\chats\2026-12-16\new-chat\ApeEscape3_Recomp`
+- 诊断目录：`C:\Users\nb\Doubao\chats\2026-12-16\new-chat\_diag`
+- 日期：2026-12-16（KST）
+- 改动范围：仅 4 个 `.cpp`（均在允许写入清单内）；**未改任何头文件、CMake、构建系统、`ps2_dx11_*`、`ps2_runtime.cpp`、`ps2_memory.cpp`、vu/vif1 等只读文件**。
+- 验证方式：用 `build\compile_commands.json` 中对应 TU 的原始 `cl` 命令（vcvars64 + 原参数），仅把 `/Fo`、`/Fd` 重定向到 `_diag\opt_extra_<name>.obj/.pdb`，**4 个 TU 全部 exit 0、无 warning C / error C**。未整树构建、未启动游戏、未 kill 进程。
+
+---
+
+## 0. 给总控的结论（TL;DR）
+
+1. **改了 4 个文件**：
+   - `PS2Recomp\ps2xIOP\src\spu2\spu2_state.cpp`（AutoDMA 批量拷贝 + 回退开关）
+   - `PS2Recomp\ps2xIOP\src\spu2\spu2_mixer.cpp`（AutoDMA 缓冲复用、块内音量/音高/IRQA 常量预计算）
+   - `PS2Recomp\ps2xRuntime\src\lib\platform\ps2_sdl_platform.cpp`（DX11 激活时跳过冗余 Vulkan staging 全帧拷贝，DX11 失败回退点补拷贝）
+   - `PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp`（默认关闭 RD 未激活时的逐图元原子计数、关闭 PS2X_PROBE_AE 时的逐 sprite 探针）
+2. **编译**：`spu2_state / spu2_mixer / ps2_sdl_platform / gs_frontend` 四个 TU 均真实 `cl /c` 通过（exit 0），日志 `_diag\opt_extra_build_*.log`，产物 `_diag\opt_extra_*.obj/.pdb`。
+3. **关键点**：所有音频改动**位级等价**；SDL 改动不改变 DX11 成功路径与失败回退的帧内容/矩形映射；GS 改动只动诊断计数/日志，**未触碰 run 合并、flush 顺序、锁、`PS2X_GS_COMPARE`**（该宏不在本 TU）。
+4. **预期收益有限且诚实**：基线 `[wait]` 显示 `vif1_worker_busy≈17.9s/18s`、`gs_backpressure≈17.7s`，而 `gs_ms≈0.2–0.5ms`、`present_ms≈5–12ms`，瓶颈在 VU1/VIF1 worker 与 GS 背压，**不在本次三个热路径**。本次属于“去掉确定的冗余拷贝/原子/日志”，没有运行时 A/B，**不声称具体 fps 提升**（技术详解 §13：无测量不声称节省）。
+5. **建议**：优先把精力放在 VU1/VIF1 吞吐与 gs_backpressure（doc §8.7/§9.2/§13）；本次改动可作为低风险清理合入，若要量化收益需固定脚本化跑帧 + 同机 A/B。PGO/LTO 评估见 §7：**不建议在当前阶段对 23k 函数的 recomp_source 开 LTO/PGO**；runtime 已带 `/GL`，完整 LTCG 需链接侧确认。
+
+---
+
+## 1. 基线与根因定位
+
+任务给定基线（i3-4170 + HD4400）：fps 3–4，`present_ms` 5–60ms，`[wait] gs_backpressure` 高、gs worker 满。
+
+`_diag\run_r6fix1_err.log` 中最近的真实采样（节选）：
+
+```
+[prof] fps=4 ee_ms=1323.14 gs_ms=0.47 xfer_ms=0.21 present_ms=7.71 prims=39 pixels=0
+[prof] fps=3 ee_ms=0.00   gs_ms=0.22 xfer_ms=0.02 present_ms=6.08 prims=41 pixels=0
+[wait] window_ms=18049 EE ms: vif1_fence=17819 (n=12) vif1_enqueue=0 gs_fence=0 gs_backpressure=17736 | vif1_worker_busy=17885 vif1_worker_idle=162
+[prof] fps=4 ee_ms=1475.17 gs_ms=0.19 xfer_ms=0.17 present_ms=11.69 prims=47 pixels=0
+```
+
+解读（与 doc §13 一致）：
+
+- 单帧 EE 侧等待 ~1.2–1.5s，`vif1_fence`/`gs_backpressure` 几乎占满整个 18s 窗口，`vif1_worker_busy≈17.9s`、idle 仅 162ms。**墙在 VU1/VIF1 worker 与 GS 背压链路**。
+- `gs_ms`（前端提交/光栅统计）仅 0.2–0.5ms，`present_ms` 多数 5–12ms（任务描述的 5–60ms 为偶发尖峰）。因此 GS 前端逐图元 C++ 开销、SPU2 混音、SDL 拷贝都不是 fps 主因；本次只做“确定无副作用的冗余消除”，不夸大收益。
+- SPU2 混音在 48kHz、64 帧/批（doc §9.2）下每批 750 次/s，逐样本整数运算量小；真正可确定消除的是**每批重复堆分配**与 **AutoDMA 逐帧取模/两次小拷贝**。
+
+---
+
+## 2. 改动清单（文件 + 行号，均为改后行号）
+
+### 2.1 `PS2Recomp\ps2xIOP\src\spu2\spu2_state.cpp`
+
+| 行号 | 改动 |
+|---|---|
+| L4 | 新增 `#include <cstdlib>`（`std::getenv`）。 |
+| L439–495 | `Spu2State::readAutoDmaFrames()`：在原有“逐帧 `% ringSize` + 两次 2 字节 memcpy”路径外，新增默认的**连续字节段批量拷贝**路径（环形缓冲最多两段），并保留 `PS2X_SPU2_ADMA_BATCH=0` 回退到原逐帧实现。 |
+
+- 环境变量读取为函数内 `static const bool`（仅首次调用读一次），不引入每帧 getenv。
+- 锁 `m_autoDmaMutex` 的持有范围与原来一致（整段拷贝），没有新增锁、没有改变锁顺序。
+
+### 2.2 `PS2Recomp\ps2xIOP\src\spu2\spu2_mixer.cpp`
+
+| 行号 | 改动 |
+|---|---|
+| L416–426 | AutoDMA 输出缓冲由“每批构造/析构的局部 `std::array<std::vector<int16_t>,2>`”改为**函数内 `static` 复用缓冲** `s_autoDmaScratch`（`resize` 到所需大小，容量跨批保留）。`mixBlock` 仅由 `mixSpu2AudioBlock` 在 `g_spu2BridgeMutex` 下调用，串行安全。 |
+| L428–469 | 新增块内不变量预计算：`VoiceMixConst{volL,volR,pitch}` 与 `CoreMixConst{irqaAddr,bvolL,bvolR,mvolL,mvolR,muted}`，在 64 帧循环前对 2 核 ×24 声一次性解码。 |
+| L486 | `irqaAddr` 改用 `coreConst[ci].irqaAddr`（原 L440 表达式）。 |
+| L495 | 每声取 `const VoiceMixConst &vc`。 |
+| L522 / L532 | 左右声输出音量由 `decodeFixedVol(reg.voll/volr)` 改为 `vc.volL/volR`。 |
+| L542 | 音高由 `std::min<uint32_t>(reg.pitch & 0x3FFF, 0x3FFF)` 改为 `vc.pitch`（掩码后本就 ≤0x3FFF，预计算保留同一 `min`，值完全一致）。 |
+| L597–601 | AutoDMA 采样改用复用缓冲，B 音量用 `coreConst[ci].bvolL/bvolR`。 |
+| L604–607 | 静音判断由 `coreReg.muteEnable == 0u` 改为 `!coreConst[ci].muted`（`muted=(muteEnable==0)`），主音量用预解码值。 |
+
+未改动：ADSR 状态机、插值/重采样分支、ADPCM 块解码、reverb 算法、`g_voicePeakSinceKon` 探针、`commitMixerFeedback`、输出 clamp 与统计。
+
+> 说明：`g_voicePeakSinceKon` 的逐样本 `std::abs/max` 是无条件诊断（消费方 `iop_libsd.cpp` 的 KON 统计 `silentNotes`，该文件只读）。它每样本仅几条整数指令，且关闭会改变 KON 诊断语义，故**保留不动**（见 §8 未做事项）。
+
+### 2.3 `PS2Recomp\ps2xRuntime\src\lib\platform\ps2_sdl_platform.cpp`
+
+| 行号 | 改动 |
+|---|---|
+| L2380–2394 | 新增文件内静态助手 `sdlForceStagingCopy()`：读 `PS2X_SDL_STAGING_COPY=1`（默认关）。 |
+| L2430–2464 | `ps2xSdlUploadFrame()`：当 `ps2x_dx11_present_active()` 为真且未强制旧行为时，**跳过 Vulkan staging 的第二次全帧拷贝**（`rgba→staging`）。`rgba→cpuFrame` 的权威拷贝、行跨度处理、首帧/周期 uniform 扫描均不变。 |
+| L2600–2615 | `ps2xSdlPresent()`：在 DX11 激活但本帧 `ps2x_dx11_present_rgba` 返回 0（失败回退）的分支里、进入 Vulkan 绘制前，若上传时跳过了 staging，则把当前 `cpuFrame` 按紧凑行宽拷贝进 staging（带 `fallbackBytes <= cpuFrame.size()` 与 `EnsureStagingBuffer` 成功判断）。 |
+
+语义保持：
+
+- DX11 成功路径：`ps2x_dx11_present_last_rect` 同步鼠标映射、`return` 提前退出，**完全未动**。
+- DX11 未激活（纯 Vulkan）：`skipStagingCopy=false`，上传路径与旧代码逐字一致。
+- DX11 永久失败：每帧“上传 cpuFrame + 回退点 cpuFrame→staging”，总拷贝次数与旧实现相同（旧为 rgba→cpuFrame、rgba→staging），Vulkan 回退不会拿到空/旧帧。
+- `PS2X_SDL_STAGING_COPY=1` 时上传即拷贝，回退点因 `!sdlForceStagingCopy()` 为假而不再重复拷贝。
+
+### 2.4 `PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp`
+
+| 行号 | 改动 |
+|---|---|
+| L160–172 | 新增 `s_rdLatchPrimsEverActive`（sticky 原子）与 `gsLatchPrimsForceOn()`（`PS2X_GS_LATCH_PRIMS=1` 强制旧行为）。 |
+| L2008–2023 | 新增 `gsCoProbeEnabled()`：镜像 `probe_ae` 的 `PS2X_PROBE_AE` 真值集合（`1/t/y/T/Y`），默认关。 |
+| L6377 | `rdNoteKickBookkeeping()` 在 `ps2xRdActive()` 为真时置 sticky 标志（仅一次状态翻转后为 relaxed 写）。 |
+| L7070–7075 | `queueDraw()` 末尾的 `s_rdLatchPrims.fetch_add`（每图元一次 LOCK XADD）改为：仅当“强制旧行为”或“RD 曾激活”时执行。RD 从未激活（默认配置）时跳过。 |
+| L7279–7292 | `updatePreferredDisplaySourceForDraw()` 中逐 sprite 的 `checkPeriodicCoLog()` + `s_coAlphaLogged.fetch_add` + 前 6 次 `bhLog` 整体包进 `if (gsCoProbeEnabled())`。**几何判定、`m_preferredDisplaySource*` 状态更新、`displayCopy` 识别均在门控外，保持原副作用。** |
+
+未改动：`m_runPrims` 的 emplace/合并与 512 预留（L7120）、`flushPendingDraws()`、`SubmitRun` 顺序、`m_stateSerial` 状态断点、`PS2X_GS_COMPARE`（该宏/比较逻辑不在本 TU，grep 无命中）、`g_gq*` 外部统计 API（`ps2_gs_front_stats` 契约，低频 flush 时计数，保留）、`GwScope`/`g_gwOn`/`g_rdpOn` 等已自带开关的探针。
+
+---
+
+## 3. 环境变量开关（默认均为“新路径”）
+
+| 变量 | 默认 | 设为 | 作用 |
+|---|---|---|---|
+| `PS2X_SPU2_ADMA_BATCH` | 批量拷贝（新） | `0` | 恢复逐帧 `%` + 两次 2B 拷贝的原始 AutoDMA 读取。 |
+| `PS2X_SDL_STAGING_COPY` | DX11 激活时跳过 staging（新） | `1` | 恢复上传时无条件拷贝 Vulkan staging 的旧行为。 |
+| `PS2X_GS_LATCH_PRIMS` | RD 从未激活时跳过逐图元计数（新） | `1` | 强制每图元都 `fetch_add`（旧行为）。 |
+| `PS2X_PROBE_AE` | 未设置=关（CO 探针跳过） | `1`/`t`/`y`（大写亦可） | 恢复逐 sprite 的 CO alpha 探针与周期日志；这是既有探针开关，本次只是把调用点的原子/时钟/vsnprintf 也纳入门控。 |
+
+音量/音高/IRQA 预计算与 AutoDMA 缓冲复用属于纯不变量提升/对象复用，没有运行时开关；如需整体回滚，直接 `git revert` 这两个 SPU2 `.cpp` 即可（无接口/头文件变化）。
+
+---
+
+## 4. 正确性论证
+
+### 4.1 SPU2 AutoDMA 批量拷贝（位级等价）
+
+- 原循环对第 `f` 帧从环形字节偏移 `(start+4f) mod ringSize` 读 4 字节（两次 2B memcpy 到 `l/r`，再写入 `outStereo[2f]/[2f+1]`）。
+- 新路径把 `frameCount*4` 字节视为连续字节流，按 `ringSize-pos` 切成至多两段 `memcpy` 到 `outStereo` 的字节视图（`uint8_t*` 别名合法）。环形回绕处两段拼接顺序与逐帧读取完全一致；结束位置 `(startPos + totalBytes) mod ringSize` 与逐帧 `(pos+4)%ringSize` 迭代结果相同。
+- 目标为 x86 Windows 小端，`memcpy` 到 `int16_t` 与直接字节拷贝布局一致；`outStereo` 仅在 `readAutoDmaFrames` 返回 true 时被读取，且每帧 4 字节均被覆盖。
+- 回退分支 `PS2X_SPU2_ADMA_BATCH=0` 为原代码逐字保留。
+
+### 4.2 块内常量预计算
+
+- `snapshotForMixer()` 在块首生成 `m_snapshot`，块内 `mixBlock` 只调用 `readRamBlock16`（读 RAM）、`readAutoDmaFrames`（读 DMA 环）、`commitMixerFeedback`（块末），均不写 `m_snapshot`；KON/KOFF 处理只改 `m_voices`。因此 `voll/volr/pitch/irqa/bvoll/bvolr/mvoll/mvolr/muteEnable` 在 64 帧内恒定。
+- `decodeFixedVol` 为纯函数；`pitch` 预计算保留同一 `std::min(mask,0x3FFF)`；`muted` 仅把 `muteEnable==0` 取反为布尔，分支条件等价。
+- `s_autoDmaScratch` 为函数内 static，`mixBlock` 由 `g_spu2BridgeMutex` 串行化，且 `resize` 后只使用 `frameCount*2` 范围内元素；`hasAutoDma=false` 时不读取该缓冲。
+
+### 4.3 SDL 呈现
+
+- DX11 成功路径在拷贝逻辑之后才执行，且成功即 `return`；跳过的 staging 拷贝本就不会被读取。
+- DX11 失败回退时，在 Vulkan `drawFrame` 之前补齐同一帧的 staging 数据；`cpuFrame` 始终是紧凑行宽（`rowBytes=w*4`），与旧 staging 紧凑布局一致。
+- 无帧（`hasFrame=false`）时不补拷贝，Vulkan 走原有 clear 分支；`EnsureStagingBuffer` 失败时维持旧的“Vulkan 跳过该帧”行为，不静默伪造成功（失败日志仍在）。
+- 鼠标映射矩形、`presentDst*` 原子、`framebufferResized`/swapchain 重建逻辑均未改动。
+
+### 4.4 GS 前端
+
+- `s_rdLatchPrims` 全仓仅本 TU 三处：声明（L159）、latch 帧交换（`latchHostPresentationFrame`）、逐图元自增（L7075）。其消费全部位于 RD takeover / force-classic / stage-reset 分支；默认 RD 关闭时这些分支不生效。sticky 标志在 `ps2xRdActive()` 为真时置位且不清除，因此“RD 曾开启后再关闭”仍保持计数（偏保守，不会少计）；`PS2X_GS_LATCH_PRIMS=1` 可强制旧行为。
+- CO 探针门控只跳过诊断原子、时钟与 `bhLog`；`m_preferredDisplaySourceFbp/Valid`、`displayCopy`、`covers` 等影响呈现选择的状态更新在门控外，顺序不变。
+- run 合并/flush、`SubmitRun`、状态串行断点、锁与原子内存序均未修改；`PS2X_GS_COMPARE` 不在本 TU，未触碰其任何比较/回读路径。
+
+---
+
+## 5. 真实编译输出
+
+编译方式：`vcvars64.bat` + `build\compile_commands.json` 中对应 TU 的原始 `cl` 命令，仅替换 `/Fo`、`/Fd` 到 `_diag`。
+
+| TU | 构建脚本 | 日志 | 产物 | 退出码 |
+|---|---|---|---|---|
+| spu2_state.cpp | `_diag\opt_extra_build_spu2_state.bat` | `opt_extra_build_spu2_state.log` | `opt_extra_spu2_state.obj` (104,436 B) | **0** |
+| spu2_mixer.cpp | `_diag\opt_extra_build_spu2_mixer.bat` | `opt_extra_build_spu2_mixer.log` | `opt_extra_spu2_mixer.obj` (109,966 B) | **0** |
+| ps2_sdl_platform.cpp | `_diag\opt_extra_build_ps2_sdl_platform.bat` | `opt_extra_build_ps2_sdl_platform.log` | `opt_extra_ps2_sdl_platform.obj` (4,840,539 B) / `.pdb` | **0** |
+| gs_frontend.cpp | `_diag\opt_extra_build_gs_frontend.bat` | `opt_extra_build_gs_frontend.log` | `opt_extra_gs_frontend.obj` (6,573,796 B) / `.pdb` | **0** |
+
+- 四个日志均只有 cl 回显的源文件名，`Select-String 'warning C|error C|fatal error'` 无命中。
+- 未在源码树产生散落 `.obj/.pdb`（编译后扫描近 60 分钟无新增）。
+- 仅做单 TU 编译，未链接、未整树构建、未运行游戏。
+
+---
+
+## 6. 预期收益（不夸大）
+
+- **SPU2**：消除每 64 帧批 2 次 `vector` 堆分配/释放（约 750 批/s ×2），并把每帧每声的音量解码、音高掩码、IRQA/全局音量解码移出热循环；AutoDMA 去掉每帧一次运行时取模与两次小拷贝。音频在当前基线中不是瓶颈，预期对 fps 无可测影响，主要是减少 IOP/调度噪声与弱 CPU 上的指令数。
+- **SDL**：DX11 模式下每呈现帧少一次约 `640×512×4≈1.25 MiB` 的全帧拷贝（3–4 fps 下约 5 MB/s），并减少 staging map/拷贝相关开销；DX11 失败回退路径保持等价。
+- **GS 前端**：默认配置（RD 关、`PS2X_PROBE_AE` 关）下，每个图元少一次 LOCK XADD（与 vblank latch 线程的缓存行弹跳），每个 sprite 少一次探针原子/周期时钟与 `vsnprintf+锁+fwrite`。相对 `gs_ms≈0.2–0.5ms` 的量级，预计为微秒级/帧，fps 变化大概率在测量噪声内；价值在于背压高时减少 GS worker 的额外同步与日志阻塞。
+- **不解决**：`vif1_fence/gs_backpressure` 与 VIF1 worker 饱和（doc §8.7/§9.2/§13 指向的 VU1/VIF1 吞吐与队列深度）。需固定脚本化跑帧 + 同机 A/B 才能给出数字；本会话禁止启动游戏，故无运行时测量。
+
+---
+
+## 7. 编译选项 / PGO / LTO 评估（只读，未改 CMake）
+
+### 7.1 现状（来自 `build\compile_commands.json` 与根 `CMakeLists.txt`）
+
+- `ps2xIOP`（spu2）：`/O2 /Ob2 /DNDEBUG /std:c++20 /MD`，**无** `/GL`、`/arch:AVX2`、`/fp:fast`。
+- `ps2xRuntime`（sdl/gs）：`/O2 /Ob2 /GL /Zi /Oi /Gy /Gw /GF /Zc:inline /fp:fast /arch:AVX2 /GS- /Qspectre- /DNDEBUG /MD`。
+- 根 `CMakeLists.txt` L60–65：`recomp_source`（生成的 guest 代码，约 23k 函数）Release 用 `/O1 /arch:AVX2 /GS- /Gy /Gw /GF /Oi /Qspectre-`，并明确注释 **NOT `/GL`（LTCG over 23k functions）**、**NOT `/fp:fast`（guest FPU 语义）**。注意 `/O1` 只作用于 `recomp_source`，runtime 走 FastRelease 的 `/O2`。
+- i3-4170 为 Haswell，**支持 AVX2**，`/arch:AVX2` 合法；`/Qspectre-`、`/GS-`、`/Gy /Gw /GF /Oi` 对该老 CPU 已是合理选择。
+
+### 7.2 LTO / 链接时代码生成
+
+- runtime 编译期已带 `/GL`（生成 LTCG 位码），但工程未设置 `CMAKE_INTERPROCEDURAL_OPTIMIZATION`（全仓 grep 仅第三方/测试工程命中），Ninja 构建的链接规则是否带 `/LTCG` 需以 `build.ninja`/link 规则为准（本次未找到 `link.txt`，Ninja 生成器）。
+- 若要真正跨 TU 内联（SPU2 state/mixer、GS frontend/backend、SDL），需链接侧 `/LTCG`（或 CMake IPO）。**不建议默认对 `recomp_source` 开**：23k 函数在 2C/4T 老 CPU 上链接时间/内存代价高，且 LTCG 可能改变代码布局导致个别热点回退（doc §13 强调用 A/B 而非假设）。若试验，只对 `ps2xRuntime`/`ps2xIOP` 目标开启并做同机 A/B。
+
+### 7.3 PGO
+
+- PGO 需要：插桩构建（`/GENPROFILE`）→ **启动游戏跑一段有代表性的固定流程**（本会话禁止启动游戏，无法完成）→ `/LTCG:PGOPTIMIZE` 优化链接。
+- 潜在收益集中在分支/内联布局（前端、SPU2 这类分支密集代码通常个位数百分比），但基线瓶颈是 VU1/VIF1 worker 与 GS 背压，PGO 不改变该结构；3–4 fps 下采样也较粗。
+- 建议：**暂不投入**，等 VU1/VIF1 吞吐优化后、且有可复现脚本化跑帧时再做；PGO 训练运行应固定路线/时长，并保持 guest FPU 不使用 `/fp:fast`（正确性优先）。
+
+### 7.4 其它
+
+- `/Qpar` 自动向量化不建议：guest 代码含严格 FPU/别名语义，且无测量收益。
+- `/O1`（guest）与 `/O2`（runtime）的取舍是 I-cache/速度的 A/B 项，不应在无测量时改动；本次未改任何编译选项。
+- 若后续做 A/B，建议同时记录 `[prof] ee_ms/gs_ms/present_ms`、`[wait] vif1_* / gs_backpressure` 与帧计数，按 doc §13 用多窗口中位数比较，避免单次抖动。
+
+---
+
+## 8. 未做事项 / 边界
+
+- 未改任何头文件（`spu2_mixer.h`/`spu2_state.h` 仅被 IOP 侧 `iop_emulator.cpp`、`iop_libsd.cpp` 包含，不在 `ps2_runtime.h` 全量链；本次也无需改头）。
+- 未改 `ps2_dx11_*`、`ps2_runtime.cpp`、`ps2_memory.cpp`、`vu/**`、`vif1`、IOP 核心等只读文件。
+- 未动 SPU2 逐样本峰值探针（原因见 §2.2）；未动 `g_gq*` 外部统计契约；未动 reverb/ADSR/插值算法。
+- 未做运行时音频/画面验证（禁止启动游戏）；位级等价论证见 §4，建议用户在实机用 `PS2X_SPU2_ADMA_BATCH=0`、`PS2X_SDL_STAGING_COPY=1`、`PS2X_GS_LATCH_PRIMS=1` 分别 A/B 回退确认。
+- 未整树构建、未 kill 进程；`_diag` 下的 `.bat/.log/.obj/.pdb/.exit` 为本次编译验证产物。
+
+===== END FILE =====
+===== FILE: opt_vu_report.md | Size=12372 | Hash=7E299F7578BF =====
+# VU1 / VIF1 热路径优化报告（蜂群 Builder #1）
+
+- 工程根：`C:\Users\nb\Doubao\chats\2026-12-16\new-chat\ApeEscape3_Recomp`
+- 改动文件（均在允许写入范围内）：
+  - `PS2Recomp/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp`
+  - `PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp`
+  - `PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp`
+- 未修改任何 `.h` / `.inc`，未触碰 `ps2_dx11_*`、`gs_*`、`ps2_runtime.cpp`、`ps2_memory.cpp`、`EeScheduler.cpp`、`probe_*.cpp`、`spu2`、`platform`。
+- 编译验证：3 个 TU 全部 `cl.exe` 退出码 0、0 error / 0 warning，obj 落在 `_diag\opt_vu_*.obj`。
+
+> 说明：任务禁止启动游戏，因此**没有运行时 A/B 帧率数据**。以下“预期收益”是基于指令级冗余分析的定性/量级判断，不是实测帧率承诺。基线 `[wait] vif1_fence≈17.8s/18s`、`vif1_worker_busy≈17.9s/18.4s`、`[gsq2] submit_ms≈17.8s` 表明墙钟主要消耗在 **VU1 实际执行/等待与 GS 提交**；其中 fence/DMA 调度与 GS 提交主体位于只读的 `ps2_memory.cpp` / `gs_*`，不在本 Builder 可改范围。本次只压缩“逐字解码 / 每对指令 / 每次 MARK·IRQ”的固定开销，且全部保持位级等价。
+
+---
+
+## 1. 根因分析（基于源码与基线）
+
+1. **VIF1 每个 code 的固定开销**
+   - `processVIF1Data()`（约 2700 行起）在每个 VIF code 上构造 `vw::Iter` 计时对象与 `VcScopeGuard` 探针对象。`PS2X_VW` 默认关闭时，`vw::Iter` 析构因 `t==0` 立即返回，但构造函数仍无条件把 `op/num/imm` 三个成员写入栈（3 次存储/code）。
+   - `ps2_vif1_on_worker()`（`ps2_memory.cpp` 中 `return t_onVif1Worker;`，纯 TLS 读取）在每个 kick 的 `vpOn` 判定与每个 MARK code 上重复调用；`traceVifEnabled()` 是函数内 `static`（带线程安全初始化守卫），在每个 IRQ/MARK 上重复调用。二者在单次 `processVIF1Data` 调用期间均为不变量。
+2. **VU1 解释器每对指令的固定开销**
+   - `run()` 主循环在每个 lower 指令（非 iBit）调用 `flgSyncReader()`，其 `unit` 实参每次都重新计算 `m_unit == Unit::VU1 ? 1u : 0u`。`m_unit` 全局仅在构造函数初始化列表赋值（已全仓 grep 确认无后续 `m_unit =` 写入），对一次 `run()` 是不变量；且 `execUpper/execLower` 位于其它 TU，单 TU 编译无法跨函数 CSE，编译器每次仍需重载 `m_unit`。
+3. **VU1 upper 解释器对未使用操作数的归一化**
+   - `execUpper()`（`ps2_vu1_upper.cpp`）在进入 switch 前对 `q`、`i` 无条件调用 `normalizeOperand()`。该函数在 `ps2_vu1_core.cpp` 定义、头文件中为非内联成员（`ps2_vu1.h:290`），因此 upper TU 内无法内联/死代码消除。对不读 Q/I 的指令（ADD/SUB/MUL/MAX/MINI/ITOF/FTOI/CLIP/ABS/OPMSUB 等），这是每次 upper 指令 2 次纯函数调用。`normalizeOperand` 是纯位变换（无副作用、不修改状态），跳过“结果从不被读取”的归一化不影响任何输出、标志或内存写。
+
+> 注：VIF1 unpack 主热路径（`runFastPath` / SIMD `vifUnpackVn` / 异步 V1J 环）此前已由多轮 `PERF-V1J/V1K/UV/EX4` 优化，本次未发现可在不改变语义前提下进一步安全压缩的结构性冗余，故不做激进重写。VU1 的 FMAC 浮点运算、`m_cycle` 流水线等待、`flgPush` 时序队列均为位级精确/时序语义所需，未改动。
+
+---
+
+## 2. 改动清单（文件 + 行号，行号为改后当前值）
+
+### 2.1 `ps2_vif1_interpreter.cpp`
+
+| 位置 | 改动 |
+|---|---|
+| L42–46 | 新增文件级开关 `g_vif1HotFast`（读 `PS2X_VIF1_FAST`，默认开；`=0` 关闭）。 |
+| L88–107 | `vw::Iter` 构造函数：FAST 时仅在 `en==true`（探针开启）才写 `op/num/imm/blk0/t`；探针关闭时这些成员保持默认 0，析构 `if(!t) return;` 行为不变。`PS2X_VIF1_FAST=0` 时走原“无条件写 op/num/imm”分支，逐字恢复旧行为。 |
+| L2760–2762 | `processVIF1Data()` 顶部缓存本 kick 不变量：`vif1Fast`、`onWorkerThread = ps2_vif1_on_worker()`、`traceOn = traceVifEnabled()`。 |
+| L2777 | `vpOn` 的 worker 判定改为 `vif1Fast ? onWorkerThread : ps2_vif1_on_worker()`；`=0` 时在原位置直接调用。 |
+| L2948、L3031 | 两处 IRQ/MARK 的 `traceVifEnabled()` 改为 `vif1Fast ? traceOn : traceVifEnabled()`；`=0` 时原调用。 |
+| L3013 | MARK 的 `!ps2_vif1_on_worker()` 改为 `!(vif1Fast ? onWorkerThread : ps2_vif1_on_worker())`；`=0` 时原调用。 |
+
+### 2.2 `vu/ps2_vu1_core.cpp`
+
+| 位置 | 改动 |
+|---|---|
+| L1486–1494 | 新增 `s_vuHotFast`（读 `PS2X_VU_FAST`，默认开；`=0` 关闭）。与既有 `PS2X_VU1_FAST`（会丢弃 hazard 调度、改变时序语义，默认关）完全独立。 |
+| L6025 | `run()` 内、主循环前缓存 `vuUnitIdx = m_unit == Unit::VU1 ? 1u : 0u`。 |
+| L6642、L6651 | 两处默认热路径 `flgSyncReader(...)` 的 unit 实参改为 `s_vuHotFast ? vuUnitIdx : (m_unit == Unit::VU1 ? 1u : 0u)`；`=0` 时逐字恢复原表达式。 |
+
+### 2.3 `vu/ps2_vu1_upper.cpp`
+
+| 位置 | 改动 |
+|---|---|
+| L6 | 显式 `#include <cstdlib>`（`std::getenv`；此前靠传递包含）。 |
+| L11–18 | 新增本 TU 级 `s_vuHotFastUpper`（同样读 `PS2X_VU_FAST`，默认开）。 |
+| L60–72 | 在 `execUpper()` 内、归一化前计算 `qisSel`（普通组取 `op`；special 组 `0x3C..0x3F` 取 `(instr&3)|((instr>>4)&0x7C)`，与 L267 既有 `specialOp` 公式一致），据此得到 `qUsed/iUsed`；`q/i` 改为 `(s_vuHotFastUpper && !used) ? 0.0f : normalizeOperand(m_state.q/i)`。`PS2X_VU_FAST=0` 时无条件归一化，与旧代码完全一致。 |
+
+Q/I 使用集合（已用全词匹配逐条核对 `result[c]` 读取点）：
+- Q：`0x1C`(MULq)、`0x20`(ADDq)、`0x21`(MADDq)、`0x24`(SUBq)、`0x25`(MSUBq)；special 组同号为 MULAq/ADDAq/MADDAq/SUBAq/MSUBAq。
+- I：普通组 `0x1D`(MAXi)、`0x1E`(MULi)、`0x1F`(MINi)、`0x22`(ADDi)、`0x23`(MADDi)、`0x26`(SUBi)、`0x27`(MSUBi)；special 组 `0x1D/0x1F` 是 ABS/CLIP（不读 i），把它们保留在 `iUsed` 超集内只会多做一次归一化，结果不变，换取枚举的绝对安全。
+
+---
+
+## 3. 环境变量回退开关（默认开启）
+
+| 开关 | 默认 | 置 0 / 关闭 |
+|---|---|---|
+| `PS2X_VIF1_FAST` | `1`（未设置或非 `0` 即开） | 恢复：`vw::Iter` 无条件写成员；`vpOn`/MARK 每次直接调 `ps2_vif1_on_worker()`；IRQ/MARK 每次直接调 `traceVifEnabled()`。 |
+| `PS2X_VU_FAST` | `1` | 恢复：`flgSyncReader` 每次重算 `m_unit` 三元；upper 对 q/i 无条件 `normalizeOperand`。 |
+
+两个开关均在各自 TU 内用函数内 `static const` 只读一次环境变量，热循环内只做一次可预测的静态布尔判断，无 per-call `getenv`。
+注意：`PS2X_VU_FAST` 与既有 `PS2X_VU1_FAST` 是不同变量；后者默认关闭且会改变 hazard/标志时序语义，本优化不依赖、也不改变它。
+
+---
+
+## 4. 真实单 TU 编译输出
+
+方法：从 `build/compile_commands.json` 取对应文件的原始 `cl.exe` 命令（含 `/fp:fast /O2 /GL /arch:AVX2 /std:c++20` 等全部原参数），仅把 `/Fo`、`/Fd` 重定向到 `_diag\opt_vu_<name>.obj/.pdb`，`vcvars64` 使用实际存在的
+`C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat`
+（参考脚本里的 Community 路径在本机不存在）。
+
+- 构建脚本：`_diag/opt_vu_build.ps1`
+- 批处理：`_diag/opt_vu_build_vif1.bat`、`opt_vu_build_vu_core.bat`、`opt_vu_build_vu_upper.bat`
+- 日志：`_diag/opt_vu_build_vif1.log`、`opt_vu_build_vu_core.log`、`opt_vu_build_vu_upper.log`
+
+结果（日志末尾均为 `EXITCODE=0`，`error C`/`fatal error`/`warning C` 计数均为 0）：
+
+```
+vif1      : wrapperExit=0 clExit=0 errors=0 warnings=0
+vu_core   : wrapperExit=0 clExit=0 errors=0 warnings=0
+vu_upper  : wrapperExit=0 clExit=0 errors=0 warnings=0
+
+opt_vu_vif1.obj   7,803,565 bytes
+opt_vu_vu_core.obj 9,802,120 bytes
+opt_vu_vu_upper.obj 297,725 bytes
+```
+
+说明：首次生成脚本时正则只匹配带引号的 `/Fo"..."`，而 CMake 实际生成的是无引号 `/FoPS2Recomp\...\x.cpp.obj`，导致前两次（vif1/core）obj 写到了默认 CMake 目录；修正正则后三次均重定向到 `_diag`。被覆盖的仅是 CMake 生成的 `.obj` 构建产物（非源码、可由正常构建重新生成），未删除任何用户文件。
+
+---
+
+## 5. 正确性论证（位级等价）
+
+1. **VIF1 worker/trace 缓存**：`ps2_vif1_on_worker()` 函数体仅 `return t_onVif1Worker;`，该 TLS 标志只在线程启动时由 `ps2_vif1_mark_worker_thread()` 置位一次，`processVIF1Data()` 在同一调用线程内不会改变它；`traceVifEnabled()` 仅读取一次性初始化的 `static const bool`。提前到 kick 顶部求值不改变任何状态、顺序或分支结果。`=0` 路径逐字保留原调用点与短路顺序。
+2. **`vw::Iter` 死存储消除**：探针关闭（`en=false`）时析构函数首句 `if(!t) return;`，`op/num/imm` 从不被读取；开启时构造函数仍写入完全相同的值。仅删除“不可读”的存储，不改变任何计数器/时间戳。
+3. **VU unit 索引缓存**：`m_unit` 全仓无运行期赋值（仅构造初始化），`vuUnitIdx` 与原三元在每次调用时取值相同；`flgSyncReader` 的 `unit` 仅用于选择 `s_flgClip/s_flgMac` 等数组下标，值不变则行为不变。
+4. **Q/I 惰性归一化**：`normalizeOperand` 是纯位变换（NaN/零/非规格化处理），无副作用。对某条 upper 指令，若其所有 `result[c]` 计算都不读取 `q/i`（已逐条核对），则归一化结果是死值；用 `0.0f` 占位且该局部永不被读，输出位、标志（`updateFmacFlags` 只依赖 `result` 与 dest）、内存写均不变。Q/I 实际被读取的指令（含 MAXi/MINi 与 special 组）在 FAST 下仍走原归一化。`=0` 时完全恢复无条件归一化。
+5. **浮点语义**：未改动任何算术表达式的运算顺序、类型转换、舍入模式或 `#pragma`；编译仍使用工程原有的 `/fp:fast`（基线即如此），本次没有新增任何 fast-math 重结合/FMA 收缩。所有改动均为“删除死计算/缓存不变量”，不改变 PS2 浮点与截断结果。
+6. 无 TODO、无占位符、无静默降级；`PS2X_VU_FAST=0` / `PS2X_VIF1_FAST=0` 是完整原始路径，而非空实现。
+
+---
+
+## 6. 预期收益（无运行时 A/B，仅定性）
+
+- VIF1 解析线程：默认探针关闭时，每个 VIF code 少 3 次栈存储（`vw::Iter`），并把每 kick 多次的 TLS 读取/静态守卫收敛为 1 次；MARK/IRQ 稀疏路径收益更小。属“每 code 固定开销”级，预计对解析线程 CPU 有个位数百分比以内的改善，难以单独扭转 3–4 fps。
+- VU1 解释器回退路径：每个非 iBit lower 指令少一次 `m_unit` 重载/分支；对不使用 Q/I 的 upper 指令（MAX/MINI/ITOF/FTOI/CLIP/ABS/普通 ADD/SUB/MUL 等）每次少 2 次非内联归一化调用。若游戏主要走 AOT/JIT/native（`vu1NativeRun`），解释器占比有限，收益相应更小。
+- 基线墙钟大头 `vif1_fence`（VU1 执行+等待）与 `gsq2 submit`（GS 提交）不在本次可改文件内；要显著提帧，需要在 `ps2_memory.cpp` 的 fence/DMA 调度、`gs_*` 提交路径或扩大 VU1 native/AOT 覆盖率上继续（超出本 Builder 授权）。
+
+建议总控在可启动游戏的环境做 A/B：`PS2X_VIF1_FAST=1` vs `=0`、`PS2X_VU_FAST=1` vs `=0`，对比 `[wait] vif1_fence`、`vif1_worker_busy`、`[gsq2] submit_ms` 与 fps；若任一开关回退即恢复基线，可据此定位。
+
+---
+
+## 7. 风险与回滚
+
+- 风险等级：低。所有改动均为不变量缓存/死存储/纯函数惰性求值，且有 `=0` 完整回退。
+- 唯一需在真机回归确认的点：Q/I 惰性集合的枚举完整性（已用全词匹配核对，并对 special 组 `0x1D/0x1F` 采用“宁可多归一化”的超集策略）。若怀疑某条 upper 指令异常，设置 `PS2X_VU_FAST=0` 即可逐字回到旧逻辑。
+- 回滚：
+  1. 运行期：`set PS2X_VIF1_FAST=0`、`set PS2X_VU_FAST=0` 后重启游戏；
+  2. 源码级：还原上述 3 个 `.cpp`（本报告第 2 节行号）。
+- 未做整树构建、未启动游戏、未 kill 任何进程；仅对 3 个目标 TU 做了单文件编译。
+
+===== END FILE =====

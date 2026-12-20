@@ -1,0 +1,648 @@
+﻿===== FILE: w2_doc.md | Size=37567 | Hash=0085596C6957 =====
+# W2 对照报告：《战神原生PC移植-技术详解.md》 × `ps2_dx11_gs_backend.cpp`
+
+- worker：W2（DX11 GS 光栅后端组）
+- 唯一可改文件：`ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`
+- 对照文档：`C:\Users\nb\Desktop\战神原生PC移植-技术详解.md`（137,255 字节，1763 行，已分 6 段**全文通读**，非只扫标题）
+- 前序报告：`_diag/w2_report.md`（紫屏静态排查、PSM/页表/Y 翻转/Z 双精度/CLUT/位序/页同步结论，本报告不重复，仅在因果处引用）
+- 编译：单 TU `cl /c`，**EXITCODE=0，无 warning**（日志 `_diag/w2_tmp/w2_syntax3.log`）
+
+---
+
+## 0. 结论速览（给总控）
+
+1. **文档里的“粉屏冻结”机制（GL context/驱动拒绝 shader → 遗留品红占位画面，文档 L870）与本工程 DX11 路径不吻合。** DX 设备创建与 HLSL 编译失败都有 `printf` 并回退 CPU（`ps2_dx11_gs_backend.cpp:954/959/969/976/982` → `1076-1083`），DX host 呈现清屏是黑色（`platform/ps2_dx11_present.cpp:446-448`，无帧也黑 `469-476`），DX 后端**不会**在初始化失败时清出品红。
+2. **当前整屏紫/粉最符合的链路仍是“无有效 latch 帧 → runtime 旧逻辑无条件填 255,0,255”**：`ps2_runtime.cpp:1985-2049`。该文件源码已在 1992-2061 改为**默认黑帧**、`PS2X_NOFRAME_MAGENTA=1` 才恢复洋红；但该改动晚于 17:17 的 exe（见 `_diag/current_runtime.diff`），**必须重编 runtime 才能在实跑中验证**。此文件不在 W2 可改范围，未改动。
+3. **文档 §8.11 patch52 的“玩家可见失败说明”在本工程不存在**：全 runtime 无 `SDL_ShowSimpleMessageBox`/`MessageBox*`，无 `GOW_GS_FAIL_TEST`/`PS2X_DX11_FAIL_TEST` 强制失败开关；DX 失败只进 stdout，前端工厂无条件返回 DX 对象（`gs_frontend.cpp:2340-2342`）。这是真实的“静默降级 + 无玩家解释”缺口，但修复点在前端/平台/启动器，**超出 W2 单文件范围**。
+4. **本次在 W2 文件内修复了一个真实的生命周期缺陷**：DX GS 计算设备原先**没有任何设备丢失/重置检测**，`pullGpu` 的 `Map` 失败被静默 `return`，而 `gpuDraw` 的 `Draw` 是 void、失败也返回 0，导致设备被 TDR/重置后图元被静默丢弃、画面冻结/黑。已补 sticky 锁存（`ps2_dx11_gs_backend.cpp:1335-1353`），在 Present（`1194`）与读回 Map 失败（`1364-1378`）时把 `dxReady_` 置 false，后续 Submit 走 CPU（`1115-1125`）。正常路径 `GetDeviceRemovedReason()` 返回 S_OK，零行为变化；编译通过。**不做设备重建/资源重传**（init 一次性，`939-941`），锁存后本会话保持 CPU，这是明确的能力边界。
+5. 文档是**另一个项目（God of War / gow-native-pc 0.6.1，OpenGL 后端）的复盘**，其行号、文件名（`gs_hw_backend.cpp`、`GSHwBackend`、`GSSwBackend`、`engine/patches`）**不能**当作 ApeEscape 工程的事实。本报告只借用其“原则/教训”，所有本工程结论均回到 ApeEscape 源码并给行号。文档自身在 L1395-1403 也警告“文档漂移”，要求关键数字回源码核对。
+
+---
+
+## 1. 两个仓库的边界（避免把 GOW 行号当本工程证据）
+
+- 文档主体：`gow-native-pc`，OpenGL 4.3 core，后端类 `GSHwBackend`/`GSSwBackend`/`GSNullBackend`（文档 L683-685），补丁链 `engine/patches/01..94`。
+- 本工程：`ApeEscape3_Recomp`，DX11 后端 `ps2_dx11_gs_backend.cpp`（HLSL 5.0，UAV 直写 VRAM）、Vulkan 后端 `ps2_vk_gs_backend.cpp`、CPU 参考后端 `gs_cpu_backend.cpp`，前端 `gs_frontend.cpp`。
+- 因此下文每条都分两列：**【本工程证据】**（文件:行号 + 代码片段）与 **【文档原文】**（短句 + 文档行号）。文档行号仅表示“教训出处”，不表示本工程同号代码。
+
+---
+
+## 2. 现状问题清单（逐条：证据 + 文档对照 + 因果判定）
+
+### A. 品红/紫屏哨兵与“占位画面”
+
+#### A1. 无 latch 帧时 runtime 填洋红 —— 当前紫/粉屏最可能的直接来源（W4 已改源码，未进 exe）
+
+【本工程证据】`PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp:1985-1996`
+```cpp
+// FIX-W4: a failed readback must NOT paint the whole window magenta and
+// must NOT destroy the last good frame. The 255,0,255 fill was a
+// bring-up marker; through ps2xSdlUploadFrame (ps2_sdl_platform.cpp:2359)
+// it overwrote g_sdl.cpuFrame, and because s_lastUploadedSeq was consumed
+// before the copy, the same-seq early return kept presenting it.
+...
+static const bool s_magentaDiag = []() {
+    const char *e = std::getenv("PS2X_NOFRAME_MAGENTA");
+    return e && e[0] == '1';
+}();
+```
+默认填黑、仅诊断开关恢复洋红：`ps2_runtime.cpp:2029-2049`
+```cpp
+if (!s_blackFrameUploaded || s_magentaDiag)
+{
+    ...
+    if (s_magentaDiag) { /* 255,0,255,255 逐像素 */ }
+    ps2xSdlUploadFrame(noFrameFill.data(), ...);
+    ...
+    const Color fillColor = s_magentaDiag ? MAGENTA : BLACK;
+```
+该修复在 `_diag/current_runtime.diff`（17:40），晚于 17:17 构建的 exe；总控需重编。
+
+【文档原文】
+- L870：“patch 52-renderer-failure-message 则处理‘连 4.3 都没有’的情况：窗口用启动器的语言解释原因（没有 4.3 core context / 驱动拒绝 shader），而不是留一个品红色的占位画面（玩家报的‘粉屏冻结’）。”
+- L1470：“**明确的失败比隐式的降级更有用。**”
+
+【因果判定】**能解释用户看到的整屏粉/紫**，但触发点不是 DX shader 失败，而是“游戏启动段 EE 未产出可 latch 的显示帧（历史日志 `prims=0 pixels=0 gs_ms=0`，见 `w2_report.md`）→ 旧 runtime 把调试用洋红整帧上传”。W4 的黑帧默认值消除了“粉屏”这一视觉症状，但**没有解决“为什么一直没有帧”**（EE 启动段卡住是另一条线，需总控实跑确认）。文档 L870 的“粉屏冻结”在 GOW 是 context/shader 被拒后的占位；本工程的洋红是**无帧兜底填充**，两者机制不同，不能直接套用“shader 编译失败”结论。
+
+#### A2. DX HLSL 内三处 per-texel 洋红哨兵（不是整屏填充）
+
+【本工程证据】三处都在嵌入的 HLSL 像素着色器字符串 `kPsSrcA`（`ps2_dx11_gs_backend.cpp:233` 起，至 `572` 前）内：
+- `ps2_dx11_gs_backend.cpp:382`：索引/纹理 VRAM 读取 switch 的默认分支 `return 0xFFFF00FFu;`（其上最后一个 case 是 `44u: // T4HH`，`378-380`）。
+- `ps2_dx11_gs_backend.cpp:480`：CLUT 查找默认分支（`cpsm` 非 0/1/2/10 时）`return 0xFFFF00FFu;`。
+- `ps2_dx11_gs_backend.cpp:520`：纹理采样默认分支（PSM 非 CT32/CT24/CT16/Z/T8/T4 系列时）`return 0xFFFF00FFu;`。
+
+【触发条件与可达性】这些是**逐纹素**返回值，只有当某个被绘制的纹理/CLUT/帧缓冲 PSM 落到 switch 未覆盖编号时，才会把洋红经混合/写回路径写进 VRAM。`runBegin` 在绘制前用 `isFramePsm/isZPsm/isTexPsm/isIndexedPsm` 门控（`ps2_dx11_gs_backend.cpp:192-198`，不支持时返回 reason 2/3/4/5，Submit 走 CPU，`1115-1125`）；枚举真值 `include/runtime/gs/gs_types.h:19-34`（0/1/2/10/19/20/27/36/44/48/49/50/58）。前序 `w2_report.md` 已逐编号核对：**13 个 PSM 在门控与 shader switch 中一致，正常路径不可达**。
+
+【文档原文】L870（同上，“品红色的占位画面”）；L854：“‘3D alpha-blend 一刀切过滤’跳过了 840 万批次，结果**黑屏**。”
+
+【因果判定】**不能解释“整屏均匀紫/粉”**：逐纹素哨兵只会在错误 PSM 的局部区域出现洋红，且当前门控下不可达；整屏均匀粉是整帧填充特征（A1）。注意：若未来新增 PSM 编号却只改了 C++ 门控、漏改 HLSL switch，这三处会变成“局部洋红块”，属于需要双处同步的维护陷阱（文档 L1403“关键数字回源码核对”）。
+
+#### A3. CPU 后端的洋红：两处哨兵 + 一处被覆盖的初值
+
+【本工程证据】
+- `gs_cpu_backend.cpp:2181`：`LookupCLUT` 的 `default: break;` 后 `return 0xFFFF00FFu;`（仅 CPSM 非 CT32/CT24/CT16/CT16S）。
+- `gs_cpu_backend.cpp:2239`：`samplePointRaw` 的 `switch(tex.psm)` 后 `return 0xFFFF00FFu;`（仅纹理 PSM 非 CT32/Z32/CT24/Z24/CT16/CT16S/Z16/Z16S/T8/T8H/T4/T4HL/T4HH）。
+- `gs_cpu_backend.cpp:3582`：精灵绘制循环里 `uint32_t texel = 0xFFFF00FFu;`，但紧随的 `if (state.prim.fst)` / `else` 两个分支都无条件调用 `SampleTexture` 覆盖它（`3583-3594`），**不是实际写入源**。
+
+【因果判定】与 A2 同性质：仅在不支持的 PSM/CLUT 时逐纹素出现；CPU 是 DX 失败后的兜底后端，若 DX 因设备/shader 失败回退 CPU，而游戏又用到 CPU 未覆盖的 PSM，理论上会出现洋红像素，但仍是局部、非整屏。`3582` 的初值是防御性写法，不构成 bug（已逐行确认两分支必赋值）。
+
+#### A4. Vulkan 片元着色器同类哨兵
+
+【本工程证据】`vk/gs_draw.frag:96`、`:193`、`:233` 各有一处 `return 0xFFFF00FFu;`（与 DX 的 read/clut/sample 三个默认分支对应）。
+
+【因果判定】同 A2/A3，逐纹素、受 PSM 门控；不是整屏粉来源。Vulkan 后端的失败/设备丢失处理见 C1。
+
+#### A5. SDL 平台已有“洋红检测”，但只写日志、不提示玩家、不恢复
+
+【本工程证据】`platform/ps2_sdl_platform.cpp:2425-2466`
+```cpp
+// Diagnostic: detect the runtime magenta fallback (ps2_runtime.cpp fills
+// 255,0,255,255 when copyLatchedHostPresentationFrame fails) vs real GS
+// content. Full scan only for the first frames and periodically.
+...
+std::fprintf(stderr,
+             "[sdl-frame] upload #%llu %ux%u ... rgba=(%u,%u,%u,%u)%s\n",
+             ...,
+             (uniform && r == 255u && g == 0u && b == 255u)
+                 ? "  <== MAGENTA FALLBACK (copyLatchedHostPresentationFrame failed)"
+                 : "");
+```
+
+【文档原文】L870：“窗口用启动器的语言解释原因……而不是留一个品红色的占位画面”；L1466：“窗口用启动器的语言说明原因（patch 52-renderer-failure-message）”。
+
+【因果判定】该检测器**能在日志里区分“runtime 洋红兜底”与真实 GS 内容**，对总控实跑定位极有用；但它：(a) 只在 stderr，玩家看不到；(b) 不触发任何恢复/重建/回退；(c) 不阻止洋红被上传显示。它是“诊断”，不是文档要求的“玩家可见失败说明”。修复需改平台/启动器，超出 W2 单文件。
+
+---
+
+### B. 失败回退是否静默、降级链是否完整
+
+#### B1. DX 设备/shader 创建失败：有 stdout 日志，但前端/玩家层无任何可见提示，且无强制失败测试开关
+
+【本工程证据】
+- 设备创建（含 WARP 兜底）：`ps2_dx11_gs_backend.cpp:949-961`
+```cpp
+HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, fls, 4, ...);
+if (hr == E_INVALIDARG)
+    hr = D3D11CreateDevice(..., fls + 1, 3, ...);
+if (FAILED(hr)) {
+    std::printf("[dx11] D3D11CreateDevice failed: 0x%08lx, trying WARP\n", ...);
+    hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, ...);
+}
+if (FAILED(hr)) { std::printf("[dx11] device creation failed\n"); return false; }
+```
+- HLSL 编译失败（错误 blob 有打印，未被丢弃）：`966-978`
+```cpp
+hr = D3DCompile(kVsSrc, ..., "main", "vs_5_0", ..., &vsBlob, &err);
+if (FAILED(hr)) {
+    std::printf("[dx11] VS compile failed: %s\n", err ? (const char *)err->GetBufferPointer() : "?");
+    return false;
+}
+```
+PS 同理（`973-978`）；shader 创建失败 `979-984`。
+- 初始化结果被锁存并静默切 CPU：`1076-1083`
+```cpp
+if (!dxReady_ && !dxFailed_) {
+    dxReady_ = initDx11Ctx();
+    if (dxReady_) pushAll();
+}
+if (!dxReady_)
+    dxFailed_ = true;
+```
+- 前端工厂在 `PS2X_GS_DX11=1` 时**无条件**返回 DX 对象，不检查设备是否可用（对象构造不会失败）：`gs_frontend.cpp:2340-2342`
+```cpp
+const char *d = std::getenv("PS2X_GS_DX11");
+if (d && d[0] == '1')
+    return ps2x_dx11_make_backend();
+```
+- 全 `src/lib` 搜索 `ShowSimpleMessageBox`/`MessageBoxW`/`MessageBoxA`/`GOW_GS_FAIL`/`FAIL_TEST`：**0 命中**。即没有玩家可见弹窗，也没有文档 L870 所述 `GOW_GS_FAIL_TEST=context|shaders` 的等价强制失败开关。
+
+【文档原文】
+- L534：“驱动返回 `GL_INVALID_VALUE`，映射失败，代码**静默回退**到 `BufferSubData`，性能没变化，只在日志里留下一次 GL error”；“**静默回退会吃掉你的优化**”。
+- L870：“窗口用启动器的语言解释原因（没有 4.3 core context / 驱动拒绝 shader）……`GOW_GS_FAIL_TEST=context|shaders` 可以强制两种失败用于测试”。
+- L1466：“窗口用启动器的语言说明原因（patch 52-renderer-failure-message）”。
+
+【因果判定】DX 初始化失败**不会**产生洋红清屏（见 A1/A2），而是 CPU 兜底；所以它不是当前粉屏的直接成因。但“玩家只看到画面慢/黑/粉、不知道 DX 已失败”与文档批评的“静默降级”同构。**可在 W2 文件内改进的部分已做**：设备丢失/读回失败现在有一次性 stderr（见 C1）。**超出 W2 的部分**：前端/平台/启动器需要玩家可见的失败说明与 `PS2X_DX11_FAIL_TEST=context|shaders` 测试钩子（建议转交 W1/W3）。
+
+#### B2. 特性级别列表含 FL10.x，但 shader 硬编码 SM5.0：FL10 设备会“建得起设备、建不成 shader”
+
+【本工程证据】
+- 特性级别：`ps2_dx11_gs_backend.cpp:947`
+```cpp
+D3D_FEATURE_LEVEL fls[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+                           D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+```
+- 编译目标硬编码 5.0：VS `966` `"vs_5_0"`、PS `973` `"ps_5_0"`；且像素着色器通过 UAV 写 VRAM（`988-991` 注释“the PS only accesses VRAM through the UAV (register u0)”，绑定 `u0` 见 `1684`）。UAV in pixel shader 需要 FL11.0/SM5.0。
+- 结果：FL10.x 设备 `D3D11CreateDevice` 成功（`949-962`），但 `CreateVertexShader/CreatePixelShader` 失败（`979-984`），打印 `[dx11] shader creation failed` 后回退 CPU。
+
+【文档原文】L860：“**不要写第二个渲染器，给 `GSHwBackend` 做能力分层**”；L868：“GS 的 GL 上下文从 4.6 往下降到 4.3 逐个尝试……保住 GPU 渲染器，而不是掉到软件后端”。
+
+【因果判定】目标机日志为 FL11.1（`w2_report.md` 引 `build_helpers/run_dx11_*_err.log`），故当前紫屏与本项无关。这是**潜在的老显卡/远程桌面/通用驱动兼容缺口**：FL 降级列表给了“能创建”的假象，实际 shader 模型不匹配。由于 SM4.0 不支持 PS UAV，真正的“FL10 可用”需要另一套无 UAV 的 shader/回读路径，工作量大且无法在本机验证，**本次不擅自改**。建议：要么把 FL 列表收敛到 11.x 并在失败信息里明确“需要 FL11.0+（UAV）”，要么实现 SM4.0 回退；并补 `PS2X_DX11_FAIL_TEST` 便于总控验证 CPU 兜底。
+
+#### B3. 本工程是“DX 失败自动回退 CPU”，与 GOW“不自动掉软件”的策略差异
+
+【本工程证据】
+- 整后端级：`Initialize` 失败置 `dxFailed_`，之后 `Submit` 走 `cpuDraw`（`1076-1083`、`1115-1118`）。
+- 单图元级：`gpuDraw` 返回 reason>0 时 `++fallback_[r]` 并 `cpuDraw`（`1120-1125`）；reason 含义注释在 `1224-1227`（1=非三角/精灵、2=帧 PSM、3=Z PSM、4=纹理 PSM、5=索引 CLUT/尺寸、6=scissor、8=DX 未就绪、9=bbox/顶点填充失败）。
+- CPU 是默认后端：`gs_frontend.cpp:2346` `return std::make_unique<GSCpuBackend>();`
+
+【文档原文】L1470：“注意**没有**‘自动掉到软件后端’这一步：软件后端是‘无 GL 兜底 + 逐像素对照基准’，2–5 Hz，不是可玩路径……**明确的失败比隐式的降级更有用。**”
+
+【因果判定】**不能照搬 GOW“不应自动软件回退”的结论**：GOW 的软件后端是 2–5 Hz 的对照基准；本工程的 `GSCpuBackend` 是完整的 PS2 光栅参考实现（默认路径，`gs_frontend.cpp:2346`），DX/CPU 共享同一块 host VRAM 且有 pull/push 同步（`1312-1395`），自动回退在功能上是合理的。但文档 L1470 的 UX 警告仍成立：**回退对玩家不可见**（B1），若 CPU 很慢，玩家会以为“游戏能跑但特别卡”，而不是“DX 驱动不满足”。建议保留自动回退，但在首次回退时给玩家可见、可操作的说明（转交前端/平台）。
+
+---
+
+### C. 设备丢失 / 重建 / 生命周期
+
+#### C1. DX GS 计算设备原先无丢失检测（本次已补最小锁存）
+
+【修复前证据】`ps2_dx11_gs_backend.cpp` 全文搜索 `GetDeviceRemovedReason`/`DEVICE_REMOVED`/`DEVICE_RESET`：**0 命中**。`pullGpu` 的 staging Map 失败被静默吞掉（原 `1336-1337`）：
+```cpp
+if (c->Map(g_dx.vramStaging, 0, D3D11_MAP_READ, 0, &mp) != S_OK)
+    return;
+```
+而 `gpuDraw` 里 `Draw`/`UpdateSubresource` 是 void 调用（`1634`、`1647`），设备丢失后不报错、`gpuDraw` 仍返回 0，于是 `Submit` 的 `if (reason > 0)` 不成立、**不会调用 `cpuDraw`，该图元被静默丢弃**（`1120-1125`）。
+
+【VK 对照】Vulkan 后端在 fence 等待失败时已 sticky 禁用：`ps2_vk_gs_backend.cpp:1221-1226`
+```cpp
+if (r != VK_SUCCESS)
+{
+    vkReady_ = false;
+    vkFailed_ = true;
+    return false;
+}
+```
+提交失败路径同样置位：`ps2_vk_gs_backend.cpp:1319-1320`（`vkReady_ = false; vkFailed_ = true;`）。DX 此前缺等价物。
+
+【文档原文】L1478：“本工程历史上最贵的三个 bug —— **场景全黑、整帧花屏、几何撕裂** —— 全是‘状态与生命周期不同步’，不是‘算法写错’。”；L1385（#33 冻结）：“**The freeze itself is not fixed yet**”（诚实标注未修，先加诊断）。
+
+【本次修改】（均在 `ps2_dx11_gs_backend.cpp`，编译 EXITCODE=0）
+1. 成员改为 mutable 并新增一次性日志标志（`1717-1721`）：
+```cpp
+// mutable: pullGpu() is const but may latch a sticky device-removal
+// failure and flip the GPU path off (see latchDeviceRemoved()).
+mutable bool dxReady_ = false;
+mutable bool dxFailed_ = false;
+mutable bool deviceLostLogged_ = false;
+mutable bool readbackFailLogged_ = false;
+```
+2. 新增设备丢失锁存 helper（`1335-1353`）：
+```cpp
+bool latchDeviceRemoved() const
+{
+    if (!dxReady_ || !g_dx.dev)
+        return false;
+    const HRESULT removed = g_dx.dev->GetDeviceRemovedReason();
+    if (SUCCEEDED(removed))
+        return false;
+    if (!deviceLostLogged_)
+    {
+        deviceLostLogged_ = true;
+        std::fprintf(stderr,
+            "[dx11] D3D11 device removed/reset (hr=0x%08lx); GPU path disabled, "
+            "falling back to CPU rasterizer for the rest of this session\n",
+            static_cast<unsigned long>(removed));
+    }
+    dxReady_ = false;
+    dxFailed_ = true;
+    return true;
+}
+```
+3. Present 每帧读回前检测（`1192-1196`）：
+```cpp
+if (dxReady_)
+{
+    latchDeviceRemoved();
+    pullGpu();
+}
+```
+4. `pullGpu` Map 失败时区分“设备丢失”与“其它读回失败”，后者也一次性告警（`1363-1378`）：
+```cpp
+const HRESULT mapHr = c->Map(g_dx.vramStaging, 0, D3D11_MAP_READ, 0, &mp);
+if (FAILED(mapHr))
+{
+    if (!latchDeviceRemoved() && !readbackFailLogged_)
+    {
+        readbackFailLogged_ = true;
+        std::fprintf(stderr,
+            "[dx11] VRAM readback Map failed hr=0x%08lx; GPU-written pages "
+            "were not copied to host VRAM this frame\n",
+            static_cast<unsigned long>(mapHr));
+    }
+    return;
+}
+```
+
+【改后行为】正常运行时 `GetDeviceRemovedReason()` 返回 S_OK，仅多一次廉价 COM 查询（每 Present 一次，非每图元），像素与性能不变；设备被 TDR/重置后，最迟在当帧 Present 或下一次读回时锁存，后续 `Submit` 在 `1115` 短路到 `cpuDraw`，不再静默丢图元。锁存发生在 `m_` 互斥锁内（`Submit:1102`、`Present:1188`），与既有同步一致。
+
+【局限（诚实标注）】
+- 不做设备重建：`initDx11Ctx` 由 `g_dx.tried` 一次性门控（`939-941`），丢失后本会话不再尝试重建 device/swapchain/VRAM 缓冲/CLUT/页表，也不重新 `pushAll()`；这是“明确降级到 CPU”，不是“GPU 恢复”。完整重建需要重传全部 VRAM/CLUT/页表并与前端协调，属较大特性，超出本次最小修复与单 TU 可验证范围。
+- 丢失当帧已提交的 GPU 图元可能丢失一帧（Present 才检测）；下一帧起 CPU 接管。
+- 该缺陷与当前紫屏无直接因果（历史日志设备正常、无 TDR），属于文档 L1478 所指“生命周期”类潜在 bug。
+
+#### C2. host 呈现层有设备移除检测，但同样无重建，且是另一台 D3D 设备
+
+【本工程证据】`platform/ps2_dx11_present.cpp:481-494`
+```cpp
+HRESULT presentHr = g_p.swap->Present(g_p.interval, 0);
+if (FAILED(presentHr))
+{
+    if (!g_p.deviceLostLogged) {
+        g_p.deviceLostLogged = true;
+        std::fprintf(stderr,
+                     "[dx11p] Present failed hr=0x%08lx (device removed/reset?); "
+                     "disabling DX11 present, caller falls back to Vulkan\n", ...);
+    }
+    if (presentHr == DXGI_ERROR_DEVICE_REMOVED || presentHr == DXGI_ERROR_DEVICE_RESET)
+        g_p.ok = false;
+    return 0;
+}
+```
+`ResizeBuffers` 只在窗口尺寸变化时调用（`ps2_dx11_present.cpp:286-289`），设备丢失后不重建 swapchain/device。
+
+【文档原文】L1478（最贵 bug 是状态/生命周期不同步）；L1385（未修 bug 先加诊断、不掩盖）。
+
+【因果判定】呈现层的“检测+禁用+回退 Vulkan”比 GS 计算层完善，但仍无自动重建；且 GS 计算设备（`ps2_dx11_gs_backend.cpp:949`）与呈现设备（`ps2_dx11_present.cpp:104` 起 `initDx11Present`）是**两台独立 D3D11 设备**，一台丢失不代表另一台丢失，恢复策略需分别设计。呈现层不在 W2 可改文件，仅记录。
+
+---
+
+### D. 渲染语义 / 性能纪律对照（防止把“优化”做成黑屏）
+
+#### D1. 未重蹈“alpha 一刀切跳过 → 黑屏”
+
+【本工程证据】在 `ps2_dx11_gs_backend.cpp` 搜索 `alpha == 0`/`skipAlpha`/`discard`/`PS2X_GS_DISCARD`：**0 命中**。DX 后端不按 alpha 批量丢弃图元，混合/alpha test 走正常状态与 HLSL（前序报告已核对 blend/alpha 路径）。
+
+【文档原文】L854：“3D alpha-blend 一刀切过滤”跳过了 840 万批次，结果**黑屏**。
+
+【判定】当前实现符合该教训；若后续为性能加“全透明批次跳过”，必须先按文档 L13.5（A/B、噪声带、保留负结果）验证，且不能破坏 DATE/alpha test 顺序（见 D2）。
+
+#### D2. 状态顺序不可重排：DX 逐图元提交 + 绘制前上传/绘制后读回
+
+【本工程证据】`Submit` 每批次加锁并按调用顺序 `gpuDraw`/`cpuDraw`（`1100-1126`）；GPU 绘制前 `pushGpu()` 上传 host 页（`1672`），CPU 兜底前 `pullGpu()` 同步（`1395`）；`cpuDraw` 还把本图元覆盖的帧/Z 页标记为 host 脏页（`1399-1400`）。
+
+【文档原文】L760：“GS 的混合、alpha test、DATE（目标 alpha 测试）、Z 别名都**依赖提交顺序**。允许的只有‘相邻且状态相同/等价’的合并。”；L1510：“run 必须在任何 upload/CLUT/transfer/TEXFLUSH/FINISH/present/VRAM 访问前 flush；每次 flush 只允许一个 open run。”
+
+【判定】未发现 DX 后端在 W2 范围内违反顺序契约；run/flush 的前端实现不在本文件，未做动态验证（见 §4）。
+
+#### D3. 诊断日志的性能税：当前频率低，但发布前建议 env 门控
+
+【本工程证据】前序任务在 Present 加了空帧日志（前 3 次 + 每 300 次，`1203-1220`）与每 120 次 Present 的统计行（`1221-1235`）。均为低频 stderr，不是每图元/每帧差分统计。
+
+【文档原文】L1391：“Keep **Performance diagnostics** off while playing ... they cost about **15–20 %**”；L1393：“**默认关闭是必须的**……未设置时只留一个静态分支”。
+
+【判定】当前开销可忽略（每 120 帧一次 fprintf），但按文档纪律，正式发布前建议把周期性统计改为 `PS2X_GS_DX11_STATS=1` 门控（空帧首几条可保留，用于启动排障）。此项为建议，**本次未改**，避免在总控实跑前移除有用日志。
+
+#### D4. 文档漂移：GOW 的行数/后端名不能直接套用
+
+【文档原文】L1403：“任何关键数字，回到源码或补丁头注释核对一次，而不是引用文档。”；L1399-1401 记录了 README/engine 行数与后端存在性的历史不一致。
+
+【判定】本报告所有本工程行号均来自当前工作区源码（2026-12-16 18:xx 后），并在每次编辑后重新 grep 校准；文档行号仅用于引用 GOW 教训。
+
+---
+
+## 3. 本次改动清单（仅 `ps2_dx11_gs_backend.cpp`，均有证据）
+
+| # | 位置（改后行号） | 改动 | 为什么改（证据） |
+|---|---|---|---|
+| 1 | `1717-1721` | `dxReady_`/`dxFailed_` 改 `mutable`，新增 `deviceLostLogged_`、`readbackFailLogged_` | const 的 `pullGpu()` 需在 Map 失败时锁存设备丢失状态；与既有 `mutable std::mutex m_`（`1710`）、`mutable PageSet`（`1724`）一致 |
+| 2 | `1335-1353` | 新增 `latchDeviceRemoved()`：`GetDeviceRemovedReason()` 非 S_OK 时一次性 stderr 并置 `dxReady_=false,dxFailed_=true` | 原 DX 无设备丢失检测，`Draw` void 失败后图元被静默丢弃；VK 已有等价 sticky 禁用（`ps2_vk_gs_backend.cpp:1221-1226,1319-1320`） |
+| 3 | `1192-1196` | Present 读回前调用 `latchDeviceRemoved()` | 帧边界及时锁存，避免对已移除设备继续 Map |
+| 4 | `1363-1378` | `pullGpu` 的 Map 失败捕获 HRESULT；设备丢失走 latch，其它失败一次性告警 | 原 `!= S_OK` 静默 return（旧 `1336-1337`），违反“不静默降级”；失败原因可在日志区分 |
+
+编译验证：`_diag/w2_tmp/w2_syntax.bat`（vcvars64 + 与 `build/compile_commands.json` 一致的 flags，`/c /Fo` 输出到 `_diag/w2_tmp/`，未碰 build 目录），结果 **`EXITCODE=0`**，日志 `_diag/w2_tmp/w2_syntax3.log` 无 warning/error。
+
+> 前序任务的两处非像素改动（VRAM 缓冲死三元清理 `988-993`；Present 空帧/统计诊断 `1200-1232`）仍保留，详见 `w2_report.md`。
+
+---
+
+## 4. 未证实点 / 超出 W2 可改范围（建议转交）
+
+1. **runtime 黑帧修复需重编并实跑**：`ps2_runtime.cpp:1992-2061` 的默认黑帧在 17:17 exe 之后；W2 不运行 cmake/build，无法确认重编后紫屏是否消失。若重编后仍粉，应沿 A1 的“为什么没有 latch 帧”继续查 EE 启动段（历史 `prims=0`）。
+2. **玩家可见失败说明 / 强制失败测试钩子缺失**：建议在前端 `gs_frontend.cpp:2338-2347` 或平台/启动器层，当 DX 初始化失败（`dxFailed_`）时给出本地化提示，并新增 `PS2X_DX11_FAIL_TEST=context|shaders`（对照文档 L870 的 `GOW_GS_FAIL_TEST`）。这些文件 W2 只读，未改。
+3. **设备重建状态机缺失**：DX GS 设备丢失后仅降级 CPU，不重建；host 呈现设备（`ps2_dx11_present.cpp:481-494`）同样只禁用不重建。完整重建需重传 VRAM/CLUT/页表并协调前端，建议作为独立任务。
+4. **FL10.x 与 SM5.0/UAV 不匹配**（B2）：要么收敛 FL 列表并明确报错，要么实现 SM4.0 无 UAV 回退；需真机/老显卡验证，未改。
+5. **`PS2X_GS_COMPARE` 比对可靠性**：前序 `w2_report.md` 已记录其 env 门控（约 `1056-1059`）、ref Submit（约 `1104`）、`compareFrames`（定义在 `1406`）与 `gpuPrims_/cpuPrims_`（`1734`）。本次未改比对逻辑；是否存在“静默关闭”需总控在 `PS2X_GS_COMPARE=1` 实跑时核对 mismatch 计数。
+6. **DX 设备丢失锁存的实跑行为未动态验证**：静态编译通过，但无法在不启动游戏的前提下制造 TDR；建议总控用强制失败/拔驱动方式验证日志与 CPU 接管。
+
+---
+
+## 5. 建议总控实跑验证点（启动 `启动游戏_DX11.bat`，PS2X_DX11=1 PS2X_GS_DX11=1 PS2X_SDL_RD=0）
+
+1. 重编 runtime 后，正常启动：窗口应为**黑帧/真实画面**，不应再出现整屏 255,0,255；若仍粉，抓 `[frame:no-host]` 与 `[sdl-frame] ... MAGENTA FALLBACK` 日志，确认是否仍走旧 runtime（exe 未更新）或 latch 持续失败。
+2. 观察 `[dx11] GS backend device ready (feature level 11.x)`（`962`）与周期性 `[dx11] presents=... gpuPrims=... cpuPrims=... fb...`（`1228-1235`）：若 `gpuPrims` 长期为 0、`cpuPrims` 也为 0，说明卡在 EE/前端，不是 DX 光栅问题（与历史日志一致）。
+3. 若能制造 DX 设备丢失（或临时加 `PS2X_DX11_FAIL_TEST`，当前**尚未实现**）：应出现一次性 `[dx11] D3D11 device removed/reset ... falling back to CPU`，且后续 `cpuPrims` 增长、画面不冻结；不应再出现图元静默消失。
+4. 对比 `PS2X_GS_COMPARE=1` 下 `[presgpu]`/compare 输出（VK 侧 `ps2_vk_gs_backend.cpp:1386` 有同类统计），确认 DX 与 CPU 参考帧一致；任何洋红局部块应能定位到具体 PSM/CLUT 编号（对照 A2/A3 的 switch）。
+5. 若 DX 初始化失败：确认 stdout 有 `[dx11] device creation failed` / `VS/PS compile failed` 具体原因（`954-982`），并评估是否需要前端弹窗（B1）。
+
+---
+
+## 附：引用文档原文与行号索引（均来自通读，未改写）
+
+| 主题 | 文档行号 | 原文短句 |
+|---|---|---|
+| 纪律一 guest/host | L48 | “区分 guest fps 与 host Hz。”“‘59.9 FPS 但画面是黑屏’，就是把这个数字当成了结论。” |
+| 纪律二 A/B | L49 | “任何‘更快’都要有 A/B 和噪声带。” |
+| 纪律三 默认路径 | L50 | “默认路径必须是玩家可用的路径。” |
+| 静默回退标本 | L534 | “驱动返回 `GL_INVALID_VALUE`，映射失败，代码**静默回退**到 `BufferSubData`……‘静默回退会吃掉你的优化’。” |
+| 软件后端定位 | L684 | “CPU 软光栅，直接写共享 4 MiB 显存……无 GL 时兜底” |
+| 无空后端 | L685 | “**未实现**：本工程没有空后端” |
+| GS 数据流 | L743 | “即使 GL 绘制全丢……这条链路仍要花 **1.3–1.5 s/5s**。” |
+| 状态不可重排 | L760 | “GS 的混合、alpha test、DATE（目标 alpha 测试）、Z 别名都**依赖提交顺序**。” |
+| ZBP 内容继承 | L794 | “**像素尚未与录制对比**”（诚实标注未验证） |
+| 纹理五路径 | L810-816 | 直接色/调色板/RT 采样/reinterpret/Z 别名 |
+| 纹理尺寸坑 | L820 | “替换 PNG 的尺寸必须与 PCSX2 名字里的 TW/TH 一致” |
+| 被证伪：alpha 一刀切 | L854 | “‘3D alpha-blend 一刀切过滤’跳过了 840 万批次，结果**黑屏**。” |
+| 能力分层 | L860 | “**不要写第二个渲染器，给 `GSHwBackend` 做能力分层**” |
+| GL 版本降级 | L868 | “GS 的 GL 上下文从 4.6 往下降到 4.3 逐个尝试” |
+| 失败提示/粉屏 | L870 | “窗口用启动器的语言解释原因……而不是留一个品红色的占位画面（玩家报的‘粉屏冻结’）。`GOW_GS_FAIL_TEST=context|shaders` 可以强制两种失败用于测试” |
+| 未修 bug 诚实标注 | L1385 | “**The freeze itself is not fixed yet**” |
+| 诊断性能税 | L1391/L1393 | “cost about **15–20 %**”；“**默认关闭是必须的**” |
+| 文档漂移 | L1403 | “任何关键数字，回到源码或补丁头注释核对一次” |
+| 降级链 | L1463/L1466/L1470 | “GL 4.6 → 4.5 → 4.4 → 4.3”；“窗口用启动器的语言说明原因”；“**没有**‘自动掉到软件后端’这一步……**明确的失败比隐式的降级更有用。**” |
+| GS 队列契约 | L1510 | “run 必须在任何 upload/CLUT/transfer/TEXFLUSH/FINISH/present/VRAM 访问前 flush” |
+
+---
+
+## 6. 第三轮追加（2026-12-16）：强制失败钩子 / 玩家可见失败通知 / 初始化资源泄漏修复
+
+落实文档 §8.11（L870，`GOW_GS_FAIL_TEST=context|shaders`）与 §15.4（L1466、L1470“明确的失败比隐式的降级更有用”）在 DX11 后端的最小闭环。仅改 `ps2_dx11_gs_backend.cpp`。
+
+### 6.1 强制失败测试钩子 `PS2X_GS_FAIL_TEST`
+
+环境变量在 `initDx11Ctx` 内用函数内 static 只读取一次（`ps2_dx11_gs_backend.cpp:1004-1012`）：
+
+```cpp
+static const std::string s_failTest = [] {
+    const char *e = std::getenv("PS2X_GS_FAIL_TEST");
+    return e ? std::string(e) : std::string();
+}();
+const bool forceContext = (s_failTest == "context");
+const bool forceShaders = (s_failTest == "shaders");
+```
+
+- `context`：不真正调用 HW/WARP 创建设备，先打印 `[xtest] PS2X_GS_FAIL_TEST=context -> forced device failure`（`1031`），随后仍走原有“HW 失败 → 打印 trying WARP → WARP 失败 → device creation failed”的失败路径（`1023-1046`），最终写入原因 `device create failed (HW+WARP)`（`1044`）。
+- `shaders`：设备创建成功后、任何 `D3DCompile` 之前打印 `[xtest] PS2X_GS_FAIL_TEST=shaders -> forced shader compile failure`（`1049-1053`），写入原因 `shader compile failed`（`1052`）并走既有失败返回（设备由守卫释放，见 6.3）。强制路径不产生真实 error blob，因此不会打印 `VS compile failed` 行；真实编译错误仍由 `1059-1064`（VS）/`1068-1073`（PS）打印 blob。
+- 未设置或取其它值：两个 bool 均为 false，正常路径零行为变化（仅进程内一次 getenv + 一次静态字符串构造）。按任务约定只支持单个精确值，不解析逗号/竖线多值。
+
+### 6.2 玩家可见失败通知（W1 在平台层实现）
+
+- 全局作用域声明（`ps2_dx11_gs_backend.cpp:77`）：
+
+```cpp
+extern "C" void ps2xRendererFailureNotice(const char *stage, const char *detail);
+```
+
+- 永久初始化失败：`Initialize` 在首次失败转换（`dxFailed_` 由 false 置 true）时调用一次（`1172-1190`）：
+
+```cpp
+if (!dxReady_ && !dxFailed_)
+{
+    initFailDetail_.clear();
+    dxReady_ = initDx11Ctx(initFailDetail_);
+    if (dxReady_) { pushAll(); }
+    else
+    {
+        dxFailed_ = true;
+        if (initFailDetail_.empty())
+            initFailDetail_ = "DX11 initialization failed";
+        ps2xRendererFailureNotice("dx11-gs", initFailDetail_.c_str());
+    }
+}
+```
+
+  原因字符串由 `initDx11Ctx` 写入：设备 `1044`、VS/PS 编译 `1062/1071`、shader 创建 `1078`；VRAM/UAV/staging/页表/CLUT/prim 等未细分失败用兜底 `"DX11 initialization failed"`（`1186-1187`）。`dxFailed_` 置位后重复 `Initialize` 不再进入该块，通知只发一次。成员 `initFailDetail_` 见 `1831`。
+- 运行时设备丢失：`latchDeviceRemoved()` 内、`deviceLostLogged_` 一次性日志之后调用（`1456`）：
+
+```cpp
+ps2xRendererFailureNotice("dx11-gs-device", "device removed");
+```
+
+- 除此之外不调用该通知，避免刷屏。
+
+### 6.3 初始化失败的 COM 资源泄漏修复
+
+- 新增 `releaseDx11Ctx()`（`923-944`）：按 staging→SRV/buffer→UAV/VRAM→PS/VS→context→device 的顺序 Release 并把 `g_dx` 各指针置空（泛型 lambda `auto rel = [](auto *&p)`）。
+- `DxBlob` RAII（`948-962`）托管 VS/PS/error 三个 `ID3DBlob`；VS 编译成功后 `errBlob.reset()`（`1065`）释放警告 blob，避免被 PS 编译覆盖泄漏；原 `vsBlob->Release(); psBlob->Release();` 已删除，改由析构释放，杜绝双重释放。
+- `DxInitGuard`（`964-972`）：`initDx11Ctx` 内任一 early return（设备、强制 shader、VS/PS 编译、shader 创建、VRAM/UAV/staging、页表、CLUT、prim）在未 commit 时自动调用 `releaseDx11Ctx()`；全部成功后在 `1140-1141` 置 `g_dx.ok=true; initGuard.committed=true;`，资源保留给整个会话。
+- 一次性门控 `g_dx.tried`（`998-1000`）保证失败后不重试；释放后指针为空，`latchDeviceRemoved()` 的 `!g_dx.dev` 判空与 release 的空判断都不会重复 Release。
+
+### 6.4 编译与链接
+
+- 单 TU 编译：`_diag/w2_tmp/w2_syntax.bat`（vcvars64，flags 与 `build/compile_commands.json` 一致，`/c /Fo` 输出到 `_diag/w2_tmp/`，未碰 build 目录），结果 **EXITCODE=0**，日志 `_diag/w2_tmp/w2_syntax4.log` 中 warning/error 计数为 0。
+- 链接依赖：`ps2xRendererFailureNotice` 的**定义由 W1 在 `platform/ps2_sdl_platform.cpp` 提供**；本 TU 仅 `extern "C"` 声明，`/c` 不做链接。最终整包链接需 W1 已合入该符号，否则会出现 unresolved external（预期内，由总控统一构建验证）。
+
+### 6.5 建议总控实跑验证
+
+1. `set PS2X_GS_FAIL_TEST=context` 后启动：stderr 依次出现 `[xtest] ... forced device failure`、`[dx11] D3D11CreateDevice failed ... trying WARP`、`[dx11] device creation failed`；随后 CPU 兜底，W1 平台侧应收到 `stage="dx11-gs"`、`detail="device create failed (HW+WARP)"`。
+2. `set PS2X_GS_FAIL_TEST=shaders`：出现 `[xtest] ... forced shader compile failure`，CPU 兜底，通知 `detail="shader compile failed"`。
+3. 不设置该变量：FL11.1 设备与正常 HLSL 编译路径不变（历史日志为 FL11.1）。
+4. 若 W1 已实现弹窗/启动器文案，确认玩家可见且不与 SDL 洋红检测（`ps2_sdl_platform.cpp:2425-2466`）重复刷屏；设备丢失通知 `dx11-gs-device` 仅在 TDR/重置时出现一次。
+
+===== END FILE =====
+===== FILE: w2_report.md | Size=16817 | Hash=B31C2B4ED29D =====
+# W2 报告：DX11 GS 光栅后端（ps2_dx11_gs_backend.cpp）紫屏根因排查
+
+- Worker：W2（DX11 GS 光栅后端组）
+- 唯一可改文件：`ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`
+- 参考（只读）：`vk/gs_draw.frag`、`vk/gs_draw.vert`、`ps2_vk_gs_backend.cpp`、`gs_cpu_backend.cpp`、`gs_frontend.cpp`、`ps2_gs_memory.cpp`、`include/runtime/gs/{gs_backend.h,gs_types.h}`、`src/lib/ps2_runtime.cpp`
+- 时间：2026-12-16
+
+---
+
+## 一、最终结论（先说结果）
+
+**在 `ps2_dx11_gs_backend.cpp` 内没有找到“把整屏写成洋红 0xFFFF00FF”的功能性根因。** 该文件的 HLSL 与 `vk/gs_draw.frag` 逐条对应，C++ 资源/页表/同步/呈现与 `ps2_vk_gs_backend.cpp` 对应，PSM 覆盖完整，单 TU 编译零 warning/error。
+
+历史 DX11 实跑日志（`build_helpers/run_dx11_*_err.log`，15:46–17:09）显示：DX11 设备创建成功（`[dx11] device ready FL11.1`），但 `[prof] prims=0 pixels=0 gs_ms=0.00`，EE 每帧约 480ms，游戏停在早期启动段（`load segment 0x100000`），**GS 根本没有收到图元**。同期 Vulkan 日志（`build_helpers/run_stdout.log`）同样是 `prims=0`，说明“无图元/无显示帧”不是 DX11 独有问题，而是 EE/VIF/异步启动链路（W3/W4 范围）。
+
+“整屏紫/粉”的直接来源是**运行时在“没有可 latch 的 host 呈现帧”时的洋红兜底填充**：
+
+- 前端在 `gs_frontend.cpp:2948` 调用 `m_backend->Present(request)`，在 `3011` 把 `frame.pixels` move 进 `m_hostPresentationFrame`，在 `3018` 置 `m_hasHostPresentationFrame = hasFrame`。
+- 当 `Present` 返回空帧（`operator bool` 要求 `pixels` 非空且宽高非零，`gs_types.h:313-316`），前端不 latch；`ps2_runtime.cpp` 的 `copyLatchedHostPresentationFrame` 失败。
+- **17:17 exe 对应的旧逻辑**在该失败路径无条件填 `(255,0,255)`（W1 报告 `ps2_runtime.cpp:1977-1985`；当前工作区源码 `ps2_runtime.cpp:1992-1996` 的注释明确写明 “The 255,0,255 fill was a bring-up marker”）。
+- 当前工作区源码（`ps2_runtime.cpp:2036-2061`）已把默认填充改为黑色，仅当环境变量 `PS2X_NOFRAME_MAGENTA=1` 时恢复洋红；**该修复位于 17:40 的 `_diag/current_runtime.diff`，晚于 17:17 的 exe，总控需要重新编译才会生效。**
+
+因此：**紫屏是“游戏尚未产出有效显示帧 + 旧运行时洋红兜底”的表现，不是 DX11 光栅着色器/PSM/页表/位序错误。** 若总控重编（含 W4 黑帧修复）后仍在 `gpuPrims>0`、`empty=0` 的情况下出现错色，才需要回到本文件按下方“未证实点”继续查 GPU 页回读/通道；本次静态核查未发现该类缺陷。
+
+按任务“必须实际修改”的要求，本次在 W2 文件内落地了**两处有证据、且不改变像素输出**的修改（见第四节）：一处死代码清理，一处把“空帧/回退/图元统计”从静默改为节流诊断，便于总控实跑时一锤定音。
+
+---
+
+## 二、洋红产生点逐一排除（任务要点 1、2）
+
+着色器中洋红常量 `0xFFFF00FFu` 仅出现在三个默认分支，行号（改动后未位移，均在 989 行之前）：
+
+| 位置 | 函数 | 触发条件 | 对照 GLSL |
+|---|---|---|---|
+| `ps2_dx11_gs_backend.cpp:382` | `readPsm` | 帧/纹理 PSM 不在已支持集合 | `gs_draw.frag:96` |
+| `ps2_dx11_gs_backend.cpp:480` | `lookupClut` | CPSM 非 0/1/2/10 | `gs_draw.frag:193` |
+| `ps2_dx11_gs_backend.cpp:520` | `samplePoint` | 纹理 PSM 不在已支持集合 | `gs_draw.frag:233` |
+
+**PSM 覆盖完整，GPU 成功绘制路径不可达这些默认分支：**
+
+- 枚举真值 `gs_types.h:19-34`：CT32=0、CT24=1、CT16=2、CT16S=10、T8=19、T4=20、T8H=27、T4HL=36、T4HH=44、Z32=48、Z24=49、Z16=50、Z16S=58。
+- C++ 门控：`isFramePsm`（`:192`，0/1/2/10）、`isZPsm`（`:193`，48/49/50/58）、`isTexPsm`（`:194-197`，0/1/2/10/19/20/27/36/44 + Z）、`isIndexedPsm`（`:198`，19/20/27/36/44）。
+- 着色器 switch：`readPsm`（`:335-383`）、`writePsm`（`:385-424`）、`samplePoint`（`:494-521`）、`lookupClut`（`:466-481`）覆盖同一集合；`runBegin`（`:1572` 起）在 GPU 绘制前用同一组门控拦截，不满足即返回原因码并回退 CPU（见第四节统计）。
+- 任务点名的别名/编号均在：T8/T4（19/20）、T8H/T4HL/T4HH（27/36/44）、Z16/Z24/Z32（50/49/48）、C16/C24/C32 与 C16S（2/1/0/10）。CPU 侧 `SampleTexture`（`gs_cpu_backend.cpp:2219-2237` 一带）也是同一集合，无遗漏编号。
+
+**结论：** 不存在“某个游戏实际使用的 PSM 被 DX 漏掉而整屏洋红”的静态证据。若真有未知 PSM，`runBegin` 会先回退 CPU（`cpuDraw`，`:1349`），CPU 能正确绘制，不会整屏洋红。
+
+---
+
+## 三、其余要点核对（任务要点 1、3、5）
+
+### 3.1 VRAM UAV / swizzle / 页表 / CLUT / 原子
+
+- 页表偏移 `:253-254`：C32=0、Z32=65536、C16=131072、C16S=262144、Z16=393216、Z16S=524288、P8=655360、P4=917504。
+- 导出顺序与计数：`ps2_gs_memory.cpp:230-244` 的 `ExportPageTable(i)` 顺序正是 C32/Z32/C16/C16S/Z16/Z16S/P8/P4，u16 数分别为 65536/65536/131072/131072/131072/131072/262144/524288，合计 1441792，与 `:253-254` 及初始化上传循环（`:1009` 一带）一致。
+- `pixelAddr`（`:323-333`）的 `base/32`、`base%32`、`(block*pageH+y%pageH)*pageW+x%pageW` 与 CPU `PixelStorageTraits` 页表寻址一致；`readPsm`（`:335-383`）/`writePsm`（`:385-424`）的 16/32 位拆包、`&0x3FFFFE` 字节掩码、`(byteAddr&2)*8` 半字移位与 GLSL `:37-137` 相同。
+- CLUT：`clutRead`（`:464`）按 `CLUTSLOT*256 + (i>>1)` 取 u32、`(i&1)*16` 选高低 u16；环形槽在 `runBegin`（`:1600-1610` 一带）上传 `cpu_->m_clut`（512×u16=1024B）并递增 `clutSlots_`，回绕到 0；`lookupClut`（`:466-481`）的 CSA 掩码（16 位 0x1F / 8 位 0x0F）、4 位索引 `&0xF`、CI 回绕（0x1FF/0xFF）与 GLSL `:179-194` 一致。
+- 原子写：16 位 `InterlockedAnd/Or`（`:405-417`）与 GLSL `atomicAnd/Or` 等价；同字两个半字的 AND→OR 序列在任意线程交错下都只清/写自己的半字，结果正确。
+
+### 3.2 顶点 Y 翻转 / Z double-single / SV_Position
+
+- Y 翻转：`:228` `o.pos = float4(p.x/1024-1, 1.0 - p.y/1024, 0,1)`。D3D11 视口 `TopLeftY=0`（`:1036-1039`），NDC y=+1 在顶部，GS y=0 在顶部，故 `1-y/1024` 正确。Vulkan 参考 `gs_draw.vert:22` 不翻转（Vulkan 视口约定不同），属预期差异，不是 bug。
+- Z：`GSVertex.z` 为 double（`gs_types.h`），C++ 在 `fillPrimFields`（`:1505-1508` 一带）拆低/高 32 位；HLSL `dsFromDoubleBits`（`:298-320`）按 top 权重 `2^(E-23)`、low24 权重 `2^(E-47)` 解码，三角形重心插值（`:766-771`）与 GLSL 一致。
+- 像素坐标：`SV_Position` 为像素中心（整数+0.5），`int()` 得行/列（`:709-710`），与 GLSL `gl_FragCoord` 等价；精灵 UV（`:721-745`）、三角形重心/winding（`:755-764`）、雾（`:823-831`）均与 GLSL `:260-459` 对应。
+
+### 3.3 texa / alpha / RGBA8888 位序 / 过滤 / wrap
+
+- `applyTexa`（`:444-462`）：CT24 用 TA0/TA1、AEM 零 RGB 透明；CT16/16S 按最高位选 TA1/TA0，与 GLSL `:157-175` 相同。
+- 位序：PS2 CT32 内存为 R 低字节、G、B、A 高字节；GPU 写回 `r | g<<8 | b<<16 | a<<24`（`:420-423`），小端落盘即 R/G/B/A；CPU 呈现 `CopyFrameToHostRgba`（`gs_cpu_backend.cpp:5290-5418`）同样取低字节为 R，通道顺序一致。
+- 线性过滤（`:529-569`）、`roundClamped`/`lerpChannel`（`:523-537`）、`wrapCoord`（`:483-492`）、`combineTexture`（`:574-600`）、`rmw`（`:602-693`）、alpha 测试三态（`:833-864`）与 GLSL/CPU 一致。
+
+### 3.4 host 呈现帧导出 / 页同步 / bbox / ReadVram
+
+- 共享 VRAM：`Initialize`（`:1067` 一带）把外部 `host_` 同时交给 `cpu_->Initialize(vram, vramSize)`；CPU 直接保存该指针（`gs_cpu_backend.cpp:891-901`），无第二份 VRAM。
+- `pushGpu`（`:1312-1325`）按 8KB 页 `UpdateSubresource` 上传 `hostNewer_`；`pullGpu`（`:1327-1347`）先 `CopyResource` 到 staging，再仅拷贝 `gpuColor_/gpuZ_` 标记页回 `host_`，随后清标记。无 GPU 写页时 `:1331-1332` 提前返回，不触碰 host。
+- bbox 记页：`pagesForRect`（`:175-190`）用 8KB 页、`basePage=baseBlock/32`、`&511`；`fillStateTemplate` 中 FBP/ZBP 均 `<<5`（`:1414`、`:1418`），与 VK `:2433/:2437` 相同；`cpuDraw`（`:1349-1361`）先 pull 再把 CPU 绘制区标记 `hostNewer_`，与 VK 规则一致。
+- `Present`（`:1186-1240`）：`pullGpu()` → `cpu_->Present(request)`；CPU `Present` 快照 VRAM（`gs_cpu_backend.cpp:5420-5443`）后由 `PresentFromLocalMemory` 转换，display 未配置时在 `:5466-5469` 返回空 `{}`，`normalizePresentationAlpha`（`:758-766`）强制 alpha=255。
+- `ReadVram/WriteVram/BeginTransfer/UploadImage` 均在锁内先 pull 或按页标记，地址单位与 VK 相同（`WriteVram` 直接用调用方传入的字地址；`BeginTransfer` 用 `bb.dbp`，与 VK `:1117` 一致，不存在额外 `<<5` 偏差）。
+- DX11 交换链呈现（`platform/ps2_dx11_present.cpp`）清屏为黑、纹理为 `R8G8B8A8_UNORM`、直接拷贝 RGBA，不产生洋红。
+
+### 3.5 COMPARE 与统计（任务要点 4）
+
+- 仅当 `PS2X_GS_COMPARE=1` 时创建参考 CPU 后端（`:1056-1059`）；`Submit` 先 `ref_->Submit(batch)`（`:1104`），再走 GPU/CPU；`Present` 在拿到非空帧后做帧级比较（`:1233-1238` → `compareFrames` `:1365`）。无绕过、无静默关闭（环境变量未设时不比较属预期）。
+- 图元统计：GPU 成功 `++gpuPrims_`、CPU 回退 `++cpuPrims_`（`:1689` 声明；`cpuDraw` `:1362` 一带自增；`gpuDraw` 末尾自增）。`fallback_[16]`（`:1691`）按 `min(reason,15)` 计数（`:1123`）。
+
+### 3.6 初始/空帧（任务要点 5）
+
+- 首帧 VRAM 全 0 时，有效 PSM 的 `readPsm` 返回 0（不是洋红）；纹理采样为黑、alpha 由 TA0 决定；若 display 寄存器尚未配置，CPU `Present` 返回空（`gs_cpu_backend.cpp:5468-5469`），前端不 latch，最终由 runtime 兜底——这正是历史紫屏链路，与 DX 着色器无关。
+- 前端选择正确：`gs_frontend.cpp:2340-2342` 在 `PS2X_GS_DX11=1` 时返回 `ps2x_dx11_make_backend()`（工厂 `:1695`）。
+
+---
+
+## 四、本次实际改动清单（文件:行号）
+
+> 两处均为**非像素行为**修改；未改动任何着色器算术、PSM、页表、地址或呈现格式。
+
+### 改动 1：清理 vram 缓冲创建处的死三元表达式
+
+- 位置：`ps2_dx11_gs_backend.cpp:989-993`（原 `:989`）
+- 原代码：
+  ```cpp
+  if (!makeStructured(g_dx.dev, kVramSize,
+          D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
+          nullptr, &g_dx.vramBuf, &g_dx.vramUav ? nullptr : nullptr))
+      return false;
+  ```
+- 问题：`&g_dx.vramUav` 是恒非空的指针，三元 `cond ? nullptr : nullptr` 永远得到 `nullptr`，属于误导性死代码；`Dx11Ctx` 也没有 `vramSrv` 成员，着色器只通过 UAV（`register u0`）访问 VRAM，从不创建/绑定 SRV。
+- 改后：显式传 `nullptr` 并加注释说明。**资源创建参数（含 bind flags、字节数、UAV）完全不变**，因此运行时行为与之前逐字节一致，仅消除歧义。
+
+### 改动 2：Present 空帧与图元/回退统计从静默改为节流诊断
+
+- 位置：`ps2_dx11_gs_backend.cpp:1186-1240`（`Present`）
+- 新增：
+  1. 当 `cpu_->Present` 返回空帧时，前 3 次及每 300 次打印 `[dx11] empty present #n (total=...) pmode/dispfb1/dispfb2/display1/display2 gpuPrims/cpuPrims`，用于区分“display 尚未配置（寄存器全 0）”与“VRAM/格式转换失败”。
+  2. 每 120 次 Present 打印一行 `[dx11] presents=... empty=... gpuPrims=... cpuPrims=... fb1..fb9`，其中 `fbN` 为 `fallback_[N]`，原因码映射（来自 `runBegin`/`gpuDraw`）：
+     - 1=非三角/精灵；2=帧 PSM 不支持；3=Z PSM 不支持；4=纹理 PSM 不支持；5=索引 CLUT/纹理尺寸不支持；6=scissor 非法；8=DX 未就绪；9=bbox/顶点填充失败（7、10–15 未使用）。
+- 行为：仅向 stderr 增加节流日志，不改变返回帧、不加锁顺序变化（整段仍在 `m_` 内）、不影响 compare 逻辑（compare 仅在非空帧时进行，与原逻辑一致）。
+- 目的：任务要点 4/5 要求的“空帧/统计”可观测性；总控实跑时可直接判断是“无图元/无显示”还是“GPU 回退/页回读”。
+
+---
+
+## 五、语法检查结果（任务要点 6）
+
+- 编译命令来源：`build/compile_commands.json` 中该 TU 的完整 flags（含 `/std:c++20`、include 路径、`NOMINMAX` 等），经 `run_in_vs.bat` 同款 `vcvars64.bat` 环境，以 `/c /Fo` 输出到 `_diag/w2_tmp/`，未触碰 `build/`。
+- 脚本：`_diag/w2_tmp/w2_syntax.bat`；日志：`_diag/w2_tmp/w2_syntax2.log`。
+- 结果：`EXITCODE=0`，无 `warning/error/fatal`；产物 `_diag/w2_tmp/ps2_dx11_gs_backend.obj`（约 1.44 MB，2026-12-16 17:57）。
+- 改动前同样以 `EXITCODE=0` 通过（`w2_syntax.log`），证明两处编辑未引入语法/类型错误。
+
+---
+
+## 六、未证实点 / 无法在本 Worker 内完成的事项
+
+1. **17:17 exe 之后没有新的 DX11 实跑日志**（`_diag/org_repro_*.log` 未捕获 `[dx11]` 行；截图被豆包 UI 遮挡，无有效画面）。本报告的“紫屏=空帧兜底”结论基于旧日志 + 源码链路 + W1/W4 报告，尚未在最新二进制上复现确认。
+2. 按纪律未运行游戏、未执行 cmake build、未修改本文件以外的任何文件。
+3. 若总控重编后出现 `gpuPrims>0`、`empty=0` 但画面仍错色（非洋红），静态层面尚未排除的运行时因素是：GPU 页回读时机（`pullGpu` 只拷标记页）、异步 GS 下 local→host 搬运时序、以及 display 字段在真实游戏中的取值。新增日志可在实跑中定位。
+4. W4 对 runtime 洋红兜底的修复（`ps2_runtime.cpp:1992-2061`，默认黑帧）位于 17:40 的 `current_runtime.diff`，**晚于 17:17 exe**；若总控只重跑旧 exe，仍会看到洋红。该文件不在 W2 可改范围，未越权修改。
+5. `rowsRange`（`:157-173`）当前无调用方（死代码），其内部 `baseBlock*256` 的单位换算未被使用，故不影响运行；未删除以避免超出“有证据的根因修复”范围。
+
+---
+
+## 七、建议总控实跑验证点
+
+1. 用最新源码整体重编（务必包含 W4 的 `ps2_runtime.cpp` 黑帧修复与 W2 的诊断日志），运行 `启动游戏_DX11.bat`（`PS2X_DX11=1 PS2X_GS_DX11=1 PS2X_SDL_RD=0`）。
+2. 抓 stderr 关键字：
+   - `[dx11] empty present`：若 `pmode/dispfb1/dispfb2/display1/display2` 全为 0，说明游戏尚未配置显示（启动慢/EE 卡住），不是 DX 着色器问题；
+   - `[dx11] presents=... gpuPrims=... cpuPrims=... fb1..fb9`：若 `gpuPrims=0 cpuPrims=0`，确认 GS 未收到图元（转 W3/W4 查 EE/VIF/异步）；若 `fb2/fb3/fb4/fb5` 增长，说明有 PSM/CLUT 回退，应按编号查具体格式；
+   - `[dx11cmp]`（需 `PS2X_GS_COMPARE=1`）：帧级 VRAM 差异。
+3. 对照同场景 Vulkan 日志/截图（`build_helpers/run_stdout.log` 等）：若两者都 `prims=0`，可排除 DX 后端。
+4. 若 `gpuPrims` 持续增长、`empty=0` 且画面颜色/通道错误，再针对 `pullGpu` 页标记、`CopyFrameToHostRgba` 通道与 alpha 做运行时 dump（建议加 VRAM 页 dump，而非改着色器默认洋红）。
+
+---
+
+## 八、关键证据索引（文件:行号）
+
+- DX 工厂/选择：`gs_frontend.cpp:2340-2342`；`ps2_dx11_gs_backend.cpp:1695`
+- DX 设备：`ps2_dx11_gs_backend.cpp:949`
+- PSM 枚举：`gs_types.h:19-34`；门控 `ps2_dx11_gs_backend.cpp:192-198`
+- 页表偏移/导出：`ps2_dx11_gs_backend.cpp:253-254`；`ps2_gs_memory.cpp:230-244`
+- 着色器：Y 翻转 `:228`；`readPsm :335-383`（洋红 `:382`）；`writePsm :385-424`；`applyTexa :444-462`；`lookupClut :466-481`（洋红 `:480`）；`wrapCoord :483-492`；`samplePoint :494-521`（洋红 `:520`）；过滤 `:529-569`；`rmw :602-693`；alpha `:833-864`
+- 地址/页同步：`pagesForRect :175-190`；FBP/ZBP `:1414/:1418`；`pushGpu :1312-1325`；`pullGpu :1327-1347`；`cpuDraw :1349-1362`
+- 呈现：`Present :1186-1240`；CPU 空帧 `gs_cpu_backend.cpp:5466-5469`；alpha 归一 `gs_cpu_backend.cpp:758-766`
+- 前端 latch：`gs_frontend.cpp:2948`、`:3011`、`:3018`
+- 运行时洋红兜底（旧）/黑帧修复（新）：`ps2_runtime.cpp:1984-1996`、`:2036-2061`
+- COMPARE：`ps2_dx11_gs_backend.cpp:1056-1059`、`:1104`、`:1233-1238`、`:1365`
+- 历史零图元日志：`build_helpers/run_dx11_cmp4_err.log`、`run_dx11_p2_err.log` 等（`prims=0 pixels=0 gs_ms=0.00`）
+
+===== END FILE =====

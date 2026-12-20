@@ -1,0 +1,479 @@
+﻿===== FILE: r10_b5_g2-0b_prompt.md | Size=4234 | Hash=9C08BCE72070 =====
+当前阶段/步骤：G2-0B · N4 待核差额核对 + pixdiff/IOP smoke G2 基线复跑（Gemini 4 Neon 单通道，只读复跑）
+
+请总指挥核验：(1) 1,893 vs 1,885+13=1,898 的 5 行差额定位是否准确、计数口径是否自洽；(2) pixdiff 与 IOP smoke 基线复跑记录是否完整、口径是否合规（未实测项不得写成已证）。
+
+【清单基线】`审查结果\逐文件清单.txt`：7,235,004 B，36,911 数据行；表头：相对路径/行数/检查方式/本次结论/解析待核/同内容首见路径/SHA256。
+
+【一、差额计数（Import-Csv 制表符解析）】
+- `解析待核` 列非空：1,898 行。
+- `本次结论` = "解析待核，未定性"：1,893 行。
+- 差额 = 1,898 − 1,893 = 5 行。
+- 待核 1,898 按检查方式：C/C++语法树 1,885；JSON 8；XML 3；脚本文本/冲突/空文件 1；Python 编译不执行 1。非 C/C++ = 8+3+1+1 = 13。1,885+13=1,898。
+
+【二、5 行差额明细（解析待核非空但结论已定性）】
+1. `build/_deps/sdl3-src/VisualC/SDL/SDL.vcxproj.filters`｜XML解析｜低 1463–1464 第三方XML｜待核：mismatched tag: line 1464, column 6
+2. `build-recomp/_deps/toml11-src/tests/extlib/doctest/examples/range_based_execution.py`｜Python编译不执行｜低 36 第三方示例｜待核：Function parameters cannot be parenthesized（清单内截断）
+3. `PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`｜C/C++语法树｜高 3922–3935、4139–4144、4214–4219、4401–4402 性能·实测；高 2038–2053、2328–2346、2888–2924、3318 性能·条件触发；中 697–719、4139–4144 参数语义·待实机验证；低 4208–4212 诊断开销｜待核：L191 解析疑点（含宏/片段，未定性）
+4. `PS2Recomp/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp`｜C/C++语法树｜中 2798–2836 生命周期·条件风险｜待核：L96 解析疑点（含宏/片段，未定性）
+5. `PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp`｜C/C++语法树｜高 9701–9714、9727、9758–9761、10773–10778 指标失真；中 9732–9755 边界统计；中 10806–10829 可观测性｜待核：L30 解析疑点（含宏/片段，未定性）
+
+核对结论：1,885+13=1,898 为"待核列非空"口径；其中 5 行已另给定性结论，故纯"未定性"为 1,893。差额即此 5 行，无遗漏、无重复计数。C/C++ 3 行（#3/#4/#5）挂解析疑点但已被台账定性条目覆盖；非 C/C++ 2 行（#1/#2）属第三方依赖样例。维持待核：除 #3/#4/#5 外 1,882 个 C/C++ 疑点 + 13 个非 C/C++；3 个仅文本大文件、360 个 >100KB 文件待核。
+
+【三、pixdiff 基线复跑】
+- 解释器：`C:\Users\nb\AppData\Local\Programs\Python\Python312\python.exe`（PIL 13.0.0 / numpy 2.5.4；系统 3.13 沙箱解释器缺 PIL/numpy，未用）。
+- 命令（工作目录 `_diag`）：`python -m unittest -v test_r9_pixdiff.py`；退出码 **0**。
+- 被测 `r9_pixdiff.py` 5,982 B / D328D936...；测试 `test_r9_pixdiff.py` 6,501 B / BC020142...。
+- 原始输出：6 个子测试（alpha_only / identical / negative_threshold_rejected / rgb_channel_mean_and_non_strict_exit / size_mismatch / threshold_boundaries）全部 ok；`Ran 6 tests in 1.275s`；`OK`。
+- 口径：pixdiff 为纯函数/CLI 自测；**无双后端交叉 diff 基线**，该缺口维持未证。
+
+【四、IOP smoke 基线复跑】（既有可执行，未重新编译；哈希与 G1 基线逐字节一致）
+- `.workbuddy\iop-build\ps2_iop_emulator_tests.exe`：286,208 B / 63831F6C...；退出码 0；输出 `ps2xIOP emulator smoke tests passed`。
+- `.workbuddy\jalr-tests\iop_emulator_tests.exe`：825,856 B / 655E0892...；退出码 0；输出 `ps2xIOP emulator smoke tests passed`。
+- 口径：均为 emulator smoke 冒烟；**JALR rd=0/16/31 等细项未在二进制内核实**；两份 smoke 不覆盖 IOP 全路径。
+
+【边界】未编译/未配置 CMake；未运行 ps2EntryRunner.exe；未改业务源码/测试源；recomp_source 未重生成。产物均在 `_diag\r10_b5_g2-0b_*`。
+
+请裁决：差额定位与计数口径是否正确？基线复跑记录是否完整、未证口径是否守住？可否放行进入 G2-0-HW 静态审计？如打回请逐条列纠偏项。
+
+===== END FILE =====
+===== FILE: r10_b5_g2-0b_reply_gemini.md | Size=273 | Hash=967DC294E927 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=oK2bBn...Nufw)
+执行阶段: FAILED
+服务端错误:
+  - code=1060 message=Precondition check failed.
+
+===== END FILE =====
+===== FILE: r10_c1_g1-s1_prompt.md | Size=6794 | Hash=A6314FFB9C32 =====
+# 致 Gemini 4 Neon（唯一裁决通道）
+
+> 通道状态（2026-12-18 17:25 用户直接指令，最高优先级）：GPT-6.1 Terra 通道全面停用，不等待 ChatGPT 登录、不调用 chatgpt-web-mcp、不要求/不生成 GPT 回执。本次裁决通道为 Gemini 4 Neon 单通道；本 prompt 不含 GPT 角色段，亦不要求核验 GPT 回执。
+
+## 1. 当前身份与步骤
+
+- 子代理代号：**C1**（Critic 红队，源码只读）
+- 本步：**G1-S1（通道自检 + 范围登记）**
+- 执行依据：`第10轮蜂群优化任务书（G0修订2版）.md`（§6 表 C1 行、§7 请示裁决 SOP 为必读）
+- 项目根：`C:\Users\nb\Desktop\zhz3`；主代码仓：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（git 仓库在子目录；`zhz3` 根目录本身不是 git 仓库）
+- 台账：`_diag\r10_issue_ledger.md`（28 条全量建档）；基线快照：`_diag\r10_g1_baseline_snapshot.md`；Gate 台账：`_diag\r10_gate_ledger.md`（只读，仅副总控官写）
+
+## 2. C1 工作范围与唯一可写边界（任务书 §6 / §6 共享资源唯一写者规则）
+
+**审查范围（只读）**：
+- G1 证据完备性、测量口径、28 条问题判定、M2 rev2 快核、PERSIST_RUN 静态核对；
+- 独立复算关键日志；检查写者边界与证据送达；
+- 审查对象：B1R（DX11 后端，S2）、B2（GS 前端/GIF，S1+S2）、B3（VU1/VIF，S2）、B4R（运行时/平台/脚本，S2）、B5（测试/生成审计，S1+S2+收尾）的 G1 报告；另核 B4 违规记录（运行 `_diag\test_frame_accounting.py` 触发 MSVC 编译探针，违反 G1 严禁编译；B4R 已重做 S2，违规事实保留为 Gate 附件）。
+
+**唯一可写范围**：
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_c1_*`（报告/回执/prompt）；
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_c1_verify\**`（纯文本/数据复算的临时脚本与输出）。
+- **不得**：改源码 / CMake / 测试 / 配置；翻默认；做 git 写操作（checkout/reset/clean 等）；写其他代理文件；改会话表 `r10_agent_sessions.json` / comm log / 锁 / Gate 台账；手删 `_diag\r10_locks` 下锁。
+
+## 3. G1 红线（本步及 G1 全程）
+
+- G1 只读：**不编译**（不得调用 cl / g++ / 任何编译器）、**不运行** `ps2EntryRunner.exe`、不改业务语义；
+- C1 在 `r10_c1_verify\**` 写的验证脚本只能做纯文本/数据复算（如读日志/源码做统计、文件哈希、git 状态只读查询），不得编译或运行被测程序；
+- 不得只凭静审宣布实跑通过；未独立核实项在 G2 之前不得写成已证。
+
+## 4. 基线关键数字（C1 已用只读命令当场复核，未编译、未运行 exe、未改任何文件）
+
+### 4.1 Git 状态（只读 `git rev-parse HEAD` / `git status --porcelain`）
+
+- 主仓 HEAD：`cb0e586a498bfeb043decec257b64b5f9102ff4c`（2026-12-07 18:57:15 -0300，Merge pull request #28 from Yuukii-i/recomp/scenery-shadows）
+- 主仓 `git status --porcelain`：**17 行 = 6 M + 11 ??**，与基线快照逐行一致：
+  - M：`CMakeLists.txt`、`PS2Recomp`（子模块指针）、`config.toml`、`tools/clang_recomp/CMakeLists.txt`、`tools/fix_hidden_entries.py`、`tools/split_returns.txt`
+  - ??：`SCAJ_201.44`、`_diag/`、`asia_config_raw.toml`、`build-recomp/`、`build_clang/`、`config_us.toml.bak`、`renderer_failure.txt`、`tools/fix_delay_slots_asia.py`、`tools/hidden_entries_asia.txt`、`tools/opt_recomp_codegen.py`、`vc140.pdb`
+- 子模块 `PS2Recomp` HEAD：`4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`
+- 子模块内部 `git status --porcelain`：**27 行 = 23 M + 4 ??**（23 个 M 含 iop_cpu.cpp、spu2_mixer/state、iop_emulator_tests.cpp、code_generator.h/.cpp、function_emitter.cpp、ps2_recompiler.cpp、ps2xRuntime/CMakeLists.txt、ps2_runtime.h、ee_scheduler.h、RPC.cpp、gs_cpu_backend.cpp、gs_frontend.cpp、ps2_sdl_platform.cpp、probe_ae.cpp、ps2_memory.cpp、ps2_runtime.cpp、ps2_vif1_interpreter.cpp、ps2_vu1_core.cpp、ps2_vu1_upper.cpp、vu1_func.inc、main.cpp；4 个 ?? 为 `ae3_version_map.h`、`ps2_dx11_gs_backend.cpp`、`ps2_dx11_present.cpp`、`vc140.pdb`）。
+
+### 4.2 既有二进制与测试注册（只读核对，未运行）
+
+- `build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`：**173,209,600 B**，修改时间 **2026-12-18 00:04:58**，SHA256=`F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（与基线快照逐字节一致；C1 未独立核实该二进制与当前源码一致，未运行）。
+- `ctest -N`（仅列注册，不编译不运行）：**Total Tests: 0**。口径：零注册 ≠ 通过 ≠ 失败；仅表示当前 CTest 未注册任何测试项。
+- 基线快照 14 个关键源码文件（DX11 后端 / gs_frontend / gif_arbiter / vif1 / vu1_func.inc / ps2_runtime / ps2_memory / EeScheduler / DiagSampler.h / elf_analyzer / iop_cpu / ps2xTest CMakeLists / vu1_core / vu1_upper）C1 已逐文件复算大小 + SHA256，**14/14 与基线一致、无变化**（复算输出：`_diag\r10_c1_verify\baseline_hashes_out.txt`；脚本：`_diag\r10_c1_verify\check_baseline_hashes.ps1`）。
+
+### 4.3 历史裁决附件（随本 prompt 附档，仅供核验背景）
+
+- G0 修订2版 Gemini 回执 `_diag\r10_g0_rev2_reply_gemini.md`：实际响应模型 4 Neon、ROUTED -> STREAMING -> COMPLETED、conversationId=c_c1382c99a12ea545，裁定「通过并放行启动 6 子代理进入 G1」。
+- G0 修订2版补充 GPT 回执 `_diag\r10_g0_rev2_followup_gpt61.md`：历史过程档案；GPT 通道已按 17:25 用户指令停用，本步不以此为裁决依据。
+
+## 5. 本步自检结论
+
+- 通道：经封装脚本 `_diag\r10_ask_commanders.ps1`（默认 Gemini-only，退出码只看 gemini=True；comm 自动记 gpt=SKIPPED）调用 Gemini 4 Neon；C1 本人逐字读取原始回执并按 §7.4 判定（有效判据：含「实际响应模型: 4 Neon」「ROUTED -> STREAMING -> COMPLETED」「模型输出:」非空 + conversationId=c_…；明确「通过/放行」才算通过）。
+- 范围登记：见 §2；只读红线：见 §3；基线复核结果：见 §4。
+- 本步未编译、未运行 exe、未改任何源码/CMake/测试/配置/锁/会话表/comm log/Gate 台账。
+
+## 6. 请裁决
+
+请总指挥（Gemini 4 Neon）：
+1. **确认你已收到并读到上述关键证据**，并在回复中复述以下关键数字：主仓 HEAD `cb0e586a…`；主仓 porcelain 17 行（6 M+11 ??）；子模块 HEAD `4a2cbbb9…`、内部 27 行（23 M+4 ??）；exe 173,209,600 B / SHA256 `F4844031…B5CB61`；`ctest -N` Total Tests: 0；14 个基线源码文件哈希 14/14 一致。
+2. 判定 C1 的身份、范围登记与只读红线是否正确，有无走偏或引入新风险；
+3. **明确裁决是否放行 C1 进入 G1-S2（红队审查 5 份 G1 报告并独立复算）**。
+
+===== END FILE =====
+===== FILE: r10_c1_g1-s1_reply_gemini.md | Size=3529 | Hash=B7C21E140746 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=ipxsne...m3TA)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_53bd5c4ebfa72070 requestId=r_b43017b49b4f4ddb responseId=rc_cbd64968c64f13fd
+Agent 状态更新:
+  - 确认基线证据并判定红队审查范围
+  - 核对主仓及子模块关键基线数据
+  - 确认红队审查红线及边界设定
+  - 判定红队进入下一审查阶段
+  - Approved C1 to proceed to the next audit stage.
+模型输出:
+**裁决结论：通过，放行 C1 进入 G1-S2（红队审查 5 份 G1 报告并独立复算）。**
+
+### 1. 关键证据收悉与数字复核
+
+已收到并完整审阅 C1 提交的 G1-S1 自检与基线复核记录，关键基线数字复述确认如下：
+
+- **主仓 HEAD**：`cb0e586a498bfeb043decec257b64b5f9102ff4c`（`cb0e586a…`）
+- **主仓 `git status --porcelain`**：**17 行（6 M + 11 ??）**，与基线快照逐行一致
+- **子模块 `PS2Recomp` HEAD**：`4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`（`4a2cbbb9…`）；内部 `git status --porcelain` **27 行（23 M + 4 ??）**
+- **既有二进制 `build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`**：**173,209,600 B**（修改时间 `2026-12-18 00:04:58`），SHA256 `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（`F4844031…B5CB61`）
+- **`ctest -N`**：**Total Tests: 0**（口径确认：零注册 ≠ 通过 ≠ 失败，仅代表当前未注册任何 CTest 项）
+- **14 个基线关键源码文件哈希**：**14/14 一致、无变化**
+
+### 2. 身份、范围与只读红线判定
+
+- **通道与身份**：C1（Critic 红队，源码只读）按 17:25 单通道指令仅走 Gemini 4 Neon 裁决，未等待或绑定 GPT 通道，正确。
+- **审查范围与唯一可写边界**：审查覆盖 B1R、B2、B3、B4R、B5 五份 G1 报告、28 条问题判定、M2 rev2 快核、PERSIST_RUN 静态核对、写者边界与证据送达，并单列核验 B4 违规记录（运行 `_diag\test_frame_accounting.py` 触发 MSVC 编译探针，留作 Gate 附件）；可写范围严格限定于 `_diag\r10_c1_*` 与 `_diag\r10_c1_verify\**`，不触碰源码/CMake/配置、git 写操作、其他代理文件、锁、会话表、comm log 及 Gate 台账，边界准确，未见走偏或新风险。
+- **G1 红线与证据口径**：本步未编译、未运行 `ps2EntryRunner.exe`，未篡改任何受保护文件；明确声明未核实既有 exe 与当前源码的一致性，且坚持“静审不代实跑、未独立核实项在 G2 前不写已证”，口径严谨。
+
+### 3. 放行指令与 G1-S2 执行提醒
+
+现**通过并放行 C1 进入 G1-S2**。执行 S2 审查时继续守住以下四点：
+1. `r10_c1_verify\**` 下所有复算脚本严格限于纯文本/日志/源码统计、哈希与只读 git 查询，严禁触发任何编译器或运行 `ps2EntryRunner.exe`。
+2. 逐项核对 5 份报告中引用日志/源码行号与原始文件的一致性，对缺乏独立复算支撑或把静审结论写成实跑已证的表述直接标红打回。
+3. 核验 B4 违规事实留档与 B4R 重做产物的隔离边界，确认无残留编译污染或隐性越界修改。
+4. 审查结论汇总后，按单通道 SOP 提交 G1-S2 裁决请示。
+生成遥测: 出 816 tok · 解码 123.3 t/s (峰值 146) · 端到端 30.8 t/s · 首字 16.1s · 总 26.5s
+
+===== END FILE =====
+===== FILE: r10_c1_g1-s2_prompt.md | Size=10639 | Hash=FF4DEB2955D1 =====
+# 致 Gemini 4 Neon（唯一裁决通道）
+
+> 通道状态（2026-12-18 17:25 用户直接指令，最高优先级）：GPT-6.1 Terra 通道全面停用；不等待 ChatGPT 登录、不调用 chatgpt-web-mcp、不要求/不生成 GPT 回执。本 prompt 不含 GPT 角色段，亦不要求核验 GPT 回执；G0 补充 GPT 档案仅作历史存档。
+
+## 1. 身份与步骤
+
+- 子代理：**C1（Critic 红队，源码只读）**
+- 本步：**G1-S2 红队审查**（独立评审 B1R/B2/B3/B4R/B5 的 G1 证据完备性、测量口径、28 条问题判定、M2 rev2 快核、PERSIST_RUN 静态核对；独立复算关键日志；检查写者边界与证据送达）
+- 项目根：`C:\Users\nb\Desktop\zhz3`；主代码仓：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`
+- 审查依据：任务书《第10轮蜂群优化任务书（G0修订2版）.md》§6 表 C1 行、§7 请示裁决 SOP；台账 `r10_issue_ledger.md`；基线 `r10_g1_baseline_snapshot.md`；Gate 台账 `r10_gate_ledger.md`（只读）。
+
+## 2. C1 边界与红线（已遵守，请核验有无走偏）
+
+- 只读源码与既有产物；唯一可写：`_diag\r10_c1_*` 与 `_diag\r10_c1_verify\**`。
+- G1 红线：不编译（无 cl/g++/任何编译器）、不运行 `ps2EntryRunner.exe`、不改业务语义；verify 脚本仅做纯文本/数据复算（文件枚举、哈希、正则统计、git 只读查询）；未做 git 写操作；未改会话表/comm log/锁/Gate 台账/他代理文件；未手删锁。
+- 未独立核实项在 G2 前不得写成已证；不凭静审宣布实跑通过。
+
+## 3. 基线复核（C1 只读命令当场核对，未编译未运行 exe、未改文件）
+
+- 主仓 HEAD：`cb0e586a498bfeb043decec257b64b5f9102ff4c`；porcelain **17 行 = 6 M + 11 ??**。
+- 子模块 PS2Recomp HEAD：`4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`；内部 **27 行 = 23 M + 4 ??**。
+- `ps2EntryRunner.exe`：173,209,600 B / 2026-12-18 00:04:58 / SHA256 `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（C1 未独立核实 exe 与当前源码一致，未运行）。
+- `ctest -N`：**Total Tests: 0**（零注册 ≠ 通过 ≠ 失败）。
+- 基线快照 14 个关键源码文件：大小+SHA256 **14/14 一致、无变化**（`r10_c1_verify\baseline_hashes_out.txt`）。
+
+## 4. 被审产物与回执身份核验（C1 已逐份读取）
+
+| 代理 | 报告/证据 | Gemini 回执 | 身份字段 |
+|---|---|---|---|
+| B1R | `r10_b1r_g1-s2_report.md` / `r10_b1r_g1-s2_evidence.md` | `r10_b1r_g1-s2_reply_gemini.md` | 4 Neon；COMPLETED；conv=`c_21dcc14cc59f9bcc`；正文非空；裁决【对／通过】放行 G1 Gate 汇总 |
+| B2 | `r10_b2_g1_final_report.md` / `r10_b2_g1-s2_evidence.md` | S1/S2 `r10_b2_g1-s1/s2_reply_gemini.md` | 4 Neon；COMPLETED；conv=`c_7fce6fcbb02a0ced`；S2【通过】放行 G2 提案准备（未授权立即实施） |
+| B3 | `r10_b3_g1-s2_report.md` | S1/S2 `r10_b3_g1-s1/s2_reply_gemini.md` | 4 Neon；COMPLETED；conv=`c_ef2d5e8ff7ad3a34`；S2【对／通过】放行 G1 Gate 汇总 |
+| B4R | `r10_b4r_g1-s2_report.md` / `r10_b4r_g1-s2_evidence_v1.md` | `r10_b4r_g1-s2_reply_gemini.md` | 4 Neon；COMPLETED；conv=`c_73def4a3f1adb2aa`；【对/通过】放行 G1 Gate；launch 脚本 Gemini-only，无 `-IncludeGpt` |
+| B5 | `r10_b5_g1_final_report.md` / `r10_b5_g1-s2_evidence.md` | S1/S2 `r10_b5_g1-s1/s2_reply_gemini.md` | 4 Neon；COMPLETED；conv=`c_b9ff960a3168c942`；S2【正确/通过】 |
+
+归档：B4 违规原件 `r10_b4_g1-s2_report.md`（阻塞；GPT 打回原文保留为 Gate 附件）；B2/B3/B5 目录下 17:25 前的 GPT 回执仅历史存档，不计为有效通过依据。
+
+## 5. C1 独立复算关键结果（脚本/输出：`_diag\r10_c1_verify\**`）
+
+### 5.1 B5 recomp_source 扫描（C1 独立枚举复算）
+total=23,245；entry=15；sub=23,227；registry=3；other=0；function_files=23,242；min=359；median=5,962.5；max=1,198,881；>100KiB=360；<100B=0。**与 B5 JSON/报告逐项一致。**
+
+### 5.2 obs 日志复算（C1 正则解析三日志）
+- obs3（33 窗）：wait fence_max=4,839、bp_max=4,700、busy_max=4,913、idle_max=21,906；gsq busy 3,933–6,341、idle 0–18,113、blocks 11–34、peakKb 8,349–8,447、pkts 3,136–3,776；gsq2 draws 149,586–310,881、submit 2,827–4,238、build_sum=0；zpkt 累计行 zero=33,363、image=26,546（≈79.6%）。
+- B3 §3.4 前三窗 wait/gsq/gsq2 与日志逐字一致（W1 fence 2,345 n=19 / bp 2,234 / busy 2,546 / idle 21,906；gsq 6,341/18,113/11/8,447/3,596；gsq2 149,586/0/2,827；W2、W3 同报告摘录）。
+
+### 5.3 源码行号抽样（C1 只读定位，均与当前磁盘源码一致）
+- B1R：bbox 3922–3933/相交 3929；计数器 3939–3945；Draw 4139–4144（`Draw(4,0)` 4144）；模板 4208–4212；Desc 1503–1511；锁 2359→2575；末尾 flush 2551–2556；`runMode_=false` 2557。RING 容量算术：16MiB→52,428 槽/16,776,960 B/余 256 B；32MiB→104,857 槽/33,554,240 B/余 192 B（计算器复核一致）。
+- B2：submit 8549–8554；lean 跳过 build 7437/7452；队列 47–51/282/287；cvIdle 344/416；PERSIST 四屏障 3794–3799、4159–4163、5963–5981、7556–7558；zpkt 732/734/736，image⊆zero 静态成立。
+- B3：解码 666–675；STMASK 711–717；UNPACK 758/760–762；门禁 807；源消耗 843；wait 打印 1612–1613；gsq 1701–1702；gsq2 1708–1709。
+- B4R：writeRegister 13–19；JALR 144–151；解码 67–69；gpr[0]=0 469/485；析构 443–447；requestStop 787–792；PresentLatchWorker 2798/2816–2836/2787/2805/2825；hasNewFrame 9703；[ft] 9728–9761；[fps] 10783–10786；10803；[gt] 10806–10811；prof 10815–10831；DiagSampler 294–302/342–356/359–361；run.ps1 L26 默认 SCUS_975.01、L120 Kill($true)。
+- B5：根 CMake L21 `PS2X_BUILD_TEST OFF`；ps2xTest L8/L9/L62 无 add_test；gs_cache L39/L40；IOP L5/L48/L49/L50/54/59/63/L52/57/61/66；BEQL 1386–1420；pixdiff 78–79/91–98/107–121。
+
+### 5.4 哈希复算（与登记一致）
+`test_frame_accounting.py` 1,847 B `AF89F85E…6097`；`r9_pixdiff.py` 5,982 B `D328D936…09C76E3C`；`test_r9_pixdiff.py` 6,501 B `BC020142…FA8E`；根 CMake 4,126 B `65C0AC8F…6E7`；IOP 既有 exe 286,208 B `63831F6C…CD2DB`、825,856 B `655E0892…2CB59`；7 份 `r7_build_main_1..7.bat` 231 B 同哈希 `B44A9B35…9B86`；`run.ps1`/两启动 bat/`capture_game.ps1` 前缀哈希一致。`.workbuddy\` 无 `frame_probe_*` 残留。
+
+## 6. C1 发现分级（摘要）
+
+### 6.1 阻塞项
+**未发现硬性阻塞缺陷。** 五份报告静态定位、口径标注与未验证项分层与 C1 复算一致；证据送达与回执身份齐备。Gate 必须携带的边界条件：
+- `ctest -N` 零注册 ≠ 通过 ≠ 失败；
+- 两 IOP exe 退出码 0 仅既有二进制记录，未证明源码一致/JALR 覆盖/无越界写入；
+- B3 T1–T15 未编译未运行，oracle 闭合前不称通过；
+- 23,242 函数文件未编译，「可编译」未验证；待核条目维持待核；
+- 03 启停压测未执行、02 快照一致性未核实、19/27/28 脚本生效未验证、11 生产者构成待核实、05/10 残差未闭合；G2 前不得写成已证。
+
+### 6.2 非阻塞注记
+- **N1**：B2 zpkt 26,546/33,363 为 obs3 末尾累计行口径；逐窗求和为 72,928/91,663（比例 79.6% 接近），报告未注明口径来源，建议补注。
+- **N2**：B2 gsq 区间（blocks 11–27、peakKb 8,377–8,447、pkts 3,328–3,596）仅前三窗；全 33 窗为 blocks 11–34、peakKb 8,349–8,447、pkts 3,136–3,776，须注明样本范围。
+- **N3**：B2 对 SKIP_SCISSOR 仅给验收方案，未静态定位源码门禁（`scissorSkipOn` 见 `gs_frontend.cpp:597`）；G2 须补静态核对。
+- **N4**：清单 36,911 数据行，C1 分组「解析待核，未定性」1,893 行；B5 写 1,885+13=1,898，差额 5 行，分类口径待对齐；条目本就待核，不影响 G1 结论。
+- **N5**：历史 GPT 回执仅存档；B4 编译违规事实保留 Gate 附件；B4R 重做未再触发编译；porcelain 前后 17/27 行不变（行数相同不证明逐文件无写入）。
+- **N6**：B1R 两条 G2 携带复核项（initDx11Ctx 失败分支；ringFirst 槽位偏移叠加）。
+- **N7**：pixdiff 6 tests OK 与 IOP smoke 输出仅 B5 证据内联，C1 按红线未独立重跑；G2 受控复跑前属提交者材料+内联输出。
+- **N8**：`test_frame_accounting.py` 36–40 经 MSVC 编译探针，不得在只读阶段再次执行。
+
+### 6.3 已核实一致
+基线 HEAD/porcelain/exe/14 源码哈希/ctest 零注册；B5 扫描 9 项计数；§5.3 源码行号抽样；obs3 前三窗日志逐字；zpkt 累计行；r9 ring analyze 关键行；§5.4 哈希清单；五份 Gemini 回执身份字段与「通过/放行」裁决。
+
+## 7. 专项核对结论
+
+- **M2 rev2 快核**：`r9_g2_b1_m2_rev1.md` 第 9/18 行「ZMSK=0 禁回退」原文在位；B1R 标注其与保守回退口径冲突；rev2 双源混合零回退/ZMSK=0 原生支持为设计分层，未写成已实现/已验证；M2 未编码。
+- **PERSIST_RUN**：四屏障位置/默认关/计数自洽静态一致；未做帧对齐基线-实验图像状态比对（B2 已声明）；`COMPARE=1` 不能替代终验，跑通前不得默认化。
+- **B4 违规留档 / B4R 隔离**：违规事实、探针剔除、事后剔除不恢复合规的口径保留；B4R 报告/证据/回执齐备，Gemini-only，未见再编译或运行被测程序。
+- **28 条归属**：01–28 均有归属与分层，无悬空未判定项（明细见 C1 报告 §6）。
+
+## 8. C1 未验证项（G2 前不得写成已证）
+
+1. exe 与当前源码一致性；2. 两 IOP exe 快照一致性/覆盖/越界；3. B3 T1–T15 oracle 闭合前通过状态与 V4-5 语义；4. 23,242 函数文件可编译性与待核条目语义；5. pixdiff/IOP smoke 独立复跑；6. 03 压测/11 生产者/19/27/28 生效值/05/10 残差；7. RING CreateBuffer 目标 GPU 合法性与历史 A/B 独立复核；8. SKIP_SCISSOR 静态门禁核对。
+
+## 9. 请裁决
+
+请总指挥（Gemini 4 Neon）：
+1. 确认收到并读到上述 C1 复核证据与发现分级，复述关键锚点：主仓 HEAD `cb0e586a…`、子模块 HEAD `4a2cbbb9…`、exe SHA `F4844031…B5CB61`、ctest Total Tests: 0、B5 扫描 23,245/23,242/360、obs3 gsq2 draws 149,586–310,881；
+2. 核验 C1 身份、范围、只读红线有无走偏，八条非阻塞注记与未验证项分层是否恰当，有无遗漏的阻塞问题；
+3. **明确裁决：C1 G1-S2 红队审查是否通过，可否携带上述边界条件与注记进入 G1 Gate 汇总；若要求补证，请指明具体补做项。**
+
+===== END FILE =====
+===== FILE: r10_c1_g1-s2_reply_gemini.md | Size=3844 | Hash=9A772C890FA0 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=E1i01j...KzbQ)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_53bd5c4ebfa72070 requestId=r_18a2df798b659612 responseId=rc_076b5dce7e38d886
+Agent 状态更新:
+  - 确认红队审查结果并裁决 G1 Gate 准入
+  - 核实 G1-S2 审查证据与基线数据
+  - 完成 G1-S2 审查并准予放行。
+模型输出:
+**裁决结论：通过，放行 C1 G1-S2 红队审查，准予携带上述边界条件、N1–N8 非阻塞注记与 §8 未验证清单进入 G1 Gate 汇总（无需补证）。**
+
+### 1. 关键证据收悉与锚点复核
+
+已收到并完整审阅 C1 提交的 G1-S2 独立复算结果、五份报告与回执核验及分级结论，关键锚点复述确认如下：
+
+- **主仓 HEAD**：`cb0e586a498bfeb043decec257b64b5f9102ff4c`（`cb0e586a…`）；porcelain **17 行（6 M + 11 ??）**
+- **子模块 `PS2Recomp` HEAD**：`4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`（`4a2cbbb9…`）；内部 **27 行（23 M + 4 ??）**
+- **既有二进制 `ps2EntryRunner.exe`**：173,209,600 B，SHA256 `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（`F4844031…B5CB61`）
+- **`ctest -N`**：**Total Tests: 0**（零注册 ≠ 通过 ≠ 失败）
+- **B5 `recomp_source` 独立复算**：总计 **23,245** / 函数文件 **23,242**（15 entry + 23,227 sub，另 3 registry、0 other）/ >100KiB **360**（min 359、median 5,962.5、max 1,198,881、<100B 为 0）
+- **`obs3` 日志复算 `gsq2 draws`**：**149,586–310,881**（全 33 窗；submit 2,827–4,238、build_sum=0）
+
+### 2. 边界、分级与遗漏项核验
+
+- **身份与红线**：C1 全程守住 Critic 源码只读定位与唯一可写边界（仅 `_diag\r10_c1_*` 与 `_diag\r10_c1_verify\**`），未编译、未运行 `ps2EntryRunner.exe`，未触发 `test_frame_accounting.py` 编译探针，14 个基线源码文件哈希保持 14/14 一致，无走偏。
+- **回执与违规留档**：B1R/B2/B3/B4R/B5 五份 Gemini 4 Neon 回执身份字段与裁决状态核验齐备；B4 违规原件与「事后剔除不恢复合规」口径完整留档，B4R 重做隔离清晰，历史 GPT 回执仅作存档不计通过依据，符合 17:25 单通道指令。
+- **N1–N8 与 §8 分层**：八条非阻塞注记颗粒度到位、定级恰当（尤其是 N1/N2 揪出 B2 累计行与前三窗口径漏标、N3 指出 `SKIP_SCISSOR` 缺静态门禁定位、N4 标出 5 行分类差额、N5 明确 porcelain 行数不变不等于逐文件无写入）；§8 八类未验证项与 M2 rev2 / PERSIST_RUN 专项核对边界清晰，未发现遗漏的 G1 阶段硬性阻塞缺陷。
+
+### 3. 放行与 Gate 汇总携带要求
+
+**正式裁定通过并放行进入 G1 Gate 汇总。** 移交副总控官汇总 Gate 时，须原样携带以下约束：
+1. **口径锁定**：Gate 汇总中引用 `obs3` 与清单计数时，以 C1 复算口径为准（显式标注 N1 累计行 vs 逐窗、N2 前三窗 vs 全 33 窗、N4 1,893 vs 1,898 的 5 行差额），避免下游 G2 误用窄窗数据。
+2. **G2 强制前置项**：将 N3（`SKIP_SCISSOR` 静态门禁 `gs_frontend.cpp:597`）、N6（B1R `initDx11Ctx` 失败分支与 `ringFirst` 槽位偏移叠加）、N7（pixdiff/IOP smoke 独立复跑）及 §8 全部 8 项未验证条目显式挂入 G2 前置清单，未实跑/未闭合前均不得标注为已证。
+3. **合规附件**：B4 违规记录作为 Gate 附件留存，N8（`test_frame_accounting.py` 36–40 编译探针禁令）持续生效直至进入允许编译的受控阶段。
+生成遥测: 出 953 tok · 解码 100.3 t/s (峰值 127) · 端到端 27.8 t/s · 首字 20.7s · 总 34.3s
+
+===== END FILE =====
+===== FILE: r10_c1_g2-c1-s1_reply_gemini.md | Size=3352 | Hash=0264023D5EAB =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=RuNl6G...ZlVQ)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_53bd5c4ebfa72070 requestId=r_d9dc43fe9304db46 responseId=rc_4d8e25537e06d021
+Agent 状态更新:
+  - 复核项目基线数据及执行计划以启动 G2-0 阶段
+  - 核对主仓、子模块及 exe 基线状态
+  - 完成基线核对并准予进入后续复核阶段
+模型输出:
+**裁决结论：通过，放行 C1 进入 G2-0 逐项复核（随 B5/B2/B1R/B3/B4R 产物落盘逐轮审查，无需补证）。**
+
+### 1. 关键基线与锚点复核确认
+
+已收到并审阅 C1 提交的 G2-C1-S1 开工复核、磁盘基线快照及五条件闭环映射，关键锚点复述确认如下：
+
+- **主仓 HEAD**：`cb0e586a498bfeb043decec257b64b5f9102ff4c`（`cb0e586a…`），porcelain **17 行（6 M + 11 ??）**
+- **子模块 `PS2Recomp` HEAD**：`4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`（`4a2cbbb9…`），内部 **27 行（23 M + 4 ??）**
+- **既有二进制 `ps2EntryRunner.exe`**：173,209,600 B，SHA256 `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（`F4844031…B5CB61`）
+- **`ctest -N`**：**Total Tests: 0**（零注册 ≠ 通过 ≠ 失败；build cache 五项开关维持基线，未见默认翻转）
+- **`obs3` `gsq2 draws`**：**149,586–310,881**（同时已核对 N1/N2/N3/N4/N6/N7 复算基线与 14 个基线源码哈希 14/14 一致、`.workbuddy\` 无 `frame_probe_*` 残留）
+
+### 2. 边界、五条件映射与盯防清单核验
+
+- **身份与只读红线**：C1 严格维持 G2 源码只读定位，唯一可写路径限定为 `_diag\r10_g2_c1_*` 与 `_diag\r10_c1_verify\g2_*`，不自行编译、不启动 `ps2EntryRunner.exe`，严守 Gemini 单通道与副总控官串行调度纪律，无走偏。
+- **G1 Gate 五条件映射**：条件 1（B4 违规处置与无残留复查已闭环）、条件 2（B5 CTest 注册硬门禁 #16）、条件 3（N1–N8 注记清零）、条件 4（未验证项红线延续）、条件 5（单通道与方案先行裁决纪律）映射完整、责任到人、闭环步骤明确，无遗漏。
+- **盯防清单**：覆盖越界写盘、未报批编译/运行、删保护/降画质/静默降级、假通过、口径漂移、未验证项写成已证及回执身份核验，完整有效。
+
+### 3. 放行与 G2-0 复核重点提示
+
+**正式裁定通过并放行 C1 进入 G2-0 逐项复核。** 随各子代理产物落盘逐轮审查时，重点盯紧两项衔接细节：
+1. **B5 G2-0a（#16 硬门禁）**：CMake 落盘并经副总控官构建后，除核验 `ctest -N > 0` 与真实运行记录外，同步核查 `PS2X_BUILD_TEST` / `PS2X_IOP_BUILD_TESTS` 等缓存开关是否仅按获批方案变动、无未经报批的默认翻转，且运行目标非既有旧二进制冒充。
+2. **注记清零（N1–N4 / N6 / N7）**：逐项核验 B2/B5/B1R 落盘文本与 C1 基线口径完全对齐，凡证据未内联、回执身份四项判据不全或把静审写成实跑已证者，直接标红阻塞并上报副总控官。
+生成遥测: 出 807 tok · 解码 125.6 t/s (峰值 178) · 端到端 24.6 t/s · 首字 17.1s · 总 28.6s
+
+===== END FILE =====
+===== FILE: r10_c1_g2-c1-s2_reply_gemini.md | Size=273 | Hash=24EB5868DC1A =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=U88eGh...9owg)
+执行阶段: FAILED
+服务端错误:
+  - code=1060 message=Precondition check failed.
+
+===== END FILE =====
+===== FILE: r10_deputy_g1-gate_reply_gemini.md | Size=4561 | Hash=ADD3706C7094 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=lF--J-...1-yg)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_59dac6f675d8f047 requestId=r_dd83250e1ff9f685 responseId=rc_444bf294f58bb7f6
+Agent 状态更新:
+  - 汇总六子代理报告提请 G1 Gate 终裁
+  - 复述 G1 关键事实并裁定 G1 Gate 门禁
+  - Summarized G1 gate reports and confirmed G2 entry requirements.
+模型输出:
+**G1 Gate 终裁：【通过 / 附条件放行进入 G2】**
+
+---
+
+### 一、关键基线与回执核验复述
+- **仓与基线**：根仓 `ApeEscape3_Recomp` HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`，`git status --porcelain` **17 行**（6 `M` + 11 `??`）；子模块 `PS2Recomp` HEAD `4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`（内部 27 行）。
+- **产物与测试**：`ps2EntryRunner.exe` 173,209,600 B，SHA256 前缀 **`F4844031`**；主后端 cpp 272,023 B（`4E68912D`）；C1 复算 14/14 基线源码哈希一致；`ctest -N` 输出 **`Total Tests: 0`**（退出码 0，仅表示注册表为空）。
+- **六代理与 C1 回执**：
+  - **B1R**：沿用 B1 S1 双通道通过；S2 Gemini 单通道通过（17:33:02，`rc_7ec8afcee1e087d1`）。
+  - **B2**：S1/S2 均双通道通过（Gemini 16:15:06 / GPT 16:22:20）。
+  - **B3**：S1 双通道通过；S2 Gemini 单通道通过（17:29:22，`rc_1db0c00361c631d5`）。
+  - **B4R**：沿用 B4 S1 通过；S2 纯静态只读 Gemini 单通道通过（17:31:30，`rc_de3e129e8068968e`），已替换触发 MSVC 编译违规的原 B4。
+  - **B5**：S1/S2 及收尾基线复核双通道通过（Gemini 16:25:38 / GPT 16:27:39）。
+  - **C1 红队**：S1（`rc_cbd64968c64f13fd`）/ S2（`rc_076b5dce7e38d886`）Gemini 单通道通过，**0 阻塞项、8 非阻塞注记（N1–N8）**，28 条台账 ID 全归属。
+
+---
+
+### 二、G2 放行前置条件与携带复核项
+
+1. **B4 违规程序性处置（N5/N8）**
+   - 认可原 B4 弃用、探针结果剔除及 B4R 隔离重做的处置，违规事实作为 G1 附件留档，不阻塞 G2；`_diag\test_frame_accounting.py` 禁令持续生效，进入 G2 编码前确认 `.workbuddy\frame_probe_*` 无残留污染。
+
+2. **G2 首步硬门禁：B5 CTest 注册（#16）**
+   - 优先落地根 `enable_testing()` 与 `ps2x_tests` 等入册，以 **`ctest -N > 0`** 为 G2 首步验收入口；`PS2X_BUILD_TEST` / `PS2X_IOP_BUILD_TESTS` 默认值是否翻转须在 G2 单独报批，严禁静默翻默认。
+
+3. **C1 非阻塞注记携带清零（N1–N4、N6–N7）**
+   - **B2**：G2 动工前补齐 `SKIP_SCISSOR` 源码门禁定位（`gs_frontend.cpp:597`，N3）；后续对比统一对齐 zpkt 累计/逐窗及 gsq 全 33 窗统计口径（N1/N2）。
+   - **B5**：核清待核文件数 5 行差额（1,893 vs 1,898，N4）；G2 首次运行期独立复跑 `pixdiff` 与 IOP smoke 建立基线（N7）。
+   - **B1R**：G2 首轮复核 `makeStructured` 返回 false 外层早返分支，以及 `ringFirst=ringRunBaseSlot_+batchFirst_` 与 `slotCb/SV_InstanceID` 偏移叠加（N6）。
+
+4. **未验证项红线（G2 实测闭合前严禁写成已证）**
+   - **构建与二进制**：`ps2EntryRunner.exe` 与当前源码一致性、23,242 个生成函数文件可编译性、#01 BEQL 修复后是否触发重生成（重生成须单独审批）。
+   - **DX11 / GS / 仲裁（B1R/B2）**：RING `CreateBuffer`（MISC 与 CPU_ACCESS 规范冲突）目标 GPU 实测合法性；历史 A/B 上游日志缺口复测；M2 rev3 须撤销「ZMSK=0 禁回退」并实测双源/Z 页交接；PERSIST_RUN 须以帧对齐 VRAM+寄存器 diff 全绿验收；补验 `m_runPrims` reset 清空路径。
+   - **VU1/VIF（B3）**：T1–T15 oracle（含 V4-5 `0x6F/7F` 位布局）闭合前不得判通过直接交 B5 落地；实测核清索引 3 / `producer_blocks` 生产者归属。
+   - **运行时/脚本（B4R）**：03 `EeScheduler`/`PresentLatchWorker` 析构竞态复现与所有权改造；19/27/28 环境变量进程实效值核验；02 JALR 细项与越界实测。
+
+5. **裁决与执行纪律**
+   - G2 延续 **Gemini 4 Neon 单通道终裁**；按「B5 CTest 门禁 → 分项编码 → 逐项受控验证与裁决」推进，所有源码/CMake/默认开关变更须先过分项方案裁决再落盘。
+生成遥测: 出 1.2K tok · 解码 118.6 t/s (峰值 165) · 端到端 26.6 t/s · 首字 30.7s · 总 44.6s
+
+===== END FILE =====
+===== FILE: r10_diag_gemini_only_prompt.md | Size=126 | Hash=AA6836DFAF37 =====
+通道自检（唯一裁决通道：Gemini 4 Neon）：请仅回复“OK”，不要展开分析，不要调用其他工具。
+===== END FILE =====
+===== FILE: r10_diag_gemini_ping_now.md | Size=296 | Hash=E1F72847DA72 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=8_4sPp...OEhA)
+WebChannel 请求超过 180s 超时且未收到事件载荷。
+未捕获到事件载荷，原始下行片段: 
+
+===== END FILE =====
+===== FILE: r10_diag_gemini_smoke.md | Size=588 | Hash=BF89D79364E1 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=tV53wn...AJHA)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_97571c2c26912073 requestId=r_d2b13b66650bc908 responseId=rc_a5566ef41a01e809
+Agent 状态更新:
+  - 检查系统通信连接状态
+  - 确认通道连接状态
+  - 确认通道连接状态成功。
+模型输出:
+OK
+生成遥测: 出 1 tok · 端到端 0.1 t/s · 首字 10.1s · 总 13.3s
+
+===== END FILE =====
+===== FILE: r10_diag_hydrogen_ping.md | Size=232 | Hash=78B0FB81B5D2 =====
+生效配置: 模型=4 Hydrogen (fast) [56fdd199312815e2] | effort=medium (MEDIUM) | 通道=http | Agent=FEATURE_MODE_REMY
+HTTP 状态: 200
+执行阶段: FAILED
+服务端错误:
+  - code=1060 message=Precondition check failed.
+
+===== END FILE =====
+===== FILE: r10_diagtest_g2-ping_reply_gemini.md | Size=273 | Hash=70920AA7D95C =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=hHdcWz...GgPw)
+执行阶段: FAILED
+服务端错误:
+  - code=1060 message=Precondition check failed.
+
+===== END FILE =====
+===== FILE: r10_diagtest_g2-ping2_reply_gemini.md | Size=273 | Hash=5A661E322751 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=wDSIO_...yXzg)
+执行阶段: FAILED
+服务端错误:
+  - code=1060 message=Precondition check failed.
+
+===== END FILE =====
+===== FILE: r10_diagtest_g2-ping3_reply_gemini.md | Size=273 | Hash=D482E43F9CA9 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=HZmUm6...utgQ)
+执行阶段: FAILED
+服务端错误:
+  - code=1060 message=Precondition check failed.
+
+===== END FILE =====
+===== FILE: r10_diagtest_gemtest_reply_gemini.md | Size=611 | Hash=998668E94C32 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=0zG1A-...3CNg)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_b6bdb6af3ce1a292 requestId=r_5b34ab752458f692 responseId=rc_4b202b230fd95b3f
+Agent 状态更新:
+  - 确认系统通道响应状态
+  - 回复系统自检确认信息
+  - Confirmed system self-check with required response.
+模型输出:
+OK
+生成遥测: 出 1 tok · 端到端 0.1 t/s · 首字 8.9s · 总 13.7s
+
+===== END FILE =====
+===== FILE: r10_g0_prompt_gemini_cont1.md | Size=605 | Hash=41543DE794F5 =====
+副总控官续问：你上一条 G0 回复在「G0 总裁定：判『条件通过——修订下方 6 项硬清单...』」标题后即截断（仅 64 tok）。请从正文开始完整输出你的诊断与裁定，不要只写标题。为避免再次截断，请**本条先完整输出第 1 节（为什么只有3帧的根因诊断与时间预算）与第 2 节（对任务书 §3 8个问题/§4台账/§1证据的逐条「对/错/修正」及补充漏项）**，尽量详细；第 3–5 节（优化路线与红线、六子代理分工与门禁、G0 裁定+6项硬清单）我下一条再让你输出。
+===== END FILE =====
+===== FILE: r10_g0_prompt_gemini_cont2.md | Size=345 | Hash=22187F3B8D65 =====
+你上一条回复在 1.2 表格第②行「fillPrimFields 每帧打包 ~15 MB + ~」处又一次截断。请从该处接着输出，先只输出【1.2 节剩余全部行 + 1.3 节主因/次因/症状 + 第 2 节对 §3 八个问题的逐条裁决】，控制在约 600-900 字，写完即止，不要重复已输出的 1.1 和表格①②行。
+===== END FILE =====
+===== FILE: r10_g0_prompt_gemini_cont3.md | Size=408 | Hash=FDC055712991 =====
+收到。请继续输出你上一条 G0 诊断的剩余部分（仍用 --no-stream，一次只写约 700-900 字，写完即止）：
+【第 3 节：后续优化重点、优先序、验收指标口径与红线】
+请明确：G1/G2/G3 先做什么后做什么；RUNBATCH/SKIP_EMPTY 是否纳入实验基线/默认；HW_RT M2 是否逐状态放行；你提到的 6 项硬清单若与此相关请一并给出。
+===== END FILE =====
+===== FILE: r10_g0_prompt_gemini_cont4.md | Size=361 | Hash=18C11B22CDBE =====
+很好。请继续输出你 G0 诊断的最后两部分（一次写完，约 700-900 字）：
+【第 4 节：六子代理分工、文件边界与每步双通道门禁的裁决/修改意见；
+第 5 节：G0 总裁定 + 你开头说的「修订下方 6 项硬清单」逐条列出（必须 6 条都写全），以及是否放行启动 6 子代理进入 G1。】
+===== END FILE =====

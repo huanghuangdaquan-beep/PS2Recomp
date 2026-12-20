@@ -1,0 +1,522 @@
+﻿===== FILE: r9_g2_b1_m2_rev1.md | Size=9547 | Hash=54AE85D6A085 =====
+# HW_RT M2 G2a 设计修订回执 rev2（只设计，不编码）
+
+- 作者：B1；2026-12-17（JST）
+- 依据：总指挥裁定 `r9_g2_c1_m2_reply.md`（A/B/C/E/F/G/H 采纳，E 改判）+ C1 预审 `r9_g2_c1_m2_preaudit.md`；**rev2 按总指挥 `r9_g2_b1_m2_rev1_reply.md` Q2 打回修订 B/E**。
+- 本件修订 `r9_g2_b1_m2_design.md`；冲突处以本件为准。行号为 cmpfix 后当前磁盘行号，编码以符号名重定位。
+- 状态：rev2 待 C1 快核；**未编码 M2**，编码须等副总控指令。
+
+> **rev2 变更摘要（总指挥 Q2，约 10 行）**
+> 1. **B 改判：禁止把 ZMSK=0 回退 UAV。** 实测战斗窗 `zmask1`（不写深）仅 0.004%，99.99% 为 `ZMSK=0`（开写深）；回退会重演 M1 `reject{zWrite=3,178,412}` 的 0 批量事故。M2 首版必须原生支持 `ZMSK=0`：`D32_FLOAT` DSV `DepthWriteMask=ALL` + C 项 Z 页（PSMZ32 专用 swizzle）Resolve/Pull；唯一规则 `ATE1/ATST0/AFAIL1` 仍 `DepthEnable=TRUE` + `DepthWriteMask=ZERO`。
+> 2. **E 改判：升级 D3D11.0 双源混合（Dual-Source Blending），零回退、不判 alpha 后续读取。** PS 双输出 `SV_Target0=float4(rgb,rawPs2Alpha)`、`SV_Target1=float4(0,0,0,saturate(As*255/128))`；RGB `SRC1_ALPHA/INV_SRC1_ALPHA/ADD`，alpha `ONE/ZERO/ADD`，单 Draw 同时完成缩放 RGB 混合与原始 alpha 写回。HD4400（FL11_1）支持；编码时加能力检测，不支持则回退 UAV。
+> 3. 原「ZMSK=0 先回退 UAV」「kind1 alpha 不被读取才走 HW」两个提议**作废**（见下表 B/E 行 rev2 标注）。
+
+## 一、A/B/C/E/F/G/H 逐条落点
+
+| 项 | 总指挥/C1 口径 | 修订后的设计落点（编码注释同步） |
+|---|---|---|
+| **A 深度铁律** | DepthEnable=TRUE 绝不能拿常数 z=0 测试；首选真实 3 顶点 VS 输出 `z24/2^24`，w=1 屏幕线性、PS 不写 SV_Depth 保 Early-Z；若暂留 bbox，则 DepthEnable=TRUE 时**无论 WriteMask** 都必须输出 SV_Depth。 | ① 首选 REALTRI：`pos=float4(ndcX,ndcY,float(v.z24)/16777216.0,1.0)`，PS 不写 SV_Depth；唯一规则 `WriteMask=ZERO` 用精确深度测。② bbox 回退路径：只要 DepthEnable=TRUE，PS 无条件 `SV_Depth=float(zv)/16777216.0`（`zv`=shade 双精度插值+`+0.5` 截断，cpp:1263-1268 一带；不得在 VS 重插值/移位）。③ **作废原 §6.3「不写 SV_Depth（或被 mask 忽略）」**；WriteMask=ZERO 只禁写 DSV，不禁测试取深度。④ REALTRI 与 bbox 两路径都须 CMP_DETAIL 双帧验证 1-ULP/像素中心，不收敛则以 bbox+SV_Depth 为准。 |
+| **B ZTE** | 先按 ZTST 与 UAV `rmw()` 一致；**不加 ZTE=0→DepthEnable=FALSE 短路**；状态层若已归一 ZTE=0→ZTST=ALWAYS 需给证据，否则「UAV 忽略 ZTE」单记独立 P1。 | DepthEnable 由 `zmethod`（ZTST）决定：`==2 GEQUAL`、`>=3 GREATER`（cpp:1131-1141），ZTE 不参与。编码前查 fillPrimFields/GS 下发是否在 ZTE=0 时强制 ZTST=ALWAYS；无证据则登记 P1，M2 不改 UAV。**【rev2 改判】写深必须原生支持，禁止 ZMSK=0 回退**：UAV 在 `writeDepth && (F_ZMASK==0)` 时写 Z（cpp:1188）；实测战斗窗 `zmask1` 仅 0.004%、`ZMSK=0` 占 99.99%（总指挥引 obs3/g15，非 B1 实跑），回退会重演 M1 `reject{zWrite=3,178,412}` 0 批量。M2 首版即对 `ZMSK=0` 建 `D32_FLOAT` DSV 并 `DepthWriteMask=ALL`，配合 C 项 Z 页（PSMZ32 专用 swizzle）Resolve/Pull/init；唯一新增规则 `ATE1/ATST0/AFAIL1` 例外：`DepthEnable=TRUE` 且 `DepthWriteMask=ZERO`（只测不写）。Z24/Z32 打包与 swizzle 见 C 项。 |
+| **C 页交接/Z swizzle** | pull 不得让旧 gpuColor 覆盖刚 resolve 的 hwOwned；同 FBP 脏时不得早退；Z32 swizzle 复用既有映射，严禁套 CT32。 | ① 每个 UAV→HW 切换点（含同 FBP `activateHwTarget` 早退、flush HW 分支）进入 HW draw 前：`batchColor_|batchZ_` 与 `gpuColor_|gpuZ_` 求交 → 先 `pullGpu()`（resolve+memcpy）并清空 gpu 页；pull Map 失败则本批回退 UAV，禁止用陈旧 host 初始化 RTV/DSV。② 页集含 Z（`batchZ_`/`gpuZ_`，复用 cpp:4174/4355 生成）。③ Z 页独立读写：Z24=3B/px、Z32=4B/px，复用既有 Z32 映射/swizzle，**不得**套用 C32 64×32 `uint32_t` 行拷贝；fbw 用帧宽、zpsm=`ctx.zbuf.psm`。④ ZBP 变化纳入 activate：旧 Z 页 resolve/回写 + 新 Z 页 init；FBP/ZBP 切换前确保旧 DSV 已回 host。 |
+| **E kind1 混合（改判）** | **必须** D3D11 硬件 `ID3D11BlendState`：RGB `SRC_ALPHA/INV_SRC_ALPHA/ADD`，PS 输出校正因子 `saturate(As*255.0/128.0)`；**严禁** RT→SRV 拷贝在 PS 手算 Cd。 | 新增 `hwBlendKind1`（现有 opaque 态 cpp:1941 旁）：RGB `SrcBlend=SRC1_ALPHA,DestBlend=INV_SRC1_ALPHA,BlendOp=ADD`；alpha 通道独立 `SrcBlendAlpha=ONE,DestBlendAlpha=ZERO,BlendOpAlpha=ADD`。**【rev2 改判】双源混合零回退**：PS 双输出 `SV_Target0=float4(rgb, rawPs2Alpha)`、`SV_Target1=float4(0,0,0,saturate(As*255.0/128.0))`；RGB 用 `SRC1_ALPHA`（=校正因子）做缩放混合，alpha 经 ONE/ZERO 直接写回 `rawPs2Alpha`（UAV cpp:1177 写源 `a`），单 Draw 同时满足，**不再要求判定 alpha 是否被后续读取、不做 UAV 回退**。编码要点：① 设备能力检测（FL10_1+，HD4400=FL11_1 原生支持；不支持则该 kind1 批回退 UAV）；② **`OMSetRenderTargets` 只绑 1 个 RTV（`NumViews=1`，仅 RTV0），不可绑 MRT=2**，否则 D3D11 报错或忽略 `SRC1_ALPHA`（总指挥 rev2 防坑提醒）；`SV_Target1` 仅作混合源输出，禁止同纹理 RTV/SRV 别名；③ `As` 取 UAV `cAlpha`（csel=0 时为源 `a`，cpp:1154），`>>7`/128 由 UNORM 归一复刻。半值/负值舍入差（D3D 浮点 vs UAV 算术右移+`clampU8`，cpp:1165）由 CMP_DETAIL 逐像素量化，系统性差异需书面豁免。 |
+| **F 谓词/笔误/survey** | 修 `!zmask` 笔误；surveyAtstRule/surveyW2 加 FB_ONLY 析取但不破坏 G1.5 口径与默认关。 | ① M1 实际门为 `if(!ctx.zbuf.zmask || ztst!=1u) reject`（cpp:3570），即要求 **ZMSK=1 且 ZTST=ALWAYS**；UAV 写深门 cpp:1188（ZMSK=0 才写）。设计 §2 的 `!zmask` 表述作废。② `surveyAtstRule`（cpp:545-556）/`surveyW2`（cpp:588-595）增加 `(ate1,atst0,afail1)` 覆盖率预测析取，与可执行资格（`hwEvaluate` 从原始 TEST/状态解码）分离；G1.5 既有 78,332/90,898=86% 仍仅为预测，默认关不变。③ 联合命中按 prim 与批次 flush 两处计数，批次级在同态键聚合，不能只靠 per-prim 推断。 |
+| **G 启动行门控** | M2 字段仅在开启时追加，默认逐字节不变。 | 沿用 R9-2 启动行门控范式（cpp:2173-2199）：仅当 `HW_RT_M2=1` 或 depth/blend/realTri/pageCopy 任一显式设置时追加后缀；`HW_RT=1,M2=0` 时启动行与 M1 逐字节一致，不破坏 B5 正则。 |
+| **H 同态键** | 补 zbp/zpsm/zte/ztst/zmask、ate/atst/afail、alpha/tex 等；RUNBATCH 同态假设需验证。 | flush 批次键补齐：`zbp/zpsm/zte/ztst/zmask`、`ate/atst/afail`、`abe/alphaKind` 及 `csel/asel/bsel/dsel/fix`、`fge/colclamp/dthe/fbmsk/date/pabe/fba`、tex 配置；任一变化先 flush 再开新批，否则整批 UAV。核对 RUNBATCH 状态 serial 在 TEST/ALPHA/ZBUF 寄存器写时翻转并强制 flush，不假设 run 内恒定。kind1 改硬件混合后无 SRV 刷新问题，但混合状态变化仍随键 flush。 |
+
+## 二、P2/P3 编码时落实（不阻塞本回执，简列）
+
+- **D Z32**：`z32hi` 仅 psm48 采样（cpp:413-424/5086），Z32(psm49) 无真实高位证据；首版 Z32 一律保守回退并补 survey 统计；`hwEvaluate` 拿不到 survey 字段，需自行解码顶点 z 或经 `noteHwEligibility` 传入。
+- **I**：DSV `UpdateSubresource` 前 unbind 且无在途写，必要时 staging+`CopySubresourceRegion`；不整纹理 Clear，只初始化 `batchZ_` 页。
+- **J**：全 KEEP/空批不置 `hwOwned_`、不计 resolve；`SKIP_EMPTY=4` 不触发 HW↔UAV resolve（加断言/计数）。
+- **K 子开关措辞**：env 默认全 0；建议 `HW_RT_M2=1` 且未显式设置时 depth/blend/realTri 视为开启（M2 全量），请总指挥/C1 书面确认。
+- **L**：HW↔UAV 两跑 A/B（`HW_RT=0` vs `1,M2=1`，均 `CMP_DECOUPLE/CMP_DETAIL/RUNBATCH`），首差异帧归因到深度/混合/页交接/插值。
+- **M**：补 EE→double→slot→shade 双精度+`+0.5` 截断链源码证据；M2-a 直接用 shade 的 `zv`，不再插值/移位。
+- **N/O**：计数窗口/字段顺序不破坏 B5 解析；环内 identity VB 与 `g_instMode=0` 一致性核对。
+
+## 三、原两个编码前问题（rev2 已由总指挥 Q2 裁定）
+
+1. **E-alpha 写回**：已裁定双源混合（见 E 行），零回退；编码时做 FL10_1+ 能力检测与 MRT/调试层验证。
+2. **B-写深范围**：已裁定首版原生支持 `ZMSK=0` 写深（`D32_FLOAT` + `DepthWriteMask=ALL` + Z 页 resolve/pull），禁止回退 UAV；唯一 NEVER/FB_ONLY 规则用 `WriteMask=ZERO`。
+
+**请 C1 快核重点**：① Z24/Z32 页 swizzle/打包与 `D32_FLOAT` DSV 的 resolve/pull 闭环（C 项）；② 双源混合 MRT 绑定与 alpha 写回；③ A 项真实 VS 深度与 bbox+SV_Depth 回退；④ F/G/H 谓词、启动行门控、同态键；⑤ 默认关与 `HW_RT_M2=0` 时 M1 逐字节一致。
+
+## 四、编码时机
+
+本回执仅修订设计，**未改任何 M2 代码**；待 C1 快核无残留硬伤、且副总控下达编码指令（并结合 R9-2 整树构建/G3 节奏）后再编码。所有新开关默认关，`HW_RT_M2=0` 时行为与 M1 一致。
+
+===== END FILE =====
+===== FILE: r9_g2_b1_r92_design.md | Size=32163 | Hash=DD427C4E4FFB =====
+# R9-2 G2a 设计稿：环形上传 + COMPARE 解耦 + compareFrames 升级 + F1/F2
+
+- 作者：B1（DX11 GS 核心）
+- 时间：2026-12-17（JST）
+- 唯一可写源码：`ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`（下称 **cpp**，当前 246,097B / mtime 18:05:02，g15a 已过审版本）
+- 本文件：`_diag/r9_g2_b1_r92_design.md`
+- 状态：**设计稿，未改任何源码**。待总指挥 agx 裁定「对/放行」后才编码；编码后单 TU 编译 tag `r9b1_r92`，再发 compile gate。
+- 行号均为 g15a 版本当前行号；编码时若因新增注释/代码位移，**以符号名为准**重新定位。
+
+---
+
+## 0. 范围与纪律
+
+本轮只做总指挥 g15b 回执（`r9_g2_b1_g15b_reply.md:23-24`）与副总控补充指令批准的四件事：
+
+1. **R9-2 环形上传**：4–8MB `DYNAMIC` + `Map(WRITE_NO_OVERWRITE)` 顺序追加，替代 run 级每包 `UpdateSubresource`/`WRITE_DISCARD`；满足 C1 六条硬门禁。
+2. **COMPARE 解耦**：`ref_` 独立按序吃逐图元，GPU 快路径（RUNBATCH 及未来 HW_RT）不再因 `ref_!=nullptr` 被强制逐 prim；Present 仍 `compareFrames`。
+3. **compareFrames 升级**（B5 Q2，`r9_g2_b5_compare_reply.md:16-19`）：显示区比较、帧序号+首帧 refPrims、仅首个差异帧/首个 >10% 帧落盘双帧。
+4. **F1 注释同步**（cpp:5142）与 **F2 计数异常**（先定位、给可验证修法）。
+
+不做：HW_RT M2 编码（下一步，另发设计）；不整树构建；不运行 `ps2EntryRunner.exe`；不 git checkout/reset/clean；不改边界外文件；所有新开关默认关，默认路径行为逐字节不变。
+
+---
+
+## 1. 现状锚点（file:line）
+
+| 主题 | 位置 | 现状 |
+|---|---|---|
+| prim 步长 | cpp:161 | `constexpr uint32_t kPrimStride = 80u;`（=20 uint32 = 80B） |
+| 单 run 上限 | cpp:166 | `kRunMaxPrims = 512u`；单 run 最大 512×80 = **40,960B**（C1 `r9_g2_c1_review_g1.md:88` 写的 163,840B 系把 80B 又乘了一次 4，正确为 40,960B） |
+| run 暂存 | cpp:4080 | `alignas(64) mutable uint32_t runSlots_[kRunMaxPrims * kPrimStride]`（40,960B） |
+| primsBuf 创建 | cpp:1824-1830 | 大小 `kRunMaxPrims*kPrimStride*4`=40,960B；`dynamicPrims` 时 `DYNAMIC+CPU_ACCESS_WRITE`，否则 DEFAULT；SRV 全缓冲 |
+| run 上传 | cpp:3934-3974 `uploadRunSlots(bytes)` | `dynamicRing_`：整缓冲 `Map(WRITE_DISCARD)`+memcpy(runSlots_,0)；否则 `UpdateSubresource` box 偏移 0。失败计数 `dDynMapFail_`（cpp:4087）、首错日志 `dynMapFailLogged_`（cpp:4088） |
+| run 入口 | cpp:2270-2459 `SubmitRun` | 非 runBatch/超限/slotCbBroken → 基类逐 prim（cpp:2272-2278）；否则一锁、survey（cpp:2286-2290）、`needPerPrim`（cpp:2294-2318）、Phase1 填充（cpp:2341-2358）、`uploadRunSlots`（cpp:2377）、Phase2 累积/flush（cpp:2407-2458） |
+| COMPARE 强制逐 prim | cpp:2294 | `bool needPerPrim = (ref_ != nullptr) \|\| !dxReady_ \|\| (rd takeover...)`；为真时 cpp:2307-2317 逐 prim `submitOneLocked` |
+| ref 喂入点 | cpp:2224-2227 `submitOneLocked` | `if (ref_) ref_->Submit(b);`（随后才是 RD/CPU/GPU 分支） |
+| ref 创建 | cpp:2004-2007 | `PS2X_GS_COMPARE=1` → `compare_=true` 且 `ref_=make_unique<GSCpuBackend>()` |
+| Present/compare | cpp:2634-2639 | `if(ref_){ PresentationFrame rf=ref_->Present(request); if(frame) compareFrames(request,frame,rf); }`；`callNo` 为帧序号（cpp:2617/2624） |
+| compareFrames | cpp:2831-2855 | 全像素 `a.pixels.size()` 逐字节比较；首帧日志仅 gpuPrims_/cpuPrims_ 累计；`cmpFrames_`（cpp:4059）；`(void)req` 未用请求 |
+| 帧结构 | `gs_types.h:277-306` | `GSPresentationRequest` 含 `display1/display2`（DISPLAY 寄存器）；`PresentationFrame{pixels,width,height,displayFbp,sourceFbp,...}`，pixels 为 width×height×4 |
+| run draw 槽位 | cpp:3661-3685 | INST 模式 `startInstanceLocation=batchFirst_`（cpp:3671）；否则 `updateSlotBase(batchFirst_)`（cpp:3673）；失败置 `runSlotFail_/runFailFirst_`（cpp:3679-3680） |
+| slotCb | cpp:3171-3215 `updateSlotBase(first)` | b0=`{g_slotBase,g_probeMode,g_instMode,pad}`；`g_instMode=instSlotActive_?1:0`（cpp:3175）；相同则跳过 Map（cpp:3181-3188） |
+| HLSL 索引 | cpp:694-710、1692 | `slot = (g_instMode!=0) ? slotIdx : (iid+g_slotBase)`；`slot*80` 索引 prims SRV；INST 的 `slotIdx` 来自 512 项 identity VB（cpp:1862-1873），由 `StartInstanceLocation` 偏移 |
+| legacy 每批上传 | cpp:3699-3734 | 非 run 路径：`dynamicRing_` 时 `Map(WRITE_DISCARD)` 写 `batchPrims_`，否则 `UpdateSubresource` 偏移 0；随后 draw |
+| env 解析 | cpp:2004-2047 | `PS2X_GS_COMPARE`、`PS2X_DX11_DYNAMIC_RING`（cpp:2034-2037）、`PS2X_DX11_RUNBATCH`（cpp:2039-2042）等；启动行 cpp:2129-2132 |
+| F1 过时 note | cpp:5142 | `note=w0_m1_is_current_M1_replica_W1_W3_are_M2_proposals_not_M1_approved`（未提 W2 已 G1.5 批准、FGE/COLCLAMP/kind1/ATST 新口径） |
+| F2 直方图 | 提取 cpp:351；自增 cpp:4732-4734；打印 cpp:5037-5056；清零 cpp:5199-5201；meta 分母 cpp:4897/4912 | 见 §5 |
+
+---
+
+## 2. R9-2 环形上传设计
+
+### 2.1 开关、容量、缓冲
+
+- 新开关（默认关）：
+  - `PS2X_DX11_RING=1`：启用 run 级持久环形追加上传。默认 `0`。
+  - `PS2X_DX11_RING_BYTES=<n>`：环容量字节，默认 **8,388,608（8MiB）**；clamp 到 `[4MiB, 64MiB]`（`std::clamp`，非法值回退默认并在启动行标注），随后**向下取整到 80B 倍数**（8MiB→8,388,560B = 104,857 个完整槽，余 48B 不用），保证 `ringWriteOffset_` 恒为 80 对齐。
+- 与既有开关关系（**互斥/前置**，启动行一次性打印生效值）：
+  - `PS2X_DX11_RING=1` 隐含 primsBuf 以 `D3D11_USAGE_DYNAMIC + CPU_ACCESS_WRITE` 创建（环必须可 Map）。若 `PS2X_DX11_DYNAMIC_RING=1` 同时置位：**RING 优先**，启动日志明确 `dynRing=1 ignored because ring=1`（二者语义不同：旧 `dynamicRing_` 是每 run/每批 DISCARD 重命名；新环是帧内 NO_OVERWRITE 追加）。
+  - RING 仅作用于 **RUNBATCH run 快路径**（`SubmitRun` 的 Phase1/2）。若 `RUNBATCH=0`，RING 不产生任何上传行为（启动行标注 `ring=on but runBatch=off: inert`），因为 legacy `Submit()` 是逐 prim 上传，不在本轮改造范围。
+- 缓冲：**复用现有 `g_dx.primsBuf` 与 `g_dx.primsSrv`**，仅把创建大小从 40,960B 改为 `ringBytes`（RING=1 时）。这样 VS/PS 的 SRV 绑定、input layout、draw 调用全部不变，只是 SRV 覆盖更大区间、槽位索引可能 >512。不新增第二份 prim 缓冲，避免运行期切换 SRV/VB 的复杂度与画错槽风险。
+- 新增成员（cpp 类内，紧邻 cpp:4065 `dynamicRing_` / cpp:4080 `runSlots_`）：
+  - `bool ringEnabled_=false; uint64_t ringBytes_=0;`
+  - `uint64_t ringWriteOffset_=0;`（字节，始终 80B 对齐）
+  - `uint32_t ringFrameSeq_=0;`（最近一次帧起始的 `callNo`）
+  - `uint64_t ringAllocFail_=0, ringMapFail_=0, ringFrameRename_=0, ringFallbackUpdate_=0, ringBytesUsed_=0, ringRuns_=0;`
+  - `uint32_t ringLastBaseSlot_=0;`（最近一次成功分配的环内起始槽，供 draw 换算/日志）
+  - 首错一次性日志标志 `ringFailLogged_=false`。
+
+### 2.2 帧生命周期：每帧至多 1 次 DISCARD
+
+- 帧序号来源：`Present(request)` 的 `callNo`（cpp:2617 `lastCallNo_=callNo`，cpp:2624 `diagPresentTick`）。环在**每次 Present 之后、下一帧首个 run 分配时**识别新帧。
+- `ringBeginFrameIfNeeded(callNo)`：若 `callNo != ringFrameSeq_`：
+  - `ringFrameSeq_=callNo; ringWriteOffset_=0;`
+  - 不主动 Map/DISCARD（避免空帧无谓 rename）；真正的“本帧第一次 Map”使用 `D3D11_MAP_WRITE_DISCARD`（见 2.3），运行时 rename 到新分配，旧分配由 GPU 继续读完——这是本帧唯一一次 DISCARD。
+- 帧内后续 run：`D3D11_MAP_WRITE_NO_OVERWRITE`，在 `pData + ringWriteOffset_` 处 memcpy，Unmap，偏移前进。
+- **不做帧内回绕覆盖**：环是“帧内单调追加 + 帧首 rename”，不是循环覆盖。若剩余空间不足（见 2.4），本帧后续 run 全部走安全回退，直到下一帧首 rename 复位。这样从机制上保证 NO_OVERWRITE 不会覆盖 GPU 仍在读的区域，也不需要细粒度 fence。
+
+### 2.3 分配与上传（替换 `uploadRunSlots` 的 run 路径）
+
+新增 `bool ringAllocRun(uint32_t bytes, uint32_t &outBaseSlot)`（在 `uploadRunSlots` 内或其旁）：
+
+1. 对齐：`bytes` 已是 `count*80`（cpp:2375），`ringWriteOffset_` 恒为 80 的倍数；`baseSlot = ringWriteOffset_/80`。
+2. 新帧首次分配（`ringWriteOffset_==0` 且本帧尚未 rename）：`Map(WRITE_DISCARD)`；成功后 `++ringFrameRename_`。
+3. 帧内：若 `ringWriteOffset_ + bytes <= ringBytes_`，`Map(WRITE_NO_OVERWRITE)`，`memcpy((uint8_t*)mp.pData + ringWriteOffset_, runSlots_, bytes)`，Unmap；`ringWriteOffset_ += bytes; ringBytesUsed_ += bytes; ++ringRuns_; outBaseSlot=baseSlot;` 返回 true。
+4. 空间不足（`ringWriteOffset_+bytes>ringBytes_`）：**不 Map、不回绕、不覆盖**；`++ringAllocFail_`，首错日志（含 `callNo/count/bytes/offset/capacity`），返回 false。
+5. Map 失败：`++ringMapFail_`（复用/并列 `dDynMapFail_`），首错日志，返回 false；`ringWriteOffset_` 不前进。
+
+`uploadRunSlots(bytes)` 改造（cpp:3934）：
+- 仅当 `ringEnabled_` 且当前处于 run 快路径时走 `ringAllocRun`；否则保持现有 `dynamicRing_`/`UpdateSubresource` 分支**逐字不变**。
+- 成功时把 `outBaseSlot` 存到成员 `ringLastBaseSlot_`，供 Phase2 的 draw 基址换算（2.5）。
+- 失败语义与现状一致：`SubmitRun` cpp:2380-2393 已在“尚未 draw”时整 run 用 `submitOneLocked` 重放；环偏移在失败时未前进，重放走 legacy 偏移 0，不会画错槽。
+
+### 2.4 超大 run / 满环回退（C1 门禁 1、5）
+
+- 单 run 最大 40,960B（512×80），远小于 8MB；“超大 run”在现有入口已被 `count>kRunMaxPrims` 挡回基类（cpp:2272），故环内不存在单 run > 容量。
+- 满环（帧内累计 >8MB）：`ringAllocFail_` 计数，`uploadRunSlots` 返回 false → 既有整 run legacy 重放（cpp:2384-2391）。为避免在 DYNAMIC 缓冲上再做一次 DISCARD（守住“每帧至多 1 次 DISCARD”），legacy 重放的 per-batch 上传在 RING 模式下走 **`UpdateSubresource` 偏移 0**（不使用 cpp:3701-3729 的 `dynamicRing_` DISCARD 分支），并 `++ringFallbackUpdate_`。UpdateSubresource 对 DYNAMIC 缓冲可能产生停顿，但这是异常/满环路径，正确性优先；该停顿由 `updDiag`/`ringFallbackUpdate_` 暴露，G3 实测评估是否需要调大默认容量或加 fence。
+- 回退重放期间 `ringRunActive_=false`，draw 基址恢复 legacy `updateSlotBase(batchFirst_)`（cpp:3693 已有复位），不会用环基址画 legacy 槽。
+
+### 2.5 回绕/追加后的槽位基址换算（C1 门禁 4，最关键）
+
+环内第 `i` 个 prim 的绝对槽位 = `ringBaseSlot + i`，其中 `ringBaseSlot=ringWriteOffset_/80`（字节偏移恒 80B 对齐）。
+
+- **legacy slotCb 路径**（`instSlotActive_==false`）：Phase2 flush 时，run 分支 cpp:3673 由 `updateSlotBase(batchFirst_)` 改为 `updateSlotBase(ringLastBaseSlot_ + batchFirst_)`。`g_slotBase` 为 uint32，8MB/80=104,857 槽，无溢出。
+- **INST_SLOT 路径**（`instSlotActive_==true`）：现状 cpp:3671 `startInstanceLocation=batchFirst_`，而 identity VB 仅 512 项（cpp:1862-1873），`StartInstanceLocation=ringBaseSlot+batchFirst_` 会越界读取 identity VB（环基址可达 10 万级）。**v1 决策：RING run 强制走 slotCb 基址路径**——在 `updateSlotBase` 增加一个可选的 `instWordOverride`（或在 run 期间置 `instModeOverride_=0`），使该 run 的 b0 `g_instMode=0`，HLSL 走 `iid+g_slotBase`（cpp:1692）；run 结束后下一次非环 flush 由 cpp:3693 的 `updateSlotBase(0)` 恢复全局 `instSlotActive_`。这样不扩大 identity VB、不改变 HLSL。
+  - 备选（不在 v1）：把 identity VB 扩到 `ringBytes/80` 项（8MB 环对应 4MB identity），并在创建时填 `identity[k]=k`，即可继续用 `StartInstanceLocation`。因多占 4MB VRAM 且需重测输入布局，列为后续优化，不在本轮混入。
+- **draw 调用本身**：`DrawInstanced(4,count,0,startInstanceLocation)` 的 `startInstanceLocation` 在强制 slotCb 模式下保持 0（实例 iid 从 0 开始，槽位由 shader 的 `iid+g_slotBase` 得到），与现有 legacy 路径一致（cpp:3791-3794 注释说明非 run 路径 StartInstanceLocation=0）。
+- 失败安全：`updateSlotBase` 失败时维持现有 `runSlotFail_=true; runFailFirst_=batchFirst_`（cpp:3674-3684），**绝不带陈旧/错误基址 Draw**；SubmitRun 既有从 `runFailFirst_` 起的 legacy 重放（cpp:2418-2451）不变。
+
+### 2.6 与 RUNBATCH / legacy / DYNAMIC_RING / B2 的关系
+
+- RING 是 RUNBATCH 快路径的**上传子模式**；RUNBATCH=0 时 inert（§2.1）。
+- 与旧 `PS2X_DX11_DYNAMIC_RING`（每 run/每批 DISCARD）互斥：RING=1 时旧 DISCARD 上传分支不用于 run 主路径；legacy per-batch 仅在满环/失败回退时按 §2.4 用 UpdateSubresource。
+- 与 B2 split-run（`r9_b1_report.md:541-551`）：**提交顺序不变**，B2 分片是对 `SubmitRun` 的顺序调用，后端按调用顺序在同一帧环内追加，不重排；`firstSlot/byteOffset` 由后端分配，B2 不自行计算偏移（本轮 `SubmitRun` 签名不变；若 B2 后续需要回填偏移，再以独立小接口扩展，不影响本设计）。失败回退仍由后端 `runFailFirst_` 机制保证，B2 不得假设整 run 一定成功。
+- 帧边界：环在 Present 后的下一帧首分配 rename（§2.2），与 B2 的帧末 flush 顺序无冲突（B2 不跨帧持有环偏移）。
+
+### 2.7 GPU 在途字节同步（C1 门禁 2、3）
+
+- 机制：帧首 DISCARD rename 由 D3D11 运行时保证旧分配在 GPU 完成前不被复用；帧内只追加到新偏移、绝不回绕覆盖；满环即回退（§2.4）。因此不需要显式 fence/query（i3-4170/HD4400 无高效细粒度 fence）。
+- 容量依据：默认 8MB 覆盖典型战斗帧（obs3 峰值约 49.2k prims/帧 ×80B≈3.94MB）；但这是**估算非保证**，若单帧超过容量会触发 `ringAllocFail_` 回退并在日志/统计中可见。`PS2X_DX11_RING_BYTES` 可调到 16MB（clamp 上限 64MB）。
+- 残余风险（如实记录）：D3D11 即时上下文的 GPU 执行滞后于 CPU 提交，帧首 rename 的安全性依赖运行时对 DISCARD 的标准语义；G3 用 COMPARE（解耦后，§3）+ 实跑 `[dx11:hwrt]`/`[dx11]` 统计验证无撕裂/错槽。若 G3 出现环覆盖症状，再引入帧 fence/query 或把“帧内不回绕”升级为“按在途字节水位回退”。
+
+### 2.8 计数、日志与默认关
+
+- 新增统计并入现有 `[dx11]` 周期行/`updDiag` 窗口（cpp:5244-5270、5379 一带）：`ring=1 ringBytes= ringRuns= ringAllocFail= ringMapFail= ringFrameRename= ringFallbackUpd= ringBytesUsed=`。具体字段名编码时与 B5 解析器对齐（新增键不破坏既有正则）。
+- 启动行 cpp:2129-2132 增加 `ring=%d ringBytes=%llu`（默认 0/0）。
+- **默认关（`PS2X_DX11_RING` 未置 1）时**：`ringEnabled_=false`，`primsBuf` 仍为 40,960B，`uploadRunSlots`/`flushPending`/`SubmitRun` 走原分支，所有新成员不参与逻辑；除新增 env 解析与启动行固定字段（值为 0）外，渲染与上传路径逐字节不变。
+
+---
+
+## 3. COMPARE 解耦设计（C1 门禁 6 + 总指挥 Q4）
+
+### 3.1 现状问题
+
+`SubmitRun` cpp:2294 只要 `ref_!=nullptr`（即 `PS2X_GS_COMPARE=1`）就 `needPerPrim=true`，导致 RUNBATCH 整 run 快路径在 COMPARE 下永远不启用；`submitOneLocked` 同时负责 `ref_->Submit`（cpp:2226）与 GPU 绘制/回退。
+
+### 3.2 新开关与独立喂入
+
+- 新开关：`PS2X_DX11_CMP_DECOUPLE=1`，**默认 0**。仅在 `compare_/ref_` 已存在时有意义；`ref_==nullptr` 时开关无效。
+- 当 `CMP_DECOUPLE=1` 且 run 快路径条件满足（`runBatch_`、`count<=512`、`!slotCbBroken_`、`dxReady_`、非 RD 接管、顶点数达标，即 cpp:2272/2292-2306 的既有判定）：
+  - `needPerPrim` 中**移除 `ref_!=nullptr` 这一项**（其余 `!dxReady_`、RD、顶点不足仍保留）。
+  - 在 Phase1 填充循环（cpp:2342-2358）**之前或之中**，按 `i=0..count-1` 顺序构造 `GSPrimitiveBatch b{state, prims[i].vertices, prims[i].vertexCount}` 并调用 `ref_->Submit(b)`。为避免与 Phase2 回退重放重复喂 ref，采用显式参数：
+    - `submitOneLocked(const GSPrimitiveBatch& b, bool feedRef = true)`；cpp:2226 改为 `if (feedRef && ref_) ref_->Submit(b);`。
+    - 解耦 run 内所有回退/重放调用点（cpp:2327-2334、2363-2370、2384-2391、2407-2452 中经 `submitOneLocked` 的路径）传 `feedRef=false`，因为 ref 已在入口整 run 喂过。
+  - 非解耦模式（开关 0）：`submitOneLocked` 默认 `feedRef=true`，`needPerPrim` 表达式与现状完全一致，行为不变。
+- 注意：`Submit()`（legacy 逐 prim，cpp:2205-2219）路径不改，仍由 `submitOneLocked` 默认喂 ref；`ref_->Reset()`（cpp:2200）与 Present（cpp:2636）不变。
+
+### 3.3 顺序与语义一致性
+
+- 所有 `Submit/SubmitRun` 都在同一把 `m_` 下（cpp:2207、2279），run 内按索引顺序喂 ref，跨 run/跨 Submit 的调用顺序即全局提交顺序；ref 收到的 `state/vertices/vertexCount` 与 GPU 填充所用完全相同（同一 `prims[i]`）。
+- ref 是 CPU 参考光栅，其 `Submit` 与 GPU 绘制的相对交错不影响最终帧比较：两者都在 Present 时产出整帧（GPU `frame` 经 readback，ref `rf` 经 `ref_->Present`，cpp:2634-2638）。
+- GPU 侧的跳过/回退（`SKIP_EMPTY`、fill fail、`cpuDraw`）不改变“ref 收到全部 prim”这一事实——这与旧逐 prim 路径一致（旧路径也是先 `ref_->Submit` 再决定 GPU 跳过），因此 COMPARE 语义不被削弱。
+- 防双喂：解耦 run 入口整包喂一次；所有内部 replay 以 `feedRef=false` 调用。编码时逐点核对 cpp:2327/2363/2384/2407 四个循环，确保没有遗漏的 `submitOneLocked` 调用仍默认喂 ref。
+
+### 3.4 默认关
+
+`CMP_DECOUPLE` 未置 1 时，`needPerPrim` 表达式、`submitOneLocked` 签名默认值、ref 喂入时机全部保持现状；新增的 `feedRef` 参数有默认实参，调用点不改也能编译。COMPARE 本身仍由 `PS2X_GS_COMPARE=1` 显式开启（默认关）。
+
+### 3.5 COMPARE 验收与 B5 接口（总指挥 Q4）
+
+- 解耦后一次 `PS2X_GS_COMPARE=1 PS2X_DX11_CMP_DECOUPLE=1 PS2X_DX11_RUNBATCH=1` 即可同时验证 RUNBATCH 快路径与 ref 一致性；未来 HW_RT M2 复用同一“ref 独立喂入 + GPU 快路径”钩子，无需再改 ref 逻辑。
+- 日志：`[dx11cmp] frame=<callNo> ...`（见 §4），B5 解析器按帧序号对齐 GPU/CPU 差异；新增 `refPrimsFrame=`（本帧喂给 ref 的 prim 数）与首帧累计 `refPrims=`。
+- 验收门槛（建议，最终由总指挥/C1 定）：解耦+RUNBATCH 下，COMPARE 差异率不得高于未解耦 RUNBATCH 的既有基线（当前基线本身有 44–50% 差异，B5 已裁定冻结默认翻转、不阻塞性能主线，`r9_g2_b5_compare_reply.md:14`）；重点是**不引入新的顺序/双喂类差异**，并用 §4 的首差异帧双帧落盘定位既有基线。
+
+---
+
+## 4. compareFrames 升级（B5 Q2，`r9_g2_b5_compare_reply.md:16-19`）
+
+新开关 `PS2X_DX11_CMP_DETAIL=1`（默认 0；仅在 `PS2X_GS_COMPARE=1` 时有意义）。关闭时 compareFrames 除新增帧序号字段外不改变比较与日志行为（帧序号是纯增量字段，不影响 B5 既有正则；若 B5 要求完全无新字段，可把新字段也放在开关后——编码时与 B5 确认，默认倾向“始终带 frame=，因为它是增量且 B5 已要求”）。
+
+1. **显示区比较**：
+   - 优先从 `req.display1/display2`（`GSPresentationRequest`，gs_types.h:281-284）解码 DISPLAY 有效矩形（DX/DY 偏移、DW/DH 宽高，按 PS2 DISPLAY 寄存器语义），并与 `a.width/a.height` 求交；解码失败或矩形非法时回退整帧 `width*height*4`，日志标注 `rect=full`。
+   - 提供 env 覆盖 `PS2X_DX11_CMP_RECT=x,y,w,h`（默认空=自动解码），便于 B5 用已知显示区做对照。
+   - 比较时只遍历显示矩形内的像素行（`rowStride=a.width*4`），统计 `displayDiffBytes` 与 `displayTotalBytes`；同时保留整帧 `fullDiffBytes/fullTotalBytes` 供对照（B5 要求“或分列显示区/填充区”，两者都给）。
+2. **帧序号 + 首帧 refPrims**：
+   - `compareFrames` 增加 `uint32_t frameSeq` 形参（调用点 cpp:2638 传 `callNo`）；日志改为 `[dx11cmp] frame=%u displayDiff=%zu/%zu (%.2f%%) fullDiff=%zu/%zu ...`。
+   - 新增 `refFramePrims_`（本 Present 帧内 `ref_->Submit` 次数），在 `submitOneLocked`/解耦喂入处累加，Present 后清零；首帧额外打印 `firstFrame=%u refPrims=%llu gpuPrims=%llu cpuPrims=%llu`（首帧一次性，`cmpFirstLogged_`）。
+3. **仅两个落盘帧**（防刷盘）：
+   - 成员 `cmpDumpedFirstDiff_`、`cmpDumpedBig_`（bool，进程内一次性）。
+   - 首个 `displayDiffBytes>0` 的帧：把 GPU 与 CPU 显示区（或整帧，若 rect=full）原始 RGBA 写入 `_diag/cmp_f<seq>_gpu.rgba`、`_diag/cmp_f<seq>_cpu.rgba`，并写同名 `.meta`（width,height,rect,displayDiff,fullDiff,frameSeq）。
+   - 首个 `displayDiff/displayTotal > 10%` 的帧：同样落盘（文件名 `_big`）。
+   - 落盘用简单二进制写（`std::ofstream`，在 Present 线程、仅两次，可接受）；目录用 `_diag`（若不可写则回退当前工作目录并在日志报错，不影响渲染）。
+   - 开关关闭时不做任何文件 I/O、不做 DISPLAY 解码。
+
+---
+
+## 5. F2（svAtst 求和异常）：静态结论 + 可验证修法
+
+### 5.1 已核实事实（g15a 版本，240s 实跑 `r9_g2_g15_err.log`）
+
+脚本严格求和（非手算）：
+
+| win | prims | ateΣ | **atstΣ** | afailΣ | atst7 | diff(atstΣ-prims) |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 | 1,457 | 1,457 | 1,457 | 1,457 | 0 | 0 |
+| 1 | 1,467,262 | 1,467,262 | 1,472,470 | 1,467,262 | 5,208 | **+5,208** |
+| 2 | 2,988,939 | 2,988,939 | 2,999,187 | 2,988,939 | 10,248 | **+10,248** |
+| 3 | 2,718,437 | 2,718,437 | 2,728,433 | 2,718,437 | 9,996 | **+9,996** |
+
+- 差额逐窗精确等于 `atst7`（NOTEQUAL）；`ate0+ate1`、`afail0..3` 均精确等于 prims。
+- 旧 16:46 二进制（C1 `r9_g2_c1_review_g1.md:65`）同样现象（win3 +10,080=atst7），跨构建复现。
+
+### 5.2 B1 静态核查：当前源码不存在“第二次 atst 自增”
+
+- `svAtst_` 全仓仅 6 处：声明 cpp:4188、唯一自增 cpp:4733 `++svAtst_[f.atst];`、打印 cpp:5045-5052、清零 cpp:5200；无指针/别名/memcpy 写入。
+- `surveyRecord`（cpp:4687-4837）在 cpp:4695-4696 先增 `svFramePrims_/svWinPrims_`，随后 cpp:4732-4734 连续增 ate/atst/afail，中间无 return/分支跳过；`f.atst=(ctx.test>>1)&7`（cpp:351）恒在 0..7。
+- meta `prims=` 即 `svWinPrims_`（cpp:4897、4912）；窗口重置 cpp:5172 与 cpp:5200 同块；obj 内格式串经二进制提取确认为 8 个 atst 字段、参数 15 个（`r7_r9b1_g15a.obj`/构建树 obj 18:13）。
+- run 路径 survey 仅在入口 `surveyNoteRun`（cpp:2289→4844）一次；replay 走 `submitOneLocked`（不 survey，cpp:2209-2211 注释）；legacy 路径仅 `Submit`（cpp:2215）一次。
+
+**结论（如实）**：在“单次 surveyRecord 调用”的数学不变量下，`Σatst` 必须等于 `svWinPrims_`，但实跑稳定多出恰好 atst7。静态代码与编译产物均无法解释该差额；可能方向只剩：① 运行期内存破坏/数组越界（但表现为确定性的 atst7 计数，不像随机破坏）；② 某条未被 grep 到的运行期路径/宏在 NOTEQUAL 时额外写 `svAtst_[7]`（已排除直接符号，仍可能是宏展开/其它 TU 经指针——已确认全 `src` 仅本文件出现 `svAtst_`）；③ 日志采集/后处理层对 atst7 行的复制（原始 err.log 单行仅 1 个 `atst7=`，已排除行内重复；仍需排除 runner 脚本追加）。**在没有下一次带运行期断言的实跑前，B1 不编造“已定位的一行修复”。**
+
+### 5.3 本轮可落地的“定位 + 防御”修法（默认随 survey 开启，纯观测）
+
+1. 窗口末求和校验：在 `surveyWindowPrint` 打印 atest 前，计算 `sumAte/sumAtst/sumAfail`，与 `svWinPrims_` 比较；不一致时新增一行：
+   `[dx11:hwrt_survey] win=%llu histSumMismatch prims=%llu ate=%llu atst=%llu afail=%llu atst7=%llu lastTest=0x%08llX lastAtst=%u`
+   并 `++svHistMismatch_`（累计，随 whitelist/统计打印）。`lastTest/lastAtst` 记录窗口内最后一次 survey 的原始 `ctx.test`（在 surveyRecord 内保存到成员，仅在 mismatch 时打印）。
+2. 记录 atst7 专项：新增 `svAtst7Calls_`（在 cpp:4733 同处，`if(f.atst==7) ++svAtst7Calls_;`），与 `svAtst_[7]` 打印对照；若二者不等，说明 `svAtst_[7]` 被额外写入/清零错位。
+3. 可选追踪（默认关，`PS2X_DX11_SURVEY_TRACE=1`，仅在 mismatch 窗口或前 N 个 atst7 prim 打印 `callNo/runIndex/test/ate/afail`），用于抓第二条写入路径；本轮先不实现全量 trace，避免热路径开销，待总指挥确认需要时再加。
+4. 若下一次串行 SURVEY（由副总控官执行）仍 mismatch：凭 `lastTest` 与 `svAtst7Calls_` 即可判定是“额外记录路径”还是“内存/采集问题”，再做针对性一行修复（例如若确认是某 replay 双计，就在该路径补 survey 去重）。**F2 的最终语义修复（让 Σatst=prims）以该次证据为准，不在本轮盲改。**
+5. 影响面：atst 直方图仅用于展示；**w2 覆盖率/swAvg 走 `surveyAtstRule`（cpp:542-553）与独立 r7 计数（cpp:4768），不依赖 `svAtst_` 求和**，故 G1.5 放行结论与本设计的性能主线不受 F2 影响。
+
+> 请总指挥在 agx 裁定：是否接受“先加窗口末不变量+atst7 专项计数，下一次实跑定位后再做语义修复”；若总指挥已掌握确切根因（例如某条 replay 路径），请在回执中指出，B1 直接按指引进修复。
+
+---
+
+## 6. F1 注释更新（cpp:5142）
+
+把 whitelist 行头 `note=` 更新为与 g15a 口径一致（保留机器可解析的 `w2Approved=` 键不动，避免 B5 正则失配）：
+
+- 新 `note=` 文本（建议，无空格机器串，沿用现有风格）：
+  `note=w0_m1_is_current_M1_replica_W1_strict_abe0_W3_experimental_not_approved_W2_is_G1.5_approved_survey_prediction_only_not_M2_implemented`
+- 同时在 cpp:5137-5144 的 whitelist 注释（若有）补一句：W2=G1.5 批准的**观测预测档**（FGE/COLCLAMP 放行、ABE kind1、ATST OR 规则、z32/tex/date 门），**不是已实现的 M2 渲染路径**；M2 实现以 HW_RT 设计稿为准。
+- B5 解析兼容：候选名 `w0_m1/w1_base/w2_alpha/w3_afailZbOnly` 与 `w2Approved=` 键均不变（`r9_parse_summary.ps1` 候选正则 `w\d+_[A-Za-z0-9_]+(?=\s+cov=)` 仍匹配）；仅改 `note=` 值与注释，不影响解析。
+
+---
+
+## 7. C1 六条硬门禁逐条对照（`r9_g2_c1_g15_reply.md:29`）
+
+| # | 门禁 | 本设计对应 |
+|---|---|---|
+| 1 | 容量 > GPU 在途字节 | 8MB 默认（覆盖峰值≈3.94MB/帧），`PS2X_DX11_RING_BYTES` 可调；帧首 DISCARD rename 由运行时保活旧分配；满环不覆盖、回退（§2.4/2.7） |
+| 2 | 回绕同步 | 帧首 rename + 帧内只追加、不回绕；Present 为帧边界；无细粒度 fence，残余风险与 G3 验证写明（§2.2/2.7） |
+| 3 | 每帧至多 1 次 DISCARD | 仅本帧首次分配用 DISCARD；满环/失败回退走 UpdateSubresource（异常路径另计 `ringFallbackUpdate_`，不新增稳态 DISCARD）（§2.2/2.4） |
+| 4 | 回绕后槽位基址正确 | `ringBaseSlot=offset/80`；slotCb `g_slotBase=ringBaseSlot+batchFirst_`；INST 模式 v1 强制 slotCb（identity VB 仅 512）；失败不画错槽（§2.5） |
+| 5 | 失败安全回退 | Map/分配失败不前进偏移、返回 false；既有整 run legacy replay 与 `runFailFirst_` 机制保留；`ringAllocFail/ringMapFail` 计数+首错日志（§2.3/2.5） |
+| 6 | 默认关 + COMPARE 解耦 | `PS2X_DX11_RING`、`PS2X_DX11_CMP_DECOUPLE`、`PS2X_DX11_CMP_DETAIL` 均默认 0；关闭时路径逐字节不变；ref 独立按序喂入、防双喂（§2.8/§3） |
+
+另：C1 `r9_g2_c1_review_g1.md:86-91` 的 B2 顺序契约（提交顺序不变、首槽后端分配、B2 不算偏移、失败回退）在 §2.6 落实。
+
+---
+
+## 8. 编码与验证计划（放行后）
+
+1. 仅改 cpp：新增 env/成员/环分配与槽位换算、COMPARE 解耦、compareFrames 升级、F1 注释、F2 观测计数；不碰 hwEvaluate 渲染语义、不碰 survey 谓词（g15a 已过审）。
+2. 单 TU 编译（不整树构建）：
+   `pwsh -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 -Src C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp -Tag r9b1_r92`
+   要求 exit=0；记录日志路径、obj 大小/mtime、C4819 计数（既有警告类，新增注释统一英文以避免新增 C4819——总指挥 g15a 回执提醒）。
+3. 二次 agx compile gate（`r9_g2_b1_r92_compile`）报 exit=0 原行与关键代码摘录；通过后由副总控官串行整树构建 + 实跑（B1 不自行构建/运行）。
+4. 建议实跑 env（供副总控官串行执行，B1 不代跑）：
+   - 基线：`PS2X_GS_COMPARE=1 PS2X_DX11_CMP_DETAIL=1`（验证 compare 升级，默认关）。
+   - 解耦+RUNBATCH：再加 `PS2X_DX11_CMP_DECOUPLE=1 PS2X_DX11_RUNBATCH=1`。
+   - 环：再加 `PS2X_DX11_RING=1`（可 `PS2X_DX11_RING_BYTES=8388608`）。
+   - 建议短窗 60–120s 战斗（B5 Q2 建议），并保留 `HW_RT=0`（本轮不涉及 M2）。
+
+---
+
+## 9. 待总指挥/C1 裁定的开放项
+
+1. **F2**：接受“先加窗口末不变量 + atst7 专项计数，下一次实跑定位后再做语义修复”，还是直接给出已知根因/指定修法？（§5）
+2. **INST 模式环适配**：v1 强制 slotCb 基址（不扩 identity VB）是否可接受？还是要求本轮直接把 identity VB 扩到环容量？（§2.5）
+3. **满环回退**：满环时用 UpdateSubresource 回退（可能停顿）而非帧内二次 DISCARD，是否符合“每帧至多 1 次 DISCARD”的口径？（§2.4）
+4. **compareFrames 帧序号字段**：是否允许在 `CMP_DETAIL=0` 时也常驻 `frame=`（增量字段），还是严格放在开关后？（§4）
+5. **环容量默认 8MB** 与峰值估算（≈3.94MB/战斗帧）是否认可；是否需要在 G3 前用更长战斗窗实测 `ringAllocFail_`。
+6. COMPARE 解耦的验收是否以“不引入新差异 + 首差异帧双帧落盘”为准，既有 44–50% 基线差异仍按 B5 裁定冻结、不阻塞性能主线。
+
+（设计稿完，未改源码。）
+
+---
+
+## 附：总指挥裁定与实现回填（2026-12-17 19:14）
+
+设计 Gate 回执 `r9_g2_b1_r92_reply.md`（4 Neon）：**2 处硬伤修正后直接放行编码+编译**。
+
+1. **硬伤①（单位）**：`kPrimStride=80` 是 uint 数，每槽 **320B**；默认环改 **32MiB**（clamp16–64、320B 对齐），`baseBytes/kPrimBytes`。
+2. **硬伤②（DYNAMIC）**：满环溢出改帧内 `Map(WRITE_DISCARD)` 重置（计 `ringMidFrameDiscard`），禁止对 DYNAMIC 用 UpdateSubresource；legacy 回退另置 `ringDiscardPending_`。
+3. 开放项裁定：F2 先插桩（实际已静态根治，见下）；INST 环内强制 slotCb；`frame=` 等严格放 `CMP_DETAIL=1`；8MiB 否决。
+4. **F2 真根因**：`svAlphaCombo_[81]` 对 4 进制索引（最大255）越界，键90 污染 `svAtst_[7]`；已扩 256 并加窗口不变量。详见报告 §14.2。
+5. 编码完成，单 TU `r9b1_r92` **exit=0**（obj 2,126,784B）；编译 Gate `r9_g2_b1_r92_compile_reply.md` 裁定 **PASS，交 C1 静审**。改动 file:line 见报告 §14.3。
+
+===== END FILE =====
+===== FILE: r9_g2_b1_r92_p1_report.md | Size=9403 | Hash=82A5179AAA6A =====
+# R9-2 G2c P1/P2/P3 快补报告（tag `r9b1_r92_p1`）
+
+- 作者：B1
+- 时间：2026-12-17（JST）
+- 依据：总指挥 G2c 裁定 `_diag/r9_g2_c1_r92_reply.md`（核心机制静态 PASS；P1 环计数打印、P2 size-mismatch frame 门控；P3 仅顺手修 2 个 1 行项，其余不动）。
+- 唯一改动文件：`ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`
+- 改后大小/时间：**267,797 B，mtime 2026-12-17 19:53:14**（R9-2 后为 265,242 B / 19:14:02）。
+- 新增 `.cpp` 注释均为英文。
+
+---
+
+## 1. 改动清单（行号以当前磁盘文件为准）
+
+### 1.1 P1：`ringActive_` 时在 `[dx11:upd_diag]` 追加环字段
+
+位置：`updWindowPrint()`，cpp:5652-5671（构造后缀）、格式串 cpp:5683 一带、参数 cpp:5692。
+
+- 新增局部 `char ringDiag[256]`；仅当 `ringActive_` 时 `snprintf` 五个**进程生命周期累计**计数：
+  `ringRuns / ringAllocFail / ringMidFrameDiscard / ringLegacyDiscard / ringBytesUsed`。
+- `[dx11:upd_diag]` 格式串末尾由 `slotFails=%llu\n` 改为 `slotFails=%llu%s\n`，末参传 `ringDiag`。
+- `ringActive_==false`（默认，RING 关）时 `ringDiag=""`，**整行与旧格式逐字符一致**；不新增窗口差分成员（C1 只要求“现有只增不打印”的计数能打印；累计值每窗重复打印，单调可查）。
+
+```diff
++            // R9-2 P1: ring counters are process-lifetime cumulative. Append
++            // them only while the ring is active so non-ring runs keep the
++            // exact original upd_diag line (empty suffix).
++            char ringDiag[256];
++            ringDiag[0] = '\0';
++            if (ringActive_)
++            {
++                std::snprintf(ringDiag, sizeof(ringDiag),
++                              " ringRuns=%llu ringAllocFail=%llu "
++                              "ringMidFrameDiscard=%llu ringLegacyDiscard=%llu "
++                              "ringBytesUsed=%llu",
++                              static_cast<unsigned long long>(ringRuns_),
++                              static_cast<unsigned long long>(ringAllocFail_),
++                              static_cast<unsigned long long>(ringMidFrameDiscard_),
++                              static_cast<unsigned long long>(ringLegacyDiscard_),
++                              static_cast<unsigned long long>(ringBytesUsed_));
++            }
+```
+格式/参数：
+```diff
+-                "legacyUploads=%llu dynMapFails=%llu slotFails=%llu\n",
++                "legacyUploads=%llu dynMapFails=%llu slotFails=%llu%s\n",
+...
+                 static_cast<unsigned long long>(dynMapFails),
+-                static_cast<unsigned long long>(slotFails));
++                static_cast<unsigned long long>(slotFails),
++                ringDiag);
+```
+
+> 说明：C1 给的是“updDiag 或周期 dump”二选一；本补选 updDiag（G3 性能窗常开 `UPD_DIAG`）。五个计数器均为既有 `mutable uint64_t` 成员（cpp:4394-4399），无新增状态。
+
+### 1.2 P2：size-mismatch 的 `frame=%llu` 移入 `cmpDetail_` 门内
+
+位置：`compareFrames()`，cpp:2971-2989。
+
+- `CMP_DETAIL=0`（默认）时恢复 R9-2 之前的无帧号格式：`[dx11cmp] size mismatch %ux%u vs %ux%u`。
+- `CMP_DETAIL=1` 时才打印 `frame=%llu size mismatch ...`。
+- 该早退分支在 `if(!cmpDetail_)` 通用比较块之前，故必须单独门控（不能依赖后面的 detail 分支）。
+
+```diff
+             if (a.width != b.width || a.height != b.height || a.pixels.size() != b.pixels.size())
+             {
+-                ps2xSafeLog( "[dx11cmp] frame=%llu size mismatch %ux%u vs %ux%u\n",
+-                            static_cast<unsigned long long>(frameNo),
+-                            a.width, a.height, b.width, b.height);
++                // R9-2 P2: the frame prefix is only emitted in detailed mode so
++                // the default CMP_DETAIL=0 log keeps its original format.
++                if (cmpDetail_)
++                    ps2xSafeLog("[dx11cmp] frame=%llu size mismatch %ux%u vs %ux%u\n",
++                                static_cast<unsigned long long>(frameNo),
++                                a.width, a.height, b.width, b.height);
++                else
++                    ps2xSafeLog("[dx11cmp] size mismatch %ux%u vs %ux%u\n",
++                                a.width, a.height, b.width, b.height);
+                 return;
+             }
+```
+
+### 1.3 P3 顺手修①：`ringDiscardPending_` 清除移到 Map/Unmap 成功后
+
+位置：`uploadRunSlots()` ring 分支。
+
+- 旧代码在 `if(doDiscard){ ringWriteBytes_=0; ringFrameId_=frameId; ringDiscardPending_=false; }`（Map 之前）就清标志；若随后 `Map` 失败（cpp:4255 一带 `return -1`），标志已被误清，下一次同帧重试可能不再 DISCARD。
+- 现：Map 前只复位 `ringWriteBytes_/ringFrameId_`；在 `Unmap` 成功后（cpp:4273-4275）才 `ringDiscardPending_=false`。Map 失败路径保持 pending=true，下次重试仍走 DISCARD。
+
+```diff
+                 if (doDiscard)
+                 {
+                     ringWriteBytes_ = 0;
+                     ringFrameId_ = frameId;
+-                    ringDiscardPending_ = false;
++                    // R9-2 P3: ringDiscardPending_ is cleared only after the
++                    // Map/Unmap succeeds below; a failed Map must keep the
++                    // pending DISCARD so the next attempt renames again.
+                 }
+...
+                 g_dx.ctx->Unmap(g_dx.primsBuf, 0);
++                // Map/Unmap succeeded: the DISCARD rename is now committed.
++                ringDiscardPending_ = false;
+                 ringWriteBytes_ += bytes;
+```
+
+### 1.4 P3 顺手修②：非法 `PS2X_DX11_RING_BYTES` 回退默认 32 MiB
+
+位置：init 环境解析，cpp:2061-2083。
+
+- 旧代码 `strtoull` 不校验：非法串/0 得到 0，再被 `clamp` 到 16 MiB 下限（静默改默认）。
+- 现：用 `endptr` 严格解析（容忍尾部空格）；**无数字、尾部垃圾、或解析为 0** 时打印一行 warning 并保持 32 MiB 默认；合法数值仍按既有策略 clamp 到 [16,64] MiB 并按 320B 对齐。
+
+```diff
+-            uint64_t ringBytes = 32ull * 1024ull * 1024ull; // 32 MiB default
+-            if (const char *rbs = std::getenv("PS2X_DX11_RING_BYTES"); rbs && rbs[0])
+-                ringBytes = std::strtoull(rbs, nullptr, 10);
++            constexpr uint64_t kRingDefaultBytes = 32ull * 1024ull * 1024ull;
++            uint64_t ringBytes = kRingDefaultBytes; // 32 MiB default
++            if (const char *rbs = std::getenv("PS2X_DX11_RING_BYTES"); rbs && rbs[0])
++            {
++                char *endp = nullptr;
++                const unsigned long long parsed = std::strtoull(rbs, &endp, 10);
++                while (endp && *endp == ' ')
++                    ++endp; // tolerate trailing spaces
++                // Malformed (no digits / trailing junk) or zero keeps the 32 MiB
++                // default instead of being clamped down to the 16 MiB floor.
++                if (endp == rbs || *endp != '\0' || parsed == 0ull)
++                {
++                    ps2xSafeLog("[dx11] invalid PS2X_DX11_RING_BYTES='%s'; "
++                                "using default 32 MiB\n", rbs);
++                    ringBytes = kRingDefaultBytes;
++                }
++                else
++                {
++                    ringBytes = static_cast<uint64_t>(parsed);
++                }
++            }
+             ringBytes = std::clamp<uint64_t>(ringBytes,
+                                              16ull * 1024ull * 1024ull,
+                                              64ull * 1024ull * 1024ull);
+```
+
+> 说明：合法但越界（如 8 MiB / 100 MiB）仍按 G1.5/R9-2 既定 clamp 策略处理；本次只把“非法/0 被 clamp 成 16 MiB”改为回退 32 MiB。若 C1/总指挥希望“任何越界值都回退 32 MiB 而非 clamp”，请明示，我再改一行判定。
+
+### 1.5 未动项（按裁定）
+
+- `DISPLAY` 自动解码、dump 失败日志、`inert` 标注等其余 P3 本轮不动。
+- 未改任何渲染/环上传/COMPARE 解耦逻辑；`CMP_DETAIL=0` 下 compareFrames 与 upd_diag（非环）输出均保持原样。
+
+---
+
+## 2. 编译证据（单 TU）
+
+命令：
+
+```powershell
+pwsh -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 `
+  -Src C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp `
+  -Tag r9b1_r92_p1
+```
+
+原始退出行（stdout 末行）：
+
+```
+exit=0
+```
+
+产物：
+
+- obj：`C:\Users\nb\Desktop\zhz3\_diag\r7_r9b1_r92_p1.obj`，**2,128,685 B**，mtime **2026-12-17 19:53:37**。
+- 日志：`C:\Users\nb\Desktop\zhz3\_diag\r7_r9b1_r92_p1_compile.log`（同目录另有 `r9b1_r92_p1_compile.log` 为 Tee 副本）。
+- error：**0**。
+- warning：仅 2 条既有 C4819（cpp:1、cpp:2586，代码页 936 字符提示，R9-2 编译时即存在；非本次新增）。
+
+---
+
+## 3. 状态与下一步
+
+- 待 C1 1 分钟快核；通过后由副总控官放行整树构建 + G3 实跑。
+- 本补未做整树构建/跑游戏/git（遵守约束）。
+- M2 G2a 设计稿与 agx 提示词已完成（`r9_g2_b1_m2_design.md`、`r9_g2_b1_m2_prompt.md`）；agx 发送遇服务端 1060/TLS 瞬时错误，正在退避重试，回执 `r9_g2_b1_m2_reply.md` 生成后另行回报。M2 编码仍须等 C1 G2c 结论 + 副总控官编码指令。
+
+===== END FILE =====

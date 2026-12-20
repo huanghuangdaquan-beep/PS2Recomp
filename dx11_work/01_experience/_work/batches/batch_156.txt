@@ -1,0 +1,217 @@
+﻿===== FILE: r9_g2_c1_m2_preaudit.md | Size=24553 | Hash=B46EA71442AD =====
+# R9-1 HW_RT M2 G2a 设计稿 C1 只读预审（非 gate）
+
+- 审查人：C1（红队，只读）
+- 日期：2026-12-17（JST）
+- 对象：`_diag/r9_g2_b1_m2_design.md`（420 行 / 43,995B，B1 只设计不改码）
+- 对照：C1 `r9_c1_review_g1.md` §8.8 P0 六条（L482-488）、§1.1 坑①-⑤；C1 `r9_g2_c1_review_g1.md` §8.8（L196-203）、§11（R9-2 G2c）、§11.7（p1 快核）
+- 源码基线：`ps2_dx11_gs_backend.cpp` p1 后 267,797B / mtime 2026-12-17 19:53:14 / SHA256 `742CE550…61577`（行号为当前磁盘行号；B1 编码时以符号名重定位）
+- 方法：通读设计全文 + 对最承重的 12 处源码原行逐条复核（shade/rmw、VS/PS、pull/resolve/init/activate、flush HW 分支、hwEvaluate、survey 谓词、启动行）。未改任何源码/脚本，未跑游戏/构建。
+
+## 0. 一句话结论
+
+**设计整体扎实、默认关/回退/计数/未验证项都诚实，P0-1..P0-6 在“方案层”均有对应；但有 2 项若按现文编码会直接产生系统性深度错误或与 UAV 分叉（A：SV_Depth 与 WriteMask 混淆；B：ZTE=0 状态机自相矛盾），另有 6 项编码时必须落实的不变量（C-H）。建议 B1 先出设计修订（或总指挥书面确认 A/B 的处理口径）再进入编码；C1 正式 G2c 静审在编码后进行。本件是预审，不是放行 gate，不替代总指挥 agx 裁定。**
+
+---
+
+## 1. P0 六条闭环对照（方案层）
+
+| P0（r9_c1 §8.8） | 设计对应 | C1 复核 | 残留 |
+|---|---|---|---|
+| 1 UAV→HW 页交接 + 深度页初始化 | §4 P0-1（pull 交集、depth init/resolve、FBP/ZBP、失败回退） | 方向正确；现网确无同 FBP 的 UAV→HW pull（`activateHwTarget` 同目标早退 `:3669-3671`，`initHwPagesForBatch` 只读 host `:3722`），depth 页确无（仅 `batchColor_` `:3705`；HW 后只 `hwOwned_.orWith(batchColor_)` `:4092`，`batchZ_` 不并入） | **C**：pull 合并优先级/页集/Z swizzle 未写清 |
+| 2 Z24→D32F、w=1、noperspective/Q、像素中心 | §4 P0-2、§6.1（M2-a 保留 PS 双精度 z，输出 SV_Depth；M2-b 真实 VS 独立开关） | M2-a 路线正确，`zv` 来自 PS 双精度插值+`+0.5` 截断（`:1263-1268`），`float(zv)/2^24` 对 <2^24 整数精确 | **A**（SV_Depth 输出条件写错）、**M**（EE→double→slot 转换链未证）；像素中心/边缘留 M2-b + COMPARE，可接受 |
+| 3 ZTST 方向 + ZTE | §4 P0-3、§6.3（手册引用 + UAV 原行 + D3D 映射） | 方向映射与 UAV 一致（`zmethod==2→zv>=storedZ`、`>=3→zv>storedZ` `:1136`），手册来源已给 | **B**：ZTE=0 处理自相矛盾，必须先定口径；G3 参考帧 COMPARE 仍为硬门槛 |
+| 4 AFAIL/ABE/ALPHA | §4 P0-4、§3.2（四态表、kind1 PS 整数混合方案 A、选择器 2/3、FIX、PABE/FBA 排除） | 整数公式与 UAV 逐字一致（`:1151-1165`）；FB_ONLY 时 `writesFb=true`（`:1352`+`:1362`），HW PS 不会误 discard（`:1748-1749`） | **E**（目标色拷贝的页序/刷新/alpha 输出）；ZB_ONLY/RGB_ONLY/非 ALWAYS FB_ONLY 回退正确 |
+| 5 ring 同步/越界/槽位 | §4 P0-5、§11.1（R9-2 已闭环，M2 仅适配） | R9-2 G2c 已 PASS（本报告 §11.2）；环内 `g_instMode=0`、slotCb 基址、失败重放均在 | 编码时核对 `bindHwState` identity VB 绑定（`:3807-3811`）与 `g_instMode` 一致；无新环逻辑 |
+| 6 B2 包末 flush/run 合并顺序 | §4 P0-6（仅接口约束，B2 ZPKT_DEFER 未编码） | 设计明确“B2 静审发现顺序缺口则 M2 暂停对接”，未越界假设 | 待 B2 PERSIST_RUN/ZPKT_DEFER 编码后 C1 复审；present/host 自 flush 屏障需在 COMPARE 验证 |
+
+---
+
+## 2. 必须在编码前修正的设计缺陷
+
+### A（高，正确性）：深度测试开启时 PS 必须输出 SV_Depth；WriteMask=ZERO 只抑制写深，不抑制测试取深度
+
+设计 §6.3 第 3 条对唯一新增规则 `ATE1/ATST0/AFail1` 写：
+
+> “`DepthEnable=TRUE`（按 ZTE；若 ZTE=0 则 FALSE）、`Func` 按 ZTST、`WriteMask=ZERO`；PS 不 discard、**不写 SV_Depth（或写了也被 mask 忽略——二选一，建议不写以保持 early/late 语义清晰）**。”
+
+**“写了也被 mask 忽略 / 建议不写”是错的，且会在非 ALWAYS 的 ZTST 下画错。** 证据链：
+
+1. bbox 四边形 VS 的 z 恒为 0、w=1：`o.pos = float4(p.x / 1024.0 - 1.0, 1.0 - p.y / 1024.0, 0.0, 1.0);`（`ps2_dx11_gs_backend.cpp:722`）。
+2. 现 HW PS 只输出颜色、**没有 SV_Depth**：`float4 main(...) : SV_Target0`（`:1742`），函数体仅 `if(!p.writesFb) discard;` 后 `return outc;`（`:1748-1755`）。
+3. D3D11 语义：`DepthEnable=TRUE` 且 PS 不写 `SV_Depth` 时，深度测试使用**光栅化器从 SV_Position 插值出的深度**——本路径即常量 0；`DepthWriteMask=ZERO` 只阻止 DSV 写入，**不阻止深度测试读取该深度**。
+4. UAV 侧该像素的深度比较在颜色写入之前：`if (zmethod==2u) zpass=(zv>=storedZ); else if(zmethod>=3u) zpass=(zv>storedZ);`（`:1136`），`if(!zpass) return;`（`:1138-1141`），即深度失败像素不写颜色。`zv` 是 PS 双精度插值+取整结果（`:1263-1268`），不是 0。
+
+**后果**：若该规则批次的 ZTST 为 GEQUAL/GREATER（或任何非 ALWAYS），硬件会拿 z=0 与 DSV 比较，绝大多数像素被错误拒绝（GEQUAL 下 `0>=storedZ` 仅在 storedZ=0 时成立），表现为整批颜色丢失/闪烁；这不是 1-ULP 边缘差异，而是系统性错误，G3 双帧会立刻暴露，但按现稿编码必然返工。
+
+**正确口径（请 B1 写进设计 v2 与编码注释）**：
+
+- 只要该 draw 的 `DepthEnable=TRUE`，PS 就必须输出 `SV_Depth = float(p.zv)/16777216.0f`（M2-a），与 `DepthWriteMask` 无关；`WriteMask=ZERO` 仅表示不回写 DSV。
+- 仅当 `DepthEnable=FALSE`（如 ZTST=ALWAYS 且不写深、或按 B 项最终口径关闭测试）时，才允许 PS 不输出 SV_Depth（此时光栅 z=0 不参与任何测试）。
+- KEEP（`ATE1/ATST0/AFAIL0`）路径是 `shade()` 提前返回 false（`:1363-1364`）→ PS discard，不写色也不写深，与“不输出 SV_Depth”不冲突（discard 像素不产生深度写）。
+- 若 G3 实测证明该联合规则的 ZTST 恒为 ALWAYS，则可走“深度关闭 + 不输出 SV_Depth”的简化子集，但这必须由**按 ZTST 分桶的联合命中计数**证明，不能在设计里默认假设。
+
+### B（高，内部矛盾）：ZTE=0 时“DepthEnable=FALSE”与“先对齐 UAV 现状”不能同时成立
+
+设计 §P0-3 已查到 UAV `rmw` “未见显式 ZTE 判断”，并决定“M2 先与 UAV 现状对齐（即不额外加 ZTE 短路）”；但 §6.3 状态机又写：
+
+> “`ZTE=0` 或 `ZTST=ALWAYS(1)` 且无深度写：`DepthEnable=FALSE, WriteMask=ZERO, Func=ALWAYS`（M1 现状）。”
+
+C1 复核确认：**UAV 像素写路径完全不读 ZTE**。全文件 `zte` 仅出现在 survey 解码（`:350`）、直方图（`:5072`）、打印（`:5310-5314`）、复位（`:5587`）；`rmw` 的深度测试只看 `zmethod`（`:1131-1137`），深度写只看 `writeDepth && (flags&F_ZMASK)==0`（`:1188`，`F_ZMASK` 由 `ctx.zbuf.zmask` 置位 `:3107`）。即：
+
+- 若 `ZTE=0` 但 `ZTST=GEQUAL/GREATER`，UAV **仍做比较并可能拒绝像素**；
+- 若 `ZTE=0` 且 `ZTST=ALWAYS`，UAV 仍可能在 `ZMSK=0` 时写深度（`:1188`）。
+
+而 §6.3 的 `ZTE=0 → DepthEnable=FALSE` 会让 HW 既不比较也不写深，与上述 UAV 行为分叉。设计 §12.1-5 把它列为“疑似既有不一致、待独立确认”，但 §6.3 又把“ZTE=0 关深度”写成确定状态机，**两处口径冲突**。
+
+**编码前必须二选一（建议总指挥裁定）**：
+
+1. **先证伪/证实状态层保证**：查 `fillPrimFields`/GS 状态下发是否在 `ZTE=0` 时强制 `ZTST=ALWAYS`（或游戏数据是否从不出现 `ZTE=0 + 非 ALWAYS`）。若有保证且有实跑分布支撑，可按 `ZTE=0→DepthEnable=FALSE` 实现，并在设计中补“保证来源 + 实测计数”。
+2. **若不能证明**：M2 HW 必须**忠实复刻 UAV 现状**——`DepthEnable` 由 ZTST（`zmethod`）决定，而不是 ZTE；`ZTE=0` 不额外关测试；深度写按 `!ZMSK` 与 AFAIL 分类决定。同时把“UAV 忽略 ZTE”登记为独立 P1（疑似既有 bug），COMPARE 验证后再决定是否统一修正，**不得在 M2 内擅自改 UAV 语义**。
+
+另需明确：`ZTE=0/ZTST=ALWAYS/ZMSK=0` 时 UAV 会写深度，而 M1 D3D 状态是 `DepthEnable=FALSE + WriteMask=ZERO`（`:1950-1954`），M1 靠 `hwEvaluate` 要求 `ZMSK=1`（见 F）把这种情况挡在外面；M2 放开深度写后，该组合的 DSV 写掩码/初始化/resolve 必须一并定义，不能只处理“测试”不处理“写”。
+
+---
+
+## 3. 编码时必须落实的不变量（P1）
+
+### C：UAV→HW 页交接的合并优先级、同 FBP 入口、Z 页几何
+
+1. **pullGpu 内 resolve 与 UAV 页拷贝的先后/覆盖**：`pullGpu()` 先 `resolveHwRt()`（`:2878-2879`），随后 `CopyResource` 整纹理并仅把 `gpuColor_/gpuZ_` 页 memcpy 进 host（`:2885-2907`），最后清空 `gpuColor_/gpuZ_`（`:2909-2910`）。若某页同时在 `hwOwned_`（刚 resolve 成 HW 结果）和残留 `gpuColor_`（旧 UAV 写）中，memcpy 会用 vram 里的旧 UAV 数据**覆盖刚 resolve 的 HW host 值**。设计 §P0-1 只说“先 pullGpu 再 init”，未写这一合并优先级。
+   - 有利点：M2 在 UAV→HW 入口主动 pull 后会清空 `gpuColor_/gpuZ_`（`:2909-2910`），可消除“HW 绘制前”的残留；但必须保证**每个 UAV→HW 切换点**都执行该 pull，尤其是同 FBP 时 `activateHwTarget()` 早退（`:3669-3671` 只比 fbp/fbw/fpsm，不触发 resolve/pull），以及 `flushPending` HW 分支（`:4027-4029`）当前只 `activate+init`、不 pull。
+   - 建议把不变量写成断言/注释：**进入 HW 绘制前，本批 `batchColor_|batchZ_` 与 `gpuColor_|gpuZ_` 的交集必须已被 pull 清空；pull 之后、HW draw 之前不得再有 UAV 写**。若 pull 的 Map 失败（`:2888-2900`），本批回退 UAV（设计已列），不得带陈旧 host 初始化 RTV/DSV。
+2. **触发页集要含 Z**：`needPages = batchColor_|batchZ_` 与 `gpuColor_|gpuZ_` 求交；`batchZ_` 已在填充成功路径按 `pagesForRect(..., zbp<<5, fbw, zpsm, ...)` 生成（`:4174-4175`、`:4355-4356`），UAV 路径也会并入 `gpuZ_`（`:4100`），可直接复用。
+3. **Z 页初始化/回写不是“与 color 同构”**：color 初始化是 C32 64×32、`ReadVram(fbp<<5, fbw, x,y)` 后逐行 `UpdateSubresource`（`:3713-3726`）；Z24/Z32 的 PSM、字节布局、swizzle、行宽与 color 不同，`resolveHwRt` 现有回写循环也是按 C32 写死（`:3754-3773`）。必须为 Z 单独实现读/写与 24/32 位打包（Z24 每像素 3 字节、Z32 4 字节），不能套用 color 的 `uint32_t` 行拷贝。Z 页 `fbw` 用帧宽、`zpsm` 用 `ctx.zbuf.psm`（设计 §P0-1 已提，编码时落实）。
+4. **FBP/ZBP 切换**：`activateHwTarget` 现仅在 FBP 变化时 `resolveHwRt()+pushGpu()`（`:3672-3680`），同 FBP 不同 ZBP 会早退；M2 必须把 ZBP 变化纳入“旧 Z 页 resolve + 新 Z 页初始化”，并在切换前确保旧 DSV 内容已回 host。
+
+### D：Z32 高字节目前没有实测字段，w2 的 `!z32hi` 对 Z32 不生效
+
+- 现有 `z32hi` 只在 `f.zpsm==48u`（Z24）时采样顶点 z 的高 8 位（`:413-424`），打印也只在 psm48（`:5086`）；它实质是“Z24 顶点 z 越界/脏高位”检查。对 `zpsm==49`（Z32）**从不置位**。
+- 而 `surveyW2` 的谓词是 `(zpsm==48||zpsm==49) && !f.z32hi`（`:591-592`），因此对 Z32 而言 `!z32hi` 恒真，**当前没有任何 Z32 高字节证据**。设计 §6.2“survey 已记录 z32hi、w2 要求 !z32hi”对 Z32 是不准确的；§12.2 虽把“Z32 高字节语义”列为未验证，但 §3.1/§6.2 的措辞容易让 B1 误以为已有覆盖。
+- 编码要求：① 在 survey 增加真正的 Z32（psm49）高字节/模板位统计（顶点 z 与/或 Z 缓冲读回），或在设计中明确“Z32 首版一律保守拒绝、且无实跑分布”；② `hwEvaluate` 目前只拿 `GSDrawState`（`:3486`），拿不到 `SurveyFeat.z32hi`，若要在 HW 资格里拒绝 Z32 高位，需在 `hwEvaluate` 内自行解码顶点 z（或经 `noteHwEligibility` 传入），不能假设 survey 字段自动可用；③ Z32 高 8 位究竟是有效深度还是模板/保留位，需手册+实跑双证据，未证实前保持拒绝。
+
+### E：kind1 PS 内混合的目标色拷贝必须保证“页序、刷新、alpha 输出”
+
+1. **拷贝源时点**：方案 A（PS 内整数混合 + 目标页复制为只读 SRV、`BlendEnable=FALSE`）方向正确，整数公式与 UAV 一致（`:1160-1167`）。但 SRV 拷贝必须发生在 **UAV→HW pull 完成、且本批之前所有 HW 子批的 RTV 结果都已落盘之后**；若同一 run 内多个 kind1 子批因页重叠/满批被 flush 拆开，后一子批的混合源必须在其 draw 前从当前 RTV 重新 `CopySubresourceRegion` 刷新（不能只在 run 开始拷一次）。
+2. **资源别名**：同一纹理不能同时作为 RTV 与 SRV 绑定；需独立的 blend-source 纹理（或 staging 拷贝），拷贝用 `CopyResource/CopySubresourceRegion`（GPU 拷贝，不违反 RTV 绑定），PS 用 `Load` 按 `SV_Position` 整数坐标取目标色。
+3. **alpha 输出**：UAV 混合循环只改 RGB（`:1160-1167`），像素 alpha 仍取源 `a`（`:1177`），`writeAlpha=true` 时写回；FBA/PABE 已被白名单排除（`:563`、`:3522-3531`），但 PS 必须保留“alpha 不参与 RGB 混合公式、最终 alpha=源 a（或 FBA 置位，若未来放开）”的语义，不能把混合后的 RGB 当 alpha。
+4. **整数顺序**：`((A-B)*cAlpha)>>7` 后 `+D` 再 `clampU8`（`:1165`），`cAlpha` 对 `csel=0/1/2(含3)` 分别为 `a/da/fix`（`:1154`），A/B/D 的 2/3 均映射 0（`:1162-1164`）；不得提前把 `a` 归一到 [0,1] 用浮点，也不得把 `>>7` 改成 `/255`。
+
+### F：hwEvaluate 新谓词必须从原始 TEST/状态解码，且纠正设计里的 `!zmask` 笔误
+
+1. 设计 §2 表把 M1 深度条件写成“`!zmask && ztst==ALWAYS`”，**与代码相反**：实际是 `if (!ctx.zbuf.zmask || ztst != 1u) reject;`（`:3506-3511`），即要求 `ZMSK=1`（深度写被屏蔽）且 `ZTST=ALWAYS`；UAV 写深门是 `writeDepth && (flags&F_ZMASK)==0`（`:1188`，`F_ZMASK` 置位 `:3107`）。编码 M2 深度状态机时以 UAV 原行为准（`ZMSK=0` 才写深），不要照抄设计文档的 `!zmask`。
+2. 现有 `surveyAtstRule`（`:545-556`）与 `surveyW2`（`:588-595`）**尚未包含** `(ate1,atst0,afail1)` 这个唯一新增 FB_ONLY 析取项；M2 需同时改 survey 谓词（或新增独立联合计数）与 `hwEvaluate`，并保证“可执行资格”和“覆盖率预测”口径分离（设计 §3.1 注已意识到 survey 不含 ZTST/ZMSK/ZTE，C1 确认 `surveyW2` 确实只看 zpsm/z32hi/tex/ATST/ABE/safety，**不能把 96.72% 当成可 HW 绘制比例**）。
+3. `hwEvaluate` 现仅在填充成功路径被 `noteHwEligibility` 调用（`:4177`、`:4358`），fill 失败/`SKIP_EMPTY` 不调；新增的 `(ate,atst,afail)` 联合计数若要覆盖“整批因此规则走 HW”，需在批次 flush 时按同态键聚合，不能只在 per-prim 计数后推断批次。
+
+### G：启动行必须门控，默认路径逐字节不变
+
+设计 §9 写“启动行追加 `hwRtM2/depth/blend/realTri/pageCopy` 字段（默认 0，纯增量）”。但 R9-2 的既定做法是**仅在任一新开关开启时才追加后缀**（`:2173-2189` 注释“Keep the baseline init line byte-identical when every switch is unset”，R9-2 后缀门控 `:2190-2199`）。若 M2 无条件追加，`HW_RT=0` 且所有 M2 开关未设时启动行也会变，违反“默认关/逐字节不变”红线，也会破坏 B5 既有正则。要求：M2 字段仅在 `HW_RT_M2=1`（或 depth/blend/realTri/pageCopy 任一显式设置）时追加；`HW_RT=1,M2=0` 时启动行与当前 M1 完全一致。
+
+### H：批次同态键要补全，RUNBATCH 同态假设需验证
+
+- 现 `noteHwEligibility` 批次一致性只校验 fbp/fbw/fpsm/scissor（设计 §2 引 `:3593-3618`，C1 见 `hwEvaluate` 内单 prim 判定与 `noteHwEligibility` 聚合）。M2 放开深度/混合/alpha 后，同一次 Draw 只能有一套 OM/深度/混合状态，必须把 `zbp/zpsm、zte/ztst/zmask、ate/atst/afail、abe/alphaKind 及 csel/asel/bsel/dsel/fix、fge/colclamp/dthe/fbmsk/date/pabe/fba、tex 配置` 纳入键；任一变化先 flush 再开新批，否则整批回退 UAV（设计 §8 已列，编码时落实到 flush 决策）。
+- RUNBATCH 路径“同一 `GSDrawState`、run 由状态 serial 变化 flush”的假设需在编码时用 serial 变化点（含 TEST/ALPHA/ZBUF 寄存器写）核对；若存在 run 内状态翻转，必须在翻转处强制 flush，不能依赖“run 内恒定”。
+- kind1 目标色拷贝的页集随批次同态；跨混合状态变化的子批必须各自刷新 SRV（与 E1 联动）。
+
+---
+
+## 4. P2/P3 实现细节（不阻塞设计定稿，编码时核对）
+
+- **I. DSV 初始化的 D3D11 绑定/同步**：`UpdateSubresource(hwDepthTex,...)` 前确保 DSV 未被 OM 绑定且无在途 GPU 写（必要时 `unbindGpuState()`，color 路径在 `resolveHwRt` 用了 `unbindGpuState()` `:3745`，但 `initHwPagesForBatch` 的 `UpdateSubresource` `:3725` 前未见 unbind）；若调试层报“资源仍绑定/在途”，改用 staging + `CopySubresourceRegion`。DSV 不做整纹理 Clear（避免清掉未初始化页），只初始化 `batchZ_` 页（设计 §6.4 正确）。
+- **J. 全 KEEP 批与 SKIP_EMPTY 的 resolve 记账**：`ATE1/ATST0/AFAIL0` 时 `shade()` 返回 false（`:1363-1364`），HW PS discard；但 flush 后 HW 分支仍 `hwOwned_.orWith(batchColor_)`（`:4092`），可能对“实际无写入”的页触发一次 resolve/hostNewer。建议对“整批无任何颜色/深度写入”的批不置 `hwOwned_`/不计 resolve（或接受冗余 resolve 但在计数中区分）。另需确认 `SKIP_EMPTY=4`（bit3）命中时不进入 `pagesForRect`/不触发 flush 后的 HW→UAV resolve（设计 §7.1 要求加 `skipEmptyNoResolve` 计数/断言；C1 见 `pagesForRect(batchZ_...)` 在 `:4174-4175` 与 `:4355-4356`，需确认它们只在填充成功路径）。
+- **K. 子开关默认值措辞**：§9 表中 `HW_RT_DEPTH=1`、`HW_RT_BLEND=1`（“仅 M2=1 时生效”）与同节“所有新开关默认 0”的铁律字面冲突。建议明确为“env 默认 0；当 `HW_RT_M2=1` 且未显式设置时，depth/blend 视为开启（M2 全量）”，或直接把 env 默认写成 1 并在文档注明“M2=0 时惰性”，由总指挥书面确认；C1 倾向后者语义但保留“默认行为不变”的实质（M2 总开关默认 0）。
+- **L. COMPARE 验收口径**：设计 §11.2 拒绝在 B5 既有 44–50% 基线未归因前宣称“零差异/完全等价”，C1 同意；HW↔UAV 应做同场景两跑 A/B（`HW_RT=0` vs `HW_RT=1 M2=1`，均带 `CMP_DECOUPLE/CMP_DETAIL/RUNBATCH`），以首差异帧归因到深度/混合/页交接/插值之一为闭环。R9-2 的 `CMP_DETAIL` 双帧落盘可直接复用。
+- **M. Z 转换链证据（P0-2 残留）**：`EE→GSVertex.z(double)→slot（Z0..Z5 双精度位）→shade 插值→+0.5 截断`（`:1263-1268`）这条链的“无移位/无扩展/无符号错误”仍需补源码证据（设计 §12.2 已列）。M2-a 必须直接用 shade 产出的 `zv`，不得在 VS 重新插值或对 `zv` 再做 `<<8`/掩码；Z24 归一 `float(zv)/16777216.0f` 仅在 `zv<2^24` 时精确，配合 D 的 Z24 高位检查。
+- **N. 联合命中计数口径**：`hwWinNeverFbOnly_`（prim）与 `...Batch_`（批）应在 `hwEvaluate`/批次 flush 两处分别统计；G1.5 的 78,332/90,898=86% 是 survey 预测（且 survey 谓词当前不含该析取项，见 F2），不得写成实测；窗口复位挂 survey 窗口（`:5587` 一带）或独立 hwrt 窗口，字段追加不改旧键顺序（B5 正则兼容）。
+- **O. 环内 identity VB**：`bindHwState` 在 `instSlotActive_ && slotInputLayout && slotInstBuf` 时仍可能绑 identity VB（设计 §P0-5 引 `:3801-3808`，C1 见 `:3807-3811` 仅绑 slotCb，identity VB 绑定在其后）；环内 `g_instMode=0` 时 VS 走 `iid+g_slotBase`（`:1696` 一带），需确认 identity VB 不被 VS 读取（无害）或清理，避免误导。
+
+---
+
+## 5. 给总指挥/副总控的待裁定项
+
+1. **A（SV_Depth）**：确认“深度测试开启即输出 SV_Depth、WriteMask 仅控写深”为 M2 强制实现；若游戏数据证明该规则 ZTST 恒 ALWAYS，可走简化关闭路径，但需联合 ZTST 分桶计数支撑。
+2. **B（ZTE=0）**：选择“状态层保证 + 实测”或“忠实复刻 UAV（ZTE 不短路）+ 独立 P1”；在裁定前 B1 不应把 `ZTE=0→DepthEnable=FALSE` 写进代码。
+3. **D（Z32）**：首版是否接受“Z32 一律保守回退 + 补真实高位统计”，以及 Z32 高字节语义的手册/实跑证据责任人。
+4. **E/K**：kind1 默认走 PS 整数混合（方案 A）还是允许 D3D 固定混合近似（需书面接受 1 级偏差）；depth/blend 子开关默认值措辞。
+5. **编码时机**：按设计 §12.3-7，agx 获“对”不等于编码授权；仍需副总控编码指令，且 R9-2 已过 C1 G2c（§11）、整树构建 exit=0（r7_build_main_6），M2 可进入编码排队，但编码后须 C1 正式 G2c 静审（重点：A/B/C/E/F/H 与默认关）。
+
+## 6. 网络/回执状态
+
+- 2026-12-17 20:xx JST 探测：`Test-NetConnection www.google.com:443` TcpTestSucceeded=True（Ping 不通属正常），agx 网关恢复。
+- 已发短 prompt `r9_g2_c1_m2_prompt.md`（MaxAttempts=1），**attempt=1 成功，3,222B**；回执 `r9_g2_c1_m2_reply.md`，正文两处字面 `实际响应模型: 4 Neon`（L30、L33）。
+
+## 7. 总指挥裁定归档（2026-12-17，回执 `r9_g2_c1_m2_reply.md`，实际响应模型: 4 Neon）
+
+- 总评原句：**“红队预审判『极高价值，成功拦截 3 处致命设计坑』”**。
+- **P1 快核**：“正式确认 PASS，准予副总控官整树构建并进 G3 实测”；另要求 B1 下次改文件时顺手合入 B5 查出的 `ref_` 4 处转发 + 640 stride ~20 行补丁（B1 动作，非 C1）。
+- **A 采纳并强化为硬铁律**：“`DepthEnable=TRUE` 时绝不允许硬件拿常数 `z=0` 做深度测试！”首选真实 3 顶点 VS 直接输出 `float(v.z24)/16777216.0`（w=1 屏幕线性、PS 不写 SV_Depth 以保 Early-Z、WriteMask=ZERO 用精确深度测）；若 v1 暂留 bbox 四边形，则只要 DepthEnable=TRUE（不论 WriteMask）PS 必须无条件输出 SV_Depth。
+  - C1 保留：首选方案的 VS fp32 插值相对 UAV 双精度+`+0.5` 截断（`:1263-1268`）可能有 1-ULP/边缘差异，必须由 `CMP_DETAIL` 双帧验证；若差异不可收敛，回退 bbox+PS 双精度 z+SV_Depth。
+- **B 采纳**：M2 先按 ZTST 与现有 UAV `rmw()` 保持一致，**不加 `ZTE=0→DepthEnable=FALSE` 短路**；另查状态层是否已把 ZTE=0 归一为 ZTST=ALWAYS，若无则“UAV 忽略 ZTE”单记独立 P1，不混入 M2。
+- **E 被总指挥改判（覆盖 C1 方案 A）**：“`kind1` 必须走 D3D11 硬件 `ID3D11BlendState`（`SRC_ALPHA`/`INV_SRC_ALPHA`/`ADD`，PS 输出校正后的 `saturate(As*255.0/128.0)`），严禁拷贝 RT 到 SRV 在 PS 手算 `Cd`！”
+  - C1 保留两点编码前必须验证：① D3D 浮点混合+UNORM 舍入与 UAV 整数 `((A-B)*cAlpha)>>7` 算术右移+`clampU8`（`:1165`）在半值/负值时可能有 1 级差异，须 COMPARE 逐像素确认，系统性差异需书面豁免或另寻保序方案；② 必须用**独立 alpha 混合状态**让 alpha 通道仍写源 `a`（UAV 混合循环只改 RGB、`:1160-1167`，最终 alpha=源 a `:1177`），不能让 SRC_ALPHA/INV_SRC_ALPHA 同时作用于 alpha 通道。
+- **C/F/G/H 全票采纳**：C（pull 不得让旧 gpuColor 覆盖刚 resolve 的 hwOwned、同 FBP 脏时不得早退、Z32 swizzle 复用既有映射严禁套 CT32）；F（修 `!zmask` 笔误）；G（启动行按开关门控）；H（同态键补 zbp/zpsm/zte/ztst/zmask/ate/atst/afail/alpha/tex）。
+- **编码放行**：“暂不直接放行编码”；B1 按 A/B/C/E/F/G/H 出 1 页设计修订回执，经 C1 快速复核无残留硬伤、且副总控下达编码指令后再编码。
+
+（C1 M2 设计预审 + 总指挥裁定归档完，只读，未改源码。）
+
+===== END FILE =====
+===== FILE: r9_g2_c1_persist_check.md | Size=7537 | Hash=E9B58974C52C =====
+# R9-G2 PERSIST_RUN 静态快核（C1，只读）
+
+- 时间：2026-12-17（JST）；对象：`gs_frontend.cpp`（mtime 20:53:24，以磁盘实际行号为准）
+- 依据：总指挥 compile gate 回执 `r9_g2_b2_persist_reply.md`（PASS，交 C1 三项快核）
+- 方法：只读 grep/Read，未改源码、未跑游戏/构建。
+
+## 总结论：**PASS（三项必核 + 默认关/强制禁用/NaN/打印均通过）**，无阻断项；2 条 P3 观察（不阻塞整树构建）。
+
+---
+
+## ① 图像上传写 VRAM 前必 flush —— PASS
+
+调用链：`processGIFPacket`（持 `m_stateMutex`，`:5953`）→ `tryProcessNativeImageUploadPacket`（`:5995`）→ `uploadImageNativeUnlocked`（`:6553`）。
+
+- 快速路径只接受 host→local（`trxdirMode==0`）：`:6617` `if (trxdirMode != 0u || rrw == 0u || rrh == 0u) return false;`，其余方向回退常规路径（同样有 flush）。
+- `uploadImageNativeUnlocked` 先写 4 个设置寄存器（`:6563-6566`，BITBLTBUF/TRXPOS/TRXREG/TRXDIR，均不直接写 VRAM），再 `processImageData`（`:6567`）。
+- **TRXDIR 写寄存器分支在 BeginTransfer 前无条件 flush**：`:7235` `(flushPendingDraws(), m_backend.get())->BeginTransfer(command);`（位于 `if (m_backend)` `:7205` 内；`m_backend` 为空时后续也无 VRAM 写）。
+- **实际图像数据写入前再 flush 一次**：`processImageData` `:7556-7558`
+  `if (gs_r9diag::persistRunActive() && !m_runPrims.empty()) gs_r9diag::persistNoteImage();`
+  `(flushPendingDraws(), m_backend.get())->UploadImage(data, sizeBytes);`
+  即保留的非空 run 在纹理覆盖前一定先 SubmitRun；空 run 时 flush 为 no-op（`flushPendingDraws` 首行 `if (m_runPrims.empty()) return;` `:8537-8538`），计数也正确地只在非空时自增。
+- 结论：`tryProcessNativeImageUploadPacket` 内部唯一的数据写分支（UploadImage）前有 TRXDIR + processImageData 两道 flush，**无漏网写 VRAM 路径**。其余 VRAM 变更入口（WriteVram `:7621`、ClearFramebuffer `:7566/:7572`、BeginTransfer `:7235`、LoadClut `:7055/:7086`、TextureFlush `:7257`、Flush `:7322/:7590`、ReadVram `:7614`、ConsumeLocalToHostBytes `:7578`）均为既有的 `(flushPendingDraws(), …)` 逗号写法，PERSIST 未删除这些屏障。
+
+## ② drawStateEqual + m_stateDirty 覆盖全绘制状态 —— PASS
+
+- `m_stateDirty` 在**每个非顶点寄存器写**后置位：`writeRegisterUnlocked` `:6942-6949`，仅排除 RGBAQ/ST/UV/XYZF2/XYZF3/XYZ2/XYZ3/FOG（`:6944-6946`，纯顶点数据）；另在 `reset()`（`:3714`、`:3753`）与后端初始化（`:7607`）置位。唯一清零点在 `refreshDrawBatch` `:7705-7707`。
+- `refreshDrawBatch` 脏时重建 `nextState`（`:7708-7726`），`drawStateEqual` 相等则不 bump serial（`:7727-7731`），不等则 `++m_stateSerial; batch.state=nextState;`（`:7734-7736`）。PERSIST 跨包保留 run 时，状态翻转经此 serial 变化在 queueDraw 屏障处 flush 旧 run（既有机制，R9-2 已审）。
+- `drawStateEqual`（`:7635-7697`）覆盖：PRIM 全部 9 位（type/iip/tme/fge/abe/aa1/fst/ctxt/fix，`:7639-7647`）；FRAME（fbp/fbw/psm/fbmsk）、ZBUF（zbp/psm/zmask）、SCISSOR、XYOFFSET（`:7648-7660`）；TEX0 全字段（tbp0/tbw/psm/tw/th/tcc/tfx/cbp/cpsm/csm/csa/cld，`:7661-7672`）、TEX1 整字、MIPTBP1/2、CLAMP 整字、ALPHA 整字、TEST 整字、FBA（`:7673-7679`）；TEX A/TEXCLUT、PABE/SCANMSK/DIMX/DTHE/COLCLAMP、FOG RGB、纹理尺寸、linearFilter（`:7680-7696`）。
+- **ALPHAFIX 无遗漏**：它位于 `ctx.alpha` 高 8 位（`gs_frontend.cpp:8651` `(ctx.alpha >> 32) & 0xFF`；后端模板 `ps2_dx11_gs_backend.cpp:3192` 同源），而 `ca.alpha == cb.alpha` 是 64 位整字比较（`:7677`），已覆盖。ZTE/ZTST/ATE/ATST/AFAIL 均在 `test` 整字内（`:7678`）。
+- 结论：绘制相关状态寄存器变化均会置脏并参与 serial/相等判定，未发现 PERSIST 引入的“跨包陈旧状态”缺口。
+
+## ③ 锁序（snapshotVRAM / latchHostPresentationFrame）—— PASS
+
+- `snapshotVRAM`（`:3785-3813`）：仅在 `persistRunActive()` 时先取 `m_stateMutex`（`:3796`）→ `flushDeferredOrdered()`（`:3797`）→ 计数（`:3798`），**块结束即释放 state 锁**（`:3799`），随后才取 `m_backendLifetimeMutex`（`:3804`）。两锁不嵌套；state→backendLifetime 顺序与 setRasterBackend 一致，无 AB-BA。
+- `latchHostPresentationFrame`（`:4138-4164`）：state 锁在 `:4142` 获取，`persistRunActive()` 时 `flushDeferredOrdered()`（`:4161`）+ 计数（`:4162`），**`:4164` 块结束释放**；其后的 frameTick/后端 Flush/Sync/Present 均在 state 锁外，未在持有 state 时再取 backendLifetime。
+- 说明：`flushPendingDraws` 在 state 锁内调用 `m_backend->SubmitRun`（`:8550`）是既有的 state→backend 调用方向，**不获取 `m_backendLifetimeMutex`**（该锁只保护后端指针 swap/存活），故不构成与 setRasterBackend 的反向加锁。
+- 默认关时两段新增逻辑均不进入（`:3794`、`:4159`），锁序与加锁范围与改动前一致。
+
+## 附加项
+
+- **默认关**：`persistOn()` 仅认 `PS2X_GS_PERSIST_RUN=1`（`:588`），默认 false；`persistRunActive()=persistOn()&&!ps2xRdActive()`（`:591-594`）。包末 RAII 仅在 `persistOn()` 时计数，`deferred=false` 时仍无条件 `flushPendingDraws()`（`:5970-5978`），默认路径行为逐字节不变。
+- **RD 强制禁用**：`ps2xRdActive()` 为 true 时 `persistRunActive()` 为 false，包末走经典 flush，并计 `rdForced`（`:5972-5975`）；`processImageData`/snapshot/latch 的 persist 分支同样以 `persistRunActive()` 为门。
+- **NaN 守卫（C1 §10.3 P2）已修**：`:1124-1125` `if (!std::isfinite(x) || !std::isfinite(y)) return false;`，在 bbox 极值更新前保守不跳。
+- **`[gs:persist]` 打印**：格式串 9 个 `%llu`（`:1260-1262`）对应 9 个实参（frames/packets/deferredEnds/rdForced/presentFlush/snapshotFlush/imageFlush/runSubmits/runPrims，`:1263-1271`），数量/类型匹配；仅 `persistOn()` 时打印并复位（`:1257-1272`）。窗口复位调用点 `:1317`。
+- run 提交计数在 `flushPendingDraws` 非空时自增（`:8537-8541`），SubmitRun/清空逻辑未改（`:8550`、`:8589`）。
+
+## P3 观察（不阻塞，可后续顺手处理）
+
+1. `persistNoteRunFlush` 用 `persistOn()` 门（`:8540`），RD 强制经典 flush 时也会累计 `runSubmits/runPrims`；字段名是“实际 SubmitRun 次数”，语义可接受，但若 B5 想区分“PERSIST 保留后提交”与“经典逐包提交”，需另加 deferred 维度（当前 `deferredEnds` 已能侧面区分）。
+2. `latchHostPresentationFrame` 无后端早退分支（`:4143-4151`）在持有 `m_stateMutex` 时取 `m_presentationMutex`；这是改动前既有锁序，非本次引入，仅提示后续若排查 presentation/state 死锁需一并核对反向路径。
+
+（C1 PERSIST_RUN 快核完；未改任何源码。）
+
+## agx 发送状态（如实记录，未编造回执）
+
+- 2026-12-17 本轮两次尝试（`-MaxAttempts 1`）均 `GATE_SEND_RETRY attempt=1 exit=1 bytes=140` / `GATE_SEND_FAIL`，未生成 `r9_g2_c1_persist_reply.md`（NO_REPLY_FILE）。
+- 同期 `Test-NetConnection www.google.com:443` = True，故非纯断网；判断为 agx 网关侧 TLS/鉴权/端点错误（140B 错误体未被脚本落盘）。按纪律停止重试，不伪造「实际响应模型: 4 Neon」。prompt 已存 `r9_g2_c1_persist_prompt.md`，网络/网关恢复后可直接重发。
+
+===== END FILE =====

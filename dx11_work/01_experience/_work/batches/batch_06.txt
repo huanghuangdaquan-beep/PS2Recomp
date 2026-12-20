@@ -1,0 +1,374 @@
+﻿===== FILE: 170607_cb5697_6_r10_b3_g1-s2_evidence_v2.md | Size=36557 | Hash=0C5BBAF103CC =====
+# B3 G1-S2 只读证据与测试规格（v2，按 GPT 16:38:16 回执六项纠偏返工）
+
+- 子代理：#B3；阶段：G1 Step 2（只读证据/复现/设计；**未编译、未运行 exe、未改业务源码/CMake/脚本/测试/配置**）
+- 取证时间：2026-12-18（UTC+8）；所有结论附文件:行号；日志摘录为原始行
+- v2 修订要点：①V4-5（0x6F/7F）位布局未在已核权威资料中证实，不写成已确认预期；②STCYCL 分 CL<WL/=WL/>WL 给目标序列与依据；③用例补命令字/hex/初始寄存器/期望/消费长度；④缺陷结论分「已证实实现事实 / 条件性风险 / 待验证」三层；⑤等待字段生产线程按调用链重核，证据不足处标「生产者线程待核实」；⑥补源码片段与原始日志出处。
+- 归属四主文件（G1 只读，G2 修改须另行双通道审批）：`ps2_vif1_interpreter.cpp`、`vu\vu1_func.inc`、`vu\ps2_vu1_core.cpp`、`vu\ps2_vu1_upper.cpp`
+- 只读分析候选（不可写）：`vu\ps2_vu1_detail.h`、`vu\vu1_flag_ring.h`、`vu\vu1_hot_ops.h`、`vu\vu1_native_api.h`、`vu\vu1_native_hand.inc`、`vu\ps2_vu1_lower.cpp`、`vu\vu0_func.inc`、`vu\vu0_fast.inc`
+
+---
+
+## §1 基线复核（本人只读命令实测，非照抄快照）
+
+### 1.1 父仓 git（仓库根 `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`；`zhz3` 根目录不是 git 仓库）
+
+| 命令 | 退出码 | 原始结果 |
+|---|---:|---|
+| `git rev-parse HEAD` | 0 | `cb0e586a498bfeb043decec257b64b5f9102ff4c` |
+| `git status --porcelain` 行数 | 0 | **17**（6 项 ` M` + 11 项 `??`） |
+
+### 1.2 子模块 `PS2Recomp`（`.gitmodules` 声明 submodule，url `https://github.com/Yuukii-i/PS2Recomp.git`）
+
+| 命令 | 退出码 | 原始结果 |
+|---|---:|---|
+| `git -C PS2Recomp rev-parse HEAD` | 0 | `4a2cbbb98bcaba1cc3e288fb264cc1cf34965857` |
+| `git -C PS2Recomp status --porcelain` 行数 | 0 | **27**（23 项 ` M` + 4 项 `??`） |
+
+子模块 27 行明细（只读登记，未做 checkout/reset/clean）：
+
+```
+ M ps2xIOP/src/emulator/core/iop_cpu.cpp
+ M ps2xIOP/src/spu2/spu2_mixer.cpp
+ M ps2xIOP/src/spu2/spu2_state.cpp
+ M ps2xIOP/tests/iop_emulator_tests.cpp
+ M ps2xRecomp/include/ps2recomp/code_generator.h
+ M ps2xRecomp/src/lib/code_generator.cpp
+ M ps2xRecomp/src/lib/function_emitter.cpp
+ M ps2xRecomp/src/lib/ps2_recompiler.cpp
+ M ps2xRuntime/CMakeLists.txt
+ M ps2xRuntime/include/ps2_runtime.h
+ M ps2xRuntime/include/runtime/ee_scheduler.h
+ M ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+ M ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+ M ps2xRuntime/src/lib/gs/gs_frontend.cpp
+ M ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp
+ M ps2xRuntime/src/lib/probe_ae.cpp
+ M ps2xRuntime/src/lib/ps2_memory.cpp
+ M ps2xRuntime/src/lib/ps2_runtime.cpp
+ M ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+ M ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+ M ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+ M ps2xRuntime/src/lib/vu/vu1_func.inc
+ M ps2xRuntime/src/main.cpp
+?? ps2xRuntime/src/lib/ae3_version_map.h
+?? ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp
+?? ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp
+?? vc140.pdb
+```
+
+### 1.3 B3 四主文件哈希（复核与基线快照 `r10_g1_baseline_snapshot.md` 完全一致）
+
+| 文件 | bytes | mtime | SHA256 |
+|---|---:|---|---|
+| `ps2_vif1_interpreter.cpp` | 202147 | 2026-12-16 22:45:04 | `243C3CD10EE2A96ED458B5DFE5183AC65077E10D785DDB4C2E24A12F81EBC520` |
+| `vu\vu1_func.inc` | 333774 | 2026-12-17 16:13:27 | `51CB68BB1D4AC08F881D1EE60C220F45B7DEA29C06EFD46D876F4E0D866E7CDB` |
+| `vu\ps2_vu1_core.cpp` | 364186 | 2026-12-16 22:45:18 | `18E290C5FBDBC6FABF7FDBF1D5BC602CA7313C0EE1F67E6BB9B43FC2C5C40788` |
+| `vu\ps2_vu1_upper.cpp` | 17893 | 2026-12-16 22:46:29 | `809B254DCCDA00B82452FF9E03172EC6C2FEAD49FF8C4A12B95A7362AE211208` |
+
+### 1.4 构建物与测试注册（只读复核）
+
+- exe：`build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`，173,209,600 B，mtime 2026-12-18 00:04:58，SHA256=`F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（与基线一致）。
+- `ctest -N`（build 目录，退出码 0）：`Test project C:/Users/nb/Desktop/zhz3/ApeEscape3_Recomp/build`，**Total Tests: 0**。口径：仅表示本构建目录当次未注册 CTest 测试；不代表项目无测试源、不代表已有测试均失败。测试源与注册属 B5 唯一写者。
+
+---
+
+## §2 台账 ID15：VIF0 解包（`ps2_vif1_interpreter.cpp`）——三层分级结论
+
+### 2.1 函数位置与命令解码（已证实实现事实）
+
+- 重载 1（物理地址）：`648-658`；重载 2（数据指针）：`660-852`。
+- 命令解码（`666-675`，原文）：
+  ```cpp
+  uint32_t cmd = 0u;
+  std::memcpy(&cmd, data + pos, sizeof(cmd));
+  pos += 4u;
+  const uint8_t  opcode = static_cast<uint8_t>((cmd >> 24) & 0x7Fu);
+  const uint16_t imm    = static_cast<uint16_t>(cmd & 0xFFFFu);
+  const uint8_t  num    = static_cast<uint8_t>((cmd >> 16) & 0xFFu);
+  const bool     irq    = (cmd & 0x80000000u) != 0u;
+  ```
+- UNPACK 分支：`758` `else if ((opcode & 0x60u) == 0x60u)`；`760-761` `vn=(opcode>>2)&3`、`vl=opcode&3`；`762` `components=vn+1`；位宽选择 `764-780`；`783` `num==0` → `writeVectorCount=256`；cl/wl 兜底 `784-794`；源向量折算 `795-803`；`804-805` `totalBytes` 4 字节对齐。
+
+### 2.2 已证实实现事实（代码确实如此）
+
+| # | 事实 | 位置 | 原文要点 |
+|---|---|---|---|
+| F1 | 写入门禁带 `vl == 0u` 条件 | `807` | `if (m_vu0Data && pos + totalBytes <= sizeBytes && vl == 0u)` |
+| F2 | 源字节在写块之外照常消耗 | `843` | `pos += totalBytes;`（门禁不满足时也执行） |
+| F3 | STMASK 读入 `vif0_regs.mask`，但 UNPACK 写块未读取该寄存器 | `711-717`（读）、`831-840`（写块） | 写块按 component 数覆写 lane，无 PROTECT/行常量/列常量判定 |
+| F4 | USN 位（`imm & 0x4000u`）在 VIF0 UNPACK 路径未被读取；即使 vl=0 也是 32 位裸拷贝 | `831-840` | 无 zeroExtend/sign-extend 分支 |
+| F5 | TOPS/FLG 偏移已实现 | `809-811` | `vuAddr=imm&0x3FFu`；FLG=1 时叠加 `vif0_regs.tops&0x3FFu` |
+| F6 | 逐向量边界截断存在；未实现 VIF1 的跨度/越界显式检查与 fast/sync 分流 | `821-826`（截断）；对照 VIF1 `3369-3377` | 仅 `destOff+16>PS2_VU0_DATA_SIZE` 跳过 |
+| F7 | STMOD `vif0_regs.mode` 在 UNPACK 写块未参与计算 | `698`（写）；`758-847`（未读） | 加法解压模式未接入 |
+| F8 | STROW/STCOL 行/列寄存器被捕获但写块未使用 | `723`（row 捕获）、`731`（col 捕获）；写块 `814-841` 未读 row/col | 对照 VIF1 act 表 `3460-3478`：spec=1 取 row[f]、spec=2 取 col[c]；VIF0 无此判定 |
+
+### 2.3 条件性风险 / 潜在缺陷（当前门禁下不触发；若写块扩展到窄格式才成立）
+
+> 纪律：以下条目**不是**「窄格式已在当前实现中错位写入」的既成事实。当前 `807` 门禁使 vl≠0 整条写分支不进入；`837` 的 4 字节 stride 解码位于 vl==0 块内，对窄格式不可达。
+
+- **R1（窄格式不写目标 + 源字节仍消耗）**：vl=1/2/3 时 F1 跳过写块，F2 仍消耗 `totalBytes`。参考语义下窄格式应解码写入对应 lane；当前实现表现为「目标不更新、源指针前移」。该行为是否构成缺陷，需对照 VIF0 硬件 oracle（见 §6 T11）。
+- **R2（若沿用 `829/837` 写块处理窄格式，打包 stride 错位）**：`829` 按 `srcIndex*bytesPerVector` 取向量；`837` 每组件 `srcVec + c*4u` 取 4 字节。打包 16/8/4 位组件在源向量内连续压缩，4 字节 stride 与打包布局不符。此为「写块被复用前必须修正」的条件性风险，不表述为已发生错位写。
+- **R3（掩码语义缺失）**：参考 VIF1 按 mask 每分量 2 bit 判 PROTECT/row-const/col-const/DECODED（`3460-3478`）；VIF0 写块无此判定。是否影响当前游戏画面，取决于是否存在 maskEnable=1 的 VIF0 解包（未验证，见 §3）。
+- **R4（USN 扩展缺失）**：参考语义按 `imm` 位 14 做零扩展/符号扩展；VIF0 未接入。窄格式路径未触发，故为条件性风险。
+- **R5（V4-5 位宽为代码内部假设）**：`776` `bitsPerComponent=(vn==3u)?4:16`、`781` `bitsPerVector=(vl==3u&&vn==3u)?16:(components*bitsPerComponent)` 是本代码对 V4-5 的内部猜测；PS2Tek 该小节正文为空、PS2SDK 仅枚举名，外部权威资料未证实该 4×4/16-bit 布局。该假设不得作为测试 oracle。
+
+### 2.4 待验证（不能凭本仓库代码下硬件语义结论）
+
+- TOPS 计算、逐向量边界检查、缺 fast/sync 分流分别只是**实现事实**；是否符合 VIF0 硬件语义、是否构成独立缺陷，须以权威格式说明 + 经验证参考实现（或真机对照）为准。
+- 窄向量未列 lane（VN<3 时的 w/z/y 高位 lane）在参考语义下是保留旧值还是不定，未在本步核实。
+
+### 2.5 独立于 UNPACK 的 MPG 路径（`735-757`）
+
+- `737` 目标 `imm&0x1FFu`×8；`738` `num==0` 取 256 条；`741-750` 边界检查后 `memcpy` 到 `m_vu0Code` 并 `markVU0CodeModified()`；`753` `pos += mpgBytes`。MPG 写 VU0 指令内存，与 UNPACK 写 VU0 数据内存独立；本步未在 MPG 路径发现同类 UNPACK 缺陷（G2 如修 MPG 须另立项核对）。
+
+### 2.6 VIF0 调用链（`ps2_memory.cpp`）
+
+| 调用点 | 路径 | 原始代码 |
+|---|---|---|
+| `2545` | FIFO 直填 | `processVIF0Data(fifoData, sizeof(fifoData));` |
+| `4377` | DMA 链数据 | `processVIF0Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));` |
+| `4404` | 暂存区分块 | `processVIF0Data(m_scratchpad + srcPhys, chunk);` |
+| `4421` | 主内存分块 | `processVIF0Data(srcPhys, chunk);` |
+
+- DMA 通道分发 `3115-3134`：`0x1000A000`→GIF、`0x10009000`→VIF1、`0x10008000`→VIF0（入 `m_pendingVif0Transfers`）。
+- 链 walk：`4017-4018` `chainBuf=takeVifBuf()` + `s_vif1WalkChain(...)`；`4024-4044` 非空链入对应 pending；`4045-4047` 空链 `dmaAuditEmptyChain(channelBase)`（`720-730`，VIF0 计数器 `g_dmaAuditEmptyChainVif0`）。
+
+---
+
+## §3 游戏是否命中 VIF0 路径（证据状态：**未验证**）
+
+### 3.1 已观测原始事实（r7/r8/r9 全部 `*.log` 检索）
+
+1. DMA 通道启动快照（`[probe] fu dma`，探针 `ps2_memory.cpp:3100-3105`）：
+   - `ch=0x10008000`（VIF0）：`chcr=0x000001C5 mod=1 dir=1 tte=1 madr=0x00000000 tadr=0x01FFFCB0 qwc=0 count=0`，44 份日志各 1 条同形。
+   - `ch=0x10009000`（VIF1）：`chcr=0x000001C5 mod=1 dir=1 tte=1 madr=0x00000000 tadr=0x01FFFBB0 qwc=0 count=0`，同形 44 条。
+   - 均为 mod=1 链模式、qwc=0、madr=0；未见内联解包载荷记录。
+2. DMA 审计（`[dmaaudit]`，探针 `1640-1685`，obs3 运行时开启）：各窗口 `emptyChain(v0=0,v1=0,gif=0)`；`ch[]` 数组索引口径与通道基址对应关系未彻底核实，`ch[0]` 计数与 `emptyChain v0=0` 的表面矛盾列为待核实，不据此断言 VIF0 热路径。
+3. VIF0 解包函数体 `660-852` 内**无任何 `ps2xSafeLog`/`printf` 探针**；日志中无 “VIF0 UNPACK 命中” 直接记录。`recomp_source/` 检索 `10008000|10009000|1000A000` **0 命中**（生成代码不引用通道字面量，通道 ID 在 runtime DMA 分发层）。
+
+### 3.2 不能下的结论（边界）
+
+- 日志未见命中部分是观测探针缺口：absence of log ≠ absence of payload。现有证据**不足以**判定游戏投递了 VIF0 UNPACK 载荷，也**不足以**判定完全未使用 VIF0 解包。命中状态统一标记 **未验证**，不写成定论。
+- 构造包注入测试只能验证实现语义，不能单独证明游戏实际命中（真机/参考实现对照才作数）。
+
+### 3.3 所需验证（G2/受控实跑阶段，G1 不实施）
+
+1. VIF0 UNPACK 入口加默认关纯观测探针（opcode/vn/vl/num/dest/源字节/写入 lane 数），或注入构造 VIF0 解包包对照 VU0 内存。
+2. 真机/参考实现快照对照。
+3. 核实 `[dmaaudit]` 通道索引口径，消除表面矛盾。
+4. 若 G2 证实命中且有语义错误：先修 VIF0+回归，再推进依赖正确画面的性能优化；未命中则记录风险与排期（台账 ID15）。
+
+---
+
+## §4 线程归属与 wait/worker 字段映射（按调用链重核）
+
+### 4.1 四个线程/身份（不得混称）
+
+| 角色 | 线程名 | 定义位置 | 职责 |
+|---|---|---|---|
+| Vif1Worker | `Vif1Worker` | `ps2_memory.cpp:1059-1062`（`t_onVif1Worker=true`，`SetCurrentThreadName("Vif1Worker")`） | 出队 VIF1 job → 链走/`processVIF1Data` → 跑 VU1；VU1 跑完经回调提交 GIF PATH1/PATH2 |
+| Dma1Copier | `Dma1Copier` | `ps2_memory.cpp:1203-1206`（`t_onVif1Worker=true`） | DMA1 拷贝协作者（PERF-GF），与 Vif1Worker 同属 VIF1 异步侧，**不是 GS 线程** |
+| GsWorker | `GsWorker` | `ps2_gif_arbiter.cpp:298-300`（`SetCurrentThreadName("GsWorker")`）；启动点 `585-592`（`std::thread(gsAsyncWorker).detach()`，`st.fn=m_processFn`） | 消费 GIF 异步队列包，调 `st.fn` 送 GS 后端 |
+| EE 主线程 | `GameThread` | `ps2_runtime.cpp:9234-9236`（`std::thread gameThread`，`SetCurrentThreadName("GameThread")`） | 跑 EE 重编译代码；在 VIF1 fence/enqueue、GS fence/反压上阻塞 |
+
+### 4.2 `g_waitTicks[8]` 字段映射（定义 `ps2_memory.cpp:626-628`；打印 `1612-1613`）
+
+| 索引 | 日志名 | 写入点 | 调用链与生产者依据 | 归属判定 |
+|---:|---|---|---|---|
+| 0 | `vif1_fence` | `memory:1431`（`ps2_vif1_sync_lag` 守卫 `1413`）、`1538`（`ps2_vif1_fence` 守卫 `1528`） | 两函数均在 `t_onVif1Worker` 时 early-return（`1413`/`1528`）；票据/注释标 “EE thread only”（`1416`/`1443`）；调用点为 EE memory/runtime 路径（`1901`/`2920`/`4659`/`4822`/`5034`/`5192`/`5209`/`5225`、`runtime:9065`） | **主归 EE 主线程**；依据为 worker 守卫 + 调用链，未以线程 ID 采样证实 |
+| 1 | `vif1_enqueue` | `memory:1336`（`vif1EnqueueJob`）、`1356`（`vif1EnqueueSourceChainJob`） | 调用点为 DMA 传输处理（`4012`、`4442`），未见 worker 回调入队 | **主归 EE 主线程**；未以线程 ID 采样证实 |
+| 2 | `gs_fence` | `arbiter:437`（`ps2_gs_async_fence` `424-438`） | 调用点 EE 路径（`memory:5006`、`5087`）；函数内先 `gsFlushPending()` 再等 `st.q.empty() && !st.busy` | **主归 EE 主线程**；未以线程 ID 采样证实 |
+| 3 | `gs_backpressure` | `arbiter:286`（`gsFlushPending` `269-294`）、`607`（`GifArbiter::drain` 异步入队循环 `545-617`） | `gsFlushPending` 调用点：`455`（batch off）、`474`（`wait_ticket`）、`532`（大 Path1）、`579`（drain）；`drain` 由 `submitGifPacket` 在 `drainImmediately=true` 时触发（`memory:4681-4682`）。**生产者混合**：EE PATH3 提交侧（`memory:4370` drain、`4312/4341/4360`）；Vif1Worker 侧 GIF 回调（`interpreter:2792` PATH1、`2810` PATH2、`3262`）也以 `drainImmediately=true` 调 `submitGifPacket` | **生产者线程待核实**：计数器可能聚合 EE 与 Vif1Worker 两侧反压等待；不能单标 EE。台账 ID11 提示该行可能含图形生产者等待 |
+| 4 | `vif1_worker_busy` | `memory:1136`、`1145`（`vif1Worker` 内） | 写入点位于 `1059-` 的 worker 函数体 | **Vif1Worker**（不是 GS worker） |
+| 5 | fence waits 计数 `n` | `memory:1432`/`1539`（`g_waitTicks[5]` 自增；打印 `1607-1612` 差分） | 与索引 0 同窗口 | EE 主线程 |
+| 6 | `vif1_worker_idle` | `memory:1087`（`vif1Worker` 内） | 写入点位于 worker 函数体 | **Vif1Worker** |
+
+### 4.3 其它计数器归属
+
+- `[gsq]`（`ps2_gs_async_stats`，arbiter `440-446`；打印 `memory:1701-1702`）：`gs_busy_ms`/`gs_idle_ms` 属 GsWorker；`producer_blocks` 为生产侧阻塞次数，**生产者构成与索引 3 同属待核实**（可能 EE/Vif1Worker 混合）。
+- `[gsq2]`（`ps2_gs_front_stats`/`ps2_gs_vk_stats`；打印 `1708-1709`）：`draws`/`build_ms`/`submit_ms`/`vk_lock_wait_ms`/`present_hold_ms` 属 GS 提交路径；`draws` 为图元/绘制计数，不等同驱动实际绘制调用数（台账 ID05/ID11 口径）。
+
+### 4.4 观测摘录（`r9_g1_obs3_err.log`，240s，开 RUNBATCH/SKIP_EMPTY）
+
+```
+[wait] window_ms=24489 EE ms: vif1_fence=2345 (n=19) vif1_enqueue=0 gs_fence=0 gs_backpressure=2234 | vif1_worker_busy=2546 vif1_worker_idle=21906
+[wait] window_ms=4677  EE ms: vif1_fence=4355 (n=12) vif1_enqueue=0 gs_fence=0 gs_backpressure=4249 | vif1_worker_busy=4467 vif1_worker_idle=211
+[wait] window_ms=5116  EE ms: vif1_fence=4839 (n=12) vif1_enqueue=0 gs_fence=0 gs_backpressure=4700 | vif1_worker_busy=4913 vif1_worker_idle=202
+[gsq] gs_busy_ms=6341 gs_idle_ms=18113 producer_blocks=11 peak_queue_kb=8447 packets=3596
+[gsq] gs_busy_ms=4651 gs_idle_ms=0 producer_blocks=23 peak_queue_kb=8377 packets=3328
+[gsq] gs_busy_ms=5110 gs_idle_ms=0 producer_blocks=27 peak_queue_kb=8414 packets=3456
+[gsq2] draws=149586 build_ms=0 submit_ms=2827 | vk_lock_wait_ms=0 (n=0) present_hold_ms=0 (n=0)
+[gsq2] draws=282929 build_ms=0 submit_ms=3711 | vk_lock_wait_ms=0 (n=0) present_hold_ms=0 (n=0)
+[gsq2] draws=310881 build_ms=0 submit_ms=4238 | vk_lock_wait_ms=0 (n=0) present_hold_ms=0 (n=0)
+```
+
+### 4.5 归因口径红线（G1 只设计，不闭合残差）
+
+- 索引 0/1/2 主归 EE 主线程；索引 4/6 属 Vif1Worker；`gs_busy`/`gs_idle` 属 GsWorker；索引 3 与 `producer_blocks` 生产者**待核实**。跨线程时间**不可相加**，busy 不证明 GPU 满载。
+- EE 的 `vif1_fence` 等待表示 EE 被 VIF1 worker 阻塞；`gs_backpressure` 表示生产侧被 GS 队列容量阻塞；二者是下游症状还是根因，须 G2 用统一帧 ID + 线程/计时区间/队列时间线核实，本步不预先断言已闭合。
+
+---
+
+## §5 VU1 约束现状（`vu1_func.inc`）
+
+### 5.1 LAZY_UNDO（任务书约束：延后至 M2 破 W1 再启动；当前 design-only skeleton）
+
+- 开关定义：`594-616` `lazyUndoOn()`，读环境变量 `PS2X_VU1_LAZY_UNDO`，**默认 OFF**；`594-608` 注释列明待证明等价条件（快照时机、跨线程不互斥、core 侧 restore 假设、特殊 image/one-shot/memo 路径语义、forced-fallback 回放验证）。
+- 使用点：`6788-6792`
+  ```cpp
+  if (lazyUndoOn())
+  {
+      // R8-B3 skeleton: lazy 16KB snapshot/restore is NOT implemented; the
+      // existing per-qword undo log above is still used. See lazyUndoOn().
+  }
+  ```
+  无快照/恢复代码；现有 per-qword undo log（`6786-6787` `log.clear()`；回退恢复 `6743-6745`）仍在用。
+- **禁区**：G1 不实现 LAZY_UNDO、不翻该环境变量默认；G2 若启动须先满足 `594-608` 全部等价条件并经双通道批准。
+
+### 5.2 emptyKick：不存在以“无图元/空 kick”为由的早退
+
+- 审计记账：`noteKick` `2237-2256`（audit 命名空间）/ `2468-2485`（hist 命名空间）；`recordRun` `2258-2285` / `2487-2510`。
+- `prims==0` / `t_runPrims==0` 仅自增审计/hist 的 `idle`/`emptyKicks`/`zeroKick` 计数（`2266-2267`、`2276-2277`、`2475-2483`、`2498-2505`）；**不存在**以空 kick 为由早退、跳过 VU 寄存器/内存副作用的路径。
+- 两条审计/hist 均默认关：`if (!on()) return;`（`2239-2240`、`2260-2261`、`2470-2471`、`2489-2490`）；环境变量 `PS2X_VU1_AUDIT` / `PS2X_VU1_HIST`。
+- **现存早退路径（既有正确性/回退路径，非 emptyKick 早退）**：
+  1. FX program fallback：`6731-6750`（`0000/04A0/0A18` image；`fxOk` 走 true 返回，否则 undo 恢复后 `return false`）。
+  2. PC 守卫：`6752-6759`（非 8/非 oneShot 0x40 → `return false`）。
+  3. Memo skip：`6760-6785`（`PS2X_VU1_FUNC_MEMO`；连续 ≥4 次回退则跳，每 64 次仍尝试；`return false`）。
+- 红线：禁止复活/新增 `emptyKick` 早退；任何强跳必须保留寄存器/内存副作用（`regOnlyKick` 含 GS 状态寄存器写入，强跳破坏 `PRE=1`，台账 §1.5 既定口径）。
+
+### 5.3 同区另外两主文件核查
+
+- `vu\ps2_vu1_core.cpp`：仅 `2469-2470` 出现 `prims`（`countPrimsInXgkickPacket` 计数送 `probe_ae::onBaXgkick`）；**无** emptyKick/LAZY_UNDO 早退逻辑。
+- `vu\ps2_vu1_upper.cpp`：`prims|emptyKick|noteKick|recordRun|lazyUndo|LAZY_UNDO` 检索 **0 命中**。
+
+---
+
+## §6 交 B5 的 VIF0 复现测试规格（B5 唯一写测试源/注册；G1 不改 CMake/测试源）
+
+### 6.1 命令字编码与参考依据
+
+- 命令字（VIF cmd）：`cmd = imm | (num<<16) | (opcode<<24) | (irq<<31)`（依据 `666-675` 解码）。
+- 格式/opcode 对照（依据 PS2Tek《VIF UNPACK》页 https://israpps.github.io/ps2tek/PS2/VIF/UNPACK.html ；PS2SDK `packet2_types.h` `UnpackMode` 枚举 `P2_UNPACK_S_32=0x00 … P2_UNPACK_V4_5=0x0F`，https://akuhak.github.io/ps2sdk/group__packet2__types.html）：
+
+| 名称 | opcode | VN | VL | 源/向量 | 扩展（imm 位 14） |
+|---|---:|---:|---:|---|---|
+| S-32 | 0x60/0x70 | 0 | 0 | 1×32 | 32 位裸值 |
+| S-16 | 0x61/0x71 | 0 | 1 | 1×16 | 零扩展 / `int16_t` 符号扩展 |
+| S-8 | 0x62/0x72 | 0 | 2 | 1×8 | 零扩展 / `int8_t` 符号扩展 |
+| V2-32 | 0x64/0x74 | 1 | 0 | 2×32 | 32 位裸值 |
+| V2-16 | 0x65/0x75 | 1 | 1 | 2×16 | 零/符号扩展 |
+| V2-8 | 0x66/0x76 | 1 | 2 | 2×8 | 零/符号扩展 |
+| V3-32 | 0x68/0x78 | 2 | 0 | 3×32 | 32 位裸值 |
+| V3-16 | 0x69/0x79 | 2 | 1 | 3×16 | 零/符号扩展 |
+| V3-8 | 0x6A/0x7A | 2 | 2 | 3×8 | 零/符号扩展 |
+| V4-32 | 0x6C/0x7C | 3 | 0 | 4×32 | 32 位裸值 |
+| V4-16 | 0x6D/0x7D | 3 | 1 | 4×16 | 零/符号扩展 |
+| V4-8 | 0x6E/0x7E | 3 | 2 | 4×8 | 零/符号扩展 |
+| **V4-5** | **0x6F/0x7F** | 3 | 3 | **位布局待核实** | **待核实** |
+
+- 输出 lane 语义（PS2Tek《VIF UNPACK》图示，已核对）：
+  - **S 系列（0x60/61/62/70/71/72）**：每个源标量扩展后**广播到目标向量的 x/y/z/w 四个 lane**（PS2Tek S-32 输出三行均为同一 S 重复四列；S-16 同构带 ext）；多源标量对应多个向量，一个向量一个标量，不得把连续多个标量当成一个 S 向量的四个分量。
+  - **V2 系列**：x=V1、y=V2，**z/w = Indeterminate**（PS2Tek 标注）；**V3 系列**：x=V1、y=V2、z=V3，**w = Indeterminate**；**V4 系列**：x/y/z/w=V1/V2/V3/V4 全解码。
+  - S-8、V2-8、V3-8、V4-8、V4-5 在 PS2Tek 对应小节正文为空；其 lane 布局与未列 lane 处理标 **待验证**，不沿用 S-32 图示外推。
+- 掩码：CMD bit 4 = write masking（PS2Tek 命令表）；mask 每分量 2 bit：0=解码、1=行常量(row)、2=列常量(col)、3=保护(保留旧值)（对照 VIF1 `3460-3478`）。
+- STCYCL：CL=低 8 bit、WL=高 8 bit；PS2Tek 仅说明“用于 UNPACK 的跳过/填充写”，**未给逐 lane 精确值**；地址回退/填充方式待 oracle。
+- STMOD：MODE=imm 位 0-1，“用于 UNPACK 加法解压”（PS2Tek STMOD）；STROW/STCOL 写 R0-R3/C0-C3 行/列常量，“用于 UNPACK 写填充”。VIF0 写块不读 mode/row/col（见 F7/F8），是否构成硬件语义缺陷待 oracle。
+- TOPS：imm bit 15 叠加 TOPS（**VIF1 专属**；PS2Tek 命令表注明 “only applicable for VIF1”）。VIF0 代码 `810-811` 同样读取该位，硬件语义是否适用 VIF0 列入待验证。
+
+### 6.2 STCYCL 目标地址序列（仓库实现现状 vs 参考预期，分列；未解决项标待验证）
+
+> 纪律：下表“仓库现状”是对 `ps2_vif1_interpreter.cpp` 代码行为的描述，**不等于**已获参考支持的硬件预期；“参考预期”一栏在 PS2Tek 仅有“跳过/填充写”定性描述、未给逐 lane 精确值，故除标注“PS2Tek 图示支持”外均为 **待 oracle**。不得把“无源数据”直接写成“保留原目标”的硬件断言。
+
+**仓库 VIF0 在库算法**（`816-819`、`827-830`）：`cyclePos=writeIndex%wl`；`sourceAvailable=(cl>=wl)||(cyclePos<cl)`；
+- `cl>=wl`：`destVec=vuAddr+(writeIndex/wl)*cl+cyclePos`；
+- `cl<wl`：`destVec=vuAddr+writeIndex`（线性递增，不做 cl-wl 回退）；
+- `!sourceAvailable` 或 `srcIndex>=sourceVectorCount` 时 `continue`（不写目标、不前进 srcIndex）。
+
+**仓库 VIF1 通用循环**（`3704-3707`）：`cyclePos++`、`destVec++`；`cyclePos==wl` 时 `cyclePos=0`、`destVec+=(cl-wl)`。两套地址算法在库内并存；哪套符合 VIF0 硬件语义未取得权威 oracle，测试须两套并列对照，不得以 VIF1 代码相似性反推 VIF0 正确。
+
+**跨两个周期具体算例（CL=1, WL=2, count=3, 起始 destVec=0，源向量 A/B/C；V4-16 载体；先不叠 mask）**
+
+| 向量序号 | cyclePos | 仓库 VIF0：是否可用源 / 目标地址 | 仓库 VIF0：源指针是否前进 | 参考预期（待 oracle；PS2Tek 仅定性） |
+|---|---:|---|---|---|
+| i=0 | 0 | 可用；dest=0（`0+0`） | 前进，消耗 A | 目标 0 写 A 解码值；精确地址布局待 oracle |
+| i=1 | 1 | 不可用（`cyclePos>=CL=1`）；dest=1（线性 `0+1`），但 `continue` 不写 | **不前进**，B 未消耗 | 该槽位目标保持旧值（保护/填充规则待 oracle）；目标是否落在地址 1 还是回退到 0，待 oracle |
+| i=2 | 0 | 可用；dest=2（线性 `0+2`） | 前进，消耗 B | 目标 2 写 B 解码值；按 VIF1 算法此处应回退到目标 0——两仓库算法地址冲突，待 oracle 裁决 |
+
+- 本算例仓库 VIF0 源消耗：2 个向量（A、B），C 未用；目标写入 2 个槽位（地址 0、2）。
+- 分支对照：
+
+| 分支 | 条件 | 仓库现状（VIF0 `816-819` / VIF1 `3704-3707`） | 参考预期 |
+|---|---|---|---|
+| 密集写 CL=WL | CL=WL | 两算法一致：每向量目标 +1，无间隙；每 WL 循环 `destVec += 0` | 与仓库一致；仍须 oracle 复核 |
+| 跳写 CL<WL | CL<WL | VIF0 线性 `vuAddr+writeIndex`；VIF1 每 WL 后 `destVec+=(CL-WL)`（负偏移回退）；不可用槽位不写、不前进源 | PS2Tek 仅称“跳过写”；不可用 lane 是否保留旧值、目标地址是否回退，**待 oracle**；CL=0/WL=0 兜底（`786-794`）另列 |
+| 填充写 CL>WL | CL>WL | VIF0 按 `(writeIndex/wl)*cl+cyclePos`；VIF1 每 WL 后 `destVec+=(CL-WL)` 正偏移，后续向量回填间隙 | 两算法在 cl>wl 时等价（每 WL 推进 cl-wl）；填充来源（row/col 常量）与 lane 选择待 oracle |
+
+### 6.3 用例规格（命令字 hex + 初始寄存器/内存 + 期望 + 消费长度 + 分级）
+
+> 通用初始条件：VU0 数据区初始化为已知模式（全 0xAA），便于识别未覆盖/保护 lane；mask/row/col/cycle/mode/tops 寄存器在用例前显式设置。
+> 分级：**【oracle 支持】**=PS2Tek 图示/命令表已给确定语义，可逐位断言；**【现状观测】**=仅记录仓库当前实现行为，未取得外部 oracle；**【暂不能判通过】**=需参考实现/真机 oracle 后才能逐位验收，不写成已可判定。oracle 优先级：权威格式说明 + 经验证参考实现/真机；VIF1 在库路径仅作对照基准，**不作为唯一正确性依据**。
+
+| 编号 | 格式/opcode | cmd 字（LE hex） | 源字节（hex） | 初始寄存器 | 期望（参考语义 / 仓库现状） | 消费长度 | 分级与判定要点 |
+|---|---|---|---|---|---|---:|---|
+| T1 | S-32 `0x60`，VN=0/VL=0，num=1，addr=0，USN=0，FLG=0 | `60 00 00 01` | `11 22 33 44` | mask=0；cycle=0x0101（CL=1,WL=1） | 标量 `0x44332211` **广播**到 x/y/z/w 四 lane（PS2Tek S-32 图示） | 4 字节 | 【oracle 支持】广播到四 lane；非连续多标量四分量 |
+| T2 | S-16 `0x61`，VN=0/VL=1，num=1，USN=1（零扩展） | `61 40 00 01`（imm=0x4000） | `7F FF` | cycle=0x0101；mask=0 | 16 位值 `0x007F` 零扩展为 `0x0000FF7F` 后广播四 lane（PS2Tek S-16 图示 + 命令表 USN） | 2 字节 | 【oracle 支持】零扩展 + 广播 |
+| T3 | S-16 `0x61`，USN=0（符号扩展） | `61 00 00 01` | `80 FF` | 同 T2 | `0xFF80` 符号扩展为 `0xFFFFFF80` 后广播四 lane | 2 字节 | 【oracle 支持】`int16_t`→`int32_t` 符号扩展 + 广播 |
+| T4 | S-8 `0x62`，VN=0/VL=2，USN=1 | `62 40 00 01` | `7F` | cycle=0x0101 | 按 S 系列模式预期 `0x0000007F` 广播四 lane；PS2Tek S-8 正文为空，未列 lane 处理未证实 | 1 字节 | 【暂不能判通过】零扩展方向待 oracle；不得写成已验收 |
+| T5 | S-8 `0x62`，USN=0 | `62 00 00 01` | `80` | 同 T4 | 预期 `0xFFFFFF80` 广播四 lane；同上待 oracle | 1 字节 | 【暂不能判通过】`int8_t` 符号扩展待 oracle |
+| T6 | V4-8 `0x6E`，VN=3/VL=2，打包 8 位连续 | `6E 00 00 01` | `01 02 03 04`（USN=0） | cycle=0x0101 | 参考待补：x/y/z/w 各取 1 字节符号/零扩展；PS2Tek V4-8 正文为空 | 4 字节 | 【暂不能判通过】连续打包解码；不得按 4 字节 stride 取数（仓库现状风险 R2） |
+| T7 | V4-16 `0x6D`，VN=3/VL=1，打包 16 位连续 | `6D 00 00 01` | `11 22 33 44 55 66 77 88`（USN=0） | cycle=0x0101 | x=int16(2211), y=int16(4433), z=int16(6655), w=int16(8877) 符号扩展；stride=2 字节/组件（PS2Tek V4-16 图示） | 8 字节 | 【oracle 支持】四 lane 全解码 + 符号扩展 |
+| T8 | **V4-5 `0x6F/0x7F`，VN=3/VL=3** | 待定（见下注） | 待定 | 待定 | **位布局/各 lane 结果/USN 是否适用均待权威参考实现或真机 oracle；不预设“四个独立 4 位分量 + 符号/零扩展”** | 待定 | 【暂不能判通过】先补 oracle 再落测试；禁止以 VIF1/仓库内部假设推断 |
+| T9 | maskEnable（CMD bit4=1），V4-16 载体 | 掩码位置位：`7D`（`0x6D|0x10`） | 按 T7 源 | 预设 mask 32 bit、row[4]、col[4] | spec=0 写解码值；spec=1 写 row[f]；spec=2 写 col[c]；spec=3 保护保留旧值（对照 VIF1 `3460-3478`）；row/col 填充来源以 STROW/STCOL 为准 | 按格式 | 【现状观测】仓库 VIF0 未读 mask/row/col（F3/F8）；四种 spec 选择语义部分待 oracle |
+| T10 | STCYCL 三分支：CL<WL / CL=WL / CL>WL | 用 V4-16 载体 | 多向量源（≥WL+CL 个向量） | 分别设 cycle=(CL<<8)|WL | 按 §6.2 算例逐槽列目标地址、源是否前进、目标前后值；仓库 VIF0/VIF1 两套算法并列，参考地址回退与保护规则待 oracle | 源向量数 × bytesPerVector | 【现状观测】+【暂不能判通过】不可用槽位“保留旧值”在 oracle 前不得写成硬件预期；CL=0/WL=0 兜底另列 |
+| T11 | 窄格式边界（vl≠0 经当前写块的可达性） | S-16/S-8/V4-8/V4-16/V4-5 各一 | 源足够 | 已知 | 记录当前实现：写块是否进入、目标是否更新、源字节是否消耗（对照 F1/F2） | 按 `totalBytes` | 【现状观测】区分已证实事实与参考语义期望；不替硬件下结论 |
+| T12 | FLG/TOPS 偏移寻址 | imm bit15=1 | 任意可解码源 | `tops` 非 0 | 仓库现状：目标=(dest+tops)&0x3FF（`810-811`）；PS2Tek 注明 TOPS 仅 VIF1 适用，VIF0 是否适用待 oracle | 按格式 | 【暂不能判通过】偏移叠加/回绕断言待 oracle |
+| T13 | 越界保护 | 多向量跨 `PS2_VU0_DATA_SIZE` 末尾 | 长源 | cycle=0x0101 | 仓库现状：`destOff+16>PS2_VU0_DATA_SIZE` 跳过（`821-826`）；参考边界行为待 oracle | 按格式 | 【现状观测】+【暂不能判通过】边界访问不越界为仓库实测；硬件越界规则待 oracle |
+| T14 | num=0 / 截断输入 | opcode num=0；源短于 `totalBytes` | 截断流 | 已知 | 仓库现状：`writeVectorCount=256`（`783`）；源不足时 `srcIndex>=sourceVectorCount` 跳过（`827`）；截断下参考行为待 oracle | 实际可读字节 | 【现状观测】+【暂不能判通过】计数与源消耗按仓库实测记录，截断不越界待 oracle |
+| T15 | STMOD 模式 / STROW/STCOL 行·列状态 | 先 STMOD 设 MODE=0/1/2/3；STROW 写 R0-R3；STCOL 写 C0-C3；再发 UNPACK | 已知可解码源 | mode、row[4]、col[4] 初始值显式列出 | 仓库现状：写块不读 mode/row/col（F7/F8），目标解码值不受 row/col/mode 影响；参考语义（加法解压、行/列常量填充）待 oracle；用例须记录执行后 row/col/mode 寄存器是否被改写 | 按格式 | 【现状观测】+【暂不能判通过】补“初始 ROW/COL → 期望目标 → 执行后 ROW/COL”对照 |
+
+**T8 下注**：PS2Tek《VIF UNPACK》页 `6Fh/7Fh UNPACK V4-5` 小节正文为空；PS2SDK 枚举仅给名 `P2_UNPACK_V4_5=0x0F`；本地 `tools/unpack_simd_test.cpp` 参考循环仅覆盖 VL=0/1/2（`228` `vl=rng()%3`；`refRun` `123-202` 无 VL=3 分支）。V4-5 的位分解（5/5/5/1 还是 4×4 等）在已核资料中无定论；B5 落地前必须取得 PCSX2/真机参考 oracle，禁止把代码内猜测写成期望。
+
+### 6.4 测试落地纪律
+
+- 测试源与 CTest/CMake 注册由 B5 落地；本步仅提供规格。G1 不新增测试源、不改 CMake。
+- 每个用例留存：输入字节 hex、VU0 初始内存、写入后内存、mask/row/col/cycle/mode/tops 寄存器、源消耗字节数；通过条件 = 目标 lane 与参考 oracle 逐位一致、越界保护生效、源消耗与 oracle 一致。
+- 【暂不能判通过】项（T4/T5/T6/T8/T10 参考侧/T12/T13 参考侧/T14 截断/T15）在外部 oracle 闭合前，**不得称 T1–T15 已可直接交 B5 按统一 oracle 落地**；B5 可先为【oracle 支持】与【现状观测】用例搭记录骨架，待 oracle 回填期望。
+- 参考实现对照：VIF1 路径 `3304-3707`（maskEnable `3312`、zeroExtend `3408`、act 表 `3460-3478`、循环 `3609-3707`）；本地 SIMD 对照测试 `tools/unpack_simd_test.cpp`（只读候选，非 B3 写范围）。
+
+---
+
+## §7 参考出处与可复核性
+
+### 7.1 外部参考（可定位出处）
+
+- PS2Tek · VIF UNPACK（格式表/opcode/USN/FLG/掩码位说明）：https://israpps.github.io/ps2tek/PS2/VIF/UNPACK.html
+- PS2Tek · VIF Commands（STCYCL/STMASK/STROW/STCOL/TOPS 语义）：https://israpps.github.io/ps2tek/PS2/VIF/Commands.html
+- PS2SDK · packet2_types.h `UnpackMode` 枚举（`P2_UNPACK_S_32=0x00 … P2_UNPACK_V4_5=0x0F`）：https://akuhak.github.io/ps2sdk/group__packet2__types.html
+- 注：外部文档未覆盖的边界语义，本步一律标待验证，不以代码相似性反推硬件正确。
+
+### 7.2 内部源码证据（文件:行号，G1 只读）
+
+- VIF0：`ps2_vif1_interpreter.cpp` 重载 `648-658`/`660-852`；命令解码 `666-675`；UNPACK `758-847`；门禁 `807`；源消耗 `843`；MASK 读 `711-717`；mode 写 `698`；row 捕获 `723`、col 捕获 `731`；写块 `814-841`（未读 mode/row/col/mask）；TOPS `809-811`；边界截断 `821-826`；MPG `735-757`。
+- VIF1 对照：maskEnable `3312`；zeroExtend `3408`；act 表 `3460-3478`；8/16 位解码 `3495-3543`；通用循环 `3609-3707`。
+- 线程：`ps2_memory.cpp` Vif1Worker `1059-1062`；Dma1Copier `1203-1206`；enqueue 写入 `1336`/`1356`；fence 守卫 `1413`/`1528`、写入 `1431`/`1538`；waitTicks 定义 `627-628`；打印 `1612-1613`；`[gsq]` `1701-1702`；`[gsq2]` `1708-1709`；arbiter `ps2_gif_arbiter.cpp` GsWorker `298-300`；flushPending `269-294`；fence `424-438`；drain `545-617`；backpressure 写入 `286`/`607`；EE GameThread `ps2_runtime.cpp:9234-9236`。
+- VU1：`vu1_func.inc` lazyUndoOn `594-616`；骨架 `6788-6792`；noteKick/recordRun `2237-2285`/`2468-2510`；回退/守卫/memo `6731-6785`。
+- 本地对照测试（只读候选）：`tools/unpack_simd_test.cpp`（VL0/1/2 参考循环；无 VL3 分支）。
+
+### 7.3 原始日志（`_diag/`，相对 `C:\Users\nb\Desktop\zhz3\_diag\`）
+
+- `r9_g1_obs3_err.log`：§4.4 全部 `[wait]`/`[gsq]`/`[gsq2]` 行；`[dmaaudit]` 行（`emptyChain(v0=0,v1=0,gif=0)`）。
+- `r9_g1_obs3_out.log` 及 r7/r8/r9 各 `*.log`：`[probe] fu dma ch=0x10008000/9000/A000` 启动快照（同形重复）。
+- 哈希/时间/SHA 见 §1；基线快照 `r10_g1_baseline_snapshot.md`；台账 `r10_issue_ledger.md` ID15。
+
+---
+
+## §8 未决风险（G1 结束时跟踪）
+
+- VIF0 解包是否被当前游戏实际命中：现有日志证据倾向“未见内联解包载荷”，但探针缺口存在，**不写成定论**；需 VIF0 注入测试/真机对照确认（§3.3）。
+- V4-5（0x6F/7F）位布局无权威定论，测试规格挂起待 oracle；不得以 VIF1 代码或本地猜测填充期望。
+- 若 G2 证实命中且有语义错误：先修 VIF0 + 回归，再推进依赖正确画面的性能优化；未命中则记录风险与排期（台账 ID15）。
+- LAZY_UNDO 维持 design-only skeleton；emptyKick 不得新增早退；既有三条回退/守卫/memo 路径保持现状，改动须双通道批准。
+- 索引 3 / `producer_blocks` 生产者构成待 G2 线程 ID/时间线核实；在此之前不归因到单一线程。
+
+===== END FILE =====

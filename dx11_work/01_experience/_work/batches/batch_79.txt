@@ -1,0 +1,416 @@
+﻿===== FILE: opt_critic_report.md | Size=39500 | Hash=BCF95D6ECFE5 =====
+# 蜂群 Critic 红队审查报告（opt 热路径优化批次）
+
+- 审查者：Critic 红队（只读）
+- 工程根：`C:\Users\nb\Doubao\chats\2026-12-16\new-chat\ApeEscape3_Recomp`
+- 审查时间：2026-12-16 22:40 KST 起
+- 审查方式：通读改动后真实源码（非仅报告）；单 TU 编译校验产物；不整树构建、不启动游戏、不 kill 进程。
+- 允许写入：本文件与 `_diag\critic_*.log`。其余文件未修改。
+
+## 0. 战区 Verdict 总表
+
+| 战区 | Builder | 报告 | 代码审查 | Verdict | 备注 |
+|---|---|---|---|---|---|
+| 1 DX11 GS 提交热路径 | B1 | `opt_dx11_report.md` | 已逐行通读 `ps2_dx11_gs_backend.cpp`（2008 行）、`ps2_dx11_present.cpp` 改动段、`gs_backend.h`、`gs_cpu_backend.cpp` 相关段、CMake diff、编译脚本/日志 | **PASS（代码级）** | 见 §1；合并前必须完成 3 项运行时验证闸门（§1.6），否则不得宣称“逐像素等价/已验证”。 |
+| 2 VU1/VIF1 | B2 | `opt_vu_report.md` | 已通读 `ps2_vu1_upper.cpp`/`ps2_vu1_core.cpp`/`ps2_vif1_interpreter.cpp` 关键段，核对 Q/I 惰性集合、VIF1 TLS、死存储消除 | **PASS（代码级）** | 见 §2；运行时 A/B 与 VIF1 异步回归闸门未关闭。 |
+| 3 EE 主线程 | B3 | `opt_ee_report.md` | 已核对 `ps2_memory.cpp:225-264,1906-2370`、`ps2_runtime.cpp:5473-5523,10731`、`ee_scheduler.h:337`、编译日志/obj | **PASS（代码级）** | 见 §4；报告“仅改 2 个 cpp/未改任何头”与 git 现状不符（ee_scheduler.h getter、probe_ae.cpp），须更正披露；运行时 A/B 闸门未关闭。 |
+| 4 重编译器 | B4 | `opt_codegen_report.md` | 已读 `function_emitter.cpp:28-157,334-380`、`code_generator.h:57-79`、`code_generator.cpp:159-162`、`ps2_recompiler.cpp:1028-1034`、`tools/opt_recomp_codegen.py`，并独立复跑幂等检查 | **PASS（默认关闭的休眠改动 + 未应用脚本）** | 见 §5；未 apply、未重生成，开启/应用前必须全量构建 + 内存/DMA/异常/存档回归。 |
+| 5 额外热点（SPU2/IOP/platform/gs_frontend） | B5 | `opt_extra_report.md` | 已通读 spu2_state/mixer、ps2_sdl_platform、gs_frontend 改动段与 git diff | **PASS（代码级）** | 见 §3；SPU2 音频 A/B、SDL 回退与 GS latch 实机闸门未关闭。 |
+
+> 复审规则：Builder 修复后，本文件追加“复审记录”，不覆盖历史结论。
+
+---
+
+## 1. 战区 1：DX11 GS 提交批处理（B1）
+
+### 1.1 明确结论
+
+**代码级 PASS。** 批处理的核心正确性论证（同模板 + 两两不相交闭区间 bbox → 同批无共享像素 → 32 位 RMW 无竞争；16 位半字原子；跨批/跨入口先 flush；脏页并集；CLUT 环形回卷前 flush；设备丢失/回退开关；present memcpy 边界）在源码层面**基本成立**，未发现会导致错误渲染、崩溃、内存破坏或死锁的确定性缺陷。单 TU 编译与 HLSL 编译均有真实产物/日志支撑。
+
+但报告 §4.3 “与单图元路径逐像素等价”“RMW 无竞争”目前是**静态论证**，本战区按约束未启动游戏、未跑 `PS2X_GS_COMPARE=1`，因此**合并前必须补齐运行时对比验证**（§1.6）。这不是代码 FAIL，而是验收闸门未关闭。
+
+### 1.2 逐项核对（任务点名的 8 个疑点）
+
+#### (1) DrawInstanced 与 SV_InstanceID 语义 —— 正确
+
+- VS `ps2_dx11_gs_backend.cpp:239-253`：`base = iid*STRIDE + BBOX`，每实例从自己槽位读 bbox 生成 quad；`vid` 取 0..3 角点。
+- PS `:906-915`：`b = iid*STRIDE`，`shade(b,..)`/`rmw(b,..)` 全部带槽基址；`P/PF/PI`（`:280-282`）与 `applyTexa/clutRead/lookupClut/samplePoint/sampleTexture/combineTexture/rmw/shade` 均已透传 `b`，未发现遗漏的“裸读全局槽 0”路径（已逐函数核对）。
+- 提交：`flushPending()` `:1889-1892` 批开时 `DrawInstanced(4,count,0,0)`，关时 `Draw(4,count)`；`maxBatch_=1` 保证旧路径 count 恒为 1（`:1187`、`:1956-1957`）。
+- 无顶点缓冲、`IASetInputLayout(nullptr)`（`:1836`），VS 仅用 `SV_VertexID/SV_InstanceID`，合法。
+- 报告 §6 风险 1 称“`SV_InstanceID` 作为 PS 输入需 FL11_0+”**不准确**：`SV_InstanceID` 在 PS 中自 SM4.0（FL10_0）即支持；HD4400 为 FL11_1，实际无影响。属文档措辞问题，非代码缺陷。
+
+#### (2) bbox 不相交能否保证 RMW 无竞争 —— 像素级成立；打包格式前提需运行时确认
+
+- 相交判定 `bboxOverlapsBatch()` `:1856-1867` 为标准闭区间 AABB 重叠（`bx0<=ox1 && ox0<=bx1 && by0<=oy1 && oy0<=by1`），**保守**：仅当两图元像素盒严格不相交才同批。
+- bbox 来源：三角形 `:1720-1736` 取 floor(min)/ceil(max) 并 clamp 到 scissor；sprite `:1664-1674` 取实际矩形并 clamp。VS quad 用 `maxX+1`（`:244-247`）覆盖到末像素，PS 重心剔除 `w<-1e-4`（`:786-788`），实际光栅足迹 ⊆ bbox。故不相交 bbox ⇒ 无共享屏幕像素 ⇒ 颜色/深度/混合的“同像素读改写”在同批内不会跨实例发生。
+- 模板相同（`memcmp` 320B，`:1930`）保证 FBP/FBW/FPSM/FBMSK/ZBP/ZPSM/TEST/ALPHA/TEX/CLUT 等影响地址与混合的状态一致；`fillStateTemplate` `:1594-1643` 字段齐全（含 scissor、OFX/OFY、FBA、CLUTSLOT、FOGRGB、AEM/TA0/TA1）。
+- **打包 24 位格式的前提**：CT24/Z24 的写是“保留高字节”的非原子 32 位 RMW（`:422-435`、`:429-435`）。其无竞争依赖“每个 CT24/Z24 像素在本后端 VRAM 模型中占一个 32 位字（像素→字为单射）”。CPU 参考后端光栅路径同样按 uint 字 RMW（`gs_cpu_backend.cpp:2131`），说明这是本后端既有内存模型，**不是批处理新引入的竞争类**；但该前提在真实游戏（尤其 CT24 帧缓冲、Z24）上必须由 `PS2X_GS_COMPARE=1` 帧对比证实。若存在“两不同屏幕像素共享同一 32 位字”的打包布局，则同批跨实例会丢高字节——这是唯一需要实证关闭的正确性假设（见 §1.6）。
+
+#### (3) 16-bit 原子跨半字 —— 正确
+
+- `writePsm` `:436-446`：`InterlockedAnd` 清本半字、`InterlockedOr` 写本半字，掩码 `~(0xFFFF<<sh)` / `(value&0xFFFF)<<sh`，`sh=(byteAddr&2)*8` 仅 0/16。
+- 同字两半由不同 lane/实例并发时，两条 32 位原子操作各自只改自己半字，不存在丢失更新；Z16（50/58）走同一分支并在 `:444` 掩码 0xFFFF。与旧单图元路径行为一致。
+
+#### (4) 状态 / CLUT / 脏页 / pushGpu 顺序 —— 正确
+
+- 状态外提：`bindGpuState()` `:1823-1840` 一次性绑 VS/PS、t0..t2、u0、InputLayout、Topology、Viewport，`gpuStateBound_` 去重；`unbindGpuState()` `:1842-1854` 仅解 VS t2 / PS t0..t2 / OM u0。
+- VRAM 写/拷贝前解绑：`pushGpu()` `:1474`、`pullGpu()` `:1519` 均先 `unbindGpuState()`，避免 UAV 与 UpdateSubresource/CopyResource 同绑；之后 `flushPending()` 在 `:1888` 懒重绑。
+- CLUT 顺序：`LoadClut` `:1271` 先 flush；`runBegin` 在 CLUT 槽变化/环形回卷前 `:1798-1809` 先 flush 再上传/回卷，杜绝排队批次引用被覆盖的 CLUT 槽。
+- 脏页：`pagesForRect` 为纯集合操作，逐图元累积进 `batchColor_/batchZ_`（`:1950-1952`），flush 时一次性 `orWith` 进 `gpuColor_/gpuZ_`（`:1893-1894`），集合与旧逐图元合并等价；Z 页在 `zmask` 时跳过（`:1951`），与 CPU 回退 `:1561` 一致。
+- 主机→GPU 上传时机：`flushPending()` 内先 `pushGpu()`（`:1885`）再 `UpdateSubresource(primsBuf)`+Draw，保证 CPU 写页先于 GPU 采样/混合。
+- `cpuDraw()` `:1549-1565`：GPU 就绪时先 `flushPending()`+`pullGpu()` 再让 CPU 后端绘制，并把 scissor 矩形标为 hostNewer，顺序正确。
+
+#### (5) flushPending 覆盖入口完整性 —— 完整（含基类虚函数核对）
+
+基类 `gs_backend.h:22-54` 的全部虚函数逐一核对：
+
+| 入口 | 行号 | flush | 说明 |
+|---|---|---|---|
+| Initialize | 1194 | ✅ | 且在替换 host_ 之前 |
+| Reset | 1231 | ✅ | |
+| Submit（RD 接管分支） | 1246 | ✅ | 普通 GPU 路径由 gpuDraw 内部按状态/相交/满批 flush；`!dxReady_/vertexCount==0` 走 cpuDraw（内部 flush） |
+| LoadClut | 1271 | ✅ | |
+| BeginTransfer | 1279 | ✅ | |
+| UploadImage | 1296 | ✅ | 先落地旧 GPU 批次，再 CPU 上传并标 hostNewer |
+| Flush / TextureFlush | 1311 / 1318 | ✅ | |
+| Sync | 1326 | ✅ | flush 后 pullGpu |
+| Present | 1338 | ✅ | 随后 latchDeviceRemoved/pullGpu |
+| ClearFramebuffer | 1396 | ✅ | pull 后 CPU 清屏并 hostNewer.setAll |
+| ConsumeLocalToHostBytes | 1407 | ✅ | |
+| ReadVram / WriteVram / SnapshotVram | 1416 / 1425 / 1437 | ✅ | WriteVram 后标 hostNewer |
+| GetTransferSnapshot | 1443-1447 | —（不需要） | 仅拷贝 `m_transferState` 命令元数据，不读 VRAM；VK 后端 `ps2_vk_gs_backend.cpp:1682` 同样不 flush |
+| SubmitRun（基类默认实现） | gs_backend.h:27-37 | 间接 ✅ | 循环调 Submit，批可跨 Submit 累积 |
+
+未发现其它直接写 host VRAM 或复用 `g_dx.ctx` 的入口（`g_dx` 为 TU 内单例，外部仅经本类公共方法访问；全部公共方法持 `m_`）。
+
+#### (6) 设备丢失 / 回退开关 PS2X_DX11_BATCH=0
+
+- 回退：构造 `:1181-1188`，`PS2X_DX11_BATCH=0` → `batchEnabled_=false,maxBatch_=1`；flush 走 `Draw(4,count)` 且 count 恒 1（`:1889-1892`、`:1956`）。`PS2X_DX11_BATCH_MAX` 经 `strtoul`+clamp 到 [1,64]，非法值回落 1。
+- 设备丢失：`latchDeviceRemoved()` `:1491-1510` 粘性关 `dxReady_` 并通知；`pullGpu` Map 失败也会 latch（`:1524-1536`）。`flushPending` 在 `!dxReady_` 时丢弃队列并清 batch 脏页（`:1878-1883`）。
+- 小瑕疵（非致命）：`Submit` 的 `!dxReady_` 分支（`:1255-1259`）直接 `cpuDraw`，而 `cpuDraw` 在 `!dxReady_` 时不调 flush；若理论上存在未 flush 的 `batchPending_`，会残留到下次 flush 才清空。实际路径中 dxReady 翻 false 前均已 flush（Present/Sync/pull 均先 flush），故不可达；建议在 `!dxReady_` 分支显式 `flushPending()` 做防御性丢弃。
+
+#### (7) present memcpy 快路径边界 —— 正确
+
+`ps2_dx11_present.cpp:606-619`：仅当 `srcStride==w*4` 且 `mp.RowPitch==w*4` 才单次连续拷贝 `rowBytes*h`；否则保留逐行（源 stride 与目标 RowPitch 分别处理）。`w/h` 为 uint32，`size_t` 转换无溢出（≤2048）。裁剪 `validW/validH`、letterbox、`PS2X_DX11_PRESENT_INTERVAL` 均未改动（`:624` 起）。`rgba==nullptr` 分支不受影响。
+
+#### (8) HLSL 编译 —— 通过（有真实日志）
+
+- `_diag/opt_dx11_shader_check.log`：`VS OK bytes=1436`、`PS OK bytes=247436`、`SHADER_CHECK_PASS`。
+- 残留 X4000（readPsm/samplePoint/col/zv/fogv/shade/pin 潜在未初始化）为 HLSL 对“sprite/tri 必居其一”不可知导致的既有警告；`runBegin` 已保证非 sprite/tri 不进 shader，运行时不可达。非本次引入的确定性缺陷。
+- 单 TU 编译：`opt_dx11_build_gs.log`/`opt_dx11_build_present.log` 为空（cl 成功无输出），`opt_dx11_gs_backend.obj`（1,472,302 B，22:28:59）、`opt_dx11_present.obj`（1,214,095 B，22:27:16）时间戳晚于源码，脚本为真实 vcvars+cl 命令（`/O2 /std:c++20 /DNDEBUG`，`/Fo /Fd` 均在 `_diag`）。CMake 已把两文件加入 `ps2_runtime`（`ps2xRuntime/CMakeLists.txt` diff：404、448 行附近）。
+
+### 1.3 非阻断问题 / 建议（不影响本次 PASS，但建议顺手修）
+
+1. **`flushPending` 总是整块上传 20KB**（`:1887`，`UpdateSubresource` 无 box）。批大小 <64 时浪费带宽；可按 `count*320` 字节给 box（注意 DEFAULT 缓冲 UpdateSubresource 的 box 语义）。非正确性问题。
+2. **primsBuf 在 t2 仍绑定时 UpdateSubresource**（`:1887` 未先解绑 t2）。D3D11 允许对绑定中的资源 UpdateSubresource（运行时做争用拷贝/重命名，见 MS Learn UpdateSubresource 备注），不会报错；但 HD4400 这类老驱动可能产生额外拷贝/停顿。若实跑 debug 层出现 hazard 警告，可在更新前临时解 t2、更新后重绑（与 vram UAV 同策略）。
+3. **culled/退化图元触发整批 CPU 回退 + pullGpu**：`fillPrimFields` 失败（`:1922-1926`）→ flush + 返回 9 → `Submit` 调 `cpuDraw(batch)`（`:1261-1265`），而 `cpuDraw` 会 `pullGpu()` 全量 CopyResource 后只拷脏页。若游戏存在大量被 scissor/退化剔除的图元，可能形成性能悬崖（每图元一次读回）。这是旧回退语义的延续，但批处理后“此前已 GPU 提交的同 Submit 内图元”已先 flush，不存在重复绘制当前图元的问题（当前失败图元只在 CPU 画一次）。建议用新增的 `fallback[9]` 计数与 `gpuDraws` 日志确认占比；若 9 很高，应把“完全在 scissor 外/退化”改为直接跳过（返回 0）而非 CPU 回退。
+4. 报告 §6 风险 1 的 FL11_0 表述更正为 SM4.0/FL10_0（见 §1.2(1)）。
+5. `Submit` 的 `!dxReady_` 分支建议补防御性 `flushPending()`（见 §1.2(6)）。
+
+### 1.4 与报告声明不符 / 需补充的证据
+
+- 报告 §3 称“0 warning”，但 HLSL 日志实际有 10 条 X4000（报告 §3 末句已解释为既有警告，措辞“0 warning”仅指 C++ cl，建议明确区分，避免误读为 shader 零警告）。
+- 报告未给出 `gpuPrims/gpuDraws` 实测批大小（受“不启动游戏”约束，可接受）；合入后必须用 `[dx11] presents=... gpuPrims=... gpuDraws=...` 证明平均批大小，否则收益数字（8–32×）只是推测。
+
+### 1.5 头文件污染 / 并发 / 日志热路径
+
+- 未改任何被 `ps2_runtime.h` 包含的头；DX11 仅新增 .cpp 与 CMake 源文件列表（git status 中 `ps2_runtime.h`/`ee_scheduler.h` 的改动属战区 3，非本战区）。
+- 全部公共方法持 `m_`，`flushPending/pushGpu/pullGpu` 为 const 且只改 mutable 成员；无锁重入（`Submit→cpuDraw` 不重复加锁）。
+- 热路径无新增逐图元日志；Present 周期日志 120 帧一次、empty 日志节流（`:1353`、`:1368`）。
+
+### 1.6 合并前必须关闭的运行时验证闸门（验收标准）
+
+1. **整树构建通过**（总控合入后），`PS2X_GS_DX11=1` 启动无 D3D11 debug 层 error（重点看 primsBuf 绑定态 UpdateSubresource、UAV 解绑/重绑）。
+2. **`PS2X_GS_COMPARE=1` 实跑至少一个含 2D 精灵/三角形/CLUT 切换/帧缓冲切换的场景**，`[dx11cmp]` 无“differing bytes”（或差异与 `PS2X_DX11_BATCH=0` 基线一致）；重点覆盖 CT24/Z24/16-bit、CLUT 环形回卷、scissor 裁剪、alpha 混合、深度测试。
+3. **A/B 性能**：`PS2X_DX11_BATCH=1`（默认）vs `=0` 的 `[gsq2] submit_ms`、`[wait] vif1_fence/gs_backpressure`、fps；`gpuPrims/gpuDraws` 给出真实平均批大小；确认无 `fallback[9]` 异常飙升。
+4. 设备丢失/`PS2X_GS_FAIL_TEST=context|shaders` 回退路径在实机或模拟下仍能落到 CPU 且不崩溃。
+
+> 若上述第 2 项在 `BATCH=1` 出现而 `BATCH=0` 不出现的像素差异，立即 FAIL 打回，并附 `[dx11cmp]` 差异帧与具体 PSM/状态。
+
+---
+
+## 2. 战区 2：VU1/VIF1 热路径（B2）
+
+### 2.1 Verdict：**PASS（代码级）**
+
+改动均为“不变量缓存 / 死存储消除 / 纯函数惰性求值”，`PS2X_VIF1_FAST=0`、`PS2X_VU_FAST=0` 提供完整原始路径。3 个 TU 单文件编译 exit=0、0 error/0 warning，obj 时间戳与报告一致（`_diag/opt_vu_*.obj`，22:50）。
+
+### 2.2 逐项核对
+
+1. **Q/I 惰性归一化集合完整（最敏感点）——通过**
+   - `ps2_vu1_upper.cpp:60-72`：`qisSel` 对 special 组（op≥0x3C）用 `(instr&3)|((instr>>4)&0x7C)`，与同文件 `:267` 既有 `specialOp` 公式逐字一致；普通组直接用 `op`。
+   - 通读整个 `execUpper`（`:34-531`），`q` 的全部读取点为 `:157/177/182/197/202`（普通 0x1C/20/21/24/25）与 `:397/444/449/464/469`（special MULAq/ADDAq/MADDAq/SUBAq/MSUBAq）；`i` 的读取点为 `:162/167/172/187/192/207/212` 与 `:407/454/459/474/479`。与 `qUsed/iUsed`（`:63-70`）完全对应，无遗漏（CLIP `:410-441` 只读 `vf[ft][3]`，不读 q/i；ITOF/FTOI 只读 vs）。
+   - special 组 0x1D=ABS、0x1F=CLIP 不读 i，但 `iUsed` 保留 0x1D/0x1F 形成超集，只会多做一次归一化，结果不变——报告已如实说明。
+   - `normalizeOperand`（`ps2_vu1_core.cpp:1084-1099`）仅用局部整数位运算，无副作用、不写 `m_state.q/i`、不触发浮点异常；`q/i` 是函数内局部 const，跳过归一化时以 `0.0f` 占位且该局部在未使用指令上永不被读。`applyFmacDest/applyDest` 只依赖 `result/dest`，故标志与内存写不变。
+2. **m_unit 不变量——通过**：全 `vu/` 目录精确搜索无任何 `m_unit =` 赋值（仅构造初始化与大量 `==` 比较）。`vuUnitIdx` 在 `run()` 主循环前 `ps2_vu1_core.cpp:6025` 计算，两处热调用 `:6642/:6651` 使用；`=0` 时恢复原三元。`:6012` 的 `flgSyncReader` 位于另一扫描 lambda（在缓存点之前），未改动，无影响。
+3. **VIF1 worker/trace 缓存——通过**：`t_onVif1Worker` 为 `thread_local`（`ps2_memory.cpp:733`），仅在线程入口置位（`:951` Vif1Worker、`:1095` Dma1Copier），`ps2_vif1_on_worker()` 纯 TLS 读（`:1270`）；`processVIF1Data` 同线程执行期间不会被改写。缓存点 `ps2_vif1_interpreter.cpp:2760-2762`，使用点 `:2777`（vpOn）、`:2948`（IRQ trace）、`:3013`（MARK worker 判定）、`:3031`（MARK trace），`=0` 分支均为原表达式、短路顺序保留。
+4. **vw::Iter 死存储——通过**：构造 `:86-112` 在 FAST 且 `en=false` 时不写 op/num/imm/blk0/t；析构 `:113-116` 首句 `if(!t) return;`，这些字段在 t==0 时本就不可读；`en=true` 时写入值与旧实现一致。
+5. **浮点语义**：未改任何算术/舍入/编译选项；`/fp:fast` 为工程基线（报告 §5.5），本次无新增重结合。
+
+### 2.3 非阻断建议 / 验收闸门
+
+- 唯一语义敏感改动是 Q/I 惰性化。合入后建议在可启动游戏环境用 `PS2X_VU_FAST=0` A/B（重点覆盖大量 q/i 缩放指令的游戏，如角色变换/粒子），确认无像素/标志差异；`PS2X_VIF1_FAST=0` 同理。
+- 报告对收益定性克制（“个位数百分比以内、难扭转 3–4fps”），与基线 `vif1_fence≈17.8s/18s` 一致，未夸大。无 TODO/占位/静默降级。
+
+---
+
+## 3. 战区 5：额外热点 SPU2/SDL/GS 前端（B5）
+
+### 3.1 Verdict：**PASS（代码级）**
+
+4 个 TU 单文件编译均 exit=0、无 error/warning（`_diag/opt_extra_*.exit`、`.obj` 时间戳 22:5x）。改动均为确定的冗余消除或诊断门控，回退开关齐全。
+
+### 3.2 逐项核对
+
+1. **SPU2 AutoDMA 批量拷贝（`spu2_state.cpp:440-495`）——等价**
+   - 原逐帧：`pos=readBytePos%ringSize`，两次 2B memcpy 到 l/r，写 `outStereo[2f]/[2f+1]`，`readBytePos=(pos+4)%ringSize`。
+   - 新路径把 `frameCount*4` 字节按 `ringSize-pos` 切至多段 memcpy（`:484-491`），环形回绕顺序与逐帧一致；终值 `(startPos+totalBytes)%ringSize`（`:492-493`）与逐帧迭代相同；多圈回绕（totalBytes>ringSize）由 while 循环正确处理。
+   - `outStereo` 为 `int16_t*`，经 `uint8_t*` 别名访问合法（字节别名）；x86 小端与原 memcpy 布局一致。锁 `m_autoDmaMutex` 持有范围未变（`:444`）。`PS2X_SPU2_ADMA_BATCH=0` 逐字保留旧循环（`:463-477`）。
+2. **SPU2 mixer 常量预计算 + 静态缓冲（`spu2_mixer.cpp:416-469, 486-607`）——等价**
+   - git diff 证实预计算表达式与旧代码逐字相同：`irqa = cr.irqa & ~0xF & (kRamSize-1)`、`decodeFixedVol(cr.bvoll/bvolr/mvoll/mvolr)`、`decodeFixedVol(vr.voll/volr)`、`std::min(vr.pitch&0x3FFF,0x3FFF)`（掩码后 min 冗余但值相同）、`muted=(muteEnable==0)`。
+   - 块内 `m_snapshot` 仅在 `:388` 由 `snapshotForMixer` 写入，之后只读（grep 无其它赋值）；KON/KOFF 只改 `m_voices`（`:403-413`），故 64 帧内常量稳定。
+   - `mixBlock` 唯一外部入口 `mixSpu2AudioBlock`（`:683-697`）在 `g_spu2BridgeMutex` 下调用，函数内 `static s_autoDmaScratch`（`:420`）串行安全；`resize` 后仅用 `frameCount*2` 范围，`hasAutoDma=false` 时不读该缓冲（`:596`）。
+3. **SDL staging 跳过与回退（`ps2_sdl_platform.cpp:2387-2464, 2550-2615`）——正确**
+   - `cpuFrame` 始终按紧凑 `rowBytes=w*4` 拷贝（`:2410-2423`，含 stride 分支），是 DX11 权威源。
+   - 仅当 `ps2x_dx11_present_active()` 且未强制旧行为时跳过 rgba→staging（`:2432-2434`）；`active()` 是一次性环境 static（`ps2_dx11_present.cpp:512-520`），运行时不翻转，故不存在“上传时 active、present 时失活”的竞态。
+   - DX11 present 失败回退 Vulkan 时，在 `if(active)` 块内、Vulkan draw 之前补拷贝（`:2600-2614`）：`fallbackBytes<=cpuFrame.size()` 边界检查 + `EnsureStagingBuffer` 成功才 memcpy；失败维持旧的“Vulkan 跳过该帧”行为。DX11 成功在 `:2580` 提前 return，不读 staging。纯 Vulkan（active=false）整段跳过，上传仍拷 staging，无额外拷贝。`PS2X_SDL_STAGING_COPY=1` 时上传即拷、回退点因 `!force` 为假不重复。
+4. **GS 前端原子/探针门控（`gs_frontend.cpp`）——安全**
+   - `s_rdLatchPrims` 逐图元 fetch_add（`:7074-7075`）改为“强制开关或 RD 曾激活”。sticky 位在 `rdNoteKickBookkeeping` 内、且仅当 `ps2xRdActive()` 为真时置位（`:6375-6377`），RD 关闭后不清除（保守，不少计）。
+   - 唯一消费点 `:2854-2857` 的 `s_rdLowPrimLatches` 只在 `wasForced`（`g_rdForceClassic`）分支影响 stage reset（`:2876`）；非 forced 分支用 `s_rdEmptyLatches`+rtSync（`:2877`）。而 `g_rdForceClassic=true` 仅在 RD 帧同步 EMA 高计数路径置位（`:2953-2955`，需要 `frameSyncCyc`/rtSync，never-RD 会话无法累积），故默认配置下跳过计数不会改变任何 stage-reset 判定。`PS2X_GS_LATCH_PRIMS=1` 恢复旧行为。
+   - CO 探针门控（`:7280-7292`）只包 `checkPeriodicCoLog`、`s_coAlphaLogged` 与 `bhLog`；影响呈现选择的 `m_preferredDisplaySourceFrame/DestFbp/Has` 与 `s_coRecognised` 均在门外（`:7271-7277`）。`checkPeriodicCoLog`（`:2025-2040`）仅更新自身 static 计数/日志与诊断 alpha 清零，无显示状态副作用。`PS2X_PROBE_AE` 真值集合（1/t/y/T/Y）与 probe_ae 一致。
+
+### 3.3 非阻断建议 / 独立热点复查
+
+- SPU2 批量拷贝的“帧不跨环尾”前提：因 `ringSize` 为 4 的倍数且 `readBytePos` 始终 4 对齐，实际不会出现半帧跨尾；新实现按字节流处理反而更健壮。建议实机音频 A/B（`PS2X_SPU2_ADMA_BATCH=0`）确认无爆音。
+- 独立复查（任务要求）：基线 `[wait]` 显示墙钟在 `vif1_fence/vif1_worker_busy/gs_backpressure`，`gs_ms≈0.2-0.5ms`、`present_ms≈5-12ms`；SPU2/SDL/GS 前端均非主瓶颈，B5 报告对此克制、未夸大 fps，结论可信。未发现被遗漏的明显“每帧大拷贝/锁/原子”热点（IOP 侧 reverb/ADPCM 为样本级算法，非可安全删除的冗余；`g_voicePeakSinceKon` 为消费方依赖的诊断，保留正确）。编译选项方面：runtime `/GL` 但链接是否 `/LTCG` 需以 build.ninja 为准；不建议对 23k 函数的 recomp_source 开 LTO/PGO（报告 §7 合理）。
+
+---
+
+## 4. 战区 3：EE 主线程（B3）
+
+### 4.1 Verdict：**PASS（代码级）**，但报告有一处必须更正的披露失实，且运行时闸门未关闭
+
+未发现会导致 guest 语义改变、越界、异常丢失、锁/并发错误的确定性缺陷。内存快路径是原 `translateAddress()` RDRAM 判定的严格子集；计时批处理不丢计数。两个 TU 单文件编译 exit 0（`opt_ee_build_ps2_memory.log` 16B、`opt_ee_build_ps2_runtime.log` 17B，仅源文件名回显；obj 5,204,735B / 18,291,074B，时间 22:57）。
+
+### 4.2 逐项核对
+
+1. **地址分类严格子集（`ps2_memory.cpp:228-264`）——正确**
+   - 开关 `g_ps2MemFastEnabled` 为文件级 `static const bool`，一次性 `getenv("PS2X_MEM_FAST")`，`=0` 关（`:228-231`），热路径无 getenv。
+   - `ps2FastRdamOffset`（`:246-264`）：
+     - kuseg `address < PS2_RAM_SIZE(0x02000000)` → `phys=address`；原 `translateAddress`（`:1744`）对 `<0x80000000` 走直窗，快路径只取前 32MB，是更窄子集。
+     - uncached mirror `Ps2IsUncachedRamMirrorAddress`（`ps2_address.h:19-22`，范围 0x20000000–0x3FFFFFFF）→ `address & PS2_RAM_MASK`，与 `translateAddress:1732-1735` 完全相同；该区间掩码必落在 32MB 内。
+     - KSEG0/1 `Ps2IsKseg01Address`（`ps2_address.h:24-27`）→ `address & PS2_RAM_MASK`，与 `Ps2DirectMappedPhysicalAddress`（`ps2_address.h:34-37`，即 `addr & 0x1FFFFFFF`）逐位相同；快路径额外要求 `phys < PS2_RAM_SIZE`（`:261`），越界（如 0x82000000）返回 false 走原路径，由原 RDRAM 分支的边界检查拒绝。
+     - scratchpad（0x70000000/0xF0000000）、IO 0x10000000、VU 0x11000000、GS priv 0x12000000、kuseg 空洞 0x02000000–0x0FFFFFFF、KSEG2/3 均返回 false。
+2. **对齐/越界——正确**：read/write16/32/64/128 的对齐检查都在快路径之前（如 write128 `:2298-2301`）；`PS2_RAM_SIZE=0x02000000` 是 1/2/4/8/16 的整数倍，mirror/KSEG 掩码保留低对齐位，基址在 RDRAM 内则整段宽度不越尾；理论越界/未对齐先抛异常或回落原 `inRange/loadScalar/storeScalar`。
+3. **副作用与顺序——正确**
+   - GS 寄存器/CSR/探针在快路径之前：read32 GS 段约 `:1906-1920`、write32 约 `:2155-2177`；write128 先在 `:2308-2315` 把 GS priv 拆成两次 `write64`（复用 GS/CSR 处理），随后才是快路径 `:2320-2325`。
+   - write128 的 VIF0/VIF1 FIFO（`:2330-2353`）、IPU 探针（`:2354-2359`）都在 `translateAddress` 之后、且为 0x1000xxxx IO 物理地址，快路径不可能命中；快路径提前返回等价于原 RDRAM 分支返回，IO 合并回退对 RDRAM 不可达。
+   - `markModified` 顺序与原分支一致：write32 `:2188`（先 mark 后 memcpy）、write64 `:2258`、write128 `:2322`；write8/write16 原 RDRAM 分支本就不 markModified，快路径同样不 mark（与 `:2069-2072`、`:2120-2123` 一致）。
+4. **EeProfilerScope 批处理（`ps2_runtime.cpp:5473-5523`）——正确**
+   - `thread_local s_pendingTicks/s_pendingScopes`，最外层 `s_depth` 1→0 时累加，满 256 调 `flushPending()`（`:5493-5501`）一次性 `fetch_add(relaxed)`；嵌套 scope 不重复计时，与原口径一致。
+   - `[prof]` 窗口在 `g_profEeUs.exchange(0)`（`:10732`）之前、同一 EE 线程调 `flushPending()`（`:10731`）。若该日志块实际运行在非 EE 线程，EE 线程残留至多 255 次外层 dispatch 的 TSC，顺延下一窗口，**不丢计数**，仅窗口归属轻微偏移（报告 §5.1/§7 已如实披露）。
+   - `PS2X_EE_FAST=0` 走原逐次 `fetch_add`（`:5517-5520`）；`PS2X_MEM_FAST=0` 恢复原地址分类。两开关均为启动期一次性读取，热路径无 getenv/锁/日志。
+5. **编译验证**：两个 TU 均 exit 0、无 warning/error（日志仅源文件名）；报告所述 obj/pdb 大小与时间可在 `_diag` 核对。
+
+### 4.3 报告与工作树不符（必须更正；非代码缺陷，不构成 FAIL）
+
+- **“仅改 2 个 cpp / 未改动任何头文件”不成立**：`git diff` 显示 `ps2xRuntime/include/runtime/ee_scheduler.h:337` 新增
+  `uint32_t pendingTimerInterruptsForDiag() const noexcept { return m_pendingEeTimerInterrupts; }`，
+  且 `ps2_runtime.cpp:10865`（diff 新增 `+741` 行）调用了它。
+  - 该 getter 是访问既有成员的 trivial inline const，`ps2_runtime.cpp` 单 TU 编译通过，无 ABI/布局风险（仅新增非虚内联函数）。
+  - **不违反“禁止改被 `ps2_runtime.h` 包含的头”**：`ps2_runtime.h` 的 include 列表（`<cstring>…`、`runtime/ps2_address.h`、`runtime/gs/ps2_gif_arbiter.h`、`runtime/ps2_memory.h`、`runtime/gs/gs_frontend.h`、`runtime/ps2_vu1.h`、`runtime/ps2_audio.h`、`runtime/ps2_pad.h`、`runtime/ps2_rom_device.h`、`runtime/ps2_vfs.h`、`ps2x/iop/iop_types.h` 等）不含 `ee_scheduler.h`；对整个 `include/` 目录 grep `ee_scheduler.h` 也无任何头包含它（`ps2_runtime.h` 仅前向声明 `class EeScheduler`）。
+  - 但报告第 7、120、264 行“仅 2 个文件 / 未改任何头”与现状矛盾。**返工要求（文档级）**：在报告中明确该 getter 与调用点属于本轮优化还是前序轮次遗留（文件 mtime 与 `ps2_runtime.cpp` 批处理同批，倾向本轮），并把 `ee_scheduler.h` 列入改动清单；若属前序轮次，也应说明“本轮未改但工作树含未提交改动”。
+- **`probe_ae.cpp` 工作树为 M，但不在编译数据库**：`build/compile_commands.json` 中 `probe_ae.cpp` 0 命中（报告 §1.3 已正确说明“本构建不编译”）。其基址修正（0x12001000→0x12000000）在当前构建中**不参与编译、无运行时效果、未做编译验证**。报告第 7 行称“审计后未改动”，与 git 工作树不符。**返工要求（文档级）**：说明该改动归属；若未来把该 TU 加入构建，必须先单 TU 编译并验证 GS 探针基址，否则保持“未编译的休眠改动”标注。
+
+### 4.4 合并前运行时验收闸门（代码级 PASS 不等于已验证）
+
+1. 同存档/同路径 A/B：默认 vs `PS2X_EE_FAST=0`、`PS2X_MEM_FAST=0`，对比 `[prof] ee_ms`、fps、`[wait]`，窗口总量应在统计误差内一致（允许跨窗口归属偏移）。
+2. 重点回归：DMA/IO/GS 寄存器（含 128 位 SQ 写）、scratchpad、uncached/KSEG 镜像、TLB/空洞地址、VIF FIFO 与 IPU 探针路径，确认无新增异常/崩溃/存档损坏。
+3. 若 `PS2X_MEM_FAST=0` 回退路径与默认路径行为一致（开关为启动期 static，需重启生效，报告应注明）。
+
+---
+
+## 5. 战区 4：重编译器 PC 写回（B4）
+
+### 5.1 Verdict：**PASS（默认关闭的休眠 emitter 改动 + 未应用的只读后处理脚本）**
+
+本轮**没有**对 `recomp_source` 原地生成代码做任何修改，emitter 新路径由 `PS2X_CODEGEN_PC_DEFER=1` 显式开启且默认 `false`（`code_generator.h:79`、`code_generator.cpp:159-162`、`ps2_recompiler.cpp:1031-1034`，仅当首字符非 `0` 且非空才开）。因此默认构建的生成结果与改动前一致（除新增不参与代码生成的函数/成员）。脚本 `tools/opt_recomp_codegen.py` 为纯新增、只读分析 + 可选 `--apply`，本轮未 apply。
+
+### 5.2 逐项核对
+
+1. **判定函数 `isPcDeferrablePureAlu`（`function_emitter.cpp:44-157`）——保守**
+   - 体必须单行、以 `SET_GPR_U32/S32/U64/S64/ZE32/VEC` 开头（`:59-74`）；命中 `runtime->/SignalException/raiseCop0Exception/throw/READ/WRITE/Load/Store/dispatch/eeCheckpoint/ps2_syscalls/ps2_stubs/ctx->pc/ctx->f[/vu0_/cop0_/ll/in_delay_slot/branch_pc/hi/lo/sa/goto/return/if (/for (/while (/switch (/do {/std::memcpy` 任一 token 即拒绝（`:79-92`）。
+   - opcode 白名单（`:98-156`）：立即数 `ADDIU/SLTI/SLTIU/ANDI/ORI/XORI/LUI/DADDIU`；SPECIAL 下移位/逻辑/比较/乘除/HI-LO/MOVZ-MOVN 等。**刻意排除 `ADD/SUB/DADD/DSUB`**（整数溢出异常）与 trap/syscall/break/分支/COP0/访存。
+   - 实际效果偏保守：`MFHI/MTHI/MFLO/MTLO/MULT/DIV` 因生成体含 `ctx->hi/lo` 被 token 门二次拦截，不会被延迟。
+2. **发射顺序与分支/延迟槽隔离（`function_emitter.cpp:334-380`）——正确**
+   - 先 `translateInstruction` 得到体，再算 `deferPcStore`；不延迟时在体之前发射 `ctx->pc=addr`（`:347-352`），与旧序一致；延迟时省略该条 PC 写，下一条可观察指令在其体之前自带 PC 写。
+   - 延迟槽/分支在 `if (inst.hasDelaySlot)` 分支（`:263-309`，`handleBranchDelaySlots` 后 `++i` 跳过），GIF DMA 抑制路径在 `:317-332` `continue`，均到不了 `:334` 的延迟判定；函数无终止分支时的收尾 PC 写保留（`:376-380`）。
+   - `internalTargets = analysisResult.entryPoints`（`:203`），内部跳转/resume 落点不延迟（`:344`）。
+3. **脚本 `opt_recomp_codegen.py`（21,105B，`ast.parse` 通过）——删除谓词严谨，独立幂等复跑通过**
+   - T1（`:304-318`）：仅删两个同值字面量 PC 写之间只有空行/注释、且无 label 的较早写。
+   - T2（`:320-365`）：用花括号深度栈 + `#if/#endif` 深度；仅当同深度出现无条件 `return/goto/break/continue;`（`TERMINATOR_RE` 要求行首或 `;` 前缀，`:75-77`），且终止符前缀不含 `if/while/for/switch(`（`:78,354-357`）才进入死区；遇 label（`:364-365`）、预处理屏障（`:334-335`）、花括号回退（`:360-361`）即清除。条件 `if(x) return;` 不会误删。
+   - T3（`:367-421`）：要求指令注释后紧跟同地址字面量 PC、指令前无 label、助记符在白名单/MMI 正则、体为单一安全语句、体之后下一有效行是另一条指令注释或 PC 写（保证后续存在可观察写回点）；非字面量 PC、访存、分支、延迟槽、syscall/COP0、调用、checkpoint、函数尾均跳过。
+   - 我独立执行 `python opt_recomp_codegen.py --check codegen_sample/output`：3 个输出文件均 `[clean]`、`Total removable lines: 0`、exit 0，与报告“二次幂等”一致；`check_report.txt` 的 T1/T2/T3 行号与样本结构吻合。
+4. **编译与卫生**：3 个 TU（function_emitter/code_generator/ps2_recompiler）`RESULT_*=0`（`codegen_sample/tu_compile.log`，无 warning/error）；`%TEMP%\ae3_tu` 有对应 obj。改动文件内无新增 TODO/FIXME/占位符（`ps2_recompiler.cpp:1280/1308` 的 `TODO_NAMED` 是既有桩字符串，非本轮新增）。工程根下未遗留误建的 `_diag`（`Test-Path` = False），报告所述迁移清理属实。
+
+### 5.3 残留风险 / 加固建议（默认关闭，不阻塞本轮合入）
+
+1. **`OPCODE_MMI` 在 C++ 白名单中是无条件 `return true`（`function_emitter.cpp:108`）**，完全依赖体 token 门拦截 MMI 访存/异常/调用。建议：在开启 `PS2X_CODEGEN_PC_DEFER` 前补一个 MMI 访存/异常体的负向单测证明必被拒；或直接从 C++ 白名单移除 `OPCODE_MMI`（脚本侧 `MMI_MNEMONIC_RE` 同理需保持与体门一致）。
+2. **T3 “下一条可观察指令会写 PC” 是结构性假设**：脚本只验证“下一有效行是指令注释或 PC 写”，未逐条证明下一条指令的 PC 写未被同批 T3 删除。连续 ALU 段的最后一条若后接分支，分支 PC 由 control_flow_emitter 写（已核），但这属于人工论证，建议 apply 前用全量 `--check` 与生成代码 diff 复核边界。
+3. **未做产物级验证**：本轮未运行重编译器生成新代码，emitter 新路径只有编译验证、没有“默认关闭时产物逐字节一致”的 diff；脚本仅在 3 个真实样本 + 1 个合成夹具上验证，前 200 文件的 20.7% 收益不可外推全量 23,243 文件，且无运行时基准。
+
+### 5.4 开启 / apply 前的强制验收闸门（返工标准）
+
+1. 独立分支：先验证默认（不设 env）重生成产物与基线逐字节一致；再 `PS2X_CODEGEN_PC_DEFER=1` 重生成并全量构建（允许时）。
+2. 跑内存/DMA 回归、存档读写、过场/分支/resume/中断/异常（EPC）冒烟；重点覆盖 MMI、除法/溢出、syscall、延迟槽、内部 label 跳转。
+3. 脚本 `--apply` 仅在 staging 输出目录进行，先 `--check --summary` 记录全量可删量，apply 后二次 `--check` 必须为 0；A/B 计时证明收益非噪声后才考虑默认开启。
+4. 若任一回归失败，立即 `PS2X_CODEGEN_PC_DEFER` 关闭并回退脚本 apply（脚本只删整行、可由 git 还原）。
+
+---
+
+## 6. 总体结论与独立热点复查
+
+### 6.1 五战区 Verdict
+
+| 战区 | 代码审查 | 结论 |
+|---|---|---|
+| 1 DX11 GS 提交 | PASS（代码级） | 合并前必须关闭 §1.6 运行时闸门（PS2X_GS_COMPARE 帧对比、BATCH=1/0 A/B、设备丢失回退、整树构建+debug 层）。 |
+| 2 VU1/VIF1 | PASS（代码级） | 运行时 A/B 与 VIF1 异步/线程归属回归。 |
+| 3 EE 主线程 | PASS（代码级） | 先更正报告头文件/probe_ae 披露；关闭 §4.4 内存/计时 A/B 闸门。 |
+| 4 重编译器 | PASS（休眠） | 默认关闭、未 apply；开启/apply 前完成 §5.4 全量构建与回归。 |
+| 5 额外热点 | PASS（代码级） | SPU2 音频 A/B、SDL 回退、GS latch 实机验证。 |
+
+**本轮没有给出 FAIL**：未发现确定性的越界、错误 RMW、异常丢失、锁/并发破坏、语义不等价或占位符。所有战区的共同前提是“代码静态正确 ≠ 已在真机/全量构建验证”；按本任务约束（不整树构建、不启动游戏），**运行时等价性闸门均未关闭**。若总控的合并标准是“必须真机/全量验证通过”，则五战区当前均为 **CONDITIONAL PASS（不得直接宣称已验证/可合并）**，需 Builder 补运行时证据后由 Critic 复审（复审只追加到本文件）。
+
+### 6.2 必须打回/更正的非代码项（不影响代码 PASS，但需 Builder 修报告）
+
+- **B3（EE）**：报告第 7/120/264 行“仅 `ps2_runtime.cpp`、`ps2_memory.cpp`、未改任何头”与 git 不符：`ee_scheduler.h:337` 新增 getter、`ps2_runtime.cpp:10865` 调用；`probe_ae.cpp` 工作树为 M 但不参与编译。须说明归属（本轮/前序轮次）并把文件清单改准确。代码本身无需返工（getter 不被 `ps2_runtime.h` 包含、编译通过）。
+- **B1（DX11）**：报告“`SV_InstanceID` 需 FL11_0”措辞错误（SM4.0/FL10_0 起支持）；建议补 `Submit` 在 `!dxReady` 分支的防御性 flush（§1.3）。均非阻断。
+- **B4（codegen）**：建议在报告中把 `OPCODE_MMI` 无条件白名单这一依赖体门的点显式列为“开启前必须负向测试”的风险（§5.3）。
+
+### 6.3 独立热点复查（任务要求）
+
+- 基线 `[wait]` 墙钟主要在 `vif1_fence / vif1_worker_busy / gs_backpressure`，`gs_ms≈0.2-0.5ms`、`present_ms≈5-12ms`；SPU2/IOP、SDL 拷贝、GS 前端计数均非主瓶颈，B5 未夸大收益，结论可信。
+- 未发现被遗漏的明显“每帧大拷贝 / 锁竞争 / 逐调用原子 / 热路径 getenv 或格式化”热点：SPU2 AutoDMA 已是字节流两段拷贝、mixer 预计算与旧码逐字相同且在互斥锁内；SDL 快路径边界与一次性 active 开关正确；GS latch/CO 探针均有 sticky/门控且不影响呈现选择。
+- 编译选项：runtime 为 `/GL`，是否链接 `/LTCG` 需以最终 build.ninja 为准；不建议对 23,243 个生成函数的 `recomp_source` 开 LTO/PGO（编译时间与增量构建代价高、收益不确定），B4 报告 §7 的克制建议合理。
+- 真正的下一批收益更可能在 VIF1/GS 同步与 GPU 提交/回读，而非继续在已批处理的内存/计时/SPU2 上做微优化；但这超出本轮“只读审查 + 单 TU 编译”范围，仅作方向提示。
+
+---
+
+## 7. 复审记录（追加区，不覆盖历史）
+
+- 2026-12-16 23:07 KST：完成 DX11/VU/Extra/EE/codegen 五战区审查并落盘；五战区代码级 PASS，运行时闸门待关闭。等待 Builder 对 §6.2 报告更正与运行时证据；收到后在此追加复审结论（不覆盖历史）。
+
+
+===== END FILE =====
+===== FILE: opt_dx11_report.md | Size=10978 | Hash=013CF7453860 =====
+# DX11 GS 提交热路径优化报告（战区 1）
+
+## 1. 根因
+
+基线 `_diag/run_r6fix1_err.log`（i3-4170 + HD 4400，PS2X_GS_DX11=1）：
+- `[gsq2] draws=288573 build_ms=0 submit_ms=17796`（窗口 18049 ms）、上一窗口 `draws=432980 submit_ms=21749`、`310492 / 18939ms` → 每图元提交 61.6–70.4 µs，GS worker 100% 忙；
+- `[wait] window_ms=18049 ... vif1_fence=17819 ... gs_backpressure=17736` → EE/VIF1 全部堵在 GS fence 上；`fps=3-4`。
+
+`GSDx11Backend::gpuDraw()` 原实现每个图元：
+1. `UpdateSubresource(primsBuf)`（只写 1 个 80-uint 槽）；
+2. `VSSetShader` + `VSSetShaderResources(2,1)` + `PSSetShader` + `PSSetShaderResources(0,3)` + `OMSetRenderTargetsAndUnorderedAccessViews` + `IASetInputLayout` + `IASetPrimitiveTopology` + `RSSetViewports`（9 次状态调用，含管线重校验）；
+3. `Draw(4,1)`；
+4. 3 次 `PSSetShaderResources(null)` + `OMSetRenderTargetsAndUnorderedAccessViews(null)` 解绑；
+5. 每图元 `pushGpu()` + 每图元独立 `PageSet` + `gpuColor_.orWith` / `gpuZ_.orWith`。
+
+共约 16 次 D3D11 调用/图元，且全部是逐图元串行提交，与界面/像素数无关 —— 对应战神 md §8.3「批次碎」与 §8.9「提交成本与像素数无关」。
+
+## 2. 改动清单
+
+### 2.1 `PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`
+
+| 位置（行号） | 改动 |
+|---|---|
+| 27-42 | 文件头注释更新：多槽 prim buffer、`SV_InstanceID`、不相交 bbox 规则、`PS2X_DX11_BATCH=0` / `PS2X_DX11_BATCH_MAX=N` 开关说明 |
+| 96-100 | 新增 `kMaxBatchPrims = 64`（单批最大图元槽数）；prims buffer = 64×80×4 = 20480 B |
+| 239-243 | VS `main(uint vid : SV_VertexID, uint iid : SV_InstanceID)`：`base = iid * STRIDE + BBOX`，每个实例从自己的槽读 bbox 生成 quad |
+| 266-268 | `P/PF/PI(uint b, uint i)`：所有 prim 读取带槽基址 `b` |
+| 454-490 | `applyTexa/clutRead/lookupClut` 增加 `b` 参数并透传 |
+| 504-530 | `samplePoint` 增加 `b` 参数（TEXW/TEXH/CLAMP/TPSM/TBP0/TBW/CPSM/CSA 均按槽读取） |
+| 548-569 | `sampleTexture` 增加 `b` 参数并透传 `samplePoint` |
+| 584-609 | `combineTexture` 增加 `b` 参数 |
+| 612-702 | `rmw` 首参 `uint b`，参数 `b`(蓝通道)改名 `bch` 避免遮蔽；`P(b, ALPHA/ALPHAFIX/FBA/FBMSK)` |
+| 731-890 | `shade(uint b, float4 fragPos, out PixelIn pin)`：所有状态/属性全部按槽 `b` 读取，包括 sprite RGBA/FOG、Z double-single、IIP 插值、UV/FOG、TEST/FB/Z 字段 |
+| 905-915 | PS `main(float4 pos : SV_Position, uint iid : SV_InstanceID)`：`b = iid * STRIDE` → `shade(b,..)` → `rmw(b,..)` |
+| 1149-1152 | `primsBuf` 创建尺寸改为 `kMaxBatchPrims * kPrimStride * 4u`（`primsSrv.NumElements = 64*80`） |
+| 1179-1188 | 构造器解析 `PS2X_DX11_BATCH`（默认开，`0` 回旧路径）与 `PS2X_DX11_BATCH_MAX`（1..64），打印 `[dx11] GS raster backend created (batch=on/off max=N)` |
+| 1194 | `Initialize` 先 `flushPending()` 再重置 host/页集 |
+| 1231 | `Reset` 先 `flushPending()` |
+| 1246 | `Submit` RD takeover 分支先 `flushPending()` |
+| 1271 | `LoadClut` 先 `flushPending()`（保证 CLUT 变更前旧批次按序消耗） |
+| 1279 | `BeginTransfer` 先 `flushPending()` |
+| 1296 | `UploadImage` 先 `flushPending()`（CPU 写 host VRAM 前先落地 GPU 批次并按序 push） |
+| 1311/1318/1326 | `Flush`/`TextureFlush`/`Sync` 先 `flushPending()` |
+| 1338 | `Present` 先 `flushPending()` 再 `latchDeviceRemoved()/pullGpu()` |
+| 1375-1380 | 周期统计日志追加 `gpuDraws=%llu`（实测批大小证据：`gpuPrims/gpuDraws`） |
+| 1396/1407/1416/1425/1437 | `ClearFramebuffer`/`ConsumeLocalToHostBytes`/`ReadVram`/`WriteVram`/`SnapshotVram` 先 `flushPending()` |
+| 1474, 1519 | `pushGpu`/`pullGpu` 在触碰 UAV 绑定的 `vramBuf`（UpdateSubresource / CopyResource）前调用 `unbindGpuState()`，之后懒重绑 |
+| 1554 | `cpuDraw` 开头 `flushPending()`，保证 GPU 图元先于 CPU 回退绘制落地 |
+| 1800-1802 | `runBegin` 在 CLUT 槽上传（可能环形回卷覆盖旧槽）前 `flushPending()`，防止排队批次引用被覆盖的 CLUT 槽 |
+| 1823-1840 | `bindGpuState()`：VS/PS、VS t2、PS t0..t2、UAV u0、InputLayout、Topology(TRIANGLESTRIP)、Viewport 一次性绑定并置 `gpuStateBound_`；已绑定则直接返回（状态外提） |
+| 1842-1854 | `unbindGpuState()`：仅解除 VS SRV / PS SRV / OM UAV 三个绑定 |
+| 1856-1867 | `bboxOverlapsBatch()`：新图元闭区间 bbox 与批内每个 bbox 的相交测试（`bx0<=ox1 && ox0<=bx1 && by0<=oy1 && oy0<=by1`） |
+| 1872-1898 | `flushPending()`：每批只做 1 次 `pushGpu()` + 1 次 `UpdateSubresource(primsBuf 整块)` + 1 次 `DrawInstanced(4,count)`（或 `PS2X_DX11_BATCH=0` 时 `Draw(4,count)`/count=1），随后把批内累计的 `batchColor_/batchZ_` 并集一次 `orWith` 进 `gpuColor_/gpuZ_`，`gpuBatches_++` |
+| 1907-1959 | `gpuDraw()`：`runBegin`→`fillPrimFields` 后，若批非空且（模板不同 / bbox 相交 / 批满）先 flush；把 prim 拷入 `batchPrims_[batchPending_]`，记录 bbox，`pagesForRect` 直接累积进 `batchColor_/batchZ_`（并集），批满或 `maxBatch_==1` 立即 flush |
+| 1986-1997 | 新增批状态成员：`batchEnabled_`、`maxBatch_`、mutable `batchPending_`/`batchTmpl_`/`batchPrims_`/`batchBBox_`/`batchColor_`/`batchZ_`/`gpuStateBound_`/`gpuBatches_` |
+
+### 2.2 `PS2Recomp/ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp`
+
+| 位置（行号） | 改动 |
+|---|---|
+| 609-617 | 上传帧拷贝快路径：当源 stride == w*4 且 `mp.RowPitch == w*4` 时用单次连续 `memcpy(dst, rgba, rowBytes*h)`，否则保留原逐行拷贝；行为完全等价（present 行为、裁剪、letterbox、`PS2X_DX11_PRESENT_INTERVAL` 均未动） |
+
+## 3. 编译验证（真实输出）
+
+单 TU 命令来源：`build/compile_commands.json` 中 `ps2_dx11_gs_backend.cpp` / `ps2_dx11_present.cpp` 两条 cl 命令，仅把 `/Fo`、`/Fd` 改到 `..\_diag\opt_dx11_*`（脚本 `_diag\opt_dx11_build_gs.bat` / `_diag\opt_dx11_build_present.bat`，经 vcvars64 环境）。
+
+```
+GS_EXIT=0
+ps2_dx11_gs_backend.cpp
+PRESENT_EXIT=0
+ps2_dx11_present.cpp
+```
+
+产物：`_diag/opt_dx11_gs_backend.obj`（1472302 B，2026/12/16 22:28:59）、`_diag/opt_dx11_present.obj`；日志 `_diag/opt_dx11_build_gs.log`、`_diag/opt_dx11_build_present.log`（均为 0 warning / 0 error）。
+
+HLSL 独立验证（`_diag/opt_dx11_shader_check.cpp`，提取 4 段 `R"hlsl(...)"`，用 D3DCompile 编 vs_5_0 / ps_5_0）：
+
+```
+found 4 HLSL blocks
+VS OK bytes=1436
+PS OK bytes=247436
+SHADER_CHECK_PASS
+```
+
+（PS 的 X4000 potentially-uninitialized 警告为原 shader `readPsm/samplePoint` switch 默认分支的既有警告，非本次引入；新 `SV_InstanceID` 与 `P(b,i)` 透传编译通过。）
+
+## 4. 正确性论证
+
+1. **同批内无写冲突**：同批所有图元共享完全相同的 `tmpl`（`memcmp` 320 B 相等 → 同一模板含 scissor/FB/Z/PSM/TEX/CLUTSLOT/FLAGS），且两两 bbox 闭区间不相交。每个图元在屏幕上的光栅足迹 ⊆ 其 bbox（三角在 PS 里用重心 `w0/w1/w2 < -1e-4` 剔除，sprite 足迹即 bbox，bbox 已 clamp 到 scissor），故同一像素最多被一个图元覆盖：32-bit CT32/CT24/Z32 RMW 与读改写均无竞争；16-bit PSM(2/10/50/58) 保留原子 `InterlockedAnd/Or`，且 mask 只改自己半字，相邻像素跨半字写入亦正确；16-bit Z 同。
+2. **跨批/跨图元顺序保持不变**：状态变化、bbox 相交、批满（64）、`PS2X_DX11_BATCH=0` 立即 flush；任何会读写 VRAM/CLUT/页集的入口（`Initialize/Reset/Submit(RD)/LoadClut/BeginTransfer/UploadImage/Flush/TextureFlush/Sync/Present/ClearFramebuffer/ConsumeLocalToHostBytes/ReadVram/WriteVram/SnapshotVram/cpuDraw` 及 `runBegin` 回退、`fillPrimFields` 失败、CLUT 槽上传）都先 `flushPending()`，与单图元路径的提交顺序一致。
+3. **与单图元路径逐像素等价**：同批内图元互相不修改对方像素，DrawInstanced 的执行次序不影响结果；PS 的每个实例通过 `SV_InstanceID` 读自己的槽（与单图元 slot0 数据逐字节相同，仅地址偏移 `iid*80`），状态字段也逐槽读取（包括 CLUT slot），故像素结果 = Σ 各自单图元 Draw 的结果。已保留 `PS2X_GS_COMPARE=1` 与参考 CPU 后端的 `[dx11cmp]` 帧对比机制（本文件 `compareFrames` 未改）。
+4. **脏页等价**：`pagesForRect` 是纯 set 操作，逐图元累计进 `batchColor_/batchZ_` 得到的集合与旧代码逐图元 `orWith` 进 `gpuColor_/gpuZ_` 的集合逐位相同；flush 时一次合并。
+5. **同步正确性**：`pushGpu` 每批只执行一次（有 `hostNewer_` 时才上传）、`vramBuf` 被 UAV 绑定时先 `unbindGpuState()` 再做 `UpdateSubresource/CopyResource`，之后懒重绑，避免 D3D11 对同时绑定 UAV 的资源做写/拷贝。
+6. **PS2X_GS_FAIL_TEST / 设备丢失路径**：`flushPending` 在 `!dxReady_` 时丢弃队列并清页集；`latchDeviceRemoved`/CPU 回退逻辑未改。
+
+## 5. 预期收益
+
+- 单图元提交的 ~16 次 D3D11 调用降为每批 1 次 `UpdateSubresource`(20 KB) + 1 次 `DrawInstanced`，管线状态仅在 `pushGpu/pullGpu` 后重绑一次；在 `draws=288573 / submit_ms=17796`（61.7 µs/图元）的基线上，若平均批大小达到 8–32，则提交调用数量下降 8–32 倍，直接压缩 GS worker 100% 占用与 `[wait] vif1_fence=17819`（EE 被 GS fence 堵死是 fps=3-4 的主因之一）。
+- 诊断：`Present` 周期日志新增 `gpuDraws`，可直接用 `gpuPrims/gpuDraws` 读出真实平均批大小（无需猜）。
+- 预期在 i3-4170 + HD 4400 上把 GS submit 从 ~17.8 s/窗口压到数秒级，fps 明显抬升；真实数值以总控合入后的整树构建 + 140 s 实跑 `[fps]/[prof]/[gsq2]/[wait]` 为准（本战区按约束未启动游戏、未整树构建）。
+
+## 6. 风险与回滚
+
+- 回滚开关：`PS2X_DX11_BATCH=0` → 退化为旧的逐图元 `Draw(4,1)` 路径（每批 size=1，立即 flush），不重编即可验证；`PS2X_DX11_BATCH_MAX=N` 可夹 1..64 做批大小 A/B。
+- 风险 1：HLSL `SV_InstanceID` 作为 PS 输入需 FL11_0+；HD 4400 为 FL11_1，`Present` 日志已证 `fl 11.1`；若设备回退 FL10 路径原本就会因 ps_5_0 创建失败。失败时 `PS2X_GS_FAIL_TEST=shaders` 已有显式失败通知，不会静默错渲染。
+- 风险 2：像素 bbox 为保守外接框（三角在 bbox 内被重心剔除），相交判断偏保守只减少合并，不会扩大同批冲突面。
+- 风险 3：批大小受同模板+不相交 bbox 限制，实际收益依赖游戏提交模式；`gpuDraws` 日志给出直接证据。
+- 风险 4：持续持有 SRV/UAV 绑定后，若未来有其它代码复用 `g_dx.ctx`（当前仅有本 TU），需同步调用 `unbindGpuState`；已在所有 VRAM 读写入口做了 unbind。
+- 未改 `gs_frontend.cpp`/`gs_cpu_backend.cpp`/被 `ps2_runtime.h` 包含的头，无 clang 全量重编译触发。
+===== END FILE =====

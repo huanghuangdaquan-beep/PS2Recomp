@@ -1,0 +1,21 @@
+START	unit_25	2026-12-20 18:35:12
+FINDING	guest decomp 函数统一用 switch(ctx->pc) 分派到 label_*，经 PS2_DCALL(target, returnPc) 做可恢复调用，循环内调 runtime->eeCheckpointDue() 后 return 实现协作式检查点抢占	zhz3项目完整技术档案.md 138744-138767, 138771-138806, 139731-139750
+FINDING	guest 分支经 runtime->dispatchGuestBranch：直接跳转 GuestBranchKind::DirectJump("J")，间接调用 GuestBranchKind::IndirectCall("JALR")，虚表函数 fn=READ32(READ32(obj)+12) 后间接跳转	zhz3项目完整技术档案.md 138864, 139187, 140189-140199
+FINDING	VU0 向量存 ctx->vu0_vf[]（__m128），用 PS2_VADD/VSUB/VMUL/PPACW 等内联宏；FPU 比较结果写 ctx->fcr31 的 0x800000（LT）与 0x100000（除零/NaN）位	zhz3项目完整技术档案.md 138985-139012, 139095-139096, 139842-139857
+FINDING	碰撞检测 sub_003C2B88（ray/segment 对圆柱胶囊体）用 FPU_SQRT/DIV/MUL/ADD/SUB/ABS/NEG 与 FPU_C_OLE/OLT/EQ 判定，命中点存入 sp+0x96 起的槽数组，最多记录 2 个交点（gpr23<2），另做判别式判负与 a=0 退化处理	zhz3项目完整技术档案.md 140500-141203
+FINDING	GS 叠加渲染 sub_003A07C8：向 GIF 包写 6 寄存器 A+D 四边形（每包 0x60 字节），GIF tag 0xA400000000008001；先经 0x3AFE58/3AFE00/3AFB68/3B0AA8/3AFD98 等调用配 GS 寄存器（ALPHA=0x42、TEST=0x0000008000000044、CLAMP=0x00030002、TEX0/TEX1）	zhz3项目完整技术档案.md 141393-141499
+FINDING	sub_003A3BA8 为 snowfesta_f 实体/特效矩阵与粒子更新：矩阵存 s6+0x7C0/0x990，矩阵乘法走 0x441F40/0x441F70，向量变换提交 0x267F8C/0x26B1E0/0x26B310；三个挂接槽 0xA9A/0xA9E/0xB50（各由 0xA98/0xA99/0xA38 标志门控），最后经 0xA74 调 sub_003A07C8 叠加渲染	zhz3项目完整技术档案.md 141833-143146
+FINDING	sub_003A13B4 为 snowfesta_f 雪橇实体构造/清理：0xB60 字节实体，vtable=0x006B73C0，物理子对象在 +0x7C0；14 个本地探测/凸包向量写 +0x8D0..0x940、+0x9D0..0xA20、+0xB20；挂接槽 +0xA8C..0xAA0 初始化为 -1；HP 从 spawnDesc+0x74 经 FPU_CVT_S_W 转浮点写入 +0x60/+0x64（当前/最大）	zhz3项目完整技术档案.md 144163-144882
+FINDING	sub_003A2558 为雪橇物理：8 个本地凸包点经矩阵(行存 +0x950/0x960/0x970/0x980)变换到世界，向上 +5、向下 -10 做射线探测(0x29023C)；命中标记存 sp+s3、距离写 probeDist；手柄左右摇杆幅值 f22/f21 用 FPU_SQRT(x²+y²)，死区阈值取自 0x71FB3C，双摇杆中性置位 $fp	zhz3项目完整技术档案.md 144957-145195
+FINDING	sub_003A2D98 主 tick 调度顺序：先 0x3A6224/0x3A640C/0x3A6700 定时推进，再 0x3A60C8/0x3A0028/0x3A02D8；武器：主武器按键 pad0&0x1000，冷却 +0xA6C（满值 0x71FC58），副武器 pad1&0x8000，冷却 +0xA70（满值 0x71FC5C）；dt 全局取自 0x635488	zhz3项目完整技术档案.md 146029-146315, 146336-146517
+FINDING	开火瞄准：由相机句柄 +0xA60 的矩阵行 +0x30/+0x40 与瞄准偏移(主 8.0、副 2.0 沿 Y)相减，VU0 rsqrt 归一化；再水平投影归一化为 upDir，buildBasisDir 用叉积+点积求旋转轴/角，本地炮口点 (1,±8,-5/±5) 经矩阵变换后调 0x238F04 生成投射物	zhz3项目完整技术档案.md 146173-146253, 146379-146453
+FINDING	血量分级挂烟：HP/MaxHP 阈值 0x71FC70/0x71FC74/0x71FC78 三档分别挂接槽 +0xA8C/+0xA90/+0xA94（0x256490 绑挂、0x1651E4 取对象、0x16525C/0x15DF6C 释放）；死亡状态机在 +0xA38 记录状态 1/3，状态 3 时把位置 0x7D0 拷到 0x780 并放爆炸 FX 0x26B524/0x26AEEC	zhz3项目完整技术档案.md 146567-146825, 146957-147062
+FINDING	sub_003A4750 为尾迹/ribbon 效果：24 字节环形缓冲（+0x00 点数 n、+0x04 头指针、+0x08 有效标志、+0xC 位置数组、+0x18 标志数组，每点 0x20 字节）；辅助函数 decompDkTrailRingPair 用有符号取模 (head+n-index-1)%n 取相邻两点索引，除零/INT32_MIN/-1 边界按 MIPS DIV/MFLO/MFHI 语义处理	zhz3项目完整技术档案.md 147779-147812, 147939-148018
+FINDING	quad-strip 构建：相邻两点切线 × 上方向量做 cross+rsqrt 归一化得法线，半宽 vf5 沿法线扩出左右顶点，中心加 0.03 Z 偏置(0x3E99999A)；alpha 从 0x71FCE0 起步，按 0x71FCE4 步进衰减到 0x71FCE8 底值，颜色经 QFSRV 提取 alpha 并 PackColorAlpha 打包；顶点/颜色/标志缓冲由 0x41B8B0 分配，提交走 0x3B2420/0x3B7798	zhz3项目完整技术档案.md 148283-148473, 148619-148652
+ARCLINE	zhz3项目完整技术档案.md	138651-151503	494944 bytes / 12853 lines
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/decomp/ee_gfx_decomp.cpp	138651-151501	续读 3/3（源码头在 102153，49343 行）；本区间含 snowfesta 雪橇/特效/碰撞/decomp 函数实现 + EDC 检查器与安装器
+SRC	ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/dev/dev_console.cpp	151503	仅区间末行标题，正文归下一单元
+FINDING	EDC 双跑比对 decompThunkImpl：先快照 ctx/RAM/SPAD 与起始线程，跑 original 后 runToReturn 沿函数表延续到 expectedRa（续跑上限 contMax 由 PS2X_EEDC_CONTMAX 控，默认 256），回滚后再跑 decomp；比对 ABI 可见态：pc、gpr v0/v1(2,3)/s0-s7(16-23)/gp(28)/sp(29)/fp(30)/ra(31)、f20-f31、VU0 vf0-31/vi0-15/ACC/Q/P/I/R 及 status/MAC/clip 标志、RAM 与 scratchpad；任一 yield 或线程变更或续跑空槽/触顶则记 skip 不比对	zhz3项目完整技术档案.md 150325-150439, 150760-151058
+FINDING	安装器 ps2xEeGfxDecompInstall 解析环境变量 PS2X_EEDC / _EEDC_CENSUS / _CHECK / _EXPERIMENTAL / _DISABLE / _ONLY / _NOYIELD / _CHECK_JALR / _IGNORE_RAM；fastInstall（无间隔/非 exhaustive/无 census）挂 fastThunk（resumable 条目直接挂 decomp），否则挂带检查 g_thunks；census 扫描 0x3A0000-0x3C8000 重编译函数表，按 host 指针去重后包 censusThunk；ignore 范围改写 RAM 比对副本 ramA 不动实存	zhz3项目完整技术档案.md 151128-151171, 151266-151418, 151439-151499
+SUMMARY	unit_25	ARCLINE=1 SRC=2 FINDING=15 bytes=494944 lines=12853 unread=0	2026-12-20 18:40:35
+END	unit_25	2026-12-20 18:40:35

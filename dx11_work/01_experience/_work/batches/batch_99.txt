@@ -1,0 +1,651 @@
+﻿===== FILE: r10_b5_g1_final_report.md | Size=18308 | Hash=3F9B6EFD500B =====
+# B5 · G1 收尾报告（最终）
+
+- 代理：#B5（战区：测试/分析器/生成代码审计/测试矩阵）
+- 阶段：阶段3；G1 全程只读：未改码/未改 CMake/测试源/配置、未翻默认、未编译、未启动 ps2EntryRunner.exe、未做 git checkout/reset/clean/commit。
+- 结论：**G1-S1 与 G1-S2 双通道均明确通过/放行**，进入 G1 Gate 汇总。本报告不含 G2 编码动作。
+
+## 1. 双通道回执与判定
+
+### 1.1 G1-S1（16:18:37 落盘）
+
+| 通道 | 回执绝对路径 | 身份字段（逐字） | 裁决原句 |
+|---|---|---|---|
+| A · Gemini 4 Neon | `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s1_reply_gemini.md` | `实际响应模型: 4 Neon`；`执行阶段: ROUTED -> STREAMING -> COMPLETED`；`conversationId=c_b9ff960a3168c942`；模型输出非空（784 tok） | 「**通过，放行子代理 #B5 进入 Step 2（只读 G1 分析/审计/设计）。**」 |
+| B · GPT-6.1 Terra | `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s1_reply_gpt.md`（JSON `r10_b5_g1-s1_reply_gpt.json`） | `model=GPT-6.1 Terra`；`answerTier=6.1 Terra 极高`；`conversationId=6b24ec19-06b0-83e8-84e5-eb07a68693ba`；response 1064 字符 | 「**本通道裁决：本步【对／通过】；同意 #B5 进入 Step 2，范围限于 G1 只读分析、审计和设计。**」 |
+
+封装日志：`gemini=True (ok conv=c_b9ff960a3168c942 attempt=1)`；`gpt=True (ok attempt=1 chars=1064 meta=GPT-6.1 Terra | 6.1 Terra 极高)`；任务退出码 0；`DUAL_CHANNEL_REPLIES_RECEIVED`。
+
+### 1.2 G1-S2（16:27:39 落盘）
+
+| 通道 | 回执绝对路径 | 身份字段（逐字） | 裁决原句 |
+|---|---|---|---|
+| A · Gemini 4 Neon | `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s2_reply_gemini.md` | `实际响应模型: 4 Neon`；`执行阶段: ROUTED -> STREAMING -> COMPLETED`；`conversationId=c_b9ff960a3168c942`；模型输出非空（897 tok） | 「**通过，放行子代理 #B5 进入 G1 收尾复核。**」 |
+| B · GPT-6.1 Terra | `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s2_reply_gpt.md`（JSON `r10_b5_g1-s2_reply_gpt.json`） | `model=GPT-6.1 Terra`；`answerTier=6.1 Terra 极高`；`conversationId=6b24ee23-f0a4-83ee-ad34-35f6b20498ab`；response 1876 字符 | 「**本通道裁决：本步【对／通过】，放行进入 B5 的 G1 收尾复核。**」 |
+
+封装日志：`gemini=True (ok conv=c_b9ff960a3168c942 attempt=1)`；`gpt=True (ok attempt=1 chars=1876 meta=GPT-6.1 Terra | 6.1 Terra 极高)`；任务退出码 0。
+
+### 1.3 判定口径
+
+- 退出码 0 仅代表两通道回执已收到；本报告已亲自逐字读两份回执，身份字段有效、裁决明确为"对/通过/放行"，关键证据均被复述。
+- GPT 程序性附注：其无法从附件独立核验封装退出码/锁协议/JSON 字段；该核验由封装日志完成（见 §1.1/1.2）。
+
+## 2. 收尾基线复核（命令 + 逐字原始输出 + 退出码）
+
+### 2.1 根仓库（`ApeEscape3_Recomp`）
+
+- `git rev-parse HEAD`（退出码 0）：`cb0e586a498bfeb043decec257b64b5f9102ff4c`
+- `git status --porcelain`（退出码 0）：**17 行**。逐字：
+```
+ M CMakeLists.txt
+ M PS2Recomp
+ M config.toml
+ M tools/clang_recomp/CMakeLists.txt
+ M tools/fix_hidden_entries.py
+ M tools/split_returns.txt
+?? SCAJ_201.44
+?? _diag/
+?? asia_config_raw.toml
+?? build-recomp/
+?? build_clang/
+?? config_us.toml.bak
+?? renderer_failure.txt
+?? tools/fix_delay_slots_asia.py
+?? tools/hidden_entries_asia.txt
+?? tools/opt_recomp_codegen.py
+?? vc140.pdb
+```
+- `git submodule status`：`4a2cbbb98bcaba1cc3e288fb264cc1cf34965857 PS2Recomp (safe-2026-11-02-240-g4a2cbbb)`。
+
+### 2.2 嵌套仓库 `PS2Recomp`（独立 .git）
+
+- `git rev-parse HEAD`：`4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`
+- `git status --porcelain`：**27 行**（23 改 + 4 未跟踪），为 G0 继承的工作树状态，B5 未触碰。其中：
+  - 修改：`ps2xIOP/src/emulator/core/iop_cpu.cpp`、`ps2xIOP/src/spu2/spu2_mixer.cpp`、`ps2xIOP/src/spu2/spu2_state.cpp`、`ps2xIOP/tests/iop_emulator_tests.cpp`、`ps2xRecomp/include/ps2recomp/code_generator.h`、`ps2xRecomp/src/lib/code_generator.cpp`、`ps2xRecomp/src/lib/function_emitter.cpp`、`ps2xRecomp/src/lib/ps2_recompiler.cpp`、`ps2xRuntime/CMakeLists.txt`、`ps2xRuntime/include/ps2_runtime.h`、`ps2xRuntime/include/runtime/ee_scheduler.h`、`ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp`、`ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp`、`ps2xRuntime/src/lib/gs/gs_frontend.cpp`、`ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp`、`ps2xRuntime/src/lib/probe_ae.cpp`、`ps2xRuntime/src/lib/ps2_memory.cpp`、`ps2xRuntime/src/lib/ps2_runtime.cpp`、`ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp`、`ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp`、`ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp`、`ps2xRuntime/src/lib/vu/vu1_func.inc`、`ps2xRuntime/src/main.cpp`。
+  - 未跟踪：`ps2xRuntime/src/lib/ae3_version_map.h`、`ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`、`ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp`、`vc140.pdb`。
+- 核对：B5 负责的 `ps2xTest/CMakeLists.txt`、`ps2xAnalyzer/src/elf_analyzer.cpp` **不在** 27 行改动列表内，与 S1 基线哈希逐字节一致。
+
+### 2.3 五个核心受审文件 + exe 哈希对照 S1 基线
+
+| 对象 | 字节 | mtime | SHA256 | 对照 |
+|---|---:|---|---|---|
+| `PS2Recomp\ps2xTest\CMakeLists.txt` | 3030 | 2026-12-16 09:25:06 | `1EB42C36763589C7DF4D48207F4536D8A22202CEC4CC8BA4794F6FB516A8BF7C` | 与 S1 一致 |
+| `PS2Recomp\ps2xAnalyzer\src\elf_analyzer.cpp` | 66615 | 2026-12-16 09:25:06 | `0AD3A5DD341A6AA14EF1BF144EFF2A8145C147CFF7A94E27DEF465C3D58000A9` | 与 S1 一致 |
+| 根 `CMakeLists.txt` | 4126 | 2026-12-16 12:42:10 | `65C0AC8F4D4F1DE1E9AFF072472A328B23A35ECD6B1C12ADD49F9DF17D35E6E7` | 与 S1 一致 |
+| `_diag\r9_pixdiff.py` | 5982 | 2026-12-17 23:44:33 | `D328D9363B5C1033B3FD43ACFEC5C94AEB061EBB648A40B2BD46C13F09C76E3C` | 与 S1 一致 |
+| `_diag\test_r9_pixdiff.py` | 6501 | 2026-12-17 23:46:28 | `BC0201421E2A03E4232EF070F4C788A89ABA24A8CB576736D0BB1944D4E2FA8E` | 与 S1 一致 |
+| `build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe` | 173,209,600 | 2026-12-18 00:04:58 | `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61` | 与 S1 一致；未运行 |
+
+### 2.4 写入边界核对
+
+- B5 全部写入均落在 `_diag\r10_b5_*`（清单见 §6）；未手改 `r10_ask_commanders.ps1`、`r10_agent_sessions.json`、`r10_comm_log.md`、`r10_locks/**`、`r10_gate_ledger.md`、他代理文件；未新建子代理。
+- 口径限制：17 行顶层 status 与嵌套仓库 27 行状态**不能单独证明**子模块/未跟踪目录内部逐文件无变化；未跟踪目录（`build-recomp/`、`build_clang/`、`_diag/` 等）内部不在本次逐文件哈希复核范围。
+
+## 3. B5 核心发现要点（带当前文件:行号与原始数字）
+
+### 3.1 问题 16（CTest 注册为空）
+
+- 根 `CMakeLists.txt` L21 `set(PS2X_BUILD_TEST OFF ...)`；L25 `add_subdirectory(PS2Recomp)`；全文无 `enable_testing()`/`add_test`。
+- `PS2Recomp/CMakeLists.txt`：ps2xTest 子目录被 `if(PS2X_BUILD_TEST)` 包裹，默认 OFF 不进入构建。
+- `ps2xTest/CMakeLists.txt` L8 `include(CTest)`；L9 `if(BUILD_TESTING)`；L11 `add_subdirectory(gs_cache)`；L62 `add_executable(ps2x_tests ...)`；**ps2x_tests 无 add_test**。
+- `gs_cache/CMakeLists.txt` L39 `add_test(NAME "gs_cache.${prefix}.${test_name}" COMMAND ${target} "${test_name}")`，L40 `LABELS "gs;cache" TIMEOUT 60`；仅在父目录 BUILD_TESTING 成立时带入。
+- `ps2xIOP/CMakeLists.txt` L5 `option(PS2X_IOP_BUILD_TESTS ... OFF)`；L48 `if(PS2X_IOP_BUILD_TESTS)`；L49 `enable_testing()`；L50/54/59/63 四套测试可执行；L52/57/61/66 四条 `add_test`；默认 OFF 时既不构建也不注册。
+- 结论："定义测试程序 ≠ 注册测试"；`ctest -N` Total Tests: 0 是注册表为空，不是测试通过 0 项。
+- G2 设计方案（G1 未改）：根 project() 后 `enable_testing()`；生产默认保持现状，CI/优化构建显式开两个开关（默认翻转须双通道批准）；为 ps2x_tests 增 `add_test`；gs_cache/IOP 套确认传导与工作目录；G2 门禁 `ctest -N > 0`，Total Tests: 0 判失败。
+
+### 3.2 问题 01（BEQL 等 likely 分支延迟槽漏边）
+
+- 源码 `elf_analyzer.cpp` L1365-1421：L1386 `if(terminator->isBranch)`；L1388-1389 目标地址；L1391-1395 目标后继；L1397-1400 `likelyBranch = OPCODE_BEQL/BNEL/BLEZL/BGTZL`；L1402 `if(!likelyBranch)` 才加未命中后继；L1404 `step=hasDelaySlot?8:4`；L1405 边界；L1407 `nextAddr=address+step`；L1409-1418 定位块加入后继。
+- 缺陷：branch-likely 未命中时延迟槽空化但程序仍继续 PC+8，PC+8 边是真实控制流边；L1402 以 `!likelyBranch` 为前置把 likely 分支未命中 PC+8 边整体丢弃，静态 CFG 漏未命中路径。根因混淆"延迟槽是否执行"与"是否存在 fall-through 边"。
+- **GPT 纠偏（已落实到证据 B.3/B.4a）**：
+  1. 一般条件 BEQL 且目标/PC+8 均在图内时，**静态 CFG 保留两条可能后继边**；"目标后继不加入"仅在常量条件等已证前提下方可成立。
+  2. 动态执行：条件不成立时只走 PC+8，延迟槽副作用不得被模拟。
+  3. 需核查 CFG 如何表示延迟槽路径条件；不能只补一条边即宣称数据流分析正确。
+  4. 复现状态：漏边判断依据所引源码，**未做独立复现运行**，不得写成"独立复现通过"；G2 落地复现后再下闭环结论。
+- G2 备忘（Gemini 非阻塞提示）：核查 R5900 REGIMM/COP1 类 Branch-Likely（BLTZL/BGEZL/BLTZALL/BGEZALL/BC1FL/BC1TL）在 `isBranch`/`likelyBranch` 的覆盖。
+- 重生成边界：修复是否触发 `recomp_source/` 重生成须 G2 双通道批准；G1 未改分析器。
+
+### 3.3 问题 26（pixdiff）
+
+- 环境：py-3.12 Pillow 13.0.0 / numpy 2.5.4；系统 Python 3.13 缺 PIL/numpy，测试须 py-3.12。
+- 复跑 `py -3.12 test_r9_pixdiff.py -v`，退出码 0：6 tests OK（alpha_only / identical / negative_threshold_rejected / rgb_channel_mean_and_non_strict_exit / size_mismatch / threshold_boundaries），Ran 6 in 1.523s。
+- 静态核对：L78-79 两路均 convert("RGBA")；L91-98 NumPy 四通道最大差/均差；L107-121 PIL 后备四通道；L58-59 负阈值拒绝退出 2；尺寸不符退出 3；阈值边界 0/40/255；每用例 NumPy 与 PIL-only 两支各跑一次（subTest）。
+- 缺口：无 RGBA 最大差/均差分列断言；双后端一致性由同一期望值隐式校验，未做后端交叉 diff 基线。
+
+### 3.4 问题 17/18（第三方，登记不改缓存）
+
+- 17：`build-recomp/_deps/toml11-src/tests/extlib/doctest/examples/range_based_execution.py`（1434 B）L36 `def worker((first, last)):` Python2 元组形参解包，Py3 不兼容；第三方示例非游戏运行路径；依赖源/升级路径核对。
+- 18：`build/_deps/sdl3-src/VisualC/SDL/SDL.vcxproj.filters`（64695 B）L1463-1464 悬空 `<Filter>render</Filter>` 与多余 `</ClCompile>`；MSVC filters XML，当前 Ninja/CMake 帧因不使用；SDL3 升级/依赖源修复并 XML 校验。
+
+### 3.5 问题 20-25（重复快照）
+
+`_diag/r7_build_main_1..7.bat` 7 个均 231 B，SHA256 全部相同 `B44A9B356E79D64BEF65EE4EDF1FAC2949C8229FF475D94EAF3FEEED0C739B86`；不删用户文件，新实验统一模板，旧快照归档标注。
+
+### 3.6 生成代码全量机器审计
+
+- 脚本 `_diag/r10_b5_recomp_scan.py`；原始报告 `_diag/r10_b5_recomp_scan_out.txt`；汇总 `_diag/r10_b5_recomp_scan_summary.json`；扫描时间 2026-12-18 15:44:10 +08:00。
+- 逐字：total_files=23245 entry=15 sub=23227 registry=3 other=0 function_files=23242；size min=359 median=5962.5 max=1198881；empty/no_signature/brace_unbalanced/body_empty/marker_files/absent_in_registry/duplicate_symbols 均 0；oversized >100KB 360；undersized <100B 0。
+- 口径：23,245 = 15 entry_* + 23,227 sub_* + 3 注册表文件（ps2_recompiled_functions.h 1,975,749 B、ps2_recompiled_stubs.h 13,096 B、register_functions.cpp 35,391,903 B）；差额 3 经核为注册表文件，**不断言"3 个未匹配函数"**；stem 出现在注册表文本 ≠ 注册语义/指令级等价。
+- 清单复核（`审查结果/逐文件清单.txt`，36,911 数据行+表头）：C/C++ 尝试解析 28,757（23,242 入口/注册匹配 + 5,515 语法树）；C/C++ 解析待核 1,885（另有非 C/C++ 待核 13，原始非空 1,898）；3 大文件仅文本检查：`_diag/r7_b2_backup/register_functions.cpp`（425,156 行）、`build/_deps/sdl3-src/test/glass.h`（128,148 行）、`PS2Recomp/ps2xAnalyzer/include/ps2recomp/sce_symbol_database_data.h`（1,484 行）；Python 编译检查 229；PowerShell 5.1 解析 48；二进制仅登记 2,737。
+
+### 3.7 实验与复跑设计（仅设计；G1 未启动 runner）
+
+- 3× 配对 A/B：3 对，A=现状基线、B=优化后；对间随机化、对体内交替，种子入档；冷启动、固定 ISO/配置、固定采集窗；采集 FPS、帧时间（均值/中位/1% 低帧）、CPU、RDRAM/显存、关键帧 CRC/帧图；独立输出/帧图目录，环境变量快照入档。归档草案 `_diag/r10_ab_runs/<pair>/<variant:A|B>/<order:1|2>/<UTC timestamp>/`（stdout.log/stderr.log/metrics.json/frames/manifest.json）。判定配对比较帧时间与帧 diff；单轮不下结论。
+- cmpfix_v2 120s COMPARE：实跑由副总控官在 G1 Gate 后串行调度；命令形态为构建 runner → 固定 ISO/配置启动 ps2EntryRunner.exe → 120s 采集 → 归档 → pixdiff 对基线帧最大差/均差与退出码判定；独立目录与隔离环境变量；归档 `cmpfix/<run>/`；未跑通标"未验证"。
+- **任务书口径提示（GPT 记录）**：§1.5 写 G1/B5 重跑 cmpfix_v2，§6 B5 范围写复跑方案；本次明确限制不启动 runner，实跑不得写成已完成，后续由副总控官在符合 Gate 与双通道裁决后安排。
+
+## 4. 未验证项与风险（如实保留）
+
+1. `ctest -N` Total Tests: 0：仅说明该构建目录当时未发现已注册测试，**非通过、非失败**；G2 缓存值、预期测试清单、工作目录、可执行文件可用性须在配置/构建/运行时核验；`ctest -N > 0` 是最低门槛，不代替运行测试。
+2. 两份 IOP 二进制仅输出 smoke 通过文本；JALR `rd=0/16/31`、`rd=rs=16`、延迟槽读写新目标寄存器等细项覆盖**未验证**。
+3. 1,885 个 C/C++ 解析疑点、另 13 个非 C/C++、3 个仅文本检查大文件、360 个 >100KB 文件**维持待核**；未做逐行语义审查；23,242 函数文件未在 G1 编译，"可编译"未验证。
+4. pixdiff 双后端交叉比较与最大差/均差分列断言待补。
+5. 17 行顶层 status 不证明逐文件无变化（含子模块、未跟踪目录内部、`_diag/r10_b5_*` 之外）；本次未逐文件哈希复核未跟踪目录内部。
+6. 生成代码名称文本匹配 ≠ 注册语义/指令级等价；扫描规则、完整性与语义正确性未由双通道独立复算。
+7. A/B 目前为最低起点：正式方案须补齐固定存档/输入轨迹、真实战斗窗、新帧吞吐、帧间隔 p50/p95/p99/max、最长无帧、逐对结果与噪声过大增样规则；普通性能与 COMPARE 分开。
+8. cmpfix_v2 参考路径、帧对齐、阈值、退出码与实际比较结果须归档；当前仍是未运行、未验证。
+
+## 5. 总指挥条件项落实清单
+
+**Gemini S1/S2 条件：**
+- #01 BEQL 静态分析、测试规格、重生成影响评估（见 §3.2；重生成留 G2 批准）。
+- #16 CTest 注册设计（仅设计，不改文件）（见 §3.1）。
+- A/B 与 COMPARE 规范落盘；G1 结束前复核关键文件哈希（见 §2.3/§3.7）。
+- G2 备忘：BLTZL/BGEZL/BLTZALL/BGEZALL/BC1FL/BC1TL 覆盖核查。
+
+**GPT S1/S2 条件：**
+- BEQL 静态/动态分离、路径条件表示、不写成独立复现通过（见 §3.2 B.4a）。
+- CTest 注册设计不改 CMake/测试源；G2 核验缓存/清单/工作目录/可执行。
+- 3× A/B、证据归档、cmpfix 120s 方案；本步不启动 ps2EntryRunner.exe。
+- 保留 1,885/13/3 大文件/360 文件缺口；名称匹配不等于语义等价；IOP smoke 不等于 JALR 逐项执行。
+- G1 结束复核哈希；顶层 17 行不证明内部无变化；测试临时文件遵守写入边界。
+- 任务书 §1.5/§6 口径差异在 G1 Gate 汇总时明确。
+
+## 6. B5 本步产出文件（绝对路径）
+
+提示词/证据/报告：
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s1_prompt.md`
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s1_evidence.md`
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s1_report.md`
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s2_prompt.md`
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s2_evidence.md`
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1_final_report.md`（本文件）
+
+回执（含 `.bak1` 旧件）：
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s1_reply_gemini.md`（+ `.bak1`）
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s1_reply_gpt.md`（+ `.bak1`）
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s1_reply_gpt.json`（+ `.bak1`）
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s2_reply_gemini.md`
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s2_reply_gpt.md`
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s2_reply_gpt.json`
+
+扫描脚本与原始输出：
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_recomp_scan.py`
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_recomp_scan_out.txt`
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_recomp_scan_summary.json`
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_iop_build_tests_out.txt`
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_jalr_tests_out.txt`
+
+## 7. 重提历史与阻塞记录（如实）
+
+- S1 前序尝试：GPT 串行锁占用超时（14:12:52）；GPT 网页并发被拒 3 次（14:27:01）；agx 转发 SSL 握手失败覆盖回执（14:43 前后）；Gemini 等锁超时 + GPT 480s 超时杀树（15:39:30）；一轮次 GPT 有效但暂不放行（5 项补齐条件）。
+- 加固后（副总控官提供 `r10_gpt_call.ps1`，480s 硬超时→杀进程树→重试 3）：16:18:37 双通道均 ok，S1 通过。
+- S2：16:27:39 双通道一次通过（gemini=True ok；gpt=True ok attempt=1 chars=1876）。
+- 熔断：未触发；无遗留活锁；未手删锁。
+- 未交付/未验证：见 §4；G2 编码、构建、实跑均未在 B5 G1 范围启动。
+
+===== END FILE =====
+===== FILE: r10_b5_g1-s1_report.md | Size=8345 | Hash=154B12D3CA0D =====
+# B5 · G1 Step 1 报告（通道连通/身份自检 + 范围登记）
+
+- 代理：#B5（战区：测试/分析器/生成代码审计/测试矩阵）
+- 阶段：阶段3 - 第1步；最终判定：**通过（双通道明确放行）**，进入 Step 2（只读 G1 分析/审计/设计）
+- 依据：任务书 G0修订2版；G1 只读，未改码/未改 CMake/测试源/配置/未编译/未启动 ps2EntryRunner.exe/未做 git 写操作。
+
+## 1. 基线核实（命令 + 退出码 + 逐字原始输出）
+
+| 项 | 命令 | 退出码 | 逐字结果 |
+|---|---|---:|---|
+| git HEAD | `git -C C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp log -1` | 0 | `commit cb0e586a498bfeb043decec257b64b5f9102ff4c`（Merge: c1c0c10 9bdd1f6；Mon Dec 7 18:57:15 2026 -0300；Merge pull request #28 from Yuukii-i/recomp/scenery-shadows） |
+| 脏文件数 | `git status --porcelain \| Measure-Object).Count` | 0 | 17 行（清单见证据 §1.2）；口径：顶层 porcelain，子模块/未跟踪目录内部未逐条展开 |
+| exe 哈希 | `Get-FileHash -Algorithm SHA256` | 0 | Size 173,209,600 B；Mtime 2026-12-18 00:04:58；SHA256 `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（前缀 F4844031E6BF）；未运行 |
+| ctest -N | `ctest -N`（build 目录） | 0 | `Test project C:/Users/nb/Desktop/zhz3/ApeEscape3_Recomp/build` / `Total Tests: 0` |
+
+## 2. 范围清单 + 哈希（G1 只读；G2 获批后 B5 唯一写者）
+
+单文件：
+
+| 路径 | 字节 | mtime | SHA256 |
+|---|---:|---|---|
+| `PS2Recomp\ps2xTest\CMakeLists.txt` | 3030 | 2026-12-16 09:25:06 | `1EB42C36763589C7DF4D48207F4536D8A22202CEC4CC8BA4794F6FB516A8BF7C` |
+| `PS2Recomp\ps2xAnalyzer\src\elf_analyzer.cpp` | 66615 | 2026-12-16 09:25:06 | `0AD3A5DD341A6AA14EF1BF144EFF2A8145C147CFF7A94E27DEF465C3D58000A9` |
+| `_diag\r9_pixdiff.py` | 5982 | 2026-12-17 23:44:33 | `D328D9363B5C1033B3FD43ACFEC5C94AEB061EBB648A40B2BD46C13F09C76E3C` |
+| `_diag\test_r9_pixdiff.py` | 6501 | 2026-12-17 23:46:28 | `BC0201421E2A03E4232EF070F4C788A89ABA24A8CB576736D0BB1944D4E2FA8E` |
+| 根 `CMakeLists.txt`（仅测试注册段；非测试改动须双通道批准） | 4126 | 2026-12-16 12:42:10 | `65C0AC8F4D4F1DE1E9AFF072472A328B23A35ECD6B1C12ADD49F9DF17D35E6E7` |
+
+目录：`PS2Recomp\ps2xTest\**`（27 文件）；`PS2Recomp\ps2xIOP\tests\**`（5 文件；B4 的 `ps2xIOP/**` 排除本目录）。
+
+已有测试 exe（只运行不修改）：
+- `.workbuddy\iop-build\ps2_iop_emulator_tests.exe` 286208 B，SHA256 `63831F6C11F590044E4DDEA5AF044B3E0B8C6C4FA834DB56605A8FC7441CD2DB`
+- `.workbuddy\jalr-tests\iop_emulator_tests.exe` 825856 B，SHA256 `655E0892EC770207D444CC6AB8FD56364495C31DF0CB65A8B9BFF56E3232CB59`
+
+## 3. 双通道回执（亲自 Read 核验）
+
+### 3.1 通道 A · Gemini 4 Neon
+
+- 绝对路径：`C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s1_reply_gemini.md`
+- 身份字段原文：
+  - `实际响应模型: 4 Neon`
+  - `执行阶段: ROUTED -> STREAMING -> COMPLETED`
+  - `会话坐标: conversationId=c_b9ff960a3168c942 requestId=r_abe0d211580c4355 responseId=rc_aa6994fcd3faf469`
+  - 模型输出正文非空（784 tok）。
+- 裁决原句（逐字）：「**通过，放行子代理 #B5 进入 Step 2（只读 G1 分析/审计/设计）。**」
+- 复述证据：G0修订2版；HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；exe SHA 前缀 `F4844031E6BF`；ctest `Total Tests: 0`；recomp_source `23,245` / function_files `23,242`。
+- 封装日志：`gemini=True (ok conv=c_b9ff960a3168c942 attempt=1)`。
+
+### 3.2 通道 B · GPT-6.1 Terra
+
+- 绝对路径：`C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s1_reply_gpt.md`（JSON：`r10_b5_g1-s1_reply_gpt.json`）
+- 身份字段原文：
+  - `model=GPT-6.1 Terra`；`answerTier=6.1 Terra 极高`
+  - `conversationId=6b24ec19-06b0-83e8-84e5-eb07a68693ba`
+  - response 长度 1064（>100）；JSON 可解析。
+- 裁决原句（逐字）：「**本通道裁决：本步【对／通过】；同意 #B5 进入 Step 2，范围限于 G1 只读分析、审计和设计。**」
+- 复述证据：G0 修订2版；HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；exe SHA 前缀 `F4844031E6BF`；ctest `Total Tests: 0`；recomp_source 23,245 / 23,242 函数文件；附件 Gemini 回执 4 Neon / COMPLETED / c_b9ff960a3168c942。
+- 封装日志：`gpt=True (ok attempt=1 chars=1064 meta=GPT-6.1 Terra | 6.1 Terra 极高)`。
+- 程序性附注（非打回）：GPT 声明其无法从本对话独立核验封装退出码/锁协议/JSON 字段，正式门禁登记由副总控官按 §7 核验。
+
+### 3.3 封装脚本结果
+
+- 任务 `234e1d51-52f7-4113-b6d7-b921fa61f322`，退出码 **0**；日志行：`DUAL_CHANNEL_REPLIES_RECEIVED (agent must read both replies and apply verdict rules; wrapper does not decide PASS/FAIL)`。退出码 0 仅代表两通道回执已收到，本报告已亲自逐字判定。
+
+## 4. 总指挥附加条件 / 纠偏项（逐条，Step 2 落实）
+
+**Gemini 条件：**
+1. #01：`elf_analyzer.cpp` BEQL/BNEL/BLEZL/BGTZL 等 Branch-Likely 延迟槽漏边的逐行静态分析、CFG 复现测试规格与重生成影响评估。
+2. #16：根 `CMakeLists.txt` 与 `ps2xTest/CMakeLists.txt` 的 CTest 注册设计方案（仅设计，不改文件）。
+3. A/B 与 COMPARE 规范：落盘 3× 配对 A/B 与 `cmpfix_v2` 120s 复跑脚本规格及证据目录规范；G1 结束前复核关键文件哈希。
+
+**GPT 条件：**
+1. 完成 BEQL 等分支静态分析、复现测试规格和 CFG 验证方案；完成 CTest 注册设计，但 G1 不修改 CMake 或测试源。
+2. 落实 3× 配对 A/B、原始证据归档及 `cmpfix_v2` 120 秒 COMPARE 方案；本步不启动 ps2EntryRunner.exe。
+3. 保留缺口：1,885 个 C/C++ 解析疑点、3 个仅文本检查大文件、二进制仅登记；名称文本匹配不能证明注册语义或指令级等价；两个 IOP smoke 输出不能证明所列 JALR 用例逐项执行。
+4. G1 结束复核关键文件哈希；顶层 git status 17 行不能单独证明子模块/未跟踪目录内部无变化；测试临时文件遵守写入边界。
+
+**副总控官口径纠偏（已采纳，用于 Step 2 prompt）：**
+- 正文中性双通道裁决；"致 GPT 通道"角色段移到 prompt 末尾单独一节，Gemini 忽略该节。
+- `-Files` 附 G0 两份原始回执、本步 Gemini 回执、台账、证据、命令原始输出证据文件。
+
+## 5. 重提历史（如实记录）
+
+| # | 任务/时间 | Gemini | GPT | 原因 |
+|---|---|---|---|---|
+| 1 | 14:12:52 | True ok | False 异常：timeout waiting for lock gpt | GPT 串行锁被其他代理占用，等锁 1800s 超时 |
+| 2 | 14:27:01 | True ok | False attempt=3 exit=1 len=42 | GPT 网页并发被拒："另一个 ChatGPT MCP 操作仍在进行" |
+| 3 | 14:43 前后 | SSL 失败覆盖（122B） | json 0 字节，wrapper 异常退出 | agx 转发 SSL handshake failed；GPT 段未发出 |
+| 4 | 15:39:30 | False 等锁 gemini 超时 | False attempt=3 480s 超时杀进程树 | Gemini 锁挂起；GPT 480s 硬超时 |
+| 4b | 15:39:30（另一轮次） | False 等锁超时 | True ok chars=1100，**裁定暂不放行**（5 项补齐条件） | 材料口径不全；GPT 误把自己当门禁第三方要"本步回执" |
+| 5 | 16:18:37 | **True ok** conv=c_b9ff960a3168c942 | **True ok** chars=1064 | 双通道均明确通过，exit 0 |
+
+- 旧回执已备份：`r10_b5_g1-s1_reply_gemini.md.bak1`、`r10_b5_g1-s1_reply_gpt.md.bak1`、`r10_b5_g1-s1_reply_gpt.json.bak1`。
+- 熔断：未触发；本步在允许重试内完成。
+
+## 6. 最终判定
+
+**通过。** 两通道身份字段有效、裁决明确为"对/通过/放行 Step 2"，关键证据均被复述；Step 2 严格 G1 只读，落实 §4 条件项，不越界。
+
+## 7. 本步产出文件（绝对路径）
+
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s1_prompt.md`
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s1_evidence.md`
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s1_report.md`（本文件）
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s1_reply_gemini.md`（+ `.bak1`）
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s1_reply_gpt.md`（+ `.bak1`）
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b5_g1-s1_reply_gpt.json`（+ `.bak1`）
+- 预取证据：`r10_b5_recomp_scan.py`、`r10_b5_recomp_scan_out.txt`、`r10_b5_recomp_scan_summary.json`、`r10_b5_iop_build_tests_out.txt`、`r10_b5_jalr_tests_out.txt`（均在 `_diag`）
+
+===== END FILE =====
+===== FILE: r10_b5_g2-0a_measure_status.md | Size=4486 | Hash=2A301763E2D8 =====
+# G2-0A 实测门禁归档 · 配置/构建/ctest 状态（截至 2026-12-18 19:30）
+
+> 纪律：门禁判定以实测为准（`ctest -N > 0` 且真跑通才算过）；未实测闭合前保持"未证"口径。
+
+## 一、配置结果（19:13:12 成功，副总控官补参重配）
+
+- 日志：`_diag\r10_g2_cmake_ps2recomp.log`（10,395 B）。`Found Vulkan: C:/Tools/vulkan-sdk/Lib/vulkan-1.lib (found version "1.4.370") missing components: glslc glslangValidator`；`Configuring done (20.2s)`；`Generating done (1.5s)`；`Build files have been written to: .../build-test`；EXIT=0。
+- 配置命令（PS2Recomp top-level，Ninja，Release）：
+  `-DPS2X_BUILD_TEST=ON -DPS2X_BUILD_RECOMP=ON -DPS2X_BUILD_ANALYZER=ON -DPS2X_BUILD_RUNTIME=ON -DPS2X_BUILD_STUDIO=OFF -DVulkan_LIBRARY=C:/Tools/vulkan-sdk/Lib/vulkan-1.lib -DVulkan_INCLUDE_DIR=C:/Tools/vulkan-sdk/include`，deps 指向本地源（toml11/elfio/fmt/libdwarf/nlohmann_json/rabbitizer、sdl3/raylib/imgui/rlimgui）。
+- 环境补充：`VULKAN_SDK` 环境变量空；注册表无 SDK 条目；`System32\vulkan-1.dll` 缺失；`C:\VulkanSDK\1.4.370.0` 仅 Helpers（不完整）；可用 SDK 在 `C:\Tools\vulkan-sdk`。glslc/glslangValidator 缺失，`rd.vert.spv/rd.frag.spv` 不编译（ps2xRuntime/CMakeLists.txt:1048 警告）。
+
+## 二、注册实测（B5 亲跑）
+
+- 顶层 `ctest -N`（工作目录 build-test）→ `Total Tests: 0`，EXIT=0；`build-test\CTestTestfile.cmake` 不存在（PS2Recomp top-level 缺 `enable_testing()`，即 D-B5-02）。
+- `ctest --test-dir build-test\ps2xTest -N` → `Total Tests: 46`，EXIT=0。
+- `ps2xTest\CTestTestfile.cmake` 内容：`add_test("ps2x_tests" ".../ps2xTest/ps2x_tests.exe")` + `LABELS "ps2xTest;unit" TIMEOUT "120" WORKING_DIRECTORY ".../ps2xTest"`；`subdirs("gs_cache")`。46 条 = ps2x_tests 1 + gs_cache 45。
+
+## 三、构建实测（**未完成**：两道阻塞，均待裁决）
+
+### 3.1 ps2x_tests —— 卡在 ffmpeg 下载（D-B5-04）
+- 构建命令（vcvars64 环境）：`cmake --build build-test --target ps2x_tests`；日志 `r10_b5_g2-0a_build_ps2x_tests.log`（5.49 MB）。
+- 进度：`[448/560] Linking CXX static library ps2xAnalyzer\ps2_analyzer_lib.lib`；编译错误计数 0；随后卡在 `ffmpeg_external` 下载（ExternalProject，GitHub release zip，下载脚本无 TIMEOUT/INACTIVITY_TIMEOUT）。
+- B5 已停止该构建树并清理残留 cmake/ninja/cmd/ffmpeg 下载进程。
+
+### 3.2 gs_cache 三测试目标 —— 编译缺头（D-B5-05）
+- 构建命令：`cmake --build build-test --target ps2_gs_texture_cache_tests ps2_gs_clut_cache_tests ps2_gs_memory_cache_tests`；日志 `r10_b5_g2-0a_build_gscache.log`；EXIT=2。
+- 错误：`fatal error C1083: 无法打开包括文件: “ps2x/iop/iop_types.h”`（gs_cpu_backend.cpp / gs_frontend.cpp）；被测后端目标缺 `ps2xIOP/include` 目录。
+- 两次构建均未生成测试 exe；`ctest --output-on-failure` 未执行。
+
+### 阻塞项与缓解草案
+- D-B5-04（ffmpeg 下载卡死：OFF stub / 本地回填 / 网络修复）；D-B5-05（gs_cache 被测后端补 IOP 头目录）。均见 `r10_b5_g2-0a_pending_diff_drafts.md`。
+
+## 四、历史记录（18:46 根 top-level 配置失败，已由 19:13 PS2Recomp top-level 配置绕过）
+
+- 失败原文：`CMake Error at PS2Recomp/ps2xRecomp/CMakeLists.txt:133 (include): include could not find requested file: .../ApeEscape3_Recomp/ps2xRuntime/cmake/ReleaseMode.cmake`；`Unknown CMake command "EnableFastReleaseMode"`。
+- 根因：根 top-level 时 `${CMAKE_SOURCE_DIR}=.../ApeEscape3_Recomp`，而 ps2xRuntime 在 `.../PS2Recomp/`；多处 `${CMAKE_SOURCE_DIR}/ps2x...` 解析失败。PS2Recomp top-level 布局下该路径成立，但 D-B5-01 路径可移植化仍待批，根布局问题依旧。
+
+## 五、当前结论与口径
+
+- 0a 已批 CMake 改动已落盘（根 `enable_testing()` + `ps2x_tests` add_test）；默认开关未翻转。
+- **G2-0 门禁 `ctest -N > 0` 尚未闭合**：顶层注册为 0（D-B5-02）；子目录 46 条注册仅为"注册已生效"证据，不能写成门禁通过。
+- **测试目标未构建、未真跑**：ffmpeg 下载卡死；待 D-B5-04 裁决后再构建并跑 `ctest --test-dir build-test\ps2xTest --output-on-failure`，归档退出码/通过失败数/原始输出。
+- 待裁决队列：D-B5-01（路径可移植化）、D-B5-02（顶层 enable_testing）、D-B5-03（Vulkan）、D-B5-04（ffmpeg 下载）、D-B5-05（gs_cache 补 IOP 头目录）。
+
+===== END FILE =====
+===== FILE: r10_b5_g2-0a_pending_diff_drafts.md | Size=12347 | Hash=A5CCB5686B2F =====
+# G2-0A 待裁决队列 · 超 0a 已批文本的 CMake 修正草案（**不落盘**，待 Gemini/副总控官批准后再改）
+
+> 纪律：以下改动均超出 G2-0A 已批文本（根 `enable_testing()` + `ps2x_tests` add_test）。本文件仅登记草案与证据，未写入任何源码。编号 D-B5-NN。
+
+## 背景事实（源码逐行核对，2026-12-18 19:0x）
+
+- 根 `ApeEscape3_Recomp\CMakeLists.txt`：L3 project()；L25 `add_subdirectory(PS2Recomp)`；0a 已在 project() 后插入 `enable_testing()`。
+- 当 top-level = 根 `ApeEscape3_Recomp` 时，`CMAKE_SOURCE_DIR` = `.../ApeEscape3_Recomp`；而 `ps2xRuntime/ps2xIOP/ps2xRecomp/ps2xAnalyzer/ps2xTest/ps2xStudio` 实际位于 `.../ApeEscape3_Recomp/PS2Recomp/` 下。凡用 `${CMAKE_SOURCE_DIR}/ps2x...` 的路径在该布局下解析失败。
+- 当 top-level = `PS2Recomp` 时，`CMAKE_SOURCE_DIR` = `.../PS2Recomp`，上述 `SOURCE_DIR/ps2x...` 恰好成立；但 `PS2Recomp\CMakeLists.txt` 顶层无 `enable_testing()`（已核对 L1–101，无该命令）。
+- 副总控官 18:46 top-level=根 配置实测失败原文：
+  - `CMake Error at PS2Recomp/ps2xRecomp/CMakeLists.txt:133 (include): include could not find requested file: C:/Users/nb/Desktop/zhz3/ApeEscape3_Recomp/ps2xRuntime/cmake/ReleaseMode.cmake`
+  - `Unknown CMake command "EnableFastReleaseMode"`
+
+## D-B5-01 · 子模块内 `${CMAKE_SOURCE_DIR}/ps2x...` 改为 `${CMAKE_CURRENT_SOURCE_DIR}/../ps2x...`（路径可移植）
+
+### 证据：当前 `${CMAKE_SOURCE_DIR}/ps2x...` 出现位置
+| 文件 | 行号 | 当前原文 |
+|---|---|---|
+| `PS2Recomp\ps2xRecomp\CMakeLists.txt` | 133 | `include("${CMAKE_SOURCE_DIR}/ps2xRuntime/cmake/ReleaseMode.cmake")` |
+| `PS2Recomp\ps2xAnalyzer\CMakeLists.txt` | 30 | `${CMAKE_SOURCE_DIR}/ps2xRecomp/include` |
+| `PS2Recomp\ps2xAnalyzer\CMakeLists.txt` | 31 | `${CMAKE_SOURCE_DIR}/ps2xRuntime/include` |
+| `PS2Recomp\ps2xAnalyzer\CMakeLists.txt` | 53 | `include("${CMAKE_SOURCE_DIR}/ps2xRuntime/cmake/ReleaseMode.cmake")` |
+| `PS2Recomp\ps2xStudio\CMakeLists.txt` | 145 | `include("${CMAKE_SOURCE_DIR}/ps2xRuntime/cmake/ReleaseMode.cmake")` |
+| `PS2Recomp\ps2xTest\CMakeLists.txt` | 19 | `${CMAKE_SOURCE_DIR}/ps2xRuntime/include` |
+| `PS2Recomp\ps2xTest\CMakeLists.txt` | 20 | `${CMAKE_SOURCE_DIR}/ps2xIOP/include` |
+| `PS2Recomp\ps2xTest\CMakeLists.txt` | 45 | `${CMAKE_SOURCE_DIR}/ps2xRecomp/include` |
+| `PS2Recomp\ps2xTest\CMakeLists.txt` | 46 | `${CMAKE_SOURCE_DIR}/ps2xAnalyzer/include` |
+| `PS2Recomp\ps2xTest\CMakeLists.txt` | 47 | `${CMAKE_SOURCE_DIR}/ps2xRuntime/include` |
+| `PS2Recomp\ps2xTest\CMakeLists.txt` | 48 | `${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib` |
+| `PS2Recomp\ps2xTest\CMakeLists.txt` | 76 | `${CMAKE_SOURCE_DIR}/ps2xRecomp/include` |
+| `PS2Recomp\ps2xTest\CMakeLists.txt` | 77 | `${CMAKE_SOURCE_DIR}/ps2xAnalyzer/include` |
+| `PS2Recomp\ps2xTest\CMakeLists.txt` | 78 | `${CMAKE_SOURCE_DIR}/ps2xRuntime/include` |
+| `PS2Recomp\ps2xTest\CMakeLists.txt` | 101 | `include("${CMAKE_SOURCE_DIR}/ps2xRuntime/cmake/ReleaseMode.cmake")` |
+
+### 建议改法（草案，未应用）
+- 各子模块内统一改用相对当前源目录的兄弟路径：
+  - recomp L133 → `include("${CMAKE_CURRENT_SOURCE_DIR}/../ps2xRuntime/cmake/ReleaseMode.cmake")`
+  - analyzer L30/31 → `${CMAKE_CURRENT_SOURCE_DIR}/../ps2xRecomp/include`、`${CMAKE_CURRENT_SOURCE_DIR}/../ps2xRuntime/include`；L53 include 同上。
+  - studio L145 include 同上（其 L120–122 已是 `CURRENT_SOURCE_DIR/../`，保持一致）。
+  - test L19/20 → `../ps2xRuntime/include`、`../ps2xIOP/include`；L45–48、L76–78 → `../ps2xRecomp|ps2xAnalyzer|ps2xRuntime...`；L101 include 同上。
+- 理由：`CURRENT_SOURCE_DIR/../` 在根 top-level 与 PS2Recomp top-level 两种布局下都解析正确，不依赖 `SOURCE_DIR`。
+- 风险：低；仅路径表达式，不改目标/链接/开关。需在两种 top-level 配置下各实测一次。
+
+## D-B5-02 · PS2Recomp 作为 top-level 时补 `enable_testing()`（实测已证实需要）
+
+### 证据（19:13 配置成功后 B5 亲测）
+- `PS2Recomp\CMakeLists.txt` L1–101 无 `enable_testing()`；ps2xTest L8 `include(CTest)`、L9 `if(BUILD_TESTING)`。
+- 顶层 `ctest -N`（build-test 工作目录）→ `Total Tests: 0`，EXIT=0；`build-test\CTestTestfile.cmake` 不存在（顶层无 enable_testing() → 无顶层 CTestTestfile）。
+- `ctest --test-dir build-test\ps2xTest -N` → `Total Tests: 46`（ps2x_tests 1 + gs_cache 45），EXIT=0；`ps2xTest\CTestTestfile.cmake` 含 `add_test("ps2x_tests" .../ps2x_tests.exe)` + LABELS `ps2xTest;unit` TIMEOUT 120 WORKING_DIRECTORY + `subdirs("gs_cache")`。
+- 口径：顶层 0 注册即 G2-0 门禁 `ctest -N > 0` 未闭合；子目录 46 条仅为"注册已生效"证据，不得写成门禁通过。
+
+### 建议改法（草案，未应用）
+- 在 `PS2Recomp\CMakeLists.txt` L12 `project(PS2RetroX)` 之后插入一行 `enable_testing()`，使顶层生成 CTestTestfile、`ctest -N` 汇总子目录注册。
+- 注意：此改动与 D-B5-01 相互独立；若最终只支持根 top-level，则不需要 D-B5-02。
+
+## 配置/构建外部依赖事实（非源码缺陷，登记备查）
+- ps2xRecomp FetchContent：elfio Release_3.12、toml11 v4.4.0、fmt 12.1.0、libdwarf v2.2.0、rabbitizer 1.14.3（recomp/CMakeLists.txt L12–57）。
+- 基线 `build/_deps` 仅含 imgui/raylib/rlimgui/sdl3 源码；上述 5 个仓库在全新 TEST/RECOMP/ANALYZER 配置时需联网克隆；19:02 副总控官后台配置卡在 elfio-populate git clone（进程 11276，`elfio-populate-gitclone.cmake`）。
+- 若克隆受限，可经 `-DFETCHCONTENT_SOURCE_DIR_<NAME>=<本地既有源码>` 指向本地副本；本 B5 未改 FetchContent 参数。
+
+## D-B5-03 · ps2xRuntime 无条件 `find_package(Vulkan REQUIRED)`，缺 SDK 即配置失败
+
+### 证据（19:13 更正后实测）
+- `PS2Recomp\ps2xRuntime\CMakeLists.txt:571`：`find_package(Vulkan REQUIRED) # PERF-VK: GS Vulkan backend`
+- L572：`target_link_libraries(ps2_runtime PRIVATE Vulkan::Vulkan)`
+- `ps2xTest\CMakeLists.txt:51-56、81-86`：`ps2_test_lib` 与 `ps2x_tests` 链接 `ps2_runtime`，故测试目标随 ps2_runtime 一同依赖 Vulkan。
+- 19:09 旧日志曾报 `Could NOT find Vulkan (missing: Vulkan_LIBRARY Vulkan_INCLUDE_DIR)`；19:11 副总控官补参后 19:13:12 配置成功：
+  - `-DVulkan_LIBRARY=C:/Tools/vulkan-sdk/Lib/vulkan-1.lib -DVulkan_INCLUDE_DIR=C:/Tools/vulkan-sdk/include`（两文件实测存在）
+  - 日志：`Found Vulkan: C:/Tools/vulkan-sdk/Lib/vulkan-1.lib (found version "1.4.370")  missing components: glslc glslangValidator`；`Configuring done (20.2s)`；`Build files have been written to: .../build-test`；EXIT=0。
+- 环境补充：`VULKAN_SDK` 环境变量仍空；注册表无 SDK 条目；`System32\vulkan-1.dll` 缺失；`C:\VulkanSDK\1.4.370.0` 仅有 Helpers 安装器（不完整）；可用 SDK 在 `C:\Tools\vulkan-sdk`。另：glslc/glslangValidator 缺失，`rd.vert.spv/rd.frag.spv` 不会编译（ps2xRuntime/CMakeLists.txt:1048 警告）。
+
+### 建议改法（草案，未应用；三选一，待批准）
+- 方案 A（环境侧，不改源码）：配置时显式传 `-DVulkan_LIBRARY=C:/Tools/vulkan-sdk/Lib/vulkan-1.lib -DVulkan_INCLUDE_DIR=C:/Tools/vulkan-sdk/include`（当前已用此法成功）；或把 `C:\Tools\vulkan-sdk` 写入 `VULKAN_SDK` 并补 glslc 组件。
+- 方案 B（CMake 后端开关化，源码侧）：把 Vulkan 检索与链接收进一个后端选项（如 `PS2X_ENABLE_VULKAN`，默认 OFF）；未启用时不链接 `Vulkan::Vulkan`，DX11/SDL 后端路径不受影响。需核对 imgui_impl_vulkan.cpp（L577）等仅在 Vulkan 后端编译的源文件随开关裁剪。
+- 风险：中；方案 B 需确保非 Vulkan 后端不引用 Vulkan 符号，避免链接缺符号；GLSL 离线编译缺失属另一独立项。
+
+## D-B5-04 · ffmpeg 预编译包 ExternalProject 下载无超时，网络受限时构建卡死
+
+### 证据
+- `ps2xRuntime\CMakeLists.txt:266`：`option(PS2X_ENABLE_FFMPEG ... ${PS2X_ENABLE_FFMPEG_DEFAULT})`；非 Android 默认 ON（L261-263）。
+- L284-297：`ExternalProject_Add(ffmpeg_external URL https://github.com/System233/ffmpeg-msvc-prebuilt/releases/download/n7.1-241205/ffmpeg-n7.1-241205-lgpl-amd64-shared.zip ...)`。
+- 下载 stamp 脚本（`build-test\ThirdParty\ffmpeg-prefix\src\ffmpeg_external-stamp\download-ffmpeg_external.cmake`）：`# no TIMEOUT`、`# no INACTIVITY_TIMEOUT`，`file(DOWNLOAD ...)` 可无限挂起；重试码 7/6/8/15/28/35。
+- 19:15 构建实测：编译到 `[448/560] Linking ps2xAnalyzer\ps2_analyzer_lib.lib` 后卡在 ffmpeg_external 下载；无编译错误（build 日志 error 计数 0）；进程 10520 CPU≈1.78 空闲挂起。B5 已停止该构建树并清理残留进程。
+- 本地基线副本：`build\ThirdParty\ffmpeg-prefix\src\ffmpeg-n7.1-241205-lgpl-amd64-shared.zip`（35,240,955 B）+ 已解压 `ffmpeg_external\bin\*.lib/*.dll`（avcodec/avformat/avutil/swresample/swscale）。
+- 注意：下载脚本在"无 URL_HASH"时会删除已存在的 zip 再下载，仅丢 zip 到 build-test 不能跳过下载。
+
+### 建议改法（草案，未应用；待批准）
+- 方案 A（配置开关，推荐先试）：重配 build-test 时加 `-DPS2X_ENABLE_FFMPEG=OFF`，ffmpeg 退化为 INTERFACE stub（L269-270）；需验证 ps2_runtime/ps2x_tests 链接无外部 ffmpeg 未解析符号（确认 ffmpeg 调用均有编译期守卫/桩帧路径）。单测构建可接受关闭 MPEG 解码。
+- 方案 B（本地依赖回填）：把基线 zip 与解压后的 `ffmpeg_external` 复制到 build-test `ThirdParty\ffmpeg-prefix\src\`，并手工补齐 download/verify/extract 三个 stamp 使 ExternalProject 视为完成；属构建缓存操作，需显式批准。
+- 方案 C（网络侧）：修复代理/直连使 GitHub release 下载成功；给下载加 `TIMEOUT`/`INACTIVITY_TIMEOUT` 属源码改动，另案报批。
+- 风险：中；方案 A 若 ps2_runtime 存在未守卫的 ffmpeg 符号引用，链接期会暴露缺符号。
+
+## D-B5-05 · gs_cache 被测后端目标缺 `ps2xIOP/include`，编译缺 `iop_types.h`
+
+### 证据（19:38 构建实测，日志 `r10_b5_g2-0a_build_gscache.log`）
+- `PS2Recomp\ps2xTest\gs_cache\CMakeLists.txt:14-23`：`ps2_gs_cache_backend_under_test` 静态库仅含 gs_cpu_backend.cpp / gs_frontend.cpp / ps2_gs_memory.cpp；L19 `target_include_directories(... PUBLIC "${PS2_GS_RUNTIME_DIR}/include")`，未加 IOP 头目录。
+- 编译 `gs_cpu_backend.cpp`、`gs_frontend.cpp` 时经 `ps2xRuntime\include\runtime\ps2_rom_device.h(3)` 引用 `ps2x/iop/iop_types.h`；该头位于 `PS2Recomp\ps2xIOP\include\ps2x\iop\iop_types.h`，缺对应 include 目录。
+- 错误原文：`fatal error C1083: 无法打开包括文件: “ps2x/iop/iop_types.h”: No such file or directory`（×2，gs_cpu_backend.cpp / gs_frontend.cpp）；`ninja: build stopped: subcommand failed.`，EXIT=2。
+- 对照：主 `ps2xTest` 目标在 `ps2xTest\CMakeLists.txt:20` 加了 `${CMAKE_SOURCE_DIR}/ps2xIOP/include`；gs_cache 被测后端未随附。另需核查主 `ps2_runtime` 目标（ps2xRuntime/CMakeLists.txt:566-569）include 列表是否同样缺 IOP 头目录（本轮未深入，列为审计观察）。
+
+### 建议改法（草案，未应用）
+- L19 后为被测后端补一条：`target_include_directories(ps2_gs_cache_backend_under_test PUBLIC "${PS2_GS_RUNTIME_DIR}/../ps2xIOP/include")`（与 D-B5-01 口径一致，用 CURRENT 相对路径）。
+- 风险：低-中；补目录后需复核 iop_types.h 自身传递包含的其他头（如 iop 回调/寄存器类型）是否齐全，避免逐层缺头。
+- 归属：测试目标 CMake 打包缺口，与 D-B5-01 同族（include 目录可移植/补齐），非业务源码改动。
+
+## 待裁决队列状态
+- D-B5-01：草案待批（根布局路径可移植化）。
+- D-B5-02：草案待批（实测已证实需要：PS2Recomp 顶层 enable_testing，闭合顶层 0 注册）。
+- D-B5-03：草案待批（Vulkan 本机 `C:\Tools\vulkan-sdk` 可用；开关化或显式补参）。
+- D-B5-04：草案待批（ffmpeg 下载卡死；OFF stub / 本地回填 / 网络修复）。
+- D-B5-05：草案待批（gs_cache 被测后端补 ps2xIOP/include）。
+- 本队列不代替 Gemini 复核；通道 READY 后连同 0a 实测结果一并提交。
+
+===== END FILE =====
+===== FILE: r10_b5_g2-0a_plan.md | Size=6424 | Hash=B826EEB6B79A =====
+# G2-0A · CTest 注册方案（#16）— 待 Gemini 批准后落盘
+
+- 代理：#B5；阶段：G2-0 硬门禁；范围：仅独占 CMake 测试注册段；默认开关不翻转；不改业务源码。
+- 基线：根仓 HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；`ctest -N` Total Tests: 0（退出码 0，注册表为空）。
+
+## 1. 现状（当前源码逐行引用）
+
+### 1.1 根 `ApeEscape3_Recomp\CMakeLists.txt`（4126 B，SHA256 `65C0AC8F…5E6E7`）
+- L3 `project(ApeEscape3_Recomp LANGUAGES CXX C)`
+- L18 `set(PS2X_BUILD_RUNTIME ON CACHE BOOL "Build ps2xRuntime")`
+- L19 `set(PS2X_BUILD_RECOMP OFF CACHE BOOL "Build ps2xRecomp")`
+- L20 `set(PS2X_BUILD_ANALYZER OFF CACHE BOOL "Build ps2xAnalyzer")`
+- L21 `set(PS2X_BUILD_TEST OFF CACHE BOOL "Build ps2xTest")`
+- L22 `set(PS2X_BUILD_STUDIO OFF CACHE BOOL "Build ps2xStudio")`
+- L25 `add_subdirectory(PS2Recomp)`
+- 全文**无** `enable_testing()`、**无** `add_test`。
+
+### 1.2 `PS2Recomp\CMakeLists.txt`
+- L16 `option(PS2X_BUILD_RECOMP "Build ps2xRecomp" ON)`；L17 `option(PS2X_BUILD_RUNTIME ... ON)`；L18 `option(PS2X_BUILD_ANALYZER ... ON)`；L19 `option(PS2X_BUILD_TEST "Build ps2xTest" ON)`；L20 `option(PS2X_BUILD_STUDIO ... ON)`。
+- 注：根 CMakeLists 已在 CACHE 预置上述值，子目录 `option` 不覆盖已有 cache；有效默认以根为准。
+- L82-84 `if(PS2X_BUILD_RECOMP) add_subdirectory("ps2xRecomp")`；L86-89 `if(PS2X_BUILD_RUNTIME) add_subdirectory("ps2xIOP"); add_subdirectory("ps2xRuntime")`；L91-93 `if(PS2X_BUILD_ANALYZER) add_subdirectory("ps2xAnalyzer")`；L95-97 `if(PS2X_BUILD_TEST) add_subdirectory("ps2xTest")`；L99-101 `if(PS2X_BUILD_STUDIO) add_subdirectory("ps2xStudio")`。
+
+### 1.3 `PS2Recomp\ps2xTest\CMakeLists.txt`（3030 B，SHA256 `1EB42C36…8BF7C`）
+- L8 `include(CTest)`；L9 `if(BUILD_TESTING)`；L11 `add_subdirectory(gs_cache)`；L12 `endif()`。
+- L14-16 `add_library(ps2_test_function_table OBJECT src/test_function_table.cpp)`。
+- L23-41 `add_library(ps2_test_lib STATIC ...)`；L51-56 `target_link_libraries(ps2_test_lib PRIVATE ps2_recomp_lib ps2_analyzer_lib ps2_runtime ps2_iop)`。
+- L62-65 `add_executable(ps2x_tests src/main.cpp $<TARGET_OBJECTS:ps2_test_function_table>)`。
+- L81-86 `target_link_libraries(ps2x_tests PRIVATE ps2_test_lib ps2_recomp_lib ps2_analyzer_lib ps2_runtime)`。
+- **无** `add_test`。
+- `src/main.cpp`：`MiniTest::Run()` 跑全部注册用例，无命令行参数、无 cwd 相对资产。
+
+### 1.4 `PS2Recomp\ps2xTest\gs_cache\CMakeLists.txt`
+- L34-42 `function(add_gs_cache_suite target source prefix)`；L39 `add_test(NAME "gs_cache.${prefix}.${test_name}" COMMAND ${target} "${test_name}")`；L40 `set_tests_properties(... PROPERTIES LABELS "gs;cache" TIMEOUT 60)`。
+- 该套 add_test 仅在父目录 `BUILD_TESTING` 成立时带入。
+
+### 1.5 `PS2Recomp\ps2xIOP\CMakeLists.txt`
+- L5 `option(PS2X_IOP_BUILD_TESTS "Build ps2xIOP emulator smoke tests" OFF)`。
+- L48 `if(PS2X_IOP_BUILD_TESTS)`；L49 `enable_testing()`；L50/54/59/63 四个测试可执行；L52/57/61/66 四条 `add_test`。
+- 默认 OFF 时既不构建也不注册。
+
+### 1.6 现有 build cache 实测（`build\CMakeCache.txt`）
+```
+PS2X_BUILD_ANALYZER:BOOL=OFF
+PS2X_BUILD_RECOMP:BOOL=OFF
+PS2X_BUILD_TEST:BOOL=OFF
+PS2X_IOP_BUILD_TESTS:BOOL=OFF
+```
+`CMAKE_RUNTIME_OUTPUT_DIRECTORY` 未设置；实测二进制落在 `build/PS2Recomp/<target>/`（例：`ps2xRuntime/ps2EntryRunner.exe`，173,209,600 B）。
+
+## 2. 落盘方案（批准后执行；只改独占文件）
+
+### 2.1 根 `CMakeLists.txt`（测试注册段）
+在 L3 `project(...)` 之后插入一行：
+```cmake
+enable_testing()
+```
+- 不改 L21 `PS2X_BUILD_TEST OFF` 默认值；不改业务源码。
+- 理由：顶层 `enable_testing()` 注册 CTest，使子目录 `add_test` 可见；子目录构建仍由 `PS2X_BUILD_TEST` / `PS2X_IOP_BUILD_TESTS` 显式开关控制。
+
+### 2.2 `ps2xTest/CMakeLists.txt`（ps2x_tests 入册）
+在目标定义与链接完成之后（文件末尾 L106 后）增加：
+```cmake
+add_test(
+    NAME ps2x_tests
+    COMMAND ps2x_tests
+    WORKING_DIRECTORY $<TARGET_FILE_DIR:ps2x_tests>
+)
+set_tests_properties(ps2x_tests PROPERTIES
+    LABELS "ps2xTest;unit"
+    TIMEOUT 120
+)
+```
+- `WORKING_DIRECTORY $<TARGET_FILE_DIR:ps2x_tests>`：main.cpp 无 cwd 相对资产；该生成器表达式解析到二进制所在目录（实测 `build/PS2Recomp/ps2xTest/`）。
+- `TIMEOUT 120`：ps2x_tests 含 VU/GS/IOP 全套，大于 gs_cache 的 60。
+- `LABELS "ps2xTest;unit"`：便于 CTest 筛选。
+- 不新增测试源、不改 ps2x_tests 链接依赖。
+
+### 2.3 gs_cache / ps2xIOP
+- 两套已有 `add_test`，**无需改 CMake**；G2 构建中验证其在显式开关下传导入册。
+
+## 3. 依赖链风险（G2 构建核验项）
+
+- `ps2x_tests`/`ps2_test_lib` 链接 `ps2_recomp_lib`（`ps2xRecomp/CMakeLists.txt:85`，门 `PS2X_BUILD_RECOMP`）与 `ps2_analyzer_lib`（`ps2xAnalyzer/CMakeLists.txt:26`，门 `PS2X_BUILD_ANALYZER`）。当前根 cache 二者 OFF。
+- 仅开 `PS2X_BUILD_TEST=ON` 可能在配置期找不到上述目标。测试构建配置拟显式传入：
+  `-DPS2X_BUILD_TEST=ON -DPS2X_IOP_BUILD_TESTS=ON -DPS2X_BUILD_RECOMP=ON -DPS2X_BUILD_ANALYZER=ON`
+  （显式配置参数，**非翻默认**；默认值保持 OFF。）
+- 若配置期证明 ps2x_tests 不依赖 recomp/analyzer 目标，以真实报错为准再调整，不臆断。
+
+## 4. 实证命令与预期（副总控官串行构建后，B5 跑 ctest 并归档原始输出）
+
+1. 默认配置回归（不翻默认）：沿用现状 `build` cache → `ctest -N` 预期 **Total Tests: 0**（开关仍 OFF，行为不变）；不得把 0 注册说成通过。
+2. 测试配置：
+   ```
+   cmake -S . -B build-test -DPS2X_BUILD_TEST=ON -DPS2X_IOP_BUILD_TESTS=ON -DPS2X_BUILD_RECOMP=ON -DPS2X_BUILD_ANALYZER=ON
+   ```
+   构建测试目标 → `ctest --test-dir build-test -N` 预期 **Total Tests > 0**（ps2x_tests 1 条 + gs_cache 若干 + IOP 4 条；实际清单以配置期注册为准）。
+3. 真实运行：`ctest --test-dir build-test`；记录命令、工作目录、退出码、通过/失败数与原始输出；失败项保持"未证"口径。
+
+## 5. 本步不做
+
+- 不翻转 `PS2X_BUILD_TEST` / `PS2X_IOP_BUILD_TESTS` 默认值（要翻须单独报批）。
+- 不改任何业务源码；不编译；不启动 `ps2EntryRunner.exe`。
+- `recomp_source/` 重生成属另案审批，本步不触发。
+
+===== END FILE =====
+===== FILE: r10_b5_g2-0a_report.md | Size=4671 | Hash=B77E325C69E2 =====
+# G2-0A 报告 · 硬门禁 #16 CTest 注册（已落盘，待副总控官串行构建）
+
+- 时间：2026-12-18 18:18 回执；落盘后核对
+- 通道：Gemini 4 Neon 单通道（GPT SKIPPED，按用户 2026-12-18 指令）
+- 回执：`_diag\r10_b5_g2-0a_reply_gemini.md`；conv=c_b9ff960a3168c942，requestId=r_8b494622c97bfc34，responseId=rc_6d764c4acc5aa66e
+- 4 项有效判据：实际响应模型 4 Neon ✓；ROUTED -> STREAMING -> COMPLETED ✓；模型输出非空 ✓；conversationId=c_b9ff960a3168c942 ✓
+- Gemini 裁定原文：**「通过，批准落盘执行 G2-0A（#16 CTest 注册改动）。」**
+- 微调（非打回，已采纳）：新增 `add_test`/`set_tests_properties` 置于 `if(BUILD_TESTING)` 块内，与 gs_cache L9 开关语义一致。
+
+## 一、改动文件清单（B5 独占，仅测试注册段）
+
+| 文件 | 基线 | 落盘后 | 改动性质 |
+|---|---|---|---|
+| `ApeEscape3_Recomp\CMakeLists.txt` | 4126 B / SHA256 65C0AC8F4D4F1DE1E9AFF072472A328B23A35ECD6B1C12ADD49F9DF17D35E6E7 | 4146 B / 3377FEE76B0114D76DDEB97D50F99A416C6EED55AA3A106D2AD8C2F7A5A73B73 | project() 后插入 `enable_testing()` + 空行（+20 B，仅此一处 B5 新增） |
+| `ApeEscape3_Recomp\PS2Recomp\ps2xTest\CMakeLists.txt` | 3030 B / 1EB42C36763589C7DF4D48207F4536D8A22202CEC4CC8BA4794F6FB516A8BF7C | 3300 B / F53429363EA0B47B4D0E44F1E9FD5522F391668088C5AA6828DF0413F8479B53 | 文件末尾追加 12 行 `if(BUILD_TESTING)` 注册块（+270 B） |
+
+## 二、精确 diff 摘要
+
+### 1. 根 `CMakeLists.txt`（B5 新增 hunk）
+```diff
+@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.21)
+ project(ApeEscape3_Recomp LANGUAGES CXX C)
+ 
++enable_testing()
++
+ set(CMAKE_CXX_STANDARD 20)
+```
+
+### 2. `PS2Recomp\ps2xTest\CMakeLists.txt`（B5 新增 hunk，文件末尾）
+```diff
+@@ -104,3 +104,15 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release" OR ...)
+     EnableFastReleaseMode(ps2_test_lib)
+     EnableFastReleaseMode(ps2x_tests)
+ endif()
++
++if(BUILD_TESTING)
++    add_test(
++        NAME ps2x_tests
++        COMMAND ps2x_tests
++        WORKING_DIRECTORY $<TARGET_FILE_DIR:ps2x_tests>
++    )
++    set_tests_properties(ps2x_tests PROPERTIES
++        LABELS "ps2xTest;unit"
++        TIMEOUT 120
++    )
++endif()
+```
+
+## 三、边界遵守核对
+
+- 未翻转任何默认开关：`PS2X_BUILD_TEST=OFF`、`PS2X_IOP_BUILD_TESTS=OFF`、`PS2X_BUILD_RECOMP=OFF`、`PS2X_BUILD_ANALYZER=OFF` 根 cache 与 option 默认值均未改。
+- 未改业务源码、未改测试源（main.cpp）、未改链接依赖；gs_cache、ps2xIOP 已有 add_test 未动。
+- 未编译、未配置、未运行 ps2EntryRunner.exe；recomp_source 未重生成。
+- 落盘前方案经 Gemini 4 Neon 明确批准。
+
+## 四、非 B5 改动（G0/G1 继承脏状态，仅登记，未触碰）
+
+- 根仓 `git diff` 中 `recomp_source` 编译选项行（`/O1 /arch:AVX2 ...`）为 G1 基线工作树既有脏状态，**不是** G2-0A 新增；B5 本次未编辑该行。
+- 根仓其余既有改动：`config.toml`、`tools/clang_recomp/CMakeLists.txt`、`tools/fix_hidden_entries.py`、`tools/split_returns.txt`。
+- 嵌套 PS2Recomp 仓库 23 改 + 4 未跟踪（G0 继承），B5 未触碰；本次仅 `ps2xTest/CMakeLists.txt` 为 B5 改动。
+
+## 五、待副总控官串行配置/构建后，B5 执行的实证步骤（归档原始输出 + 退出码）
+
+1. 默认配置回归：沿用现状 cache（开关 OFF）→ `ctest -N`，预期 Total Tests: 0；不把 0 注册说成通过。
+2. 测试配置（显式参数，不翻默认；生成器对齐现有 build cache，避免 MSVC 多配置漏 `-C`）：
+   `cmake -S . -B build-test -DPS2X_BUILD_TEST=ON -DPS2X_IOP_BUILD_TESTS=ON -DPS2X_BUILD_RECOMP=ON -DPS2X_BUILD_ANALYZER=ON`
+   → 构建测试目标 → `ctest --test-dir build-test -N`，预期 Total Tests > 0（ps2x_tests 1 条 + gs_cache 若干 + IOP 4 条，以配置期实际注册为准）。
+3. 真实运行：`ctest --test-dir build-test --output-on-failure`；记命令/工作目录/退出码/通过失败数与原始输出；失败项保持未证口径。
+4. 实证原始输出提交 Gemini 复核；复核未过则按意见返工。
+
+## 六、Gemini 配置期注意（供串行构建核查）
+
+- `cmake -S . -B build-test` 建议显式对齐现有 `build\CMakeCache.txt` 的生成器（如 `-G Ninja`）与编译器/构建类型，避免 Windows 默认切到 MSVC 多配置生成器导致工具链不一致或 `ctest` 漏传 `-C <Config>`。
+- 依赖链：`ps2x_tests`/`ps2_test_lib` 链接 `ps2_recomp_lib`（门 PS2X_BUILD_RECOMP）、`ps2_analyzer_lib`（门 PS2X_BUILD_ANALYZER）；若配置期证明不依赖这两个目标，以真实报错为准再调整，不臆断。
+
+===== END FILE =====

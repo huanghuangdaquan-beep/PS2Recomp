@@ -1,0 +1,458 @@
+﻿===== FILE: w11_report.md | Size=19971 | Hash=851B763BA1F2 =====
+# W11 报告：电影缺失（`g/hk/movie/new_dolby_pl2.str`）黑屏后的游戏侧降级路径分析
+
+- 日期：2026-12-16
+- 方式：只读静态分析（未改源码、未编译、未运行游戏）
+- 工程根：`C:\Users\nb\Doubao\chats\2026-12-16\new-chat`
+- 运行时：`ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\Kernel\Syscalls\RPC.cpp`
+- 重编译源码：`ApeEscape3_Recomp\recomp_source\`
+- 日志：`_diag\run_r5final2_err.log`（主）、`run_r5fix_err.log`、`run_r5final3_err.log`
+
+> 结论先行：黑屏不是“电影播放器状态机在轮询等待”，而是**电影 Open 失败后游戏侧没有任何后续 CID1 请求、主循环停在顶层等待/睡眠**。
+> 资源侧根因已用只读方式从 ISO 的 VFI 索引证实：文件真实存在于 `debug/hk/movie/new_dolby_pl2.str`，
+> 而游戏请求的是 `g/hk/movie/...`；运行时路径归一化不识别裸 `g/` 前缀，文件名兜底也匹配不上。
+> 最小、最稳的修复是**在 VFI/CID1 查找层做 `g/`→`debug/` 别名映射**（见第 4 节）。
+
+---
+
+## 1. stall 采样函数链判定：不是电影播放器状态机
+
+三份日志在 NOT FOUND 之后反复出现两组采样（以 `run_r5final2_err.log` 为准）：
+
+- L600：`0x0042e300 0x003c3470 0x003c5f78 0x003c3470 0x003c4c28`
+- L921/L1084：`0x004384a0 0x003fcaa8 0x004384f0 0x00439648`
+- `[stall:gs] eePc=0x0051388c eeRa=0x0051388c eeSp=0x01ffff70`（L603；不同采样在 `0x51388c/0x51393c` 间变化）
+
+逐个核对：
+
+### 1.1 `sub_003C3470`（`recomp_source/sub_003C3470_0x3c3470.cpp`）
+- 64 项表的访问器：`base = 0x6F4B18 + index*44`（代码里 `s0*2+s0=3`，再 `<<2` 得 12，`subu s0` 得 11，再 `<<2` 得 44）。
+- 下标范围检查 `0x3F`（63），越界走 `func_423E38`（printf 类）打印 `0x6D1050/0x6D1078` 错误串。
+- 即“按索引取 44 字节槽位”的 getter，本身不含等待条件。
+
+### 1.2 `sub_003C5F78`（`sub_003C5F78_0x3c5f78.cpp`）与 `sub_003C4C28`（`sub_003C4C28_0x3c4c28.cpp`）
+- 两者都是 `i=0..63` 的遍历更新循环，结构同构：
+  - 校验槽位 `[+0]` 魔数/虚表指针：`0x6F5690`（3C5F78）/ `0x6F5628`（3C4C28）；
+  - `[+4] != -1`（部分还查 `[+8]`）；
+  - 调用 `func_3C5EE0 / func_3C50B0`（3C5F78）或 `func_3C4B50 / func_3C3B60 / func_3C6E40`（3C4C28）；
+  - 受全局开关 `0x6F56D8==1` / `0x6F5670==1` 门控；
+  - 失败时把 `[+0x28]`、`[+4]`、`[+8]` 清零/置 -1。
+- 这是一个 **64 槽对象/流通道池的每帧更新**（从形态看接近音频/流通道管理，但无符号不能 100% 定死子系统）。
+  它不是电影 FSM：电影 FSM 是 `0x4E2730`（场景 `0x6ADFA8`）与 `0x24BACC` 一带（见 1.4），采样里完全没有这些地址。
+
+### 1.3 其余采样地址
+- `0x0042E300`（`sub_0042E300_0x42e300.cpp`）：`addiu $v1,$zero,0x32; syscall 0`，即 **DelayThread/睡眠类系统调用包装**。
+- `0x004384A0 / 0x004384F0`：SIF DMA/命令泵辅助函数，被 `sub_001DBDCC`（SIF 发送/传输泵）调用。
+- `0x003FCAA8 / 0x00439648`：同组的线程/SIF 原语。
+- `eePc=0x51388c/0x51393c`：位于 `sub_0051345C_0x51345c.cpp`（label `0x51388c` 在 L1164、`0x51393c` 在 L1418），
+  是内核线程调度/空闲循环（`ld $t6,0($s1)`、写 `0x12000000`、`b 0x5137E4` 回环）。`eeSp=0x01ffff70` 也说明主线程停在很外层的等待/睡眠路径，而不是深栈的电影解码循环。
+
+**判定**：stall 采样是“主循环活着、每帧跑通道表更新 + 睡眠/等待”的快照，**不是“电影播放器正在轮询等待电影准备好”的证据**。
+真正的电影状态机在失败后没有被采样到（见 2.3、3.1）。
+
+### 1.4 真正的电影状态机/等待点（来自既有逆向文档，供定位）
+- `docs/golden_pcsx2.md` §22（PCSX2 参考）：电影 Open 链
+  `1DBA64(alloc) ← 1DC7BC ← 1DAC20 ← 1DACF8 ← 24BC48(movie Open) ← 319F38 ← 4E2730(Open job，handle 存 ctx[+0xC])`。
+  Open 完成后在状态处理里 `poll 1DA880(h=[s0+0xC])==1` → `1DB6A4` 取结果 → `1DB798` 释放槽 → `[s0+0xC]=-1`
+  → 检查 `[s0+0x1C]` 的 `"str"` 魔数 → `24BDC8` 解析文件头。
+- `docs/HANDOFF.md` Task Y/Z：场景 `0x6ADFA8` 的 `sub_004E2730` 状态 0 轮询 `0x00771BB8`（dev30），
+  状态 1 倒计时，状态 2 调 `func_31A1B4`（sceMpegGetPicture）；阻塞分支在 `0x4E319C beqz $t7`。
+- `docs/golden_pcsx2.md` §16：文件头/偏移不对时 `24C8F4` 比较失败，`[+0x48]/[+0x58]` 不会被置位。
+
+---
+
+## 2. CID1 Open（op 0x03）的调用者、传输链与失败分支
+
+### 2.1 运行时侧（已逐行确认）
+- `RPC.cpp:2503` 进入 `cid==1`（file3.irx 命令）处理；`handleOne` 解析请求：
+  opcode 在 `src+4`、slotPtr 在 `src+8`、seq `+12`、fd `+0x10`、dst `+0x14`、size `+0x18`、flags `+0x1C`、path `+0x20`（L2537-2590）。
+- op 0x03 Open：`RPC.cpp:2616-2677`。
+  - `VfiArchive::find(path)` 失败：L2624 打印 `[CID1:Open] NOT FOUND`，L2625 `reply.result = (uint32_t)-1`。
+  - 成功：分配 16 个描述符槽之一（fd=slot+3），`.str` 起始偏移设为 `0x800`（L2658-2664），返回 fd。
+- `reply.isDone=1` 在 switch 前就置位（L2604）；op3 不进入 op7 的延迟完成队列（`deferReply` 仅 op7 置位，L3023-3042），
+  因此 L3386-3389 立即 `ps2_stubs::dispatchSifCommand(rdram, runtime, 1, &reply, sizeof(reply))` 把回复送回 EE。
+  即：**EE 侧的异步 Open 作业会收到 result=-1 且完成位被置位**（EE SIF 命令处理的通用完成逻辑见 `docs/HANDOFF.md` Task X：
+  校验魔数 `0x46434644`、`slotPtr[3]=reply.result`、`*(slotPtr+0x0B)|=0x80`；本构建中该处理函数文件名未按 `sub_001DCEE0` 命中，
+  可能被内联/改名，需用符号或 `PS2X_CID1_TRACE=1` 再确认）。
+
+### 2.2 EE 侧传输链（recomp_source）
+- `sub_00431728_0x431728.cpp`：`sceSifSendCmd` 桩（`ctx->pc=0x431728; jr $ra`，实际进 native `sceSifSendCmd`）。
+- `sub_001DBDCC_0x1dbdcc.cpp`：SIF 命令/DMA 泵；固定 SIF 包 `0x631B40`，`a2=0x10`，并调用 `func_4384A0/4384F0`。
+- `sub_001DB368_0x1db368.cpp`：同步等待循环，轮询 `a1[8]`（状态/结果字段）直到 `>=0`，期间反复调 `1DBDCC`；
+  `sub_001DB420_0x1db420.cpp` 是其薄封装（`jal 1DBDCC` 后返回 1）。
+- 电影 Open 的高层调用链（PCSX2 参考，`golden_pcsx2.md` §22）：
+  `4E2730`（Open job）→ `319F38` → `24BC48`（movie Open，`sub_0024BACC` 内 `0x24BC44 jal func_619E60`）
+  → `1DACF8/1DAC20/1DC7BC`（文件设备层）→ `1DBA64`（分配 CID1 槽）/`1DBB00`（提交）。
+- 说明：本次静态搜索**没有单独定位到“把立即数 3 写入 cmd+4、把 path 写入 cmd+0x20”的那条指令**
+  （重编译代码是控制流平坦化的 C++，且工程内无原始 ELF 符号；`sceSifSendCmd` 的 `ra=` 日志只保留前 10 条，
+  `RPC.cpp:2492-2499`，Open 发生在第 500+ 行日志之后，ra 已被截断）。
+  要精确到“Open 封装函数”，建议下一轮：
+  1. `PS2X_CID1_TRACE=1` 跑一次（请求体含 path/slot/seq）；
+  2. 把 `RPC.cpp:2493` 的 `logCount < 10` 临时改成“仅 cid==1 && opcode==3 时打印 ra”（或加一次性日志），
+     即可拿到 Open 调用者 RA，再到 `recomp_source` 里反查。
+
+### 2.3 “打开失败后怎么办”：是否有正常 error path？
+- 运行时已经把 -1 作为正常回复送回，EE 异步作业理论上会完成。
+- 但从**行为证据**看，游戏没有走“跳过电影继续”的路径：
+  - 三份日志在 NOT FOUND 之后 **CID1 文件操作（Open/Read/Seek/Close/Getstat/EnumDir/ReadPath）数量均为 0**
+    （final2 L528 后 0 条、r5fix L514 后 0 条、final3 L531 后 0 条，统计窗口 85–150s）。
+  - 没有任何电影流读取（op7）、没有 `[movie]` 日志（该日志挂在场景 `0x6ADFA8`，`ps2_runtime.cpp:10787`），
+    `[probe] bh tick ... movie=0`（`probe_ae.cpp:2725` 的 `isMovieActive` 判定 `[0x772188]==9`）。
+  - 主循环仍 29–30 FPS、kicks 增长、SG2 状态全 0、画面黑（`fbp=0x0`），主线程停在睡眠/调度循环。
+- 静态代码侧：`golden_pcsx2.md` §22 显示 Open 完成后游戏会先释放槽、把 handle 置 -1，
+  然后**无条件检查文件头 `"str"` 魔数并进入 `24BDC8` 头解析**；§16 显示魔数/偏移不对时
+  `24C8F4` 比较失败、`[+0x48]/[+0x58]` 不被置位。
+  本次没有在重编译源码里找到“fd<0 就跳过电影、直接切下一场景”的明确分支；
+  更像是**代码假设 Open 成功（或至少假设头能读到），失败后停在头解析/流就绪/转场完成的等待上**。
+  但“具体卡在哪个变量/信号量”需要运行时写监视点确认（见第 5 节），不能仅凭静态代码断言是哪一个等待。
+
+---
+
+## 3. 日志时间线与候选降级方案（证据 / 风险）
+
+### 3.1 失败后游戏在做什么（final2 实测）
+- L449-476：charselect 的 bg/character/ui 资源已读取解压（`debug/hk/etc/charselect/...`）。
+- L528：`[CID1:Open] NOT FOUND: 'g/hk/movie/new_dolby_pl2.str'`。
+- L529 起：SDL present、SPU2 空转、SG2 轮询、`[fps] 29-30`、kicks 持续增长；
+  L600 起 stall 采样进入 1.1/1.3 的通道表+睡眠组合；之后再无任何 CID1 请求。
+- r5fix/final3 同样模式（r5fix L514、final3 L531；r5fix 130s 后采样换成 `0x24def4/0x356b84/...`，
+  但仍无 CID1 流量，属于其他线程/循环，不改变“电影流未启动”的判断）。
+
+### 3.2 ISO/VFI 真实内容（本轮只读解析，补充 W1/W2 未覆盖部分）
+W1/W2 报告（`w1_report.md`/`w2_report.md` 及 doc）未提及 movie/dolby/`g/hk`（grep 无命中）。
+本轮直接只读解析 `C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso`（2.06GB，DATA.BIN LSN=3413，VFI 索引前 63 扇区）：
+
+- VFI 根目录只有：`bin`、`irx`、`debug`（**没有 `g` 目录**）。
+- 目录链：`debug(36) → hk(50) → movie(952)`。
+- `debug/hk/movie/` 下含：`blank.bin`、`blank.sbt`、`new_advertise.str`、`new_dolby_pl2.str`、
+  `new_million.str`、`new_play01..06.str`、`new_rc4.str`。
+- `new_dolby_pl2.str` 大小 **1,968,128（0x1E0800）**，与 US 参考（`docs/HANDOFF.md:49`、`golden_pcsx2.md` §16）完全一致。
+- 即：**文件在亚版盘上真实存在，只是游戏用 `g/hk/...` 这个前缀来请求**。
+
+### 3.3 路径逻辑为什么没匹配上
+`VfiArchive::normalizeGamePath`（`VfiArchive.h:335-376`）：
+- 只剥离 `cdrom0:`、`host0:`、`cdrom:`、`host:`（L351），以及前导 `/`、`;1`、尾部 `/`；
+- 对裸 `g/hk/movie/...`（无冒号）原样保留为 `g/hk/movie/new_dolby_pl2.str`。
+`VfiArchive::find`（L596-685）：
+- 直接 map 查找失败；`.sz` 兜底不适用（`.str`）；
+- 文件名兜底（L667-683）是把**完整归一化路径** `g/hk/movie/new_dolby_pl2.str` 与 `f.name`（仅 `new_dolby_pl2.str`）比较，
+  必然不相等。
+- 运行时其他亚版资源都走 `debug/hk/...` 且能命中（见 `run_sregmir_err_head.txt`），
+  说明 `g/` 是电影播放库/某条特定代码路径使用的设备别名（真实 file3.irx 或 EE 文件层可能负责把它映射到 VFI 根），
+  HLE 没有模拟这层映射。
+
+### 3.4 候选方案
+
+#### 方案 A（首选）：资源/路径别名映射 `g/` → `debug/`
+- 做法：在 VFI 查找层增加定向别名（建议只对 `g/hk/movie/` 或更一般的 `g/` 前缀），
+  例如 `find("g/hk/movie/new_dolby_pl2.str")` 失败后改查 `debug/hk/movie/new_dolby_pl2.str`；
+  必要时再兜底 `debug/us/movie/...`（US 参考路径）。
+- 证据：
+  1. 目标文件在 `debug/hk/movie/` 真实存在且大小与 US 一致；
+  2. VFI 无 `g` 根目录，其他 HK 资源均为 `debug/hk/`；
+  3. 失败后游戏不发任何后续请求，说明 Open 是第一道闸门，让 Open 成功最可能直接恢复正常读头/播片流程。
+- 风险：
+  - 若 `g` 在别的上下文是真实设备/不同根，全局 `g/→debug/` 可能误映射；**应限定前缀/扩展名/精确文件名**。
+  - 若游戏在 Open 前还对该路径做 Getstat/EnumDir（本日志未出现，但不同时序可能出现），
+    这些按名查找入口也要同样别名，否则会出现“Open 成功但 stat 失败”的不一致。
+  - 别名只解决“找不到文件”；若后续电影解码/音频流本身有问题（历史上 SG2/IPU/性能问题，见 HYPOTHESES C26/C31/C43），
+    仍可能在播片阶段卡住——但那是下一层问题，与本次“NOT FOUND 黑屏”不同。
+
+#### 方案 B（次选/兜底）：Open 缺失 `.str` 时返回假 fd，让读走 EOF 完成路径
+- 做法：op3 NOT FOUND 且扩展名为 `.str` 时，不返回 -1，而是分配一个描述符（可带“缺失/零大小”标记），
+  返回 `fd=3+slot`；后续 op7 读在 `readFileData`（`VfiArchive.h:689-693`，`offset>=size` 返回 false）
+  与 RPC op7 处理（`RPC.cpp:2963-2967`、`2992-2993`）下得到 `toRead=0`、`reply.result=0`、完成位置位。
+- 证据/依据：`golden_pcsx2.md` §30 记录电影自然结束时存在“0 字节回复”的 EOF 槽完成；
+  EE 侧通用完成逻辑会把 0 字节读当作完成。
+- 风险（较高）：
+  - 电影头解析（`24BDC8`/`24C8F4`）要求前 2048 字节以 `"str"` 开头；零字节/空缓冲会让魔数校验失败，
+    游戏可能重试 Open、反复读 0 字节、或停在头错误分支——**没有静态证据证明它会把“头失败”当成“跳过电影”**。
+  - 若游戏先 Getstat 取大小，还需让 Getstat 返回合理大小（否则大小校验可能先失败）。
+  - 仅当方案 A 不可行（例如某些构建确实不含该文件）时才考虑；建议同时加一次性日志观察 EE 收到 -1/0 后的分支。
+
+#### 方案 C（游戏侧）：把电影状态/转场强制置为完成
+- 现状：已有的 `PS2X_MOVIE_FALLBACK`（`ps2_runtime.cpp:3849-3864`）：
+  - 外层有 `ae3IsUs()` 门控（L3849），**亚版构建根本不安装该 hook**；
+  - 且要求当前场景 vtable=`0x006ADFA8`、`g_movieSceneFrames>=120`（L3859）。
+  - 本次 HK 运行从未进入该场景（无 `[movie]` 日志、无 op7 读），所以即使去掉 US 门控也不会触发。
+- 可行变体：
+  1. 去掉/放宽 `ae3IsUs()` 并把场景/帧数条件改成“Open 失败后 N 帧”；但因为电影 FSM 没跑，仍需先让转场推进。
+  2. 在电影头解析失败分支（`sub_0024BACC` 的 `24BDC8`/`24C8F4` 一带）或转场函数 `func_21AEC0`
+     （`docs/HANDOFF.md` D2）处加 hook，强制“电影完成/跳过”并切到下一场景。
+- 风险（最高）：跳过 Dolby logo 可能留下未释放的 CID1 槽/流作业、SG2 音频状态或转场状态不一致
+  （历史 C43 已证明槽位泄漏会让 `4E2730` 阻塞）；且需要先精确定位“跳过”分支与完成条件，
+  否则容易从“黑屏等待”变成“黑屏/崩溃/错场景”。**不建议作为第一选择。**
+
+#### 方案 D（资源侧，不推荐）：把文件按 `g/hk/movie/...` 路径重新打包进 VFI/DATA.BIN
+- VFI 索引有 CRC16/目录结构，重打包成本高且会改变 DATA.BIN 布局；运行时别名（方案 A）等价且零盘改。
+
+---
+
+## 4. 最小改动落点（文件 / 函数 / 行号）
+
+### 4.1 首选：在 VFI 查找层加 `g/` 别名（一处生效，覆盖 Open/Getstat/EnumDir）
+- `ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\Kernel\Stubs\VfiArchive.h`
+  - `normalizeGamePath()` L335-376：可在此增加**定向**前缀映射（建议不要全局 `g/→debug/`，
+    而是在 `find()`/`findDir()` 里做“精确别名表 + 仅当直接查找失败时重试”）。
+  - `VfiArchive::find()` L596-685：在 L605 直接 map 查找失败后、`.sz` 兜底之前，插入别名重试，例如：
+    - `g/hk/movie/` → `debug/hk/movie/`
+    - 可选：`g/hk/` → `debug/hk/`（先确认没有其他 `g/` 语义）
+    - 可选兜底 `debug/us/`（US 参考路径）。
+  - `findDir()` L546-558：同样的别名重试，保证目录枚举/stat 一致。
+- 这样 `RPC.cpp` 无需改：
+  - Open：`RPC.cpp:2621` `VfiArchive::instance().find(path)` 会命中 `debug/hk/movie/new_dolby_pl2.str`，
+    走 L2646-2673 正常分配 fd、`.str` 偏移 0x800、打印 `fd=3 ... (size=1968128)`。
+  - Getstat：`RPC.cpp:3115`；EnumDir：`RPC.cpp:3194`（若游戏在 Open 前调用）。
+- 预期效果：日志出现 `[CID1:Open] fd=3 (slot=0) -> 'debug/hk/movie/new_dolby_pl2.str' (size=1968128 ...)`，
+  随后出现电影头读取/op7 流读，场景 `0x6ADFA8` 与 `[movie]` 日志开始出现，黑屏解除（后续解码/音频性能问题另算）。
+
+### 4.2 若选“假 fd + EOF”兜底
+- `RPC.cpp` op3 NOT FOUND 分支 L2622-2626：对 `.str` 不返回 -1，改为分配描述符并标记零大小/缺失；
+  依赖 op7 读路径 `RPC.cpp:2963-2967`、`2992-2993` 返回 0 字节完成。
+- 同步评估 Getstat（`RPC.cpp:3117-3121`）是否需要返回与假 fd 一致的大小。
+- 注意：此方案必须配合运行时观察 EE 头解析失败后的分支，否则可能只是换一种卡死。
+
+### 4.3 若选游戏侧强制完成（仅在 A/B 验证无效后）
+- `ps2_runtime.cpp:3849` 的 `ae3IsUs()` 门控与 L3859 的场景/帧数条件：放宽到亚版并允许“Open 失败”触发。
+- 电影头失败/转场跳过点：`recomp_source\sub_0024BACC_0x24bacc.cpp`
+  （`24BDC8` 头解析、`24C8F4` 比较失败处；具体行号需按当前文件标签再定位），
+  以及转场 `func_21AEC0`（`docs/HANDOFF.md` D2，hook 点在 `ps2_runtime.cpp` 已有转场日志）。
+- 这两处都需要先加探针确认等待变量，不建议盲改。
+
+---
+
+## 5. 建议的下一步验证（只读/插桩，不在本轮执行）
+
+1. `PS2X_CID1_TRACE=1` 跑一次，确认 Open 请求体（path/slot/seq）与回复；
+   并把 `RPC.cpp:2493` 的 ra 日志改为“cid==1 && opcode==3 一次性打印 caller RA”，
+   用 `PS2_FUNCTION_LOG_TRACKER` 把 RA 映射到 `recomp_source` 的具体函数，补全“op3 封装”的精确落点。
+2. 对电影上下文 `0x772180`（+0xC/+0x10/+0x1C）与状态字 `0x772188` 下写/读监视点，
+   确认 Open 回复 -1 后：handle 是否被置 -1、`"str"` 头检查是否失败、主线程最终等在哪个信号量/变量。
+3. 先只做方案 A（别名），预期 Open 成功并进入读头/播片；若随后卡在解码/音频，再按既有 HYPOTHESES C26/C31/C43 处理。
+
+---
+
+## 附：关键证据索引
+
+- 日志：`_diag/run_r5final2_err.log:528`（NOT FOUND）、`:600/:603`（stall/eePc）、`:528` 后 CID1 操作 0 条；
+  `run_r5fix_err.log:514`、`run_r5final3_err.log:531` 同样模式。
+- 运行时：`RPC.cpp:2492-2499`（ra 日志上限 10）、`2503`（cid1 入口）、`2604`（isDone）、
+  `2616-2677`（op3 Open，NOT FOUND 在 2624、result=-1 在 2625）、`2963-2993`（op7 读/0 字节）、
+  `3115-3149`（Getstat）、`3194-3200`（EnumDir）、`3386-3389`（回复派发）。
+- 路径：`VfiArchive.h:335-376`（normalize，前缀表 L351）、`546-558`（findDir）、`596-685`（find，文件名兜底 L667-683）、
+  `687-693`（readFileData 越界返回 false）。
+- 游戏侧：`sub_003C3470_0x3c3470.cpp`、`sub_003C5F78_0x3c5f78.cpp`、`sub_003C4C28_0x3c4c28.cpp`、
+  `sub_0042E300_0x42e300.cpp`、`sub_0051345C_0x51345c.cpp:1164,1418`、
+  `sub_001DBDCC_0x1dbdcc.cpp`、`sub_001DB368_0x1db368.cpp`、`sub_00431728_0x431728.cpp`、
+  `sub_0024BACC_0x24bacc.cpp`（24BC44/24BDC8 一带）、`sub_004E26B0_0x4e26b0.cpp`（场景 0x6ADFA8）。
+- 文档：`docs/golden_pcsx2.md` §16、§20、§22、§29-32；`docs/HANDOFF.md` D2、Task W/X/Y/Z；
+  `docs/HYPOTHESES.md` C43（槽位泄漏）。
+- ISO：`C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso`，DATA.BIN LSN=3413，VFI 索引前 63 扇区；
+  根目录 `bin/irx/debug`，`debug/hk/movie/new_dolby_pl2.str` size=1968128。
+
+===== END FILE =====
+===== FILE: w12_report.md | Size=24904 | Hash=1EF8C270D573 =====
+# W12 报告：SG2 HLE 一次性注册评估 + 电影缺失后黑屏期运行行为
+
+- 日期：2026-12-16
+- 方式：只读分析（未改源码、未编译、未运行游戏）
+- 运行时源码根：`ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib`
+- 主日志：`_diag\run_r5fix_err.log`（2193 行，150s 墙钟，默认环境；`PS2X_SG2_LLE` 未设、`PS2X_PROBE_AE/BH` 未设）
+- 任务书行号与当前源码有少量偏移，本报告一律以**当前文件实际行号**为准。
+
+---
+
+## 0. 结论摘要（TL;DR）
+
+1. **本次运行 SG2 HLE 回退是正确且唯一在工作的音频 RPC 路径**：首次 bind 时 IOP 侧 `sg2iopm1.irx` 尚未加载（`id=-1 start=-1`，日志 160 行），HLE 注册成功（46-47、161 行），之后以约 60 次/s 轮询，状态字全 0、无 keyon、无音频。黑屏**不是** SG2 bind 失败导致的（R5 修复已生效，无重复 bind 自旋）。
+2. **Critic 指出的 P1/P2 覆盖风险在代码层面成立，但属于"未来 LLE 延迟加载成功后"的潜伏风险**：HLE 表只插不删（全仓无 `erase`），且 `SifCallRpc` 在 IOP `handleRpc` 之后**无条件**执行 HLE 分支（`RPC.cpp:1992-2018`），不检查 `iopResult.handled`；IOP 真服务器完成时还会与 HLE 各发一次完成信号（`1964-1972` vs `2014-2017`）。最小改法是在 HLE 分支入口加 `!iopResult.handled` 守卫（一行），并把 IRX 加载尝试移到 HLE 注册之前/改为可重试的动态切换。
+3. **黑屏期 EE 没有硬死锁、也没有 100% 忙等**：vblank、GS kicks、INTC、定时器、SG2 RPC、宿主 present 全部持续推进；但游戏逻辑停在"电影打开失败之后"的等待态——514 行 `NOT FOUND: g/hk/movie/new_dolby_pl2.str` 之后**零次 CID1 文件 RPC**，GS 宿主图元从约 14/帧跌到稳定 3/帧，音频静音，电影播放器状态从未激活（`movie=0`、无 `[movie]` 行），场景追踪器 `cur=0/vtable=0` 持续 50-140s。
+4. **`[stall:diag]` 的 fns 是"最近 5 个不同函数入口"环形记录，不是调用栈/PC 采样**；两组地址交替复现只能证明同一入口序列被反复执行（与轮询/等待循环相容），**不能单独证明卡在 `0x003c3470` 等某个自旋循环**。`[stall:gs] eePc=0x51388c/0x51393c` 是 10s 采样瞬间的 PC（疑似内核空闲/等待），且详细栈转储因 bh probe 关闭而缺失。
+5. **运行时没有"电影文件缺失"的专用兜底**：打开失败仅返回通用 `-1`（`RPC.cpp:2622-2626`）；`.str` 唯一特殊处理是**打开成功后**把偏移设为 `0x800`（`2648-2664`）。没有 dummy 电影、没有跳过、没有路径/区域回退。`VfiArchive::find` 的三级回退（`.sz`、去 `.sz`、按 name 字段）都不做 `g/` 前缀剥离或 `hk→us` 区域映射。
+
+---
+
+## 1. SG2 HLE 完整链路与一次性注册稳定性评估
+
+### 1.1 实际时序（按当前源码）
+
+| 步骤 | 位置 | 行为 |
+|---|---|---|
+| LLE 开关 | `Kernel\Syscalls\RPC.cpp:97-104` | `isSg2LleEnabled()`：默认 true，仅 `PS2X_SG2_LLE=0` 关闭（函数内 static 一次求值）。 |
+| HLE 服务表一次性初始化 | `RPC.cpp:884-888` | `initRpcHleServices(runtime)`：`static bool s_initialized`，首次调用后永久跳过。 |
+| SG2 可用性判定与注册 | `RPC.cpp:1085-1094` | `sg2LleUsable = isSg2LleEnabled() && runtime && PS2IopTransport::canBindRpc(runtime,0x11223344)`；不可用且 runtime 非空时打 1090 行日志，并在 **1094 行把 `0x11223344` 插入 `s_rpcHleServices`**。判定只在首次 init 时做一次。 |
+| SG2 HLE 调用体 | `RPC.cpp:1103-1314` | 解析 16 字节包、统计 opcode/voice、写 448 字节状态缓冲（`1229-1297`，头部 `0x7FFF`、voice 位置按 vblank 推算）、每 60 次打 `[sg2] status`（`1299-1305`），`return 0`（1313）。 |
+| SifBindRpc 入口 | `RPC.cpp:1558` | 清 client 字段（1579-1587）。 |
+| **先 init HLE** | `RPC.cpp:1589` | `initRpcHleServices(runtime)` —— 此时 IRX 尚未加载，`canBindRpc` 必为 false。 |
+| **后尝试加载 IRX（仅一次）** | `RPC.cpp:1592-1603` | `isSg2LleEnabled() && rpcId==0x11223344 && runtime` 时，`static bool s_sg2FallbackAttempted`（1594）保证只调一次 `runtime->loadIopModule("tools/iop/sg2iopm1.irx")`（1598），打印 handled/id/start。 |
+| 伪 server 描述符分配 | `RPC.cpp:1618-1643` | `isHle` 为 true 时，即使 IOP 未注册，也 `rpcAllocServerAddr` 分配 guest 侧 server 描述符并写入 `g_rpc_servers`（1627-1638），随后调 `onBind`（1639-1642）。 |
+| bind 结果 | `RPC.cpp:1645-1663` | `client->server=serverPtr`，打 `[rpc:bind] Bound ... (SG2_AUDIO)`；失败才打 UNIMPLEMENTED。 |
+| SifCallRpc：先过 IOP | `RPC.cpp:1916` | `iopResult = PS2IopTransport::handleRpc(...)`；SG2 诊断在 1919-1962（`recordSg2LlePackets`、`[sg2st]`、`flushSg2LleDiagnostics`）。 |
+| IOP 完成信号 | `RPC.cpp:1964-1972` | 按 `iopResult.signalNowaitCompletion/signalCompletion` 发完成信号量。 |
+| guest server 派发兜底 | `RPC.cpp:1981-1989` | `guestFunction==0 && server->func!=0 && policy!=Suppress` 时用 `server->func`。 |
+| **HLE 无条件覆盖** | `RPC.cpp:1992-2018` | 只要 `s_rpcHleServices` 中有该 sid 且有 `onCall`，就构造 `RpcHleCallContext` 并执行（2010）；随后 **`iopResult.handled=true`（2012）**、`resultAddress=receiveBuffer`（2013）、**再次 signal 完成信号量（2014-2017）**。此处**没有**检查 `iopResult.handled`、`serverDispatchPolicy` 或 `guestFunction`。 |
+| finishCall 与提前返回 | `RPC.cpp:2020-2126`、`2128-2132` | HLE 存在时 `finishCall(nullptr,*ctx)` 后直接 return；跳过 2134-2151 的 guest server 调用派发，也跳过 2152 起的 FIX-T3 阻塞模型（`PS2X_RPC_BLOCK`）。 |
+| CID1 读路径里的 LLE 分支 | `RPC.cpp:2951-2962` | `isSg2LleEnabled() && (flags&1)` 且目标在 IOP RAM 时直接 `writeIopMemory`（SG2 流式 DMA 直写），与 bind/call 决策相互独立。 |
+
+### 1.2 本次运行的实际证据（run_r5fix_err.log）
+
+- 46 行：`[sg2lle] 0x11223344 not bindable via IOP LLE -> using HLE SG2_AUDIO fallback`
+- 47 行：`[RPC:init] Registered HLE SIDs: ... 0x11223344 (SG2_AUDIO)`
+- 160 行：`[sg2lle] loaded tools/iop/sg2iopm1.irx handled=1 id=-1 start=-1`（**模块未真正加载/启动**；`handled=1` 只代表调用被 runtime 处理）
+- 161 行：`[rpc:bind] Bound sid=0x11223344 client=0x006f9b40 -> server=0x000a8200 (SG2_AUDIO)`
+- 全日志该 sid 的 bind **只有这一次**（无重复 bind 自旋）。
+- 514 行之后：`[sg2lle] rpc=` 从 424 增至 6434（21 条采样，每条约 +300，约 60 次/s）；`pkts=55`、op 直方图冻结在 `[05:1,06:2,08:2,09:1,0a:1,0b:2,0d:2,0e:2,0f:2,10:2,11:1,13:36,16:1]`，`statusNonZero=4 hb=0 tick=0 naxPoll=0 base=0 ret=0 iopNZ=0 nax=0/0 envx=0/0 vb=0/0`。
+- 同期 `[sg2] status v0=0x0 v1=0x0` 共 104 条（HLE 每 60 次调用打一条，`RPC.cpp:1299-1305`），与 ~6000 次调用吻合。
+- 即：游戏在持续轮询音频状态，但 HLE 给出的状态没有任何 voice/位置进展；这与"音频未初始化/无 BGM"一致，**不是 bind 失败导致的卡死**。
+
+### 1.3 P1/P2 风险确认（未来 LLE 延迟成功时）
+
+1. **一次性决策 + 加载顺序倒置**：`initRpcHleServices`（1589）在 IRX 加载尝试（1598）之前执行；首次 bind 时 `canBindRpc` 必为 false，HLE 被永久插入。`s_sg2FallbackAttempted`（1594）又使 IRX 加载只尝试一次。全仓搜索 `s_rpcHleServices.erase` **无任何匹配**——HLE 条目一旦插入永不移除。
+2. **HLE 覆盖 IOP 结果（Critic P1）**：`SifCallRpc` 中 IOP 先执行（1916），但 HLE 块（1992-2018）不看 `iopResult.handled`。IOP 桥在 SID 已注册时会真实执行并返回 `handled=true, serverDispatchPolicy=Suppress, signalNowaitCompletion=true, signalCompletion=true`（`ps2xIOP\src\emulator\services\iop_rpc.cpp:343-348`）；未注册时返回默认 `RpcResult{}`（`iop_rpc.cpp:286-289`，`handled=false`、无信号）。因此一旦未来 IRX 延迟加载成功：
+   - IOP 写入的接收缓冲会被 HLE 的 448 字节假状态覆盖（`RPC.cpp:1229-1297`）；
+   - 完成信号量可能被发两次（IOP 在 1964-1972 发一次，HLE 在 2014-2017 再发一次）；
+   - `finishCall` 在 2128-2132 提前返回，跳过 guest server 派发与 FIX-T3 阻塞模型。
+3. **已绑定 client 的陈旧状态（Critic P2）**：HLE 在 1627-1638 分配了伪 server、1648 行把 `client->server` 指向它。即使之后 LLE 就绪，已存在的 client（本次为 `0x006f9b40`）仍指向伪 server；游戏必须重新 `SifBindRpc` 才能切到真 server，而本次运行游戏从未重绑（仅 161 行一次）。
+
+### 1.4 最小修改建议（按侵入度排序，均为建议，未改动）
+
+- **方案 A（一行守卫，最小、直接消除覆盖）**：`RPC.cpp:1992-1993` 改为
+  ```cpp
+  if (!iopResult.handled &&
+      hleCallIt != s_rpcHleServices.end() && hleCallIt->second.onCall)
+  ```
+  依据：IOP 未注册时 `handleRpc` 返回 `handled=false`（`iop_rpc.cpp:286-289`），当前失败回退行为完全保留；IOP 已完成时不再覆盖。DBC 等纯 HLE SID 不在 IOP 注册表，`handled` 仍为 false，不受影响。
+  - 配套防御：`RPC.cpp:2014-2017` 的信号量发送增加 `!iopResult.signalCompletion && !iopResult.signalNowaitCompletion` 条件，避免任何路径下的重复 signal。
+- **方案 B（bind 期动态切换，解决"加载顺序倒置 + 一次性"）**：
+  1. 把 `RPC.cpp:1592-1603` 的 IRX 加载尝试移到 `initRpcHleServices(runtime)`（1589）**之前**；
+  2. 把 1085-1094 的 SG2 注册从 static init 中抽出为可重复调用的 helper（如 `ensureSg2Hle(runtime)`）：加载后若 `canBindRpc` 为 true，则不插入（已插入则 `s_rpcHleServices.erase(0x11223344u)`）；否则插入；
+  3. 去掉/放宽 `s_sg2FallbackAttempted`（1594）的一次性限制（例如每次 bind 重试，或限 N 次/限时间窗），以覆盖游戏自身稍后加载 IRX 的情况；
+  4. 切换到 LLE 后，需要让旧 client 失效或依赖游戏重绑（可在 erase 时清理 `g_rpc_servers`/`g_rpc_clients` 中该 SID 的条目，或在日志中明确提示"需重绑"）。
+- **方案 C（可观测性，建议与 A/B 同批）**：在 1992 分支入口打印 `sid/rpcNum/iopResult.handled/signalCompletion/serverDispatchPolicy`（限频），这样下次运行可直接从日志确认"是否发生 IOP 已处理却被 HLE 覆盖"。
+
+> 注意：本次黑屏与 SG2 无关（IRX 加载失败、HLE 兜底正常、无 bind 自旋）。方案 A/B 是为"将来 IRX 能加载成功"准备的正确性修复，不应被误读为当前黑屏的修复。
+
+---
+
+## 2. 黑屏期（514 行 NOT FOUND 之后）系统行为
+
+日志共 2193 行；514 行之后 1680 行。事件标签计数：`probe` 891、`fps/pad/prof/sg2` 各 104、`fxc` 103、`dx11` 26、`present` 25、`spu2rms/spu2/ft/gc/sg2q/sg2lle` 各 21、`vfunc` 17、`dx11p` 10、`stall:diag/gs/intc/lib/timer` 各 10、`gh` 5、`CID1:Open` 1。
+
+### 2.1 周期性指标趋势（514 行后）
+
+- **FPS/GS kicks**：`[fps]` 28-30；`kicks` 231（516 行附近）→ 3324（2182 行），约 30/s；`vsyncTick` 467→6653（约 60Hz vblank）。GS 帧节拍与 vblank 持续。
+- **prof**：`ee_ms` 98.46→53-57（首窗 98.46，之后稳定 53-65），`gs_ms=0.00` 全程，`xfer_ms` 0-2.85，`present_ms` 62-82，**`prims=0 pixels=0` 全程**。
+  - 口径提醒：`ee_ms` 是 TSC 计数按墙钟窗口缩放后的 EE 执行时间（`ps2_runtime.cpp:10695-10713`），约合单核 5-10%，**不支持"EE 100% 忙等"**；`prims/pixels` 只在 CPU 后端 `GSCpuBackend::Submit` 自增（`gs_cpu_backend.cpp:929-937`），DX11 渲染器不喂该计数器（全仓 `g_profPrims` 仅 CPU 后端自增、`probe_ae.cpp:3882` 与 `ps2_runtime.cpp:10707` 读取）。因此 `prims=0` 在 DX11 后端下是预期口径，不能单独证明 GS 没收到包。
+- **DX11**：`presents` 120→3120；`empty=10` 恒定（仅启动前 10 帧空，对应 19/69/70/158/282/360 行的 `copyLatched failed`）；`gpuPrims` 1721→10721，**514 行之后严格为每 120 present +360，即 3 个宿主图元/帧**（`gpuPrims_` 在 `ps2_dx11_gs_backend.cpp:1818` 的 `gpuDraw` 路径自增，该函数注释为"one Draw() per primitive"，1768 行）；`cpuPrims=0`；`fb1..fb9=0`（无 CPU 回退）。
+- **present**：25 条；除首条累计值异常（`window_ms=0`，total 1.17 亿 ms 为历史累计）外，每 128 latch 窗口约 4263-4272ms（≈33.3ms/帧，30fps  pacing）；单 latch 约 19.2-20.8ms（flushsync≈13-14、present≈5.8-6.2、deswizzle≈5.0-5.4）。宿主持续出帧。
+- **显示寄存器**：`[probe] co disp` 259 条，在两组状态间交替：
+  - `mode=0x44 fix=0x80 displayCopy=0 fbp=0x0`（未激活/空上下文）；
+  - `mode=0x28 fix=0x0 displayCopy=1 tme=1 abe=1 fst=1 fbp=0x70`（激活的 2D 显示拷贝，`fbp=0x70`）。
+  - `recognised` 累计 14→3320；`[stall:gs]` 中 `dispfb1=0x1070`、`display1=0x0037f9ff0203228c`。即 GS 显示通路活着、在扫描一个静态 framebuffer（截图 62s 后 PNG 恒为 7561 字节也印证画面静止）。
+- **音频**：`[spu2] activeVoices=0 keyOns/s=0.0 produced≈consumed`（5525504/5522880，差值为缓冲），`[spu2rms] rmsDb=-120.0 peakDb=-120.0 audiblePct=0.0 active=0`；`[sg2q] flag=0 active=0`，所有命中计数为 0。
+- **其它**：`[ft]` p50≈33ms、p95≈37-40ms、max≈40ms（30fps 节奏，偶发超 33.4ms）；`[gc] worker` 持续增长（246→3259）；`[vfunc] taken` 增长、`fallback=0`；`[gh] skips` 600→3000（每约 320 行一条）；`[pad]` 无按键（`keyDown=false`）。
+- **错误/缺失**：514 行之后**没有任何** `NOT FOUND/ERROR/failed/abort/panic/assert`（全日志唯一 NOT FOUND 即 514 行；`failed` 仅启动期 6 条 `copyLatched` 空帧）。
+
+### 2.2 文件 I/O 时间线（关键因果线索）
+
+- 57-465 行：正常加载 `debug/hk/static/*`、`debug/hk/etc/charselect/*`（character.pck.sz、ui.pck.sz 等），最后一次成功读在 vbl≈290（456-465 行）。
+- **514 行：`[CID1:Open] NOT FOUND: 'g/hk/movie/new_dolby_pl2.str'`，reply.result=-1。**
+- 514 行之后 CID1 事件数为 **0**（无重试 open、无 seek/read/close）。
+- 日志中 `[movie]`/`[movie:state]` 行数为 **0**（该块仅在 tracked vtable==`0x006adfa8` 时打印，`ps2_runtime.cpp:10745`；本次 `g_trackedCurVtable=0`）；`[probe] bh tick ... movie=0`（113-1936 行，`isMovieActive` 判定见 `probe_ae.cpp:2725-2743`，要求 `0x772188==9` 或近期 raw8）。
+- 截图旁证：46s 节点 PNG 19453 字节（仍有画面），62s 起恒为 7561 字节（静态黑屏）。日志无墙钟时间戳，按 bh tick 外推 514 行约在 50s 量级，与"46s 后黑屏"基本吻合（精确秒数无法从日志确认）。
+
+### 2.3 黑屏期系统状态判断
+
+- **EE 不是硬崩溃/死锁**：vblank、GS kicks、INTC cause、定时器、SG2 RPC、宿主 present 全部持续推进，无异常日志。
+- **也不是 EE 100% 忙等**：ee_ms 仅约 5-10% 单核；更像游戏主线程阻塞在某个等待/事件上，而中断、空闲线程、宿主呈现继续运行。
+- **GS 显示通路在工作但无新场景**：display 寄存器持续配置、`displayCopy=1`、宿主以 30fps 出静态帧；DX11 图元跌到 ~3/帧、fb1-9 全 0、CPU 回退为 0。结合"无 CID1 读、无音频、电影状态未激活"，黑屏是**游戏逻辑停在电影打开失败后的等待态**，而非渲染器崩溃。
+- 因果强度：**相关性证据强（失败点与黑屏起点、之后零 I/O、零图元、零音频一致），但尚未证明"电影缺失"是唯一根因**——也可能是电影打开失败后游戏等待的某个完成事件/信号量未被正确唤醒（例如 CID1 open 的 -1 回复未被电影状态机正确处理，或后续 seek 本应发生却没发生）。
+
+---
+
+## 3. `[stall:diag]` fns/eePc 与卡死证据
+
+### 3.1 日志事实（514 行后共 10 条，50s-140s）
+
+| 行号 | 场景时长 | cur/vtable | Last 5 distinct fns（新→旧） |
+|---|---|---|---|
+| 585 | 50s | 0/0 | `0x0042e300 0x003c3470 0x003c5f78 0x003c3470 0x003c4c28` |
+| 741 | 60s | 0/0 | `0x004384a0 0x003fcaa8 0x004384f0 0x004384a0 0x00439648` |
+| 906 | 70s | 0/0 | 同 50s 组 A |
+| 1061 | 80s | 0/0 | 同组 A |
+| 1226 | 90s | 0/0 | 同组 A |
+| 1387 | 100s | 0/0 | 同 60s 组 B |
+| 1546 | 110s | 0/0 | 同组 A |
+| 1708 | 120s | 0/0 | 同组 A |
+| 1874 | 130s | 0/0 | `0x0024def4 0x00356b84 0x0035762c 0x00356a88 0x00364454`（短暂变化） |
+| 2029 | 140s | 0/0 | 同组 B |
+
+配套：
+- `[stall:gs]`：`pmode=0x8063`、`dispfb1=0x1070`、`display1=0x0037f9ff0203228c`；`eePc/eeRa` 多数为 `0x0051388c` 或 `0x0051393c`、`eeSp=0x01ffff70`；130s 那条为 `0x001ec920`、`eeSp=0x01ffffb0`。
+- `[stall:intc]`：cause11 108→900、cause5 350→3053、cause3 707→6112（中断持续，量级与 vblank/定时器一致）。
+- `[stall:lib]`：`E0` 0x6b→0x383（持续增长）、`E8(irqH)=1`、`F4=0x0071d780` 恒定、`FC=-1`、`T30=0x80 T31=0x01`。
+- `[stall:timer]`：T2 计数持续变化（如 b8ec→7d05，mode=0x382），`pending=0`。
+
+### 3.2 这些地址能证明什么、不能证明什么
+
+- `g_lastDistinctFns` 是**函数入口环形记录**：每次派发函数时，若新入口与 `[0]` 不同就移位（`ps2_runtime.cpp:1165` 定义；`6005-6011` 与 `6095-6101` 两处派发路径更新）。它**不是调用栈、不是 PC 采样、也没有命中计数**。
+- 同一组 5 个入口在 50/70/80/90/110/120s 反复出现，说明这段时间内"最近执行的不同函数"被同一小集合主导，**与轮询/等待循环相容**；但无法区分：
+  1. 主线程在某个信号量/事件上**阻塞**（EE 空闲、ee_ms 低、vblank 继续）；
+  2. 或在 guest 内**忙轮询**某个内存字（此时应有更高 ee_ms 与更集中的 PC 直方图）。
+- 组 A/组 B 每 10s 交替、130s 出现第三组，可能对应两个线程/两个等待阶段，也可能只是采样瞬间落在不同循环；没有线程 ID/调用栈无法定论。
+- `[stall:gs] eePc` 是 10s 上报瞬间的 `m_debugPc`（`ps2_runtime.cpp:10830-10832`），`0x51388c/0x51393c` 很可能是内核空闲/系统调用等待路径（需符号表确认），**不能据此断言游戏卡在 `0x003c3470`**——后者只是 fns 环里的入口地址。
+- 关键缺口：主线程（thread 1）的 `pc/ra/sp` 在 `ps2_runtime.cpp:10839-10845` 已经算出，但只传给 `probe_ae::onBlStuckSec`；而该函数在 bh probe 关闭时直接 return（`probe_ae.cpp:4118-4119`），`onBlStallDiag` 也在 `probe_ae.cpp:4006-4010` 提前返回。日志第 5 行 `[probe] bh init enabled=0` 证实详细栈转储/寄存器/`[probe] bl stuck` 全部缺失。
+
+### 3.3 可证伪的下一步实验
+
+1. **开 bh probe 复跑**（零代码改动）：设 `PS2X_PROBE_AE=1`（或 `PS2X_PROBE_BH=1`，开关见 `probe_ae.cpp:2049-2064`）。预期得到 `[probe] bl stuck main_pc/ra`、寄存器与栈扫描（`probe_ae.cpp:4012-4036` 起），可直接判断是阻塞还是自旋、等待对象是什么。
+2. **给 `[stall:diag]` 加字段**（建议位置 `ps2_runtime.cpp:10805-10807`）：
+   - thread1 的 `pc/ra/sp`（数据已在 10839-10845 取得，直接并入日志，不必依赖 bh 开关）；
+   - 当前运行线程 id、各线程状态（running/blocked）、阻塞信号量 id 与计数；
+   - 10s 窗口内 PC/函数入口命中直方图（区分忙轮询 vs 阻塞）；
+   - 最近一次 CID1 op/seq/result 与 `s_cid1StreamJobs` 待完成任务数（`onBmCid1Req/onBmCid1` 目前也受 bh 开关控制，`probe_ae.cpp:4140-4148`）；
+   - 电影状态字 `0x772188`（`isMovieActive` 用它判 9，`probe_ae.cpp:2729-2734`）、`0x771bb8`（CID1 设备状态，`RPC.cpp:2697`）与电影对象指针。
+3. **文件侧对照实验**：
+   - 列出 VFI 归档内所有 `*dolby*`/`*movie*` 条目，确认是"文件未打包"还是"`g/` 前缀/`hk` 区域路径不匹配"（黄金日志中 US 版路径为 `debug/us/movie/new_dolby_pl2.str`，大小 1968128，见 `docs\golden_pcsx2.md:1,134` 与 `NOTES.md:1337-1338`）；
+   - 可临时把 `g/hk/movie/new_dolby_pl2.str` 映射到已有 `debug/us/movie/new_dolby_pl2.str`（或放一个占位 `.str`）复跑，观察是否出现 CID1 seek/read、GS 图元与 `0x772188==9`；若恢复则因果链闭合。
+4. 若怀疑电影 open 的 `-1` 回复未被正确处理：在 `RPC.cpp:2624` NOT FOUND 处临时打印调用者 RA（`ctx->ra`）与电影状态字，并在 CID1 回复完成路径确认 `-1` 已投递（本次日志无后续 seek，说明 guest 侧没有重试，需结合反汇编确认其等待条件）。
+
+---
+
+## 4. "电影文件缺失"的已有 code path
+
+### 4.1 直接相关代码（均在 `Kernel\Syscalls\RPC.cpp`）
+
+1. **打开失败（唯一的缺失处理）**：`RPC.cpp:2621-2626`
+   - `VfiArchive::find(path)` 返回 null → 打 `[CID1:Open] NOT FOUND: '<path>'`，`reply.result=(uint32_t)-1`。
+   - **没有**针对 `.str`/电影的 dummy 数据、跳过、重试或路径回退；与普通文件缺失走同一通用分支。
+2. **`.str` 成功打开后的偏移特殊处理**：`RPC.cpp:2648-2664`
+   - 仅在 `entry` 存在时，取路径末 4 字符小写比较 `.str`（2649-2657）；命中则 `s_vfiDescriptors[slot].offset=0x800`（跳过 2048 字节头）并打 `stream start offset=0x800`（2660-2663）；非 `.str` 偏移为 0（2665-2668）。
+   - 注意：**失败分支（2622-2626）在这段逻辑之前 return 式跳出**，所以文件缺失时根本不会执行 0x800 偏移设置。
+3. **电影文件诊断扫描器（只读探针）**：`RPC.cpp:2855-2894` `probeScanMovieFile`
+   - 整文件读入，搜索 `GroupOfDataInfo`（patA）与固定 16 字节模式（patB），打印 0/0x800/0x10000/0x2C800/0x31800/0x36000 处前 16 字节。
+   - 调用点在 seek 处理中：`RPC.cpp:2942-2948`，条件是 `probe_ae::isEnabled()` 且 `slot.entry.fullPath` 含 `new_dolby_pl2.str`（一次性 `s_movieScanned`）。本次 open 即失败、没有 seek，且 probe 默认关闭，故不会执行。
+4. **seek 读路径的 LLE 直写分支**：`RPC.cpp:2951-2962`（见 1.1），与缺失无关。
+5. **电影读/seek 计数**：`g_movieReadsCount`（`RPC.cpp:15` extern、`ps2_runtime.cpp:1199` 定义；自增于 `RPC.cpp:2790,3055`）、`g_movieSeekDone`（`RPC.cpp:14`、`ps2_runtime.cpp:1198`；置位于 `RPC.cpp:3054`）。本次无 seek/read，二者不会增长。
+
+### 4.2 电影状态/播放器探针
+
+- `ps2_runtime.cpp:10745-10794`：仅当 tracked vtable==`0x006adfa8` 时每秒打印 `[movie] seekDone/reads/.../s3/state/timer` 与 `[movie:state]`。本次 vtable=0，**整段不输出**（日志中 0 条 `[movie]`）。
+- `probe_ae.cpp:2725-2743` `isMovieActive`：读 `0x772188`，等于 9 视为电影状态；或最近 3s 内有 raw8 有效数据。bh tick 每秒打印 `movie=0`（`probe_ae.cpp:3781-3796`），本次全程 0。
+- 黄金参考：`docs\golden_pcsx2.md:1` 记载正常启动顺序为 loading→记忆卡→SCEA（图+音，非 FMV）→**dolby FMV（new_dolby_pl2.str）**→intro FMV→title；US 版该文件在 `debug/us/movie/`，大小 1968128（`NOTES.md:1337-1338`、`docs\HANDOFF.md:48-49`）。
+
+### 4.3 路径解析侧（为什么 `g/hk/...` 没被救回）
+
+- `VfiArchive::normalizeGamePath`（`Kernel\Stubs\VfiArchive.h:335-376`）只做：小写、反斜杠转正斜杠、剥离 `cdrom0:/host0:/cdrom:/host:` 前缀、去前导 `/`、去 `;1`、去尾 `/`。**没有 `g/` 设备前缀剥离，也没有 `hk↔us` 区域映射**。
+- `find`（`VfiArchive.h:596-684`）依次尝试：精确路径（605）、`.sz` 透明解压（612-655）、去 `.sz`（658-665）、按 `f.name` 字段匹配（667-683）。第三级要求 `f.name` 与**完整请求路径**相等（`nName == norm`，671 行），并非按 basename 匹配，因此 `debug/us/movie/new_dolby_pl2.str` 不会自动匹配 `g/hk/movie/new_dolby_pl2.str`。日志 514 行的 NOT FOUND 即所有回退均失败。
+
+---
+
+## 5. 未决事项与边界
+
+- 日志无墙钟时间戳，"46s" 为截图节点与 bh tick 外推（约 50s 量级），精确对应关系无法从本日志确认。
+- `0x003c3470/0x003c5f78/0x003c4c28/0x4384a0/0x3fcaa8/0x4384f0/0x439648` 均为函数入口地址；本环境无符号表，未做函数命名，不能断言其语义（等待/轮询/音频/文件）。
+- 本次为只读分析：未修改任何源码、未编译、未运行游戏；所有"建议修改"均未落地。
+- 电影缺失与黑屏的因果链尚未闭环：现有证据支持"电影 open 失败后游戏进入无 I/O、无图元、无音频的等待态"，但需要 3.3 的 bh 栈转储或 4.3 的文件/路径对照实验才能确认等待对象与修复方向。
+
+===== END FILE =====

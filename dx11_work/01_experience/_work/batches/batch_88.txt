@@ -1,0 +1,724 @@
+﻿===== FILE: q07.md | Size=10897 | Hash=D17B463ECC39 =====
+## 第七章　第四阶段取证：vitrace 读出指令流错位
+
+### 7.1 总体
+
+build5 的 exe 在 `PS2X_VU1_FBDUMP=1` + `PS2X_VIF1_TRACE_RING=1` 实跑（tag=`r17_vtrace4`）时，日志 `_diag/r17_vtrace4_err.log` 第 718 行开始出现：
+
+```
+[vitrace] ring total=10701 showing last 512
+[vitrace] 0: MSCAL pc=0x008 top=514 itop=4 tops=0
+[vitrace] 1: UNPACK cmd=0x65 dest=3 num=20 cl=1 wl=1 flg=1 tops=0 src=0xFFFFFFFF w0=00008043 80008042 00000041 8000003A mask=A0A0A0A0 …
+…
+[vitrace] 511: MSCAL pc=0x008 top=28 itop=4 tops=771
+```
+
+`ring total=10701` 表示从启动到第一次 fallback 一共记录了 10701 条事件；打出来的是最后 512 条（编号 0..511 是「最后 512 条」内的序号，0 最早、511 最晚）。为了节省版面，下面把每条事件的行尾 `src=0xFFFFFFFF`、`row=… col=…`（全 0 时）等固定部分适当省略，只保留关键字段。原始行可以在 `_diag/r17_vtrace4_err.log` 的 718～1230 行查到。
+
+### 7.2 正常区（序号 0 ～ 324）：双缓冲作业流的教科书式节奏
+
+以开头几条为例：
+
+```
+0:   MSCAL  pc=0x008 top=514 itop=4 tops=0
+1:   UNPACK cmd=0x65 dest=3   num=20 cl=1 wl=1 flg=1 tops=0    w0=00008043 80008042 00000041 8000003A mask=A0A0A0A0
+2:   STMASK mask=0xAAAAAAAA
+3:   UNPACK cmd=0x7C dest=23  num=20 cl=0 wl=20 flg=1 tops=0   w0=01000101 00000000 20000000 A0A0A0A0 mask=AAAAAAAA
+4:   UNPACK-RB eff=23 first_written_qw=3F800000 3F800000 3F800000 3F800000 last_qw=3F800000 3F800000 3F800000 3F800000
+5:   STMASK mask=0xA0A0A0A0
+6:   UNPACK cmd=0x74 dest=43  num=20 cl=1 wl=1 flg=1 tops=0    w0=3FE99ECC 40123D7F 4010F0BB 4010F0BC mask=A0A0A0A0
+7:   UNPACK cmd=0x6C dest=0   num=2  cl=1 wl=1 flg=1 tops=0    w0=00000190 000003FB 000003FA 00000000 mask=A0A0A0A0
+8:   UNPACK cmd=0x64 dest=2   num=1  cl=1 wl=1 flg=1 tops=0    w0=0000000E 000001CA 14000001 01000101 mask=A0A0A0A0
+9:   MSCAL  pc=0x008 top=0   itop=4 tops=514
+10:  UNPACK cmd=0x65 dest=517 num=20 cl=1 wl=1 flg=1 tops=514  w0=00008017 80008022 00000026 0000802B mask=A0A0A0A0
+11:  STMASK mask=0xAAAAAAAA
+12:  UNPACK cmd=0x7C dest=537 num=20 cl=0 wl=20 flg=1 tops=514 w0=01000101 00000000 20000000 A0A0A0A0 mask=AAAAAAAA
+13:  UNPACK-RB eff=537 first_written_qw=3F800000 3F800000 3F800000 3F800000 last_qw=3F800000 3F800000 3F800000 3F800000
+14:  STMASK mask=0xA0A0A0A0
+15:  UNPACK cmd=0x74 dest=557 num=20 cl=1 wl=1 flg=1 tops=514 w0=3F6630F0 3F6630E8 3F0039AA 3F8B06FA mask=A0A0A0A0
+16:  UNPACK cmd=0x6C dest=514 num=2  cl=1 wl=1 flg=1 tops=514 w0=00000190 000003FB 000003FA 00000000 mask=A0A0A0A0
+17:  UNPACK cmd=0x64 dest=516 num=1  cl=1 wl=1 flg=1 tops=514 w0=0000000E 000001CA 14000001 01000101 mask=A0A0A0A0
+18:  MSCAL  pc=0x008 top=514 itop=4 tops=0
+19:  …（回到 top=0 的槽，循环）
+```
+
+可以看出严格的规律：
+
+- **两套作业表交替**：`top=0` 的槽在 `dest 0..43` 一带（`dest=3/23/43/0/2`），`top=514` 的槽在 `dest 514..557` 一带（`dest=517/537/557/514/516`）。这正是 `base=0`/`base+ofst=514` 的双缓冲。
+- **每套表的写入顺序固定**：`UNPACK 0x65`（20 个 qword）→ `STMASK AAAAAAAA` → `UNPACK 0x7C`（20 个）→ `UNPACK-RB`（回读）→ `STMASK A0A0A0A0` → `UNPACK 0x74`（20 个）→ `UNPACK 0x6C`（2 个）→ `UNPACK 0x64`（1 个）→ `MSCAL pc=0x008 top=<刚写的那套> …`。
+- `w0` 里的浮点数看起来正常（`3FE99ECC ≈ 1.825`、`40123D7F ≈ 2.285` 等），`UNPACK-RB` 回读到的 `3F800000`（1.0f）也正常。
+- 300～324 依然是这个节奏，例如 303 行 `MSCAL pc=0x008 top=0 itop=4 tops=514`、304 行 `UNPACK cmd=0x65 dest=517 num=20 tops=514 …`、310 行 `UNPACK cmd=0x74 dest=557 …`、313 行 `MSCAL pc=0x008 top=514 itop=4 tops=0`、321 行 `UNPACK cmd=0x74 dest=43 num=10 …`、324 行 `MSCAL pc=0x008 top=0 itop=4 tops=514`。
+
+**直到 324 号事件为止，一切都是正常的。**
+
+### 7.3 错位区（序号 325 ～ 511）：像素数据被当成 VIF 指令
+
+从 325 开始画风突变：
+
+```
+325: FLUSH op=0x11
+326: FLUSH op=0x11
+327: UNPACK cmd=0x7A dest=252 num=250 cl=1 wl=1 flg=1 tops=514  w0=FAFAFAFA 00000000 50000005 00008004 mask=A0A0A0A0 mode=0
+328: UNPACK cmd=0x66 dest=888 num=102 cl=1 wl=1 flg=0 tops=514  w0=00000000 50000005 00008004 10000000 mask=A0A0A0A0 mode=0
+329: FLUSH op=0x13
+330: FLUSH op=0x13
+331: UNPACK cmd=0x77 dest=887 num=119 cl=1 wl=1 flg=0 tops=514  w0=77777777 00000000 50000005 00008004 mask=A0A0A0A0 mode=0
+332: UNPACK-RB eff=887 first_written_qw=00000080 00000080 3F800000 3F800000 last_qw=00000000 00000000 3F800000 3F800000
+333: OFFSET val=0x202 tops=0
+334: BASE val=0x303
+335: BASE val=0x303
+336: BASE val=0x303
+337: BASE val=0x4
+338: STMOD mode=3
+339: OFFSET val=0x101 tops=4
+340: STMOD mode=0
+341: STMOD mode=1
+…
+```
+
+再往后：
+
+```
+377: MSCALF pc=0x9898 top=4  itop=16  tops=781
+378: MSCALF pc=0xA8A8 top=781 itop=16 tops=267
+380: MSCALF pc=0xA898 top=267 …
+419: MSCALF pc=0x12928 …
+420: MSCALF pc=0xA8A8 …
+422: MSCALF pc=0x8880 …
+424: UNPACK cmd=0x66 dest=277 num=25 … w0=16052B95 16161616 19191616 19191919 … mode=2
+457: STROW row=1F232830 1A1C1C1F 1C1A1A1A 0051301F
+461: MSCALF pc=0x9898 top=771 itop=771 tops=28
+462: MSCALF pc=0xA8A8 top=28  itop=771 tops=771
+463: MSCALF pc=0xA8A8 top=771 itop=771 tops=28
+…（一大串 0xA8A8 的 MSCALF 交替 top=28/771）…
+472: STCOL col=31313631 23282D2E 22222222 1C1C1F22
+492: STROW row=30303030 2628282C 221F2226 1C1C1F22
+493: MSCAL pc=0xD0E0 top=28 itop=771 tops=771
+494: STCOL col=32323131 2D303031 1F222329 1A1A1C1C
+495: STCOL col=30312F31 1C1C222D 1D1D1D1D 001C1D1D
+496: BASE val=0x226
+497: BASE val=0x303
+…（大量 BASE 0x303）…
+505: MSCAL pc=0xB958 top=771 itop=771 tops=28
+506: STCOL col=0C323232 2F323231 22232629 23222228
+507: UNPACK cmd=0x6C dest=28 num=2 cl=1 wl=1 flg=1 tops=28 src=0xFFFFFFFF w0=00000190 000003FB 000003FA 00000000
+           mask=A0A0A0A0 mode=2 row=30303030 2628282C 221F2226 1C1C1F22 col=0C323232 2F323231 22232629 23222228
+508: UNPACK-RB eff=28 first_written_qw=303031C0 26282C27 221F2620 1C1C1F22 last_qw=303031EB 26282C3E 221F2623 1C1C1F2F
+509: UNPACK cmd=0x64 dest=30 num=1 cl=1 wl=1 flg=1 tops=28 src=0xFFFFFFFF w0=0000000E 000001CA 14000001 00000000
+           mask=A0A0A0A0 mode=2 row=303031EB 26282C3E 221F2623 1C1C1F2F col=0C323232 2F323231 22232629 23222228
+510: UNPACK-RB eff=30 first_written_qw=303031F9 26282E08 A21F2623 5C301F2F last_qw=303031F9 26282E08 A21F2623 5C301F2F
+511: MSCAL pc=0x008 top=28 itop=4 tops=771
+```
+
+对这些「垃圾事件」逐类看：
+
+1. **`STROW` / `STCOL` 的载荷是 16-bit 像素值**：例如 457 号 `1F232830 1A1C1C1F 1C1A1A1A 0051301F`、492 号 `30303030 2628282C 221F2226 1C1C1F22`、506 号 `0C323232 2F323231 22232629 23222228`——把每个 32-bit 字拆成两个 16-bit，都是 0x0C～0x32 的连续值，跟第四章 vfbdump 的 `near` 区风格一模一样。**这像是画面数据（比如 16-bit 亮度/色度或调色板）被读成了 STROW/STCOL 指令。**
+2. **`MSCALF` 的 `pc` 是双字节重复的假地址**：0x9898、0xA8A8、0xB0B0、0x8880、0x12928——注意 0x98、0xA8、0xB0、0x88 都是「两个字节相同」的 16-bit 值，0x12928 的 `0x29`/`0x28` 亦类似。这符合「16-bit 像素数据被当成 VIF 命令字」的特征（MSCALF 的 opcode 是 0x15，只要数据字的高字节碰巧是 0x15 就会被解析成 MSCALF）。
+3. **`MSCAL pc=0xD0E0/0xB958/pc=0x008`**：同理。
+4. **`BASE val=0x303` 刷屏**：大量重复的「数据字碰巧是高字节 0x03（BASE）」。
+5. **FLUSH 连发**：`FLUSH op=0x10/0x11/0x13` 一大串，也是数据字高字节碰巧为 0x10/0x11/0x13。
+
+### 7.4 关键吻合：第 507～511 号事件如何制造出 vfbdump #0
+
+把最后五条和第四章的 vfbdump #0 对照：
+
+| 项 | vitrace | vfbdump #0 |
+|---|---|---|
+| 作业表基址 | 511 号 `MSCAL pc=0x008 top=28 itop=4 tops=771` | `pc=0008 top=001C`（28=0x1C） |
+| q28（作业表首字） | 508 号 `first_written_qw=303031C0 26282C27 221F2620 1C1C1F22` | `q28=303031C0,26282C27,221F2620,1C1C1F22` |
+| q29 | 508 号 `last_qw=303031EB 26282C3E 221F2623 1C1C1F2F` | `q29=303031EB,26282C3E,221F2623,1C1C1F2F` |
+| q30 | 510 号 `first_written_qw=303031F9 26282E08 A21F2623 5C301F2F` | `q30=303031F9,26282E08,619F2623,5B5C1F2F`（前两字完全相同，后两字略有出入，因为这是另一次运行、且之后可能还有别的写入） |
+| `h` | `vi1 = low16(303031C0) = 0x31C0` → `h=(0x31C0<<3)&0x3FFF = 0x0E00` | `fbPc=0E00`，`vi1=31C0`，`vi13=001D`，`vi2=2C27`（=q28 第 3 个 16-bit 字 0x2C27） |
+
+**完全对上了**：507 号 `UNPACK cmd=0x6C dest=28 num=2`（带掩码 mode=2，row/col 都是垃圾值）把 `303031C0 26282C27 221F2620 1C1C1F22 …` 写进 VU1 的 `q28`、`q29`；509 号又写 `q30`；紧接着 511 号 `MSCAL pc=0x008 top=28` 让 VU1 从 `top=0x1C` 起执行。于是快引擎读到 `q28.x` 低 16 位 = 0x31C0 → `h=0xE00` → 不在 36 个 handler 里 → `s_fbPc=0xE00` → vfbdump #0 打印 `fbPc=0E00 vi1=31C0`。
+
+**第四章看到的「脏数据」不是别人写的，就是 VIF1 指令流错位之后，被误读的 `UNPACK` 指令「照章办事」写进去的像素数据。**
+
+### 7.5 错位是从哪里开始的
+
+- 324 号 `MSCAL pc=0x008 top=0 itop=4 tops=514` 还是正常的收尾（`top=0` 的槽刚刚用完）；
+- 325/326 连续两条 `FLUSH op=0x11` 已经有些可疑（正常节奏里 FLUSH 很少见）；
+- 327 号 `UNPACK cmd=0x7A dest=252 num=250`（`w0=FAFAFAFA…`）、328 号 `UNPACK cmd=0x66 dest=888 num=102`（`dest=888` 超出常规作业表区域、`w0` 里出现 `50000005` 这种看着像 DIRECT 指令字的字）、331 号 `UNPACK cmd=0x77 dest=887 num=119 w0=77777777` 则明显不是正常作业流。
+
+所以**错位起点在 324/325 附近**：正常的双缓冲作业流在 324 之后突然断掉，紧接着就是像素数据被逐个当成 VIF 指令解析的连锁反应。需要注意：事件环只记录了「被解释器处理过的事件」，VIF1 的解析指针一旦错位，后面每条「指令」的边界全是随机的，因此后续事件的意义只能是「错位后的雪崩」，真正的「第一因」要往 324 之前的原始字节去找——而这正是下一章 R16-D 的位置。
+
+### 7.6 阶段结论
+
+1. VIF1 指令流在标题阶段（正常的双缓冲作业刚结束之后）整整错位了：之后的「指令」全是 16-bit 像素样数据的误读（假 MSCALF、假 STROW/STCOL、假 UNPACK）。
+2. 错位后的误读 UNPACK 把 `303031C0 …` 写进 `q28/q29/q30`，然后 `MSCAL top=0x1C` 把快引擎带到这堆垃圾上——第四章的 fbPc=0x0E00 由此完全解释。
+3. 现在问题收窄成：**是什么让 VIF1 从 324 之后的某个位置开始解析错位的？**
+
+回头看第三章的差异清单，唯一会改变「VIF1 指令流怎么被解释」的，就是 R16-D。第八章说它的消融实验。
+===== END FILE =====
+===== FILE: q08.md | Size=10408 | Hash=0F754315E07E =====
+## 第八章　第五阶段：R16-D 的发现与消融实验
+
+### 8.1 R16-D 的代码
+
+第七章把范围收窄到「VIF1 指令流在 324 号事件之后错位」。放眼整个 R16 差异清单，唯一会改变「VIF1 指令字节怎么被解释」的，就是 `ps2_vif1_interpreter.cpp` 里 worker 路径上新增的那段 pending-image 代码。它的原文如下（位于 `processVIF1Data` 主循环体顶部，紧跟在 STC 清除逻辑之后）：
+
+```cpp
+// R16-D: an IMAGE tag that spilled past the DIRECT qwc leaves a pending image qword. When the
+// remainder holds raw image qwords (not another DIRECT/DIRECTHL header), rebuild the synthetic
+// PATH2 image packet here; otherwise the raw bytes would be decoded as a VIF code and dropped,
+// leaving the GS with a tag-only truncated packet. A following DIRECT/DIRECTHL opcode is left
+// to the DIRECT branch, which already owns the pending state.
+if (m_vif1PendingPath2ImageQwc != 0u)
+{
+    const uint32_t availQw = (sizeBytes - pos) / 16u;
+    if (availQw != 0u)
+    {
+        uint32_t peekCmd = 0u;
+        std::memcpy(&peekCmd, data + pos, sizeof(peekCmd));
+        const uint8_t peekOp = static_cast<uint8_t>((peekCmd >> 24) & 0x7Fu);
+        const bool nextIsDirect = (peekOp == VIF_DIRECT || peekOp == VIF_DIRECTHL);
+        if (!nextIsDirect)
+        {
+            const uint32_t chunkQw = std::min<uint32_t>(m_vif1PendingPath2ImageQwc, availQw);
+            std::vector<uint8_t> imagePacket(16u + static_cast<size_t>(chunkQw) * 16u, 0u);
+            const uint64_t imageTag =
+                static_cast<uint64_t>(chunkQw & 0x7FFFu) |
+                ((m_vif1PendingPath2ImageQwc == chunkQw) ? (1ull << 15) : 0ull) |
+                (static_cast<uint64_t>(kGifFmtImage) << 58);
+            std::memcpy(imagePacket.data(), &imageTag, sizeof(imageTag));
+            std::memcpy(imagePacket.data() + 16u, data + pos, static_cast<size_t>(chunkQw) * 16u);
+            if (vpOn)
+            {
+                s_vpKeep.push_back(std::move(imagePacket));
+                VpEvent ev{};
+                ev.kind = VP_GIF2;
+                ev.hl = m_vif1PendingPath2DirectHl ? 1 : 0;
+                ev.p = s_vpKeep.back().data();
+                ev.n = static_cast<uint32_t>(s_vpKeep.back().size());
+                if (dualOn)
+                    ev.t = s_vpTurnT++;
+                vpPushEvent(ev);
+            }
+            else
+            {
+                submitGifPacket(GifPathId::Path2, imagePacket.data(), static_cast<uint32_t>(imagePacket.size()), true, m_vif1PendingPath2DirectHl);
+            }
+            m_vif1PendingPath2ImageQwc -= chunkQw;
+            if (m_vif1PendingPath2ImageQwc == 0u)
+            {
+                m_vif1PendingPath2DirectHl = false;
+            }
+            pos += chunkQw * 16u;
+            continue;
+        }
+        // Next opcode is DIRECT/DIRECTHL: fall through to the DIRECT branch, which owns pending.
+    }
+}
+```
+
+### 8.2 逐行细读
+
+- `m_vif1PendingPath2ImageQwc`：DIRECT 分支里由 `pendingGifImageQwc(data + pos, qwCount * 16u)` 算出来的「IMAGE 标签还欠多少个 qword 的图像数据」。**只要这个变量非 0，就说明上一条 DIRECT 的 GIFtag 是 IMAGE 格式且 NLOOP 大于该 DIRECT 载荷能提供的 qword 数。**
+- `availQw = (sizeBytes - pos) / 16u`：当前 VIF1 数据块从 `pos` 到块尾还有多少个整 qword。
+- `peekCmd`：从 `data + pos` 读 4 字节，`peekOp = (peekCmd >> 24) & 0x7F` ——按「VIF 指令字」的格式取 opcode。
+- `nextIsDirect`：判断这个 opcode 是不是 `VIF_DIRECT(0x50)` / `VIF_DIRECTHL(0x51)`。
+- **关键分支**：如果 `!nextIsDirect`，它**认定**「接下来的字节不是 VIF 指令头、而是图像数据」，于是 `chunkQw = min(pending, availQw)`，从 `data + pos` 原样拷贝 `chunkQw` 个 qword，前面拼一个 `NLOOP=chunkQw`、FLG=IMAGE（`kGifFmtImage=2`）的 GIFtag（若正好补齐则置 EOP），作为合成的 PATH2 IMAGE 包发给 GS（或压进 VP 事件队列），然后 `m_vif1PendingPath2ImageQwc -= chunkQw`，`pos += chunkQw * 16`，`continue` 跳过这段字节。
+- 如果 `nextIsDirect` 为真，就「掉进」DIRECT 分支，由 DIRECT 分支里早就有的 pending 逻辑处理（那段逻辑 R15 就有：DIRECT 载荷开头就是欠的图像数据，所以按 `chunkQw=min(pending, qwCount)` 切块发合成 IMAGE 包）。
+
+### 8.3 消融开关与 `[r16d]` 日志
+
+要验证是不是它，最干净的办法是加一个**运行时可关**的开关做消融：
+
+```cpp
+// R17-DBG: R16-D pending-image block kill switch (PS2X_VIF1_NO_R16D=1 restores pre-R16 behavior).
+static const bool g_r16dOff = []() {
+    const char *v = std::getenv("PS2X_VIF1_NO_R16D");
+    return v && v[0] == '1';
+}();
+```
+
+把 `if (m_vif1PendingPath2ImageQwc != 0u)` 改成 `if (!g_r16dOff && m_vif1PendingPath2ImageQwc != 0u)`，同时在块内加了一条命中日志（只在 `PS2X_VIF1_TRACE_RING=1` 时打印，最多 80 条）：
+
+```cpp
+if (g_epRingAlways) {
+    static uint32_t s_r16dHits = 0;
+    if (s_r16dHits < 80u) {
+        ++s_r16dHits;
+        ::ps2xSafeLog("[r16d] hit#%u pos=%u size=%u availQw=%u pending=%u peek=%08X %s\n",
+                      s_r16dHits, pos, sizeBytes, availQw, m_vif1PendingPath2ImageQwc, peekCmd,
+                      nextIsDirect ? "DIRECT-fallthrough" : "consume-as-image");
+    }
+}
+```
+
+重编 build6（exe 时间戳 15:27:27，`BUILD_EXIT=0` 约 15:31:01）。
+
+### 8.4 消融实验：`PS2X_VIF1_NO_R16D=1`
+
+跑 60 秒（tag=`r17_nor16d`，其余全部默认环境）。结果：
+
+- `[fps]` 行：9、10、8、10、9、10、9、10、9、9、11、10……**稳定在 9～11 FPS**；
+- `vsyncTick` 一路走到 **911** 以上，完全越过了此前必卡的 530～542 区间；
+- `[vfunc]`：
+
+```
+[vfunc] taken=1350720 fallback=0 fb_pcs: start_pcs: 1ee0_why: img: d6b2281a:1350720/1350720/0/8
+[vfunc] taken=1576320 fallback=0 fb_pcs: start_pcs: 1ee0_why: img: d6b2281a:1576320/1576320/0/8
+```
+
+  快引擎累计 **157 万次 taken、0 次 fallback**（R15 基线当时才跑到 8 万多）；
+- 截图统计：`t=30s avgRGB=34.84,53.05,62.03`、`t=60s avgRGB=32.2,47.91,43.13`，唯一颜色数 29688，**画面正常**（标题画面：星空、月亮、游戏 logo、角色群像）。
+
+### 8.5 对照组：默认（含 R16-D）下的 `[r16d]` 命中日志
+
+再用 build6 的 exe 以默认行为（**不加** `NO_R16D`）+ `PS2X_VU1_FBDUMP=1` + `PS2X_VIF1_TRACE_RING=1` 跑 45 秒（tag=`r17_r16dtrace`），拿到 `[r16d]` 日志 80 条（触到上限），开头两条和中间几条：
+
+```
+[r16d] hit#1  pos=2584 size=7520   availQw=308   pending=128  peek=00000000 consume-as-image
+[r16d] hit#2  pos=4752 size=7520   availQw=173   pending=4    peek=00000000 consume-as-image
+[r16d] hit#3  pos=2584 size=7520   availQw=308   pending=128  peek=00000000 consume-as-image
+[r16d] hit#4  pos=4752 size=7520   availQw=173   pending=4    peek=00000000 consume-as-image
+…（hit#1～#24 都是同样的两组数字，每帧重复）…
+[r16d] hit#25 pos=2584 size=305656 availQw=18942 pending=128  peek=00000000 consume-as-image
+[r16d] hit#26 pos=4752 size=305656 availQw=18806 pending=4    peek=00000000 consume-as-image
+[r16d] hit#27 pos=6976 size=305656 availQw=18667 pending=16384 peek=00000000 consume-as-image
+[r16d] hit#28 pos=269240 size=305656 availQw=2276  pending=64   peek=00000000 consume-as-image
+[r16d] hit#29 pos=2584 size=305656 availQw=18942 pending=128  peek=00000000 consume-as-image
+[r16d] hit#30 pos=4752 size=305656 availQw=18806 pending=4    peek=00000000 consume-as-image
+```
+
+同一 run 的 `[vfunc]`：
+
+```
+[vfunc] taken=321 fallback=639 fb_pcs: 17E0:4 3E78:3 01F0:3 1370:3 1DE0:3 0888:3 2C30:3 24C0:3 start_pcs: 1ee0_why: rigidN_or_vi13:1 img: d6b2281a:960/321/639/8
+[vfunc] taken=321 fallback=1087 …
+[vfunc] taken=321 fallback=1535 …
+[vfunc] taken=322 fallback=1982 …
+```
+
+即：**只要 R16-D 开着，「taken 卡在 321、fallback 暴涨、FPS 崩到 0」这一整套症状就原封不动地复现。**
+
+### 8.6 这些 `[r16d]` 数字说明了什么
+
+- **`peek=00000000`**：`data + pos` 处的 4 个字节全是 0。按 VIF 指令字格式看，`opcode=0x00` 就是 `VIF_NOP`（空操作）。也就是说这里**完全可能是一条正常的 NOP 指令**（或由 0 组成的数据，被 R15 当 NOP 跳过去）。
+- 但 R16-D 不看 opcode 合法性，只看「是不是 DIRECT/DIRECTHL」——只要不是 DIRECT 就一律当成「原始图像数据」，于是把后面 128 个 qword（2048 字节）当成图像数据发给了 GS，并且把这 2048 字节从「VIF1 指令流」里整段跳过。
+- 这 128 个 qword（以及第二处的 4 个 qword）中，本来可能包含正常的 VIF1 指令（UNPACK/MSCAL/FLUSH…）。被整段跳过后，**解析指针 `pos` 推进到一个错位的位置**——从那里开始，剩下的字节被按「指令」逐个解析，解析出的就是第七章 325 号以后那些假 FLUSH、假 STROW/STCOL、假 MSCALF 的雪崩。
+- `size=7520` 且多次重复同样的 `pos/pending` 说明这是一个**逐帧重复的固定 VIF1 数据块**（每帧 7520 字节 = 470 个 qword）。`size=305656` 的更大块则出现在另一阶段（可能是加载/场景切换时的批量提交），同样中招（pending 甚至到 16384、64、128 等多个值）。
+- 第二组 `pending=4`（hit#2）说明在 2584 处吞掉 128 个 qword 之后，错位解析又走到 `pos=4752` 处（中间 4632～4752 之间又解析出一条 DIRECT 之类的指令把 pending 设成了 4？——这是错位之后的样子），继续吞 4 个 qword。
+
+### 8.7 阶段结论
+
+消融实验（NO_R16D → 完全恢复；默认 → 完全复现）与命中日志（`peek=00000000`、`consume-as-image`、逐帧重复）两边互相印证：
+
+> **R16-D 块就是这次黑屏回归的根因。它把 DIRECT 之后正常出现的、以 0x00 开头的 VIF1 指令字节（至少这里看起来是 NOP 或零填充）当作 IMAGE 续传数据吞掉，导致 VIF1 指令流错位；错位后的误读 UNPACK 把像素数据写进 VU1 作业表；快引擎在垃圾作业表上全部 fallback，EE 最终卡死在 GS 同步，帧率归零、画面冻结。**
+
+下一章从机理层面把这个链条讲得更细一点（为什么 R16 的作者会写出这段代码、它和 R15 的 DIRECT pending 逻辑差在哪、为什么 R15 有 8 条 IMAGE truncated 警告却没事）。
+===== END FILE =====
+===== FILE: q09.md | Size=10574 | Hash=C24F311DC9EF =====
+## 第九章　根因机理深入分析
+
+### 9.1 `pendingGifImageQwc` 是怎么算的
+
+R16-D 依赖的输入是 `m_vif1PendingPath2ImageQwc`，它的值来自匿名命名空间里的 `pendingGifImageQwc(data, sizeBytes)`：
+
+```cpp
+constexpr uint8_t kGifFmtImage = 2u;
+
+uint32_t pendingGifImageQwc(const uint8_t *data, uint32_t sizeBytes)
+{
+    if (!data || sizeBytes < 16u)
+        return 0u;
+
+    uint32_t offset = 0u;
+    while (offset + 16u <= sizeBytes)
+    {
+        uint64_t tagLo = 0u;
+        std::memcpy(&tagLo, data + offset, sizeof(tagLo));
+        offset += 16u;
+
+        const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+        const uint8_t flg  = static_cast<uint8_t>((tagLo >> 58) & 0x3u);
+        uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
+        if (nreg == 0u) nreg = 16u;
+
+        uint64_t payloadBytes = 0u;
+        if (flg == 0u)            // PACKED
+            payloadBytes = static_cast<uint64_t>(nloop) * nreg * 16ull;
+        else if (flg == 1u)       // REGLIST，补齐到 qword
+        {
+            payloadBytes = static_cast<uint64_t>(nloop) * nreg * 8ull;
+            payloadBytes = (payloadBytes + 15ull) & ~15ull;
+        }
+        else if (flg == kGifFmtImage)   // IMAGE
+        {
+            payloadBytes = static_cast<uint64_t>(nloop) * 16ull;
+            const uint64_t availableBytes = sizeBytes - offset;
+            if (payloadBytes > availableBytes)
+                return static_cast<uint32_t>((payloadBytes - availableBytes) / 16ull);  // 还欠多少个 qword
+        }
+        else
+            return 0u;
+
+        if (payloadBytes > static_cast<uint64_t>(sizeBytes - offset))
+            return 0u;
+        offset += static_cast<uint32_t>(payloadBytes);
+    }
+    return 0u;
+}
+```
+
+它的用途是：给一段 DIRECT 载荷（`data + pos`，长度 `qwCount*16`），从头扫描 GIFtag 序列；如果碰到一个 `FLG=IMAGE` 的 tag 且 `NLOOP*16` 超出了这段载荷里可用的字节数，就返回「还欠多少 qword」。这个函数本身没什么毛病，它只是个「算账」的。
+
+调用它的是 DIRECT 分支（R15 与 R16 都一样）：
+
+```cpp
+const uint32_t pendingImageQw = pendingGifImageQwc(data + pos, qwCount * 16u);
+if (pendingImageQw != 0u)
+{
+    m_vif1PendingPath2ImageQwc = pendingImageQw;
+    m_vif1PendingPath2DirectHl = directHl;
+}
+```
+
+### 9.2 R15 的 DIRECT 分支 pending 语义
+
+R15 的备份文件里，`m_vif1PendingPath2ImageQwc` 只出现在 DIRECT 分支内部（备份里只有 6 处引用：3245、3247、3251、3270、3271、3297 行）。它的语义是：
+
+1. 一条 DIRECT 的载荷解析完之后，若 `pendingGifImageQwc(...)` 返回非 0 → 记下 `pending = N`（还欠 N 个 qword 图像数据）。
+2. 下一条 **DIRECT/DIRECTHL** 到来时，看 `pending != 0` → 取 `chunkQw = min(pending, qwCount)`，把该 DIRECT 载荷的前 `chunkQw` 个 qword 当图像数据，拼一个「NLOOP=chunkQw、FLG=IMAGE、补齐时带 EOP」的合成 GIF 包发给 GS；`pending -= chunkQw`；若清零则清 `DirectHl`。
+3. 如果下一条不是 DIRECT（比如 UNPACK/MSCAL/NOP 等）→ **照常按 VIF 指令解释**，`pending` 原样保留，等后面的 DIRECT 来消费。
+
+这套逻辑的规则一句话概括：**GIF 的 IMAGE 数据只能通过 DIRECT/DIRECTHL 的载荷到达 GIF，所以 pending 也只能由 DIRECT 分支来兑现；中间出现的 VIF 指令照常执行。**
+
+R15 用这套逻辑跑通了整个游戏（标题、开场 3D，8 万多次快引擎调用），只是启动早期日志里有 8 条：
+
+```
+[gs:warn] IMAGE packet truncated #1: avail=0 expected=2048
+[gs:warn] IMAGE packet truncated #2: avail=0 expected=64
+…（共 8 条，expected 在 2048 与 64 之间交替）
+```
+
+这几条警告是 GS 后端在收到「只有 tag 没有数据」的 GIF 包时打的（`avail=0`）。它们来自「DIRECT 载荷里只有一个 IMAGE tag、qword 数不够」的那次提交——那次提交确实只有一个孤零零的 tag，于是 GS 后端抱怨了一句；随后 DIRECT 分支的合成包把剩下的数据补齐，所以 R15 一直没事。
+
+### 9.3 R16-D 的错误假设
+
+R16-D 的注释暴露了作者的判断过程：作者看到了那 8 条「IMAGE packet truncated … avail=0」的警告，认为「tag 之后剩下的字节应该是原始图像 qword；R15 把它们当 VIF code 解析然后丢掉了，所以 GS 只拿到 tag 没拿到数据」。于是加了这么一段：**只要 pending 非 0 且下一个 opcode 不是 DIRECT/DIRECTHL，就把后续字节一律当图像数据吞掉并合成包。**
+
+这个假设错在两个地方：
+
+1. **DIRECT 之后的字节本来就是 VIF1 指令流**（VIF1 层并不知道 GIFtag 里的 NLOOP 承诺了多少数据）。VIF1 的 DIRECT/DIRECTHL 只负责「把载荷转发给 GIF」；DIRECT 结束后，VIF1 回到指令解析模式。GIF 那边欠的 IMAGE 数据，要等游戏再发 DIRECT 时才能拿到。**在两次 DIRECT 之间，完全可以有正常的 VIF1 指令**（UNPACK/MSCAL/FLUSH/NOP…）。
+2. `peek` 判断只看「是不是 DIRECT」，**不检查 opcode 是否合法、是否是常见 VIF 指令**；而且 `peek=00000000` 就是 `VIF_NOP`（opcode 0x00）——一个彻头彻尾的合法指令。R16-D 把它连同后面 127 个 qword 一起当成图像数据吃掉。
+
+### 9.4 7520 字节块的几何
+
+用 8.5 的命中日志算一下每个 7520 字节块里发生了什么：
+
+- `size = 7520` 字节 = 470 个 qword。
+- `pos = 2584`（161.5 个 qword）：**不是 16 字节对齐的**（2584 mod 16 = 8）——这通常说明前一条指令是 UNPACK 之类 4 字节对齐的载荷（载荷末尾落在 8 的倍数上）。
+- `availQw = (7520 - 2584) / 16 = 308`（向下取整，实际覆盖 308×16 = 4928 字节，最后剩 8 字节尾数）。
+- `pending = 128` → `chunkQw = min(128, 308) = 128` → 吞掉 128×16 = **2048 字节**，`pos` 从 2584 跳到 4632，`pending` 清零。
+- 从 4632 继续按指令解析（`continue` 回到 while 顶部）；在这 120 字节（4632→4752）里，解析器碰到了某条把 `pending` 设成 4 的东西（多半是一条 DIRECT，载荷里带了个小 IMAGE tag）。
+- 到 `pos = 4752`：`availQw = (7520-4752)/16 = 173`，`pending = 4` → 吞 4×16 = **64 字节**，`pos` 跳到 4816。
+- 每帧重复：`hit#1` 和 `hit#2` 的 `pos/size/pending` 完全一样——说明这是**逐帧重复提交的同一个 7520 字节缓冲区**。
+- 一个块里被误吞的字节数：2048 + 64 = 2112 字节，占 7520 的 28%。
+
+被吞掉的两段里原本是什么？从「`peek=00000000`」推断，至少 2584 处开头是 4 个零字节（NOP 或零填充）；其余内容已无从直接查看，但**能确定的一点是：吞完之后解析出来的指令流从 325 号事件起就全面变成像素数据的误读**——说明被吞段落里含有维系正常指令流的关键内容（比如把 UNPACK 目标设定在正确位置的那些指令，或干脆是某种「表」），丢了它们之后指针就再也回不来了。
+
+### 9.5 错位如何一路放大到黑屏
+
+把整条因果链画出来：
+
+```
+[1] 每帧 7520 字节 VIF1 块（正常包含 NOP/UNPACK/…）
+      │ R16-D 在 pos=2584（pending=128）吞 2048 字节；pos=4752（pending=4）吞 64 字节
+      ▼
+[2] VIF1 解析指针错位 → 像素/别的数据被当成 VIF 指令
+      ├─ 假 FLUSH 连发（op=0x10/0x11/0x13）
+      ├─ 假 STROW/STCOL：把 16-bit 像素值（30303030 2628282C …）装进掩码行/列
+      ├─ 假 MSCALF pc=0x9898/0xA8A8/0xB0B0/0x8880/0x12928（双字节重复的假地址）
+      ├─ 假 UNPACK cmd=0x6C dest=28 num=2（mode=2 带掩码）→ 写 q28/q29
+      │        q28=303031C0 26282C27 221F2620 1C1C1F22
+      │        q29=303031EB 26282C3E 221F2623 1C1C1F2F
+      └─ 假 UNPACK cmd=0x64 dest=30 → 写 q30=303031F9 26282E08 A21F2623 5C301F2F
+      ▼
+[3] 511 号事件 MSCAL pc=0x008 top=28（0x1C）→ VU1 快引擎从 q28 读作业表
+      vi1 = low16(q28.x) = 0x31C0 → h=(0x31C0<<3)&0x3FFF = 0x0E00
+      → 不在 36 个 handler 里 → s_fbPc=0x0E00 → fallback（vfbdump #0）
+      ▼
+[4] 之后每次 MSCAL 都落在垃圾上 → taken 卡在 321、fallback 每次刷新 +400~500
+      回滚 → 解释器在脏数据上执行 → 参数区被 7F7FFFFF/FF7FFFFE 等饱和浮点污染
+      ▼
+[5] VU1 的 XGKICK 正常包流中断 → GS 收不到应有的图元/标签
+      EE 在 GS/VIF1 同步点空转（sceGsSyncPath 一带，eePc≈0x27BC60 / stall fns 0x3b2c00 …）
+      → vsyncTick 停在 530~542 不再前进 → [fps] 掉到 0 → 画面冻结（残帧/黑屏）
+```
+
+对「为什么 EE 会卡在同步」还可以补充一句：`[fps]` 行里 `vsyncTick` 不再变化意味着 EE 侧已经不再跑帧循环；对应日志里 `[ee:irq] dmac cause=8/9 delivered with no registered handler (unmatched=2..4)` 之类的记录也说明 DMA/中断层面在等待。这与「VU1 停摆 → 后续 GS 标签/VBlank 同步等不到」的链条一致。
+
+### 9.6 为什么 R15 有 8 条警告却完全正常
+
+- 那 8 条 `[gs:warn] IMAGE packet truncated #N: avail=0 expected=2048/64` 出现在启动早期（`vbl≈236`，`[gifco] ON chunk=65536`、`[uploadfast] ON` 附近），属于「DIRECT 载荷只带了一个 IMAGE tag」时的第一条提交——GS 后端如实抱怨「tag 要 2048 个 qword，可用 0 个」。
+- R15 没有 R16-D，这条提交之后 VIF1 照常解析后续指令；真正欠的 2048/64 个 qword 由后续 DIRECT 载荷通过 DIRECT 分支里的合成包（`chunkQw=min(pending,qwCount)`）补齐。
+- R15 的 60 秒基线日志 `_diag/r15_default_hwrt2_err.log` 里这 8 条同样存在，而 R15 跑到 `taken=83392 fallback=0`、FPS 7～8、画面正常。
+- R16 里这 8 条警告也一模一样地出现（数量、expected 值都对得上）——说明 R16-D 在启动早期并没有（或很少）触发，真正的伤害发生在标题阶段的那批 7520 字节块上。
+
+### 9.7 本章小结
+
+- R16-D 的输入 `pending` 本身语义没错；错的是**「DIRECT 后面的字节就是图像数据」这个假设**。
+- 正确的规则（R15 的实现）：pending 只能被 DIRECT/DIRECTHL 的载荷兑现；两次 DIRECT 之间的 VIF 指令必须照常执行。
+- 错位的起点被锁定在「每帧 7520 字节 VIF1 块内的 pos=2584（pending=128）与 pos=4752（pending=4）」两处；错位后的第一波垃圾指令就包括把像素数据写进 VU1 作业表 q28/q29/q30 的那条 UNPACK——与 vfbdump #0 完全对应。
+===== END FILE =====
+===== FILE: q10.md | Size=7766 | Hash=76B687ABC020 =====
+## 第十章　修复实施与验证（build7）
+
+### 10.1 修复方案的选择
+
+面对「R16-D 块导致黑屏」，理论上两条路：
+
+**方案 A（采用）：删除 R16-D 块，回到 R15 的语义。**
+
+- R15 的 DIRECT 分支里本来就有一套完整的 pending-image 消费逻辑（`chunkQw = min(pending, qwCount)` 切合成包），R16-D 只是「额外补的」一条旁路；删掉它，pending 的兑现回到唯一合法入口（DIRECT 分支）。
+- R15 这套语义经过整局游戏验证（8 万+ 快引擎调用、标题与开场 3D 正常）。
+- R16-D 想解决的只是启动早期那 8 条 `[gs:warn] IMAGE packet truncated` 警告——而 R15 有这 8 条警告照样正常。警告是「噪音」不是「故障」。
+- 风险最小、可验证性最强。
+
+**方案 B（否决）：保留 R16-D 但把条件收得更严**，例如「只有当 peek 出来的 opcode 不是合法 VIF 指令时才当图像数据」。否决理由：VIF 指令 opcode 空间很密（0x00～0x7F 都有意义或至少可能出现在数据里），任何「猜」的启发式在别的游戏阶段都可能再次翻车；而且 R16-D 的出发点本身就是对硬件语义的误解，没有必要为一个错误假设打补丁。
+
+### 10.2 代码改动（`ps2_vif1_interpreter.cpp`）
+
+1. 删除 R16-D 整块（约 45 行逻辑 + 注释），在原位置留下说明性注释：
+
+```cpp
+// NOTE (R17 fix): the R16-D "pending IMAGE qword continuation" block that used to live here was
+// removed: it treated the bytes following a spilled GIF IMAGE tag as raw image qwords and rebuilt
+// synthetic PATH2 image packets. In practice the VIF1 stream after such a DIRECT is ordinary VIF1
+// code (NOP/UNPACK/MSCAL...), so the block consumed live VIF1 commands as image data (title screen:
+// pending=128 @ pos=2584 in every 7520-byte VIF1 chunk) and desynced the VIF1 command stream
+// (garbage MSCALF/STROW/STCOL parsed from pixel data -> VU1 job lists corrupted -> VU1 fast-path
+// fallback storm -> EE stuck in GS sync -> black screen). Pending image qwords are only consumed
+// by the DIRECT branch below, as in R15.
+```
+
+2. 删除消融用的 `g_r16dOff` 与 `[r16d]` 日志。
+
+此后 `m_vif1PendingPath2ImageQwc` 的引用点回到 R15 式的 6 处（全部在 DIRECT 分支内）：
+
+```
+if (m_vif1PendingPath2ImageQwc != 0u)            // DIRECT 分支入口判断
+const uint32_t chunkQw = std::min(...);          // 切块
+(m_vif1PendingPath2ImageQwc == chunkQw) ? (1ull << 15) : 0ull   // EOP 位
+m_vif1PendingPath2ImageQwc -= chunkQw;           // 递减
+if (m_vif1PendingPath2ImageQwc == 0u) …          // 清 DirectHl
+m_vif1PendingPath2ImageQwc = pendingImageQw;     // 新 pending 赋值
+```
+
+### 10.3 清理本轮全部诊断插桩
+
+R17-DBG 的插桩是排查期临时加的，修复时一并清掉，让源码回到「只有功能改动」的状态。涉及两个文件：
+
+**（a）`ps2_vif1_interpreter.cpp`**
+
+| 项 | 处理 |
+|---|---|
+| `s_epRing[512][256]` | 改回 `s_epRing[128][256]` |
+| `g_epRingAlways`、`g_r16dOff` | 删除 |
+| `ps2x_probeEvent` 门控 | 恢复为 `if (!isVu3dProbeEnabled() || !msg) return;`，下标取模 128 |
+| `ps2x_probeDump` | 512 常量改回 128 |
+| `ps2x_epDumpToStderr()` | 整函数删除 |
+| `recordEpEvent` 门控 | 恢复为 `if (!isVu3dProbeEnabled()) return;` |
+| `vu3dProbe` 局部量 | 恢复为 `const bool vu3dProbe = isVu3dProbeEnabled();` |
+
+**（b）`vu1_func.inc`**
+
+| 项 | 处理 |
+|---|---|
+| `namespace vu1func { extern "C" void ps2x_epDumpToStderr(); …` | 删掉 extern 行 |
+| `fbDumpOn()`、`t_fbRing[64]`、`t_fbRingN`、`t_fbVi13/2/1`、`s_fbDumpCount` | 整段删除 |
+| `const bool fbDump = fbDumpOn();`、`if (fbDump) t_fbRingN = 0;` | 删除 |
+| 主循环里的 `if (fbDump) { t_fbRing[...] = h; … }` | 删除 |
+| fallback 分支里 `if (fbDumpOn()) { … [vfbdump] 三段打印 … }` | 整块删除 |
+
+清理后对这两个文件做残留检索：
+
+```
+Select-String -Pattern 'g_epRingAlways|g_r16dOff|ps2x_epDumpToStderr|fbDump|t_fbRing|t_fbVi|s_fbDumpCount|PS2X_VIF1_TRACE_RING|PS2X_VU1_FBDUMP|PS2X_VIF1_NO_R16D'
+→ 无任何匹配
+```
+
+顺带记一笔小事故：在改 `vu3dProbe` 那一行时，第一次 Edit 的 `old_string` 只匹配了代码行没含注释行，导致替换后注释行重复了一遍；随后重新读文件、用带重复注释的完整片段做第二次 Edit 才修好。这也提醒：删代码时 `old_string` 要带足够上下文，改完要回读确认。最终该处为：
+
+```cpp
+const bool vu3dProbe = isVu3dProbeEnabled();
+const bool dcProbe = probe_ae::isDcProbeEnabled();
+```
+
+### 10.4 build7
+
+因为改动了 `vu1_func.inc`，`ps2_vu1_core.cpp` 整个 TU 需要重编（这是本轮耗时的大头），再加 `ps2_vif1_interpreter.cpp`、静态库链接与最终 exe 的 LTCG 链接：
+
+```
+[0/2] Re-checking globbed directories...
+[1/5] Building CXX object PS2Recomp\ps2xRuntime\CMakeFiles\ps2_runtime.dir\src\lib\ps2_vif1_interpreter.cpp.obj
+[2/5] Building CXX object PS2Recomp\ps2xRuntime\CMakeFiles\ps2_runtime.dir\src\lib\vu\ps2_vu1_core.cpp.obj
+[3/5] Linking CXX static library PS2Recomp\ps2xRuntime\ps2_runtime.lib
+[4/5] Linking CXX executable PS2Recomp\ps2xRuntime\ps2EntryRunner.exe
+BUILD_EXIT=0
+```
+
+开始约 15:35:47，结束 15:41:47（这次链接比较顺利，约 6 分钟）；exe 时间戳 15:41:45。
+
+### 10.5 验证：默认环境实跑 60 秒（tag=`r17_fix1`）
+
+不传任何 `ExtraEnv`（即完全走基线环境：`PS2X_FRONTEND=sdl`、`PS2X_GS_DX11=1`、`PS2X_DX11=1`、`PS2X_GS_ASYNC=1`、`PS2X_VIF1_ASYNC=1`、`PS2X_EEDC=1`、`PS2X_SDL_RD=0`…）。结果：
+
+```
+[fps] FPS: 10 (observed new frames/sec), kicks=583, vsyncTick=872 new_fps=10.000 …
+[fps] FPS: 10 (observed new frames/sec), kicks=593, vsyncTick=882 new_fps=10.000 …
+[fps] FPS: 9  …, vsyncTick=892 …
+[fps] FPS: 9  …, vsyncTick=902 …
+[fps] FPS: 9  …, vsyncTick=912 …
+
+[vfunc] taken=1118656 fallback=0 … img: d6b2281a:1118656/1118656/0/8
+[vfunc] taken=1343040 fallback=0 … img: d6b2281a:1343040/1343040/0/8
+[vfunc] taken=1567488 fallback=0 … img: d6b2281a:1567488/1567488/0/8
+
+[dx11] presents=630 empty=10 gpuPrims=8975280 gpuDraws=307672 avgBatch=29.172 cpuPrims=0 …
+```
+
+要点：
+
+- FPS 稳定 9～10，`vsyncTick` 走到 **912**（故障时卡在 530～542）；
+- `[vfunc] taken=1567488 fallback=0`——156 万次快引擎调用零回退；
+- `PS2X_GS_DX11=1 / PS2X_DX11=1`（`EffectiveEnv` 已核对），DX11 后端累计 `gpuPrims≈897 万`、`gpuDraws≈30.8 万`、`cpuPrims=0`；
+- 截图统计：`t=30s`、`t=60s` 均非黑（平均 RGB ≈ 32/48/43，唯一颜色数约 3 万），画面是正常的标题画面（星空、月亮、游戏 logo、角色群像、按键提示）；
+- 日志里 `[gs:warn] IMAGE packet truncated` 仍有 8 条（与 R15 基线一致，属可接受的已知噪音）。
+
+### 10.6 三态对照表
+
+| 指标 | R15 基线（`r15_default_hwrt2`） | R16 故障（`r17_fbdump`/`r17_vtrace4`） | R17 修复（`r17_fix1`） |
+|---|---|---|---|
+| FPS（60s 时） | 7～8 | 0（vsyncTick 冻在 ~530–542） | 9～10 |
+| vsyncTick | ≥542 且继续前进 | 530～542 停住 | 912 |
+| `[vfunc]` taken | 83392 | 321（卡死） | 1,567,488 |
+| `[vfunc]` fallback | 0 | 每次 +400～500 暴涨 | 0 |
+| VIF1 指令流 | 正常 | 错位（假 MSCALF/STROW/STCOL/UNPACK） | 正常 |
+| 画面 | 标题/开场 3D 正常 | 冻结残帧/黑屏 | 标题画面正常 |
+| IMAGE truncated 警告 | 8 条 | 8 条 | 8 条（与 R15 同） |
+
+### 10.7 本章小结
+
+- 删除 R16-D 块 + 清理全部 R17-DBG 插桩 → build7 `BUILD_EXIT=0`。
+- 默认环境（DX11）实跑 60 秒：FPS 9～10、vsyncTick 912、快引擎 156 万次零回退、画面正常。黑屏故障修复完成。
+===== END FILE =====
+===== FILE: q11.md | Size=5998 | Hash=955DF90D5B3B =====
+## 第十一章　第二个修复：SMODE2 寄存器读取偏移（build8）
+
+### 11.1 问题的由来
+
+在第一章说过，首次排查 R16 黑屏时还顺带注意到日志里一行奇怪的数值：
+
+```
+[probe] bq display DISPFB=0x0000000000001070 DISPLAY=0x0037F9FF0203328C -> w=512 h=896 fbw=8 psm=0
+```
+
+`h=896` 这个数在 R15 的对应位置是 448。翻 R16 的 diff 就找到了来源：`ps2_runtime.cpp` 的 `UploadFrame`（约 2353 行）新增了一段：
+
+```cpp
+// R10-1: SMODE2 INT bit (bit 0) gates the half-height crop; keep the 448..896 range guard.
+// Same gating as gs_frontend:4355-4362, gs_cpu_backend decodeDisplaySize, ps2_vk_gs_backend planGpuPresent.
+uint64_t smode2_bq = rt->memory().read64(0x12000000u + 0x0040u);
+if ((smode2_bq & 1ull) && dispH_bq > 448u && dispH_bq <= 896u) dispH_bq = (dispH_bq + 1u) / 2u;
+```
+
+注释说它在读「SMODE2 的 INT 位（bit 0）」——但读的地址是 `0x12000000 + 0x0040`。
+
+### 11.2 GS 特权寄存器偏移表
+
+`ps2_memory.cpp` 的 `gsRegPtr` 把 GS 特权寄存器（`PS2_GS_PRIV_REG_BASE = 0x12000000`）按偏移映射到 `GSRegisters` 的字段：
+
+```cpp
+switch (off)
+{
+case 0x0000: return &gs.pmode;
+case 0x0010: return &gs.smode1;
+case 0x0020: return &gs.smode2;     // ← SMODE2 在这里
+case 0x0030: return &gs.srfsh;
+case 0x0040: return &gs.synch1;     // ← 0x0040 是 SYNCH1
+case 0x0050: return &gs.synch2;
+case 0x0060: return &gs.syncv;
+case 0x0070: return &gs.dispfb1;
+case 0x0080: return &gs.display1;
+case 0x0090: return &gs.dispfb2;
+case 0x00A0: return &gs.display2;
+case 0x00B0: return &gs.extbuf;
+case 0x00C0: return &gs.extdata;
+case 0x00D0: return &gs.extwrite;
+case 0x00E0: return &gs.bgcolor;
+case 0x1010: return &gs.imr;
+case 0x1040: return &gs.busdir;
+case 0x1080: return &gs.siglblid;
+default:     return nullptr;
+}
+```
+
+所以：**`0x0040` 是 SYNCH1，SMODE2 的正确偏移是 `0x0020`。**
+
+顺带核对其它三处同语义的实现：`gs_frontend.cpp` 的 `latchHostPresentationFrame`（4355～4362 行一带）用的是 `request.smode2`，它来自 `m_privRegs->smode2`（由前台正确写入）；`gs_cpu_backend.cpp` 的 `decodeDisplaySize(display64, smode2, …)` 与 `ps2_vk_gs_backend.cpp` 的 `planGpuPresent` 用的也是 `rq.smode2`。**只有 `UploadFrame` 这一处是绕过 `gs.smode2` 结构体、直接 `read64(0x12000000+…)` 去读原始 IO 地址，并且偏移写错了。**
+
+### 11.3 影响分析
+
+`smode2_bq` 只被用于一个判断：
+
+- 如果 `(smode2_bq & 1ull)`（被当作「SMODE2 的隔行 INT 位」）为真，且 `dispH_bq` 落在 `(448, 896]` 区间 → `dispH_bq = (dispH_bq + 1) / 2`。
+
+在修复前的实际运行里，因为读的是 SYNCH1（其 bit0 大概率是 0，SYNCH1 在 PS2 里还是只写的同步寄存器，读回来通常无意义/为 0），所以这个折半**从来没生效过**：`dispH_bq` 一直保持 896。它往下影响到两处：
+
+1. `if (height > dispH_bq) height = dispH_bq;`（`PS2X_CROP_PRESENT` 不为 0 时）——高度裁剪的上限从 448 变成了 896，等于「多拷了一半可能不属于当前显示区域的行」；
+2. 紧接着的 `s_scratch` 尾部清零：`validBytes = FB_WIDTH * dispH_bq * 4`。
+
+从现象看，`h=896` 时画面并没有变得「明显错误」（因为 512×448 的纹理/裁剪在后面还有其它层），但它显然是 R16 那次「隔行门控」重构里的一个笔误：同一个改动在 `gs_frontend`、`gs_cpu_backend`、`ps2_vk_gs_backend` 都用的是正确的 `smode2`，唯独这个第四处副本读错了地址。
+
+### 11.4 修改
+
+```cpp
+// R17 fix: SMODE2 is at 0x0020 (0x0040 is SYNCH1). Reading SYNCH1 here meant the INT bit never
+// reflected the guest's SMODE2, so the 480->240 field halving below was gated on the wrong register.
+uint64_t smode2_bq = rt->memory().read64(0x12000000u + 0x0020u);
+if ((smode2_bq & 1ull) && dispH_bq > 448u && dispH_bq <= 896u) dispH_bq = (dispH_bq + 1u) / 2u;
+```
+
+### 11.5 build8
+
+改动只涉及 `ps2_runtime.cpp` 一个 TU + 静态库 + 最终 exe 链接：
+
+```
+[0/2] Re-checking globbed directories...
+[1/4] Building CXX object PS2Recomp\ps2xRuntime\CMakeFiles\ps2_runtime.dir\src\lib\ps2_runtime.cpp.obj
+[2/4] Linking CXX static library PS2Recomp\ps2xRuntime\ps2_runtime.lib
+[3/4] Linking CXX executable PS2Recomp\ps2xRuntime\ps2xEntryRunner.exe
+BUILD_EXIT=0
+```
+
+exe 时间戳 15:52:54，`BUILD_EXIT=0` 出现在约 15:56。
+
+### 11.6 验证（tag=`r17_fix2`，默认环境 60 秒）
+
+```
+[probe] bq display DISPFB=0x0000000000001070 DISPLAY=0x0037F9FF0203328C -> w=512 h=448 fbw=8 psm=0
+
+[fps] FPS: 7 (observed new frames/sec), kicks=435, vsyncTick=736 …
+[fps] FPS: 7 (observed new frames/sec), kicks=442, vsyncTick=743 …
+
+[vfunc] taken=838976 fallback=0 … img: d6b2281a:838976/838976/0/8
+```
+
+要点：
+
+- `[probe] bq display` 的 `h` 从 **896 → 448**（与 R15 对应值一致）——说明读到的确实是 SMODE2 的 INT 位（该游戏当前为隔行模式），门控生效；
+- 运行 60 秒未卡死：FPS 7、`vsyncTick` 到 743（修复前同阶段早已停在 530～542）；
+- `[vfunc] taken=838976 fallback=0`：快引擎仍然零回退；
+- 截图正常：标题画面（月亮、星空、logo、角色群像）。
+
+需要如实说明的一点：`r17_fix2` 这次实跑的 `vsyncTick`（743）与 FPS（7）比 `r17_fix1`（912 / 9～10）略低，但两次运行都处在「稳定前进、不卡死」的健康状态；差值更可能来自机器负载与运行方差（build8 刚结束、后台还有其它进程），而不是 SMODE2 修复本身。后续如需定论，可在同一时间窗口内做多次 A/B 对比。
+
+### 11.7 本章小结
+
+- `UploadFrame` 的 `smode2_bq` 读的是 `0x0040`（SYNCH1）而不是 `0x0020`（SMODE2）；已修正为 `0x0020`。
+- 修复后 `[probe] bq display … h=448`（修复前 896），运行正常、不卡死、快引擎零回退。
+- 这一修复与黑屏无因果关系，是在排查黑屏期间顺带发现并修掉的独立缺陷。
+===== END FILE =====

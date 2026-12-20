@@ -1,0 +1,304 @@
+﻿===== FILE: CREDITS.md | Size=3417 | Hash=33D89531E393 =====
+# Credits
+
+This project assembles, adapts and documents work published by other people. It is a derivative work and is
+distributed under the **GNU General Public License v3.0** (see `LICENSE`), like every project it builds on. Their
+copyright notices stay in their files; changes made here are described in `engine/patches/*.patch` (one header per
+patch) and in the history of this repository.
+
+| Project | Authors | What this project uses | License |
+|---|---|---|---|
+| [PS2Recomp](https://github.com/ran-j/PS2Recomp) | ran-j and contributors | The MIPS R5900 → C++ static recompiler (ps2xRecomp) and the native PS2 runtime (ps2xRuntime, ps2xIOP): the foundation everything runs on | GPL-3.0 |
+| [God-Of-War-Native-Port](https://github.com/Waffle565/God-Of-War-Native-Port) | Waffle565 | The God of War native port on PS2Recomp: native GS renderer, VU1 and IOP compiled ahead of time, sound, pad, memory card, the game's overrides; `tools/disc/iso_extract.py`; the CPU speed-ups backported in `engine/patches/04-cpu-backports-from-waffle.patch` | GPL-3.0 |
+| [god-of-war-recomp](https://github.com/KIexster/god-of-war-recomp) | KIexster | The patch stack that first reached God of War (USA) gameplay, its recompiler configuration and function map, and the VU1 capture fix in `engine/patches/02-vu1-capture-with-native.patch` | see its repository |
+| [Tobiichi-Port](https://github.com/YYOzcan/Tobiichi-Port) | YYOzcan | The runtime this project downloads (`engine/runtime.toml`: it bundles the three above) and the **launcher** in `launcher/` (Tobiichi Launcher: Qt 6 interface, settings, controls, cheats, widescreen, image filters) | GPL-3.0 |
+| [GoW2-nativo-PS2](https://github.com/cxldsakeb/GoW2-nativo-PS2) | cxldsakeb, DaniSBR1, Alejrr2 | Runtime fixes from their fork [DaniSBR1/PS2Recomp](https://github.com/DaniSBR1/PS2Recomp) (branch `godofwar2`) in `engine/patches/05` (GS upscaling fixes, anisotropic filtering, guest pools, DMA, MPEG audio, memory card, IOP imports) and the MOVZ/MOVN fix redone in `06` | GPL-3.0 |
+| [Qt](https://www.qt.io/) | The Qt Company | The launcher's toolkit (dynamically linked) | LGPL-3.0 |
+
+## Added in this project
+
+- Game profiles (`games/<id>/game.toml`) and a pipeline driven by them (`tools/pipeline/build.ps1`, `profile.py`).
+- Disc identification and preparation (`tools/disc/identify.py`, `prepare.py`, `discfs.py`): one ISO or several, fan
+  translations recognised and run on their own or on top of the original disc, one memory card for all languages.
+- The launcher's Install tab and installer backend (`launcher/qml/InstallPage.qml`, `launcher/src/installer_backend.*`),
+  the language question, continuous VU1 optimisation while playing, Brazilian Portuguese interface texts.
+- Runtime patches 01 (LTCG option) and 03 (Windows fullscreen crash), the selection of the Waffle speed-ups in 04, the
+  selection of the God of War II fixes in 05, and 07 (VU1 block heads recorded while playing, batched sound mixing,
+  Release with debug information); the sampling profiler in `tools/profile/`.
+- Documentation for users (`README.md`, `docs/tested-hardware.md`) and for AI maintainers (`AGENTS.md`, `docs/`).
+
+## Game
+
+God of War is a trademark of Sony Interactive Entertainment. No game files (disc images, executables, data, the C++
+generated from them, recorded microcode) are part of this repository; users need their own copy.
+
+===== END FILE =====
+===== FILE: critic_report_r5.md | Size=14603 | Hash=6B91B85BF734 =====
+# 第五轮红队复核：EE/SREG 握手、SG2 回退与 GS kick
+
+- 复核时间：2026-12-16 晚
+- 复核方式：只读核对源码、反编译函数、构建产物、日志、截图和帧转储；未改源码、未编译、未启动游戏。
+- 复核对象：`ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib` 及 `recomp_source`。
+
+## 0. 裁定摘要
+
+**对“EE 启动死等 / SREG31 握手错误 / GS 不 kick”这一第五轮子目标：条件通过。**
+
+证据链基本闭合：旧地址确实会让 IOP 写入与游戏 getter 读取错位；修复后 `T31=1`、EE 越过原轮询点、GS 开始 kick，默认运行在约 46s 出现真实 Sony 启动画面，标题从 `RENDERER FAILURE` 恢复。
+
+**对“游戏已完整修复 / 可玩 / 紫屏黑屏问题全部解决”：仍不能通过。**
+
+46s 后截图为黑；日志显示缺失 `g/hk/movie/new_dolby_pl2.str`，SG2 音频 HLE 仍是空转式回退，且没有真实游戏玩法帧、黄金帧或帧 hash 对比。当前可宣称的是“启动握手和 GS 显示管线推进到 logo/视频资源阶段”，不是“游戏可玩”。
+
+---
+
+## 1. 构建与产物核对
+
+终版 exe：
+
+- 路径：`ApeEscape3_Recomp\build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`
+- Length：`173,093,376`
+- LastWriteTime：`2026-12-16 21:15:50`
+- SHA256：`F04E25DF73D48435251AA39DC67E73FA5D07B1A9B4173510C52746F179090C08`
+
+以上与总控提供值一致。`_diag/build_fix.log` 中未检索到 `warning`、`error C`、`fatal error`、`LNKxxxx` 或 `ninja: build stopped`。相关 `.obj` 时间戳集中在 20:46–21:11，早于 21:15:50 的链接产物；结合 exe 哈希和链接日志，可认为本轮源码改动已进入该 exe。
+
+---
+
+## 2. 逐项源码与调用链核对
+
+### 2.1 SREG 镜像地址：修复方向正确，但存在一个残留不一致
+
+**已落盘的地址映射：**
+
+`ae3_version_map.h:50-55`：
+
+```cpp
+case 0x0076A6C0u:
+    return 0x00718FC0u;
+```
+
+**反编译调用链支持该地址：**
+
+`recomp_source/sub_004311F8_0x4311f8.cpp:23-43` 中，函数先构造 `0x00718FC0`：
+
+```cpp
+lui $v0, 0x0072
+addiu $v0, $v0, -0x7040   // 0x720000 - 0x7040 = 0x718FC0
+...
+lw $v0, 0($v0)            // 实际为 *(u32*)(0x718FC0 + a0*4)
+```
+
+`recomp_source/sub_001DBF2C_0x1DBF2C.cpp:724-750` 中，启动轮询以 `a0=31` 调用 `0x004311F8`，随后 `beqz $v0` 继续等待：
+
+```cpp
+li $a0, 0x1f
+jal 0x004311F8
+...
+beqz $v0, 0x001DC0F8
+```
+
+这与“`while(getSreg(31)==0)` 死等”的描述一致。
+
+**HLE 写入侧：**
+
+`Kernel/Syscalls/RPC.cpp:3449-3468` 的 `SETSREG`/`HANDSHAKE` 路径通过 `ae3SregMirrorAddr()` 解析镜像地址；`ae3SregMirrorAddr()` 再走 `ae3MapData(0x0076A6C0)`。因此 IOP 握手写入的是 `0x718FC0 + 31*4 = 0x71903C`，与游戏内联 getter 一致。
+
+**运行证据：**
+
+- 修复前 `run_stall5_err.log:189`：`T31=00000000`；`:191`：`eePc=001dc0f8`，且 `kicks=0`。
+- `run_sregmir_err_head.txt:38-39`：`SETSREG index=31 value=0x1`，随后 `HANDSHAKE ... sreg[31]=1`。
+- 同文件 `:90`、`:154`：`T31=00000001`，EE 已离开原死等点。
+
+**残留风险（P1，建议本轮或下一补丁处理）：**
+
+`ps2_runtime.cpp:4637-4655` 的 `sceSifGetSreg` override 仍直接读取旧地址：
+
+```cpp
+const uint32_t value =
+    memory.read32(0x0076A6C0u + static_cast<uint32_t>(reg) * 4u);
+```
+
+当前启动轮询实际走的是重编译函数 `0x4311F8`，不是这个 `0x4388F8` stub，因此它没有阻断本次实测。但如果其他游戏路径、IRX 回调或后续代码调用 `sceSifGetSreg`，该 stub 仍会读到旧镜像，造成“内联 getter 正确、HLE 系统调用 getter 错误”的双轨状态。建议改为 `ae3SregMirrorAddr() + reg*4`，或在确认该 override 已无调用方后删除。
+
+### 2.2 SG2 HLE 回退：当前场景合理；但存在“先注册 HLE、后加载 LLE”的时序风险
+
+`RPC.cpp:1589-1594` 的注册条件为：
+
+```cpp
+const bool sg2LleUsable =
+    PS2IopTransport::canBindRpc(runtime, 0x11223344u);
+if (!isSg2LleEnabled() ||
+    (runtime && !sg2LleUsable)) {
+    // 注册 0x11223344 HLE
+}
+```
+
+`canBindRpc` 的底层实现见 `ps2xIOP/src/iop_subsystem.cpp:188-195`：IOP route 存在或 emulator 已有 RPC server 时返回 true。因此：
+
+- 若初始化时真实 LLE/IOP 服务已经可绑定，不会注册该 HLE；
+- 若 `runtime == nullptr`，`PS2IopTransport::canBindRpc` 按 true 处理，也不会因空指针误注册；
+- 若 LLE 开启但当前不可绑定，注册 HLE 回退，避免 `SifBindRpc` 拿到 `server=0` 后无限刷 refused。
+
+绑定阶段 `RPC.cpp:1618-1643` 也有保护：只有不存在已有 `serverPtr`，且 HLE 或 IOP 可绑时，才创建 server 并调用 HLE `onBind`。
+
+**但需要注意调用分发的优先级：**
+
+`RPC.cpp:1916` 先调用 IOP transport；随后 `RPC.cpp:1992-2018` 只要运行时 HLE map 中存在该 SID 且有 `onCall`，就会无条件执行 HLE，并把 `iopResult.handled=true`。而 `initRpcHleServices()` 是一次性初始化（`RPC.cpp:884-888`），SG2 IRX 加载尝试发生在 `RPC.cpp:1596-1601`，即 HLE 注册之后。
+
+因此存在一个时序窗口：
+
+1. 首次 bind 时 SG2 IRX 尚未加载，`canBindRpc=false`；
+2. HLE 被永久注册；
+3. 之后 IRX 才加载成功并建立真实 route；
+4. 后续 call 仍可能被运行时 HLE 分支截获。
+
+本次默认运行中，`run_r5fix_err.log:46-47` 显示 HLE fallback 已注册，`:160` 附近的 IRX 加载结果为 `handled=1 id=-1 start=-1`，即真实 SG2 模块并未成功启动，所以当前没有“真实 LLE 服务被覆盖”的实证。但对“延迟加载后成功”的 LLE 场景，建议增加：IRX 加载成功后重新评估并注销/旁路 HLE，或在 `RPC.cpp:1992` 前判断 IOP 已成功 handled 时不要让 HLE 覆盖结果。
+
+此外，HLE 回退不是音频实现完成。`run_r5fix_err.log:2138` 显示：
+
+```text
+pkts=55 libsd=0 keyOns=0 xferKB=0.00 statusNonZero=4 ...
+```
+
+它能阻止 bind 死循环，但不能证明音频播放正确。
+
+### 2.3 `write128` GS 特权寄存器拆分：方向合理，副作用低
+
+`ps2_memory.cpp:2201-2222` 对 GS priv reg 地址做 16 字节对齐检查后，将 128 位写拆成两次 `write64(address, lo)` 和 `write64(address+8, hi)`。
+
+`write64` 的 GS 分支在 `ps2_memory.cpp:2136-2154`：
+
+- CSR 走 `writeCsrFull` 的原子 RMW；
+- 普通 GS 寄存器通过 `gsRegPtr` 写入；
+- 写入后触发 `probe_ae::onGsPrivRegister`。
+
+该分支只在 `isGsPrivReg(address)` 命中时生效，不影响 RAM、scratchpad、VU 或普通 IO。GS 寄存器本身是 64 位宽度，拆成两次写符合寄存器模型；唯一理论差异是两次写之间不具备 128 位原子性，且若相邻寄存器有写副作用，顺序可能影响行为。当前日志中 display 已配置、GS kick 增加，未观察到立即崩溃或显示配置回退。
+
+### 2.4 探针地址：7 处均已改为 `0x12000000`
+
+全 `src/lib` 搜索旧地址 `0x12001000` 为 0 命中。新地址分布：
+
+- `probe_ae.cpp:6159-6161`：PMODE、DISPFB2、DISPLAY2，共 3 处；
+- `ps2_runtime.cpp:2282-2287`：PMODE/DISPFB1/DISPLAY1 及 fallback，共 4 处；
+- `ps2_runtime.cpp:10827-10831`：另一组 PMODE/DISPFB1/DISPLAY1 读取。
+
+合计 7 处探针读取。它们均为只读 GS 寄存器，不改变 GS 状态；`read64` 对 CSR 也只是加载，没有写副作用。
+
+### 2.5 显示恢复标题：实现成立，但“恢复”只代表 display 有效
+
+`ps2_sdl_platform.cpp:3009-3035` 新增 `ps2xRendererFailureRecovered()`，会清除当前锁存 stage/detail、已通知 stage 集合和待处理消息框状态。`gs_cpu_backend.cpp:5499-5510` 在显示重新有效时调用它。
+
+`run_r5fix_err.log:388` 实测：
+
+```text
+[renderer-recovered] display live again (gs-display): cleared latched failure 'gs-display'
+```
+
+46s 整窗截图标题已无 `RENDERER FAILURE`，客户区可见 Sony 启动画面。该恢复逻辑只证明 `gs-display` 失败状态被清除，不证明后续帧内容正确；若之后再次无帧，由于通知集合已清空，仍可重新上报。
+
+### 2.6 stall 诊断：新增字段有实际更新路径
+
+`ee_scheduler.h:337` 提供 `pendingTimerInterruptsForDiag()`；`EeScheduler.cpp:963` 累积 `advanceEeTimers()` 返回的待处理 timer 位，`:2565-2569` 在调度器处理后清零并分发。该访问器本身只读，未发现额外调度副作用。
+
+需要注意：最终日志中 `[stall:gs]` 在 display 已配置后仍会出现（如 `run_r5fix_err.log:588`、`:744`、`:909`）。此时 `pmode=0x8063`、`dispfb1=0x1070`、`display1=0x37f9ff0203228c` 已有效，因此该标签更像“周期性 EE/GS 状态快照”，不能继续解释成“GS 未 kick”。建议后续把 `stall:gs` 改名为 `stall:gs-state` 或在 display 有效时降级为 debug 日志，避免误读。
+
+---
+
+## 3. 实跑证据与夸大边界
+
+### 3.1 修复前基线
+
+`run_stall5_err.log`：
+
+- `:160-186`：`kicks=0`，FPS 约 3–4；
+- `:189`：`T31=00000000`；
+- `:191`：`pmode=0x0`、`dispfb1=0x1400`、`display1=0x1bf27f00000000`、`eePc=001dc0f8`。
+
+这与 SREG 地址错位导致的启动轮询死等一致。
+
+### 3.2 SREG 修复后的启动推进
+
+`run_sregmir_err_head.txt`：
+
+- `:38-39`：SREG31 写入 1，IOP handshake acknowledged；
+- `:90`、`:154`：`T31=1`。
+
+该文件只保留前 260 行，尾部仍有 `0x11223344` bind refused；这是 SG2 回退前的阶段，不能据此否定 SREG 修复。
+
+`run_sregg2_err.log` 中可独立确认：
+
+- `:963`：`T31=00000001`；
+- `:981`：`kicks=1134`；
+- `:537-970`：`presents` 从 120 增长到 960，`gpuPrims` 从 1835 增长到 4355，`empty=10`。
+
+说明 GS 已从完全不 kick 进入持续提交/呈现阶段。
+
+### 3.3 默认环境 150s
+
+`run_r5fix_err.log`：
+
+- `:17-18`：启动初期仍有 `gs-display` 空显示和空 present；
+- `:388`：display live，失败标题恢复；
+- `:398`：`Dumped publogo at tick=224 hash=0x903dc03f`；
+- `:514`：`[CID1:Open] NOT FOUND: 'g/hk/movie/new_dolby_pl2.str'`；
+- `:588`：`pmode=0x8063 dispfb1=0x1070 display1=0x37f9ff0203228c`；
+- `:2182`：最终 `kicks=3324`，FPS 30。
+
+截图核对：
+
+- `shot_r5fix_46s_win.png`：1600×900，标题栏无 renderer failure，客户区可见 Sony Computer Entertainment Inc. Presents 画面；像素抽样在文字区域得到灰色值（如 `(800,430)=R63 G63 B63`），不是纯黑。
+- `shot_r5fix_62s_win.png`、`shot_r5fix_150s_win.png`：客户区为黑。
+
+因此，“46s 出现真实启动画面”有截图支持；“150s 已正常进入游戏”没有证据。
+
+### 3.4 帧转储不能作为黄金帧
+
+`frames/frame_publogo.png` 尺寸为 512×448，像素抽样基本为黑，仅底部有极暗蓝色区域（如 `(256,430)=R2 G2 B10`），与 46s 截图中的白色 Sony 文字不一致。可能原因包括转储时机、PSM/alpha 转换、帧缓冲地址或 dump 路径问题。
+
+因此该文件只能证明存在一次帧转储动作和 hash，不能作为“logo 画面正确”的黄金帧；视觉证据仍以整窗截图为准。
+
+---
+
+## 4. 遗留问题与风险分级
+
+| 级别 | 问题 | 影响 | 建议 |
+|---|---|---|---|
+| P1 | `ps2_runtime.cpp:4642` 的 `sceSifGetSreg` 仍读旧 `0x76A6C0` | 当前内联 getter 路径不受影响，但其他调用方可能再次读到错误 SREG | 改为 `ae3SregMirrorAddr()` 或删除失效 override |
+| P1/P2 | SG2 HLE 在首次 bind 时一次性注册；若真实 LLE 延迟加载成功，HLE call 分支可能覆盖 IOP | 当前 IRX 加载失败，未实证覆盖；但 LLE 兼容性存在时序风险 | IRX 加载成功后重评 canBind、注销 HLE，或 IOP handled 时禁止 HLE 覆盖 |
+| P2 | 缺失 `g/hk/movie/new_dolby_pl2.str`，46s 后黑屏 | 游戏可能停在视频/资源缺失阶段，不能宣称进入玩法 | 补资源、确认是否为预期光盘文件/路径大小写/重定向问题 |
+| P2 | SG2 HLE 音频调用无实际传输/发声证据 | 防死循环成立，但音频功能未验证 | 增加音频输出或 IOP 真实服务对照测试 |
+| P3 | `write128` 拆两次 64 位写非原子 | GS 寄存器模型下风险较低，但需硬件顺序/CSR 边界测试 | 保持现有拆分，补相邻寄存器写顺序测试 |
+| P3 | `[stall:gs]` 在 display 有效后仍输出，标签误导 | 影响日志判读，不影响运行 | 改名为状态快照或在有效 display 后降级 |
+| P3 | 无黄金帧、帧 hash 对比、CPU/DX11 双后端 compare、输入/玩法回归 | 无法证明后续渲染无回归 | 至少补 logo 帧 hash/像素对比和进入主菜单/玩法的短运行 |
+
+---
+
+## 5. 最终结论
+
+**第五轮针对“EE 死等、SREG31 不握手、GS 不 kick”的修复：条件通过。**
+
+已验证：
+
+1. 地址映射、反编译调用链、HLE 写入侧和运行时 `T31=1` 相互吻合；
+2. EE 越过 `0x1DC0F8` 轮询点，GS kick 从 0 增长到 3324；
+3. display 配置有效，失败标题可恢复，46s 截图有真实 Sony 启动画面；
+4. 新探针、恢复逻辑和 stall 诊断均已落盘并编入 21:15:50 exe；
+5. 构建无 warning/error。
+
+**但整体“ApeEscape3 已完整修复/可玩”仍不通过。** 当前只证明启动握手和 GS 显示管线推进到 logo/视频资源阶段；46s 后黑屏、缺失视频资源、音频 HLE 空转、SG2 延迟加载时序风险、SREG stub 残留和黄金帧缺失均未解决。对外交付口径应限定为：
+
+> 已修复 SREG 镜像错位导致的 EE 启动死等，并恢复 GS kick/display/启动画面；尚未证明游戏可进入主菜单、玩法或完整视频流程。
+
+---
+
+## 6. 增量补丁复核（21:33:25 exe）
+
+1. `ps2_runtime.cpp:4637-4655` 已改为 `ae3SregMirrorAddr() + reg*4`，并保留 `reg < 32` 与 `getMemPtr()` 空指针保护；旧硬编码地址已移除。
+2. `ae3SregMirrorAddr()`（`ae3_version_map.h:61-73`）使用函数内 `static const` 初始化，C++11 起初始化线程安全；运行期只读，无新增共享可变状态。
+3. 新 exe SHA256=`A33FD56FC9B365B22D9D70942684963EF7A78D1DE23F8A1BE089CC893168461E`，大小 `173,093,376`，时间 `21:33:25`；构建日志显示仅重编 `ps2_runtime.cpp` 后链接，0 warning/0 error。
+4. `run_r5final2_err.log:39,408,411,528,984` 与 `run_r5final3_err.log:409,412,473,531,670` 支持握手、display 恢复、logo 转储、缺视频资源和 kicks 增长。
+5. `shot_r5final3_66s_win.png` 目视确认 Sony 启动画面且标题无 `RENDERER FAILURE`；70s 后黑屏与缺失 movie 仍未解决。
+6. 结论不变：SREG stub 残留 P1 已闭环；启动/GS 子目标条件通过，整体可玩/完整渲染仍不通过。
+
+===== END FILE =====

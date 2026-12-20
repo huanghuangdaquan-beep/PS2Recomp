@@ -1,0 +1,747 @@
+﻿===== FILE: r10_b3_g2-0-hw_report.md | Size=63667 | Hash=9B0CFC85A9BE =====
+# B3 · G2-0-HW 静态审计报告（VU0/VU1、VIF0/VIF1 硬件语义；只读）
+
+- 子代理：#B3（战区 VU1/VIF）
+- 阶段：G2 · Step G2-0-HW（硬件语义静态审计；**只读，未改任何源码/CMake/测试/配置/默认开关，未编译、未实跑 exe**）
+- 取证时间：2026-12-18（UTC+8）；所有结论附 `文件:行号`；源码摘录为原文；日志摘录为原始行。
+- 裁决通道：按用户 17:25 直接指令，**Gemini 4 Neon 单通道**；GPT-6.1 Terra 停用，不以缺少 GPT 回执为阻塞。
+- 前序状态：G1-S1、G1-S2 均已通过；G1 Gate 终裁【通过 / 附条件放行进入 G2】（回执 `_diag\r10_deputy_g1-gate_reply_gemini.md`）。
+- 纪律红线：本步发现项只登记、不改源码；#15（VIF0 解包）编码修改待裁决后另行调度；生成代码 `generated/` 归 B5 分区，本步不深查。
+
+---
+
+## §1 基线锚点（本人当场只读命令实测）
+
+### 1.1 仓库与构建物
+
+- 仓库根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`；`zhz3` 根目录不是 git 仓库。
+- 父仓 HEAD：`cb0e586a498bfeb043decec257b64b5f9102ff4c`；`git status --porcelain` **17 行（6 ` M` + 11 `??`）**。
+- 子模块 `PS2Recomp` HEAD：`4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`；status **27 行（23 ` M` + 4 `??`）**。
+- exe：`build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`，173,209,600 B，mtime 2026-12-18 00:04:58，SHA256 `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（与 G1 基线一致）。
+- `ctest -N`：Total Tests: 0（仅表示本构建目录当次未注册 CTest 测试；不代表无测试源、不代表已有测试失败）。
+
+### 1.2 本步核查文件哈希（现场重算，与 G1 基线一致）
+
+| 文件（相对 `ps2xRuntime/src/lib/`） | bytes | SHA256 |
+|---|---:|---|
+| `ps2_vif1_interpreter.cpp` | 202147 | `243C3CD10EE2A96ED458B5DFE5183AC65077E10D785DDB4C2E24A12F81EBC520` |
+| `vu\vu1_func.inc` | 333774 | `51CB68BB1D4AC08F881D1EE60C220F45B7DEA29C06EFD46D876F4E0D866E7CDB` |
+| `vu\ps2_vu1_core.cpp` | 364186 | `18E290C5FBDBC6FABF7FDBF1D5BC602CA7313C0EE1F67E6BB9B43FC2C5C40788` |
+| `vu\ps2_vu1_upper.cpp` | 17893 | `809B254DCCDA00B82452FF9E03172EC6C2FEAD49FF8C4A12B95A7362AE211208` |
+| `vu\ps2_vu1_lower.cpp` | 28969 | `A5D5A71B7B7B744E35907DC561E442698B9A5308036F3CA30498E4F110BC5AC8` |
+| `vu\vu0_func.inc` | 57273 | `DC3AF9EC6BF194A5A74EE10D4C6D0F918B18E40C17B306C8C8570DF32BE5F8E5` |
+| `vu\vu0_fast.inc` | 85704 | `CC1BAF307B0F5905E2FDDEF77906520BA9AC0BE4FE5CDC2E088B026ACE52312B` |
+| `vu\vu1_hot_ops.h` | 24645 | `812906BC5E83918D19E821BCB0B0C839D7DAA5C60EC7BC9BF437A454C93F8D8A` |
+| `vu\vu1_native_hand.inc` | 109121 | `E5EEFEF0F2EC7138EFF0B71AFE1BB1454F8747F265B8C85A5D25CBC806242B02` |
+
+### 1.3 核查范围与未深核范围（如实声明）
+
+**已逐文件静态通读/定位核查**：
+- `ps2_vif1_interpreter.cpp`：命令分派两段（VIF0 段 `660-852`；VIF1 段 `2954-3204`）、VIF1 UNPACK 段 `3304-3707`。
+- `vu\ps2_vu1_upper.cpp`：全文 531 行（upper FMAC 族 + special 0x3C–0x3F + CLIP + 保留组）。
+- `vu\ps2_vu1_lower.cpp`：全文 789 行（lower 全部主操作码 + special 0x38–0x3F + ES 队列族 + RNG）。
+- `vu\ps2_vu1_core.cpp`：归一化 `1084-1127`、分支 VI 备份 `1134-1153`、目的掩码 `1155-1170`、FMAC 标志 `1172-1192`、队列 `1576-1764`、XGKICK `2519+`、主循环分支延迟槽消费 `6713-6758`。
+
+**未深核（本步不把其结论写成已证）**：
+- `vu\vu0_fast.inc` / `vu\vu0_func.inc`：VU0 走 SSE fast 解码 + 6 个热入口函数；未做逐指令语义对照（列为后续深核项，不是缺陷结论）。
+- `vu\vu1_native_hand.inc`：原生路径 per-load 处理表；与 `vu1_hot_ops.h` 内联算子、解释器语义的一致性未逐算子复核。
+- `vu\generated/`：归 B5 静态重编译链分区，本步不查。
+- ES 多项式系数（`vuEatan/vuEsin/vuEexp`，lower `13-66`）精度未对照真机/参考实现。
+
+---
+
+## §2 T1–T15 oracle 闭合状态（沿用 G1-S2 口径，本步未新增 oracle 来源）
+
+分级口径（同 S2 §6.3）：
+- **【oracle 支持】**：PS2Tek 图示/命令表已给确定语义，可逐位断言；
+- **【现状观测】**：仅记录仓库当前实现行为，未取得外部 oracle；
+- **【暂不能判通过】**：需参考实现/真机 oracle 后才能逐位验收，不写成已可判定。
+
+| 编号 | 格式/opcode | 闭合状态 | 判定要点（沿用 S2 §6.3，未改写期望） |
+|---|---|---|---|
+| T1 | S-32 `0x60` VN=0/VL=0 | 【oracle 支持】 | 标量 `0x44332211` 广播 x/y/z/w 四 lane；非连续多标量四分量 |
+| T2 | S-16 `0x61` USN=1 零扩展 | 【oracle 支持】 | 16 位 LE `0xFF7F` 零扩展 `0x0000FF7F` 后广播四 lane |
+| T3 | S-16 `0x61` USN=0 符号扩展 | 【oracle 支持】 | `0xFF80` 符号扩展 `0xFFFFFF80` 后广播四 lane（`int16_t`→`int32_t`） |
+| T4 | S-8 `0x62` USN=1 | 【暂不能判通过】 | PS2Tek S-8 正文为空；零扩展方向与未列 lane 处理待 oracle，不写成已验收 |
+| T5 | S-8 `0x62` USN=0 | 【暂不能判通过】 | `int8_t` 符号扩展待 oracle |
+| T6 | V4-8 `0x6E` 打包 8 位连续 | 【暂不能判通过】 | 连续打包解码；不得按 4 字节 stride 取数（仓库现状风险 R2） |
+| T7 | V4-16 `0x6D` 打包 16 位连续 | 【oracle 支持】 | x/y/z/w 各取 16 位符号扩展；stride=2 字节/组件（PS2Tek V4-16 图示） |
+| T8 | **V4-5 `0x6F/0x7F`** VN=3/VL=3 | 【暂不能判通过】 | 位布局/各 lane 结果/USN 是否适用均待权威参考实现或真机 oracle；**禁止以仓库内部假设（`776`/`781` 4×4/16-bit）写成期望** |
+| T9 | maskEnable（CMD bit4=1）V4-16 载体 | 【现状观测】 | spec=0 解码 / spec=1 row[f] / spec=2 col[c] / spec=3 保护保留旧值；VIF0 写块未读 mask/row/col（F3/F8）；四种 spec 选择语义部分待 oracle |
+| T10 | STCYCL 三分支 CL<WL / CL=WL / CL>WL | 【现状观测】+【暂不能判通过】 | §2.1 跨周期算例；仓库 VIF0/VIF1 两套算法并列；不可用槽位“保留旧值”在 oracle 前不得写成硬件预期；CL=0/WL=0 兜底另列 |
+| T11 | 窄格式边界（vl≠0 经当前写块可达性） | 【现状观测】 | 记录写块是否进入、目标是否更新、源字节是否消耗（对照 F1/F2）；不替硬件下结论 |
+| T12 | FLG/TOPS 偏移寻址 | 【oracle 支持·已闭合】 | PS2Tek《VIF Commands》：“bit 15 of IMMEDIATE is set, TOPS is added to the starting address. **This is only applicable for VIF1.**”；《IO Regs》`VIF1_TOPS 10003CC0h` 仅 VIF1，VIF0 无 TOPS 寄存器。详见 §11 |
+| T13 | 越界保护 | 【现状观测】+【暂不能判通过】 | 仓库 `destOff+16>PS2_VU0_DATA_SIZE` 跳过（`821-826`）；硬件越界规则待 oracle |
+| T14 | num=0 / 截断输入 | 【现状观测】+【暂不能判通过】 | `writeVectorCount=256`（`783`）；源不足跳过（`827`）；截断参考行为待 oracle |
+| T15 | STMOD / STROW / STCOL 行列状态 | 【现状观测】+【暂不能判通过】 | 仓库写块不读 mode/row/col（F7/F8）；参考语义（加法解压、行列常量填充）待 oracle；用例须记录执行后 row/col/mode 是否被改写 |
+
+### 2.1 T10 跨周期算例（CL=1, WL=2, count=3, 起始 destVec=0；V4-16 载体；不叠 mask）
+
+| 向量序号 | cyclePos | 仓库 VIF0：是否可用源 / 目标地址 | 仓库 VIF0：源指针是否前进 | 参考预期（待 oracle；PS2Tek 仅定性） |
+|---|---:|---|---|---|
+| i=0 | 0 | 可用；dest=0 | 前进，消耗 A | 目标 0 写 A 解码值；精确地址布局待 oracle |
+| i=1 | 1 | 不可用（`cyclePos>=CL=1`）；dest=1，`continue` 不写 | **不前进**，B 未消耗 | 该槽位目标保持旧值（保护/填充规则待 oracle）；落地址 1 还是回退到 0，待 oracle |
+| i=2 | 0 | 可用；dest=2 | 前进，消耗 B | 目标 2 写 B 解码值；按 VIF1 算法此处应回退到目标 0——两套算法地址冲突，待 oracle 裁决 |
+
+- 仓库 VIF0 源消耗：2 个向量（A、B），C 未用；目标写入 2 个槽位（地址 0、2）。
+- 分支对照：CL=WL 两算法一致（每向量目标 +1，无间隙）；CL<WL：VIF0 线性 `vuAddr+writeIndex`，VIF1 每 WL 后 `destVec+=(CL-WL)` 负偏移回退；CL>WL：两算法等价（每 WL 推进 cl-wl，回填间隙）。填充来源（row/col 常量）与 lane 选择待 oracle。
+
+### 2.2 闭合口径结论
+
+- 19:02 追加深核补入外部 oracle 条文（PS2Tek Commands / IO Regs / PS2SDK）：**5 条【oracle 支持】（T1/T2/T3/T7/T12）**，其余 10 条挂待 oracle 或现状观测；逐条依据见 §11。
+- T8（V4-5）位布局在已核权威资料（PS2Tek《VIF UNPACK》、PS2SDK `packet2_types.h`、本地 `tools/unpack_simd_test.cpp`）中无定论；B5 落地前必须取得 PCSX2/真机参考 oracle，禁止把代码内猜测写成期望。
+
+---
+
+## §3 分文件静态核查记录
+
+### 3.1 VIF0 UNPACK 段（`ps2_vif1_interpreter.cpp` `660-852`）——沿用台账 ID15，本步复核无新增写块缺陷
+
+**已证实实现事实（代码确实如此；行号复核与 S2 一致）**：
+
+| # | 事实 | 位置 | 原文要点 |
+|---|---|---|---|
+| F1 | 写入门禁带 `vl == 0u` 条件 | `807` | `if (m_vu0Data && pos + totalBytes <= sizeBytes && vl == 0u)` |
+| F2 | 源字节在写块之外照常消耗 | `843` | `pos += totalBytes;`（门禁不满足时也执行） |
+| F3 | STMASK 读入 `vif0_regs.mask`，写块未读取 | `711-717`（读）、`831-840`（写块） | 写块按 component 数覆写 lane，无 PROTECT/行常量/列常量判定 |
+| F4 | USN 位（`imm & 0x4000u`）VIF0 UNPACK 路径未读取；vl=0 也是 32 位裸拷贝 | `831-840` | 无 zeroExtend/sign-extend 分支 |
+| F5 | TOPS/FLG 偏移已实现 | `809-811` | `vuAddr=imm&0x3FFu`；FLG=1 叠加 `vif0_regs.tops&0x3FFu` |
+| F6 | 逐向量边界截断存在；无 VIF1 式跨度/越界显式检查与 fast/sync 分流 | `821-826`（截断）；对照 VIF1 `3369-3377` | 仅 `destOff+16>PS2_VU0_DATA_SIZE` 跳过 |
+| F7 | STMOD `vif0_regs.mode` 写块未参与计算 | `698`（写）；`758-847`（未读） | 加法解压模式未接入 |
+| F8 | STROW/STCOL 行列寄存器被捕获但写块未使用 | `723`（row）、`731`（col）；写块 `814-841` 未读 row/col | 对照 VIF1 act 表 `3460-3478`：spec=1 row[f]、spec=2 col[c]；VIF0 无此判定 |
+
+**条件性风险（当前门禁下不触发；写块扩展到窄格式才成立）**：
+- R1：窄格式不写目标 + 源字节仍消耗（F1 跳过写块、F2 仍消耗 `totalBytes`）。
+- R2：若沿用 `829/837` 写块处理窄格式，打包 stride 错位——`829` 按 `srcIndex*bytesPerVector` 取向量，`837` 每组件 `srcVec + c*4u` 取 4 字节；16/8/4 位打包在源向量内连续压缩，4 字节 stride 与打包布局不符。
+- R3：掩码语义缺失（对照 VIF1 按 mask 每分量 2 bit 判 PROTECT/row-const/col-const/DECODED）。
+- R4：USN 扩展缺失（窄格式路径未触发，条件性风险）。
+- R5：V4-5 位宽为代码内部假设（`776` `bitsPerComponent=(vn==3u)?4:16`、`781` `bitsPerVector=(vl==3u&&vn==3u)?16:(components*bitsPerComponent)`），**不得作为测试 oracle**。
+
+**MPG 独立路径（`735-757`）**：`737` 目标 `imm&0x1FFu`×8；`738` `num==0` 取 256 条；`741-750` 边界检查后 `memcpy` 到 `m_vu0Code` 并 `markVU0CodeModified()`；`753` `pos += mpgBytes`。MPG 写 VU0 指令内存，与 UNPACK 写数据内存独立；本步未在 MPG 路径发现同类 UNPACK 缺陷（G2 如修 MPG 须另立项核对）。
+
+### 3.2 VIF1 命令分派段（`2954-3204`）与 UNPACK 段（`3304-3707`）
+
+**分派命令覆盖（已核）**：NOP `2954-2956`；STCYCL `2958-2962`（`vif1_regs.cycle=imm`，CL 低 8/WL 高 8）；OFFSET `2963-2972`；BASE `2973-2979`；ITOP `2980-2985`（`itops=imm&0x3FFu`）；STMOD `2986-2991`（`mode=imm&3u`）；MSKPATH3 `2992-3008`；MARK `3009-3035`；FLUSHE/FLUSH/FLUSHA `3037-3041`；MPG `3189-3204`；STMASK `3156-3166`；STROW `3167-3177`；STCOL `3178-3188`。
+
+**UNPACK 段关键参数（已核行号）**：
+- `3310` `vn=(opcode>>2)&3`；`3311` `vl=opcode&3`；`3312` `maskEnable=(opcode&0x10u)!=0`；`3313` `components=vn+1`。
+- 位宽 `3315-3331`：vl=0→32，vl=1→16，vl=2→8，vl=3→`(vn==3)?4:16`（同 VIF0 内部假设，待 oracle）；`3332` `bitsPerVector`；`3333` `bytesPerVector=(bitsPerVector+7)/8`。
+- `3335` `writeVectorCount=(num==0)?256:num`；`3338-3339` CL/WL 取自 `vif1_regs.cycle`；`3340-3348` CL/WL 兜底（CL=WL=0 → 1/1；WL=0 → 1）。
+- `3352-3360` 源向量折算：`cl<wl` 时 `sourceVectorCount=fullBlocks*cl+remainder`；`3362-3363` `totalBytes` 4 字节对齐；`3365-3367` TOPS/FLG 偏移；`3369-3371` 跨度/范围检查；`3372-3374` fast path 条件；`3376` `skipUnpack=movieKickNative`；`3377` `syncUnpack`；`3378-3379` `vpDrain(4)`；`3408` `zeroExtend=(imm&0x4000u)!=0`。
+
+**act 表（`3457-3485`，VIF1 已接入 mask/row/col，与 VIF0 不同）**：
+```cpp
+uint32_t spec = maskEnable ? ((vif1_regs.mask >> (((c * 4u) + f) * 2u)) & 0x3u) : 0u;
+if (spec == 3u || (spec == 0u && vn != 0u && f >= static_cast<uint32_t>(components))) {
+    act[c][f] = ACT_PROTECT;
+} else if (spec == 1u) {
+    act[c][f] = ACT_CONST; constVal[c][f] = vif1_regs.row[f];
+} else if (spec == 2u) {
+    act[c][f] = ACT_CONST; constVal[c][f] = vif1_regs.col[c];
+} else {
+    act[c][f] = ACT_DECODED;
+}
+```
+- `3460` spec 从 `vif1_regs.mask` 每分量 2 bit 提取；`3461` 未列 lane（vn<3 且 f>=components）判 PROTECT；`3466` spec=1 取 row[f]；`3471` spec=2 取 col[c]。
+- `3457` `maxC=min(wl,4)`；`3480-3485` c>=maxC 复制 `act[3]`（见 §4 HW-B3-04）。
+
+**fast path（`3491-3571`）**：S-8 标量广播 `3497-3506`；V4-8 连续 4 字节 `3511-3523`；S-16 广播 `3531-3542`；V4-16 连续 8 字节 `3547-3557`；S-32 广播 `3565-3569`；V4-32 memcpy `3571`。V2/V3 无 fast 分支，落通用循环。
+
+**通用循环（`3609-3707`，已核）**：
+- `3612-3691`：vl=2（8 位）/vl=1（16 位）按 `zeroExtend` 分流零扩展/`int8_t`/`int16_t` 符号扩展；vl=0 裸 32 位；S 系列广播、V 系列按分量取数。
+- `3693` `c = (cyclePos > 3u) ? 3u : cyclePos;`
+- `3696-3699`：DECODED 写 decoded；CONST 写 constVal；PROTECT 不写（保留目标原值）。
+- `3701` `srcPtr += bytesPerVector;`（每槽无条件推进，见 §4 HW-B3-02）。
+- `3702-3707`：`cyclePos++`、`destVec++`；`cyclePos==wl` 时 `cyclePos=0`、`destVec += (cl - wl)`。
+- 门禁整体在 `3440`：`m_vu1Data && (totalBytes>0 || cl==0u) && pos+totalBytes<=sizeBytes`；循环内无 sourceAvailable 闸门。
+
+### 3.3 VU1 Upper（`ps2_vu1_upper.cpp` 全文）
+
+**分派结构**：`op = instr & 0x3F`（`41`）；normal group `0x00-0x2F`；special `0x3C-0x3F`（`262-265`）；保留组 `0x30-0x33` 与 default 走 `reportReservedInstruction`（`517-519`、`527-529`）。
+
+**已核语义点**：
+- FMAC 族（ADDbc/SUBbc/MADDbc/MSUBbc/MAXbc/MINbc/MULbc/MADD/MSUB/ADDA/MADDA/MULA/SUBA/OPMULA 等）经 `applyFmacDest`/`applyDest`/`applyFmacDestAcc` 写目的寄存器；MAC/flag 由 `updateFmacFlags`（core `1172-1192`）处理。
+- 操作数归一化 `47-52`：vs/vt/acc 逐 lane `normalizeOperand`；Q/I 仅 `qUsed/iUsed` 选择的族读取（`60-72`）；未用 Q/I 跳归一化为代码内 fast 口径（注释 `11-14`：归一化为纯位变换，未用值不影响结果/标志/内存写）。
+- CLIP `410-441`：从 `vf[ft][3]` 取阈值位模式；`exceedsClipPlane` 逐 lane 比较符号位+指数；`queueClip(flags)`（`439`）。阈值极限值 `(wBits&0x7F800000)!=0 ? wBits&0x7FFFFFFF : 0x007FFFFF`（`414`），待 oracle 复核。
+- OPMULA `507-513`：`result[0]=vs[1]*vt[2]`、`result[1]=vs[2]*vt[0]`、`result[2]=vs[0]*vt[1]`、`result[3]=0.0f`；W lane 置 0 与 PS2 参考一致（待 oracle 终核）。
+- 转换族 ITOF0/4/12/15、FTOI0/4/12/15 在分派内；`vuFloatToInt` `20-28` 夹到 int32 边界。
+- 保留组上报机制存在（`reportReservedInstruction(true, instr)`），**未见静默丢弃未知 upper 指令**。
+
+### 3.4 VU1 Lower（`ps2_vu1_lower.cpp` 全文）
+
+**已核主操作码**：LQ `84`、SQ `100`、ILW `116`、ISW `142`、IADDIU `158`、ISUBIU `167`；FCEQ `176`、FCSET `183`、FCAND `188`、FCOR `195`、FSEQ `202`、FSSET `210`、FSAND `216`、FSOR `224`、FMEQ `232`、FMAND `240`、FMOR `248`、FCGET `256`；B `263`、BAL `272`、JR `284`、JALR `293`；IBEQ/IBNE/IBLTZ/IBGTZ/IBLEZ/IBGEZ `305-384`；lower1 special `386` 起：IADD/ISUB/IADDI/IAND/IOR `398-419`；MOVE `430`、MR32 `437`；LQI/SQI `443-469`、LQD/SQD `471-497`；DIV `499`、SQRT `523`、RSQRT `531`；WAITQ `554`；MTIR `556`、MFIR `567`；ILWR `578`、ISWR `600`；RNEXT `613`、RGET `625`、RINIT `633`、RXOR `641`；MFP `649`、XTOP `655`、XITOP `661`、XGKICK `667`；ESADD/ERSADD/ELENG/ERLENG/EATANxy/EATANxz/ESUM/ERSQRT/ESQRT/ESIN/ERCPR/WAITP/EATAN/EEXP `670-774`。
+
+**已核流水/状态点**：
+- 分支：B/BAL/JR/JALR/条件分支置 `branchPending/branchTarget/branchDelay=1`；目标 `pc+8+imm*8`（1 条延迟槽）。主循环消费见 §3.5。
+- LQ/SQ/ILW/ISW/ILWR/ISWR 地址：`((vi[is]+imm)*16)`，`addr &= (dataSize-1)`，`addr+16<=dataSize` 检查（LQ `90-92`、ILW `122-124`、ILWR `580-582`）。
+- ES 队列族：结果经 `queueQ`/`queueP` 入队，延迟编号（DIV/RSQRT/SQRT 等）由 core `m_fdiv`/`m_efu` 就绪周期管理。
+- RNG：`r` 23 位浮点；RNEXT LFSR 多项式待对照 PS2 RNG（观察项，未单列缺陷）。
+- 比较指令（FCEQ/FCAND/FCOR 等）操作 `clip` 状态位；`1 != 0` 为恒真死代码残留（`176` 附近），不影响结果路径，记录为代码整洁项，不计缺陷。
+
+### 3.5 VU1 Core（`ps2_vu1_core.cpp`）——流水/延迟槽/标志队列模型
+
+**归一化与目的掩码**：
+- `normalizeOperand` `1084-1099`：次正规数（exponent==0）清尾数保留符号；NaN/Inf（exponent==0xFF）归 `0x7F7FFFFF` 保留符号。
+- `normalizeResult` `1101-1127`：laneFlags 位 0=零、位 1=符号、位 2=次正规、位 3=无穷；次正规/无穷归一化位模式。
+- `applyDest` `1155-1165`：dest 位掩码 x=8/y=4/z=2/w=1，按位写 lane。
+- `microAddressMask` `1129-1132`：VU1 `0x3FFF`、VU0 `0x0FFF`。
+- `readBranchVi` `1134-1144` / `recordViWriteForBranch` `1146-1153`：延迟槽内写 VI 不影响分支比较（分支备份机制）。
+
+**队列模型（已核）**：
+- `applyFmacDest` `1576-1582` / `applyFmacDestAcc` `1584-1590`：先 `normalizeFmacResult`，再 `updateFmacFlags`，最后写目的/ACC。
+- `queueFsset` `1592-1631`：fast mode 直接落地；`s_vuImmFlags` 路径 undo 同对抑制 FMAC 状态写；否则入 `m_flagPipeline`，`readyCycle=m_cycle+kFmacLatency`。
+- `queueClip` `1633-1661`：`m_workingClip=((m_workingClip<<6)|(clip&0x3F))&0xFFFFFF`；同对抑制/排队。
+- `queueFcset` `1663-1697`：替换同对 CLIP 写；入 flag pipeline。
+- `queueQ` `1699-1714`：fast mode 直接写 Q 与 status[3:0]/[9:6]；否则 `m_fdiv.valid=true`、`readyCycle=m_cycle+latency`。
+- `queueP` `1716-1738`：fast mode 直接写 P；否则入 `m_efu`，`m_efuResourceReady=m_cycle+latency-1`（EFU 吞吐比结果可见短 1 周期，注释 `1732-1733`）。
+- `queueStore` `1740-1764+`：探针记录后经存储队列落地（延迟 1 周期，`1996`）。
+
+**主循环分支延迟槽消费（`6713-6758`，已核）**：
+```cpp
+uint32_t nextPc = m_state.pc + 8u;
+if (nextPc >= codeSize) nextPc = 0u;
+m_state.pc = nextPc;
+if (m_state.branchPending) {
+    if (m_state.branchDelay == 0u) {
+        m_state.pc = m_state.branchTarget & microAddressMask();
+        m_state.branchPending = false;
+    } else {
+        --m_state.branchDelay;
+    }
+}
+```
+- 每周期 PC += 8；分支待决时：`branchDelay==0` 跳 `branchTarget`，否则 `--branchDelay`（1 条延迟槽后跳转）。与 PS2 VU 1 周期延迟槽口径一致（待 oracle 终核）。
+- D/T bit 停机：`haltBranch` 时置 `haltAfterDelaySlot=true`，延迟槽后停（`6753-6757`）；非分支 halt 当周期停（`6745-6750`）；E-bit 下次循环停（`6751-6752`）。
+- VI 写延迟队列 `queueViWrite`（`6699`）；`delaysNextBranchRead` 时记分支备份（`6704-6705`）。
+- 就绪检查 `2142-2166`：`m_fdiv.valid` / `m_efu[].valid` 按 `readyCycle<=m_cycle` 落地；NR（下一个就绪周期）用于调度。
+
+### 3.6 线程归属与 waitTicks 索引 3 / producer_blocks（沿用 G1-S2 §4，本步无新代码证据）
+
+- 四线程身份：Vif1Worker（`ps2_memory.cpp:1059-1062`）、Dma1Copier（`1203-1206`，非 GS 线程）、GsWorker（`ps2_gif_arbiter.cpp:298-300`，启动 `585-592`）、EE GameThread（`ps2_runtime.cpp:9234-9236`）。
+- `g_waitTicks[8]`：索引 0/1/2 主归 EE 主线程；4/6 属 Vif1Worker；**索引 3 `gs_backpressure` 与 `producer_blocks` 生产者混合、待核实**（可能 EE/Vif1Worker 聚合）。
+- 归因红线：跨线程时间不可相加；busy ≠ GPU 满载；索引 3 / `producer_blocks` 在 G2 线程 ID/时间线核实前不归因到单一线程。本步静态审计未取得新的线程 ID 采样证据。
+
+---
+
+## §4 新增缺陷表（HW-B3-NN，统一格式）
+
+> 风险等级口径：高=已证实语义错误且当前游戏可能命中；中=语义缺失/口径存疑，命中未验证或待 oracle；低=观察项/近似/整洁项，待 oracle 或后续深核。
+> 纪律：以下条目**均未在本步改源码**；修复方案须经裁决后另行调度。每条给出源码行号可定位；未证项明确标注。
+
+### HW-B3-01 ｜ VIF0/VIF1 FLUSHE/FLUSH/FLUSHA 无等待/排空/同步语义
+
+- **文件:行号**：`ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp` —— VIF0 段 `707-710`；VIF1 段 `3037-3041`。
+- **源码原文摘录**（两段同构）：
+  ```cpp
+  else if (opcode == VIF_FLUSHE || opcode == VIF_FLUSH || opcode == VIF_FLUSHA)
+  {
+      if (vu3dProbe) recordEpEvent("FLUSH op=0x%02X", opcode);
+      continue;
+  }
+  ```
+- **证据/推导**：PS2 硬件 FLUSH=停止 VU 并清空指令队列；FLUSHE=FLUSH 后等待 VU 暂停；FLUSHA=排空全部 VU1 队列并等待。两处分派仅记录探针事件即 `continue`：未等待 VU/未排空 VIF 命令流、未同步 producer 与消费者。外部参考：PS2Tek《VIF Commands》FLUSH/FLUSHE/FLUSHA 语义（https://israpps.github.io/ps2tek/PS2/VIF/Commands.html ）。
+- **影响**：若游戏在穿插 FLUSH 后立即写矩阵/顶点数据，VIF 可能在 VU 队列未排空时继续打包，造成后续 GS 数据错位；当前游戏是否命中 FLUSH 路径**未验证**（日志探针缺口存在，absence of log ≠ absence of payload）。
+- **风险等级**：中（语义缺失；命中未验证）。
+- **建议修法**：对照 PCSX2/PS2Tek 实现 FLUSH 等待语义；VIF1 worker 侧确保命令排空后再提交；不得简单加忙等；改动须经裁决。
+- **是否需复现/复现方式**：是。构造含 FLUSH 的 VIF 包，对照 VU 数据/GS 结果；真机或参考实现快照对照。
+- **与既有 28 条是否重复**：不重复。ID15 为 VIF0 UNPACK 写块门禁；本条为 FLUSH 同步命令语义缺失。
+
+### HW-B3-02 ｜ VIF1 通用循环 PROTECT/CONST 槽仍推进源指针，与 cl<wl 源向量折算口径可能不一致
+
+- **文件:行号**：`ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp` —— 源折算 `3352-3360`；通用循环 `3609-3707`；源指针推进 `3701`。
+- **源码原文摘录**：
+  ```cpp
+  uint32_t sourceVectorCount = writeVectorCount;
+  if (cl < wl) {
+      const uint32_t fullBlocks = writeVectorCount / wl;
+      uint32_t remainder = writeVectorCount % wl;
+      if (remainder > cl) remainder = cl;
+      sourceVectorCount = fullBlocks * cl + remainder;
+  }
+  ...
+  for (uint32_t i = 0; i < writeVectorCount; ++i) {
+      ...
+      srcPtr += bytesPerVector;   // 3701：每槽无条件推进
+  }
+  ```
+- **证据/推导**：循环按 `writeVectorCount` 遍历，每槽无条件 `srcPtr += bytesPerVector`；但源向量数在 `cl<wl` 时已折算为 `fullBlocks*cl+remainder`。按 PS2 参考语义，PROTECT 槽（不消耗源）与 CONST 槽（不消耗源）不应前移源指针；当前实现前移，可能造成后续向量错位解码。`cl<wl` 下 PROTECT/CONST 槽的源消耗规则**待 oracle**（PS2Tek 仅定性“跳过/填充写”，未给逐槽源消耗）。
+- **影响**：`cl<wl` + mask 保护/常量槽时，后续向量解码错位；静态不能判当前游戏命中。
+- **风险等级**：中（待 oracle）。
+- **建议修法**：oracle 闭合后按硬件规则决定 PROTECT/CONST 槽是否消耗源；必要时源指针仅在 DECODED 槽推进。
+- **是否需复现/复现方式**：是。构造 `cl<wl` + mask spec=3/1/2 用例，对照参考实现解码结果与命令流偏移。
+- **与既有 28 条是否重复**：不重复。ID15 是 VIF0 写块门禁；本条是 VIF1 循环源消耗口径。
+
+### HW-B3-03 ｜ ⚠ 定性已被 §10.3 / §11.1 反转取代（旧档留档）：VI 为 16 位硬件寄存器，16 位截断方向正确；以下"32 位整数参考语义/高 16 位丢失"前提不成立，以 §10.3 为准
+
+### HW-B3-03（旧档）｜ VU1 VI 寄存器多处按 16 位截断/符号扩展，与 32 位整数参考语义可能不符
+
+- **文件:行号**：`ps2xRuntime/src/lib/vu/ps2_vu1_lower.cpp` —— ILW `138`；ISW `152`；IADDIU `164`；ISUBIU `173`；MTIR `564`；MFIR `570`；ILWR `580`/`596`；ISWR `602`。
+- **源码原文摘录**：
+  ```cpp
+  m_state.vi[it] = (int32_t)(int16_t)(v & 0xFFFF);              // 138 ILW
+  const uint32_t val = (uint32_t)(uint16_t)(m_state.vi[it] & 0xFFFF); // 152 ISW
+  m_state.vi[it] = (int16_t)(m_state.vi[is] + imm);             // 164 IADDIU
+  m_state.vi[it] = (int16_t)(m_state.vi[is] - imm);             // 173 ISUBIU
+  m_state.vi[viT] = (int32_t)(int16_t)(fval & 0xFFFF);         // 564 MTIR
+  int32_t val = (int32_t)(int16_t)(m_state.vi[viS] & 0xFFFF); // 570 MFIR
+  uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viS]) * 16u; // 580 ILWR
+  ```
+- **证据/推导**：PS2 VU VI 为 32 位整数；ILW/ISW 搬运 32 位字，IADDIU/ISUBIU 做 32 位加/减，MTIR/MFIR 在 32 位浮点位模式与整数间转换。当前实现多处取低 16 位符号扩展或 16 位无截断，高 16 位丢失。VI 位宽与各指令截断口径**待 oracle**（PCSX2 源码/PS2Tek）终核；在 oracle 闭合前不把现状写成已符合硬件语义。
+- **影响**：若游戏用 VI 做 >32767 的地址/计数/索引，高 16 位丢失将导致内存访问错位或整数溢出回绕；静态未验证游戏命中。
+- **风险等级**：中（待 oracle；若 32 位口径经 oracle 确认，本条升为高）。
+- **建议修法**：oracle 闭合后统一 VI 32 位口径；ILW/ISW 搬运全 32 位，IADDIU/ISUBIU 不截断 16 位，MTIR/MFIR 全 32 位位模式转换。
+- **是否需复现/复现方式**：是。构造 VI 大值（`0x80000000`、`0x7FFFFFFF`、`0x00010000`）过 ILW→ISW/IADDIU 链，对照参考实现。
+- **与既有 28 条是否重复**：不重复。ID01 为 EE BEQL 延迟槽（B5 分区）；本条为 VU1 VI 位宽/截断。
+
+### HW-B3-04 ｜ VIF1 act 表 wl>3 时 lane 索引 4+ 复用 c=3 行（观察项，待 oracle）
+
+- **文件:行号**：`ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp` —— act 表 `3457-3485`；循环 lane 映射 `3693`。
+- **源码原文摘录**：
+  ```cpp
+  const uint32_t maxC = std::min<uint32_t>(wl, 4u);
+  for (uint32_t c = 0u; c < maxC; ++c) { ... }
+  for (uint32_t c = maxC; c < 4u; ++c) {
+      act[c][f] = act[3][f]; constVal[c][f] = constVal[3][f];
+  }
+  ...
+  const uint32_t c = (cyclePos > 3u) ? 3u : cyclePos;   // 3693
+  ```
+- **证据/推导**：PS2 VIF mask 每分量 2 bit，mask 表仅 4 行（lane 0..3）；当 STCYCL WL>3，cyclePos 4+ 在库内映射到 c=3。硬件在 WL>3 时 mask 选择行为待 oracle；当前实现是安全近似还是错位需对照参考实现。
+- **影响**：WL>3 少见；若硬件按 4 lane 掩码复用则现状一致，否则保护/常量槽错位。
+- **风险等级**：低（WL>3 少见；待 oracle）。
+- **建议修法**：oracle 闭合；若硬件同样按 4 lane 掩码复用，记录为现状一致。
+- **是否需复现/复现方式**：是（低优先）。WL=5 + mask 全 0/全 3 用例对照参考实现。
+- **与既有 28 条是否重复**：不重复。
+
+### HW-B3-05 ｜ WAITQ 空过；Q/EFU 等待由后续队列 readyCycle 阻塞实现（观察项，待流水时序核对）
+
+- **文件:行号**：`vu\ps2_vu1_lower.cpp` `554-555`；core `queueQ` `1699-1714`、`queueP` `1716-1738`、就绪检查 `2142-2166`。
+- **源码原文摘录**：
+  ```cpp
+  case 0x3B: // WAITQ
+      return;
+  ```
+- **证据/推导**：WAITQ 指令本身 `return`；Q/EFU 结果在后续读指令经 `readyCycle` 阻塞落地。PS2 WAITQ 等待除法/平方根结果就绪；当前模型靠队列就绪检查兜底，未显式建模 WAITQ 占用周期。WAITQ 与 Q 延迟的时序口径**待 oracle**。
+- **影响**：流水时序精度可能偏差；在解释器串行模型下，队列 readyCycle 已兜底读未就绪结果，画面错位风险低。
+- **风险等级**：低（队列模型兜底；时序精度待核）。
+- **建议修法**：oracle 核对 WAITQ 与 Q 延迟；必要时在 WAITQ 上按 `m_fdiv.readyCycle` 阻塞。
+- **是否需复现/复现方式**：是（低优先）。DIV/RSQRT 后紧跟读 Q 的指令序列对照参考实现。
+- **与既有 28 条是否重复**：不重复。
+
+### HW-B3-06 ｜ Upper 双层 switch 中 op=0x30 在 normal 组被当 NOP，外层 0x30-0x33 分支为死代码（结构观察项）
+
+- **文件:行号**：`vu\ps2_vu1_upper.cpp` —— 内层 `514-520`；外层 `523-529`。
+- **源码原文摘录**：
+  ```cpp
+  case 0x2F:
+  case 0x30: // NOP
+      return;
+  default:
+      reportReservedInstruction(true, instr);
+      return;
+  }
+  ...
+  case 0x30:
+  case 0x31:
+  case 0x32:
+  case 0x33:
+  default:
+      reportReservedInstruction(true, instr);
+      return;
+  }
+  ```
+- **证据/推导**：0x30 normal 与 special 归属口径待 oracle；当前 0x30 恒走内层 NOP，外层 0x30 不可达（死代码）。reserved 上报机制存在，未见静默丢弃未知 upper 指令。
+- **影响**：若 0x30 在硬件属于某 special 指令，现状按 NOP 处理可能漏执行；待 oracle 确认。
+- **风险等级**：低（结构观察；语义待 oracle）。
+- **建议修法**：oracle 确认 0x30..0x33 指令归属；清理死代码或补齐分派。
+- **是否需复现/复现方式**：是（低优先）。对照 PCSX2 upper 指令表核对 0x30-0x33。
+- **与既有 28 条是否重复**：不重复。
+
+---
+
+## §5 已核对无缺陷的语义点（避免误报）
+
+1. **分支延迟槽 1 条**：core `6718-6730` 模型；延迟槽内写 VI 备份机制 `1134-1153`；D/T bit 延迟槽后停 `6753-6757`。
+2. **FMAC 标志/排队**：`applyFmacDest`/`applyFmacDestAcc` 经 `normalizeFmacResult` + `updateFmacFlags` 写目的/ACC；flag/Q/P 队列同对抑制与延迟落地（core `1576-1738`）。
+3. **归一化**：次正规/NaN/Inf 位模式处理（`1084-1127`）；操作数未用即跳归一化为纯位变换 fast 口径（upper `11-14`、`47-52`）。
+4. **VIF1 符号/零扩展接入**：8/16 位按 `zeroExtend` 分流（`3612-3679`）；mask/row/col act 表接入（`3460-3478`）。
+5. **MPG 独立路径**：写 VU1/VU0 指令内存，边界检查后 memcpy（`3189-3204`、`735-757`），与 UNPACK 写数据内存独立。
+6. **保留指令上报**：upper/lower 未知 opcode 走 `reportReservedInstruction`，未见静默丢弃。
+7. **XGKICK 入口**：core `2519+` 按 `qwordAddress` 入队；`xgkick.active` 周期信用推进 `2297`。
+
+---
+
+## §6 未决项与后续阻塞（G2 跟踪）
+
+1. **VIF0 游戏命中状态未验证**：日志探针缺口存在；需 VIF0 注入测试/真机对照（沿用 S2 §3.3）。
+2. **T8（V4-5 `0x6F/7F`）位布局无权威定论**：测试规格挂起待 oracle；禁止以仓库内部假设填充期望。
+3. **HW-B3-01/02 语义待 oracle；HW-B3-03 已按 oracle 反转**：FLUSH 等待、cl<wl 源消耗仍须 PCSX2/真机闭合；VI 位宽经 PS2Tek/官方手册确认为 16 位（§10.3），原"32 位口径"假设撤销，剩余边界疑点待核。最新状态以 §10/§12 为准。
+4. **索引 3 / `producer_blocks` 生产者构成**：待 G2 线程 ID/时间线核实；本步不归因到单一线程。
+5. **VU0 fast 路径未逐指令对照**：`vu0_fast.inc`/`vu0_func.inc` 列为后续深核项；`vu1_native_hand.inc` 与解释器/hot_ops 一致性未逐算子复核。
+6. **ES 多项式系数精度**（lower `13-66`）未对照真机/参考实现。
+7. **#15 编码修改待裁决后另行调度**：本步未改任何源码；VIF0 解包修复方案须经 Gemini 批准后实施。
+
+---
+
+## §7 参考出处与可复核性
+
+### 7.1 外部参考（可定位出处）
+
+- PS2Tek · VIF UNPACK（格式表/opcode/USN/FLG/掩码位说明）：https://israpps.github.io/ps2tek/PS2/VIF/UNPACK.html
+- PS2Tek · VIF Commands（STCYCL/STMASK/STROW/STCOL/FLUSH 语义）：https://israpps.github.io/ps2tek/PS2/VIF/Commands.html
+- PS2SDK · packet2_types.h `UnpackMode` 枚举：https://akuhak.github.io/ps2sdk/group__packet2__types.html
+- PS2Tek · VIF IO Registers（TOPS/BASE/OFST 仅 VIF1；CYCLE/MODE/MASK/RN/CN）：https://israpps.github.io/ps2tek/PS2/VIF/IO_Regs.html
+- PS2Tek · VU Registers（VI 16 位×16；MAC/Clip/Status flag 格式）：https://israpps.github.io/ps2tek/PS2/VU/registers.html
+- PCSX2 1.6.0 `VU1microInterp.cpp`（Debian sources，线程/分支结构旁证；指令语义以 PS2Tek/手册为准）。
+- 注：外部文档未覆盖的边界语义，本步一律标待验证，不以代码相似性反推硬件正确。
+
+### 7.2 内部源码证据（文件:行号，G2-0 只读）
+
+- VIF0：重载 `648-658`/`660-852`；命令解码 `666-675`；UNPACK `758-847`；门禁 `807`；源消耗 `843`；MASK 读 `711-717`；mode 写 `698`；row `723`、col `731`；TOPS `809-811`；边界截断 `821-826`；MPG `735-757`。
+- VIF1：maskEnable `3312`；zeroExtend `3408`；act 表 `3460-3478`；fast path `3491-3571`；通用循环 `3609-3707`；FLUSH 分派 `3037-3041`。
+- VU1 upper：归一化 `47-52`；CLIP `410-441`；OPMULA `507-513`；保留组 `517-529`。
+- VU1 lower：LQ `84`、ILW `116`、ISW `142`、IADDIU `158`、分支 `263-384`、MTIR `556`、MFIR `567`、ILWR `578`、WAITQ `554`、ES 族 `670-774`；多项式 `13-66`。
+- VU1 core：归一化 `1084-1127`；分支备份 `1134-1153`；目的掩码 `1155-1170`；队列 `1576-1764`；延迟槽消费 `6713-6758`；就绪检查 `2142-2166`。
+- 线程：`ps2_memory.cpp` Vif1Worker `1059-1062`、Dma1Copier `1203-1206`；arbiter GsWorker `298-300`；EE GameThread `ps2_runtime.cpp:9234-9236`。
+
+### 7.3 台账与前序回执
+
+- 台账 `_diag\r10_issue_ledger.md`（28 条；ID15=VIF0 解包）。
+- G1-S2 证据 `_diag\r10_b3_g1-s2_evidence_v2.md`（T1–T15 规格、F1–F8/R1–R5、线程归属、VU1 约束）。
+- G1 Gate 终裁回执 `_diag\r10_deputy_g1-gate_reply_gemini.md`（【通过 / 附条件放行进入 G2】）。
+
+---
+
+---
+
+## §8 首轮提交回执核验记录（2026-12-18 18:32:29）
+
+- 提交方式：`_diag\r10_b3_g2-0-hw_launch.ps1` → `r10_ask_commanders.ps1 -Agent B3 -Step g2-0-hw`，默认 Gemini-only（未传 `-IncludeGpt`、未调用 chatgpt-web-mcp、未碰 gpt.lock）。
+- 回执：`_diag\r10_b3_g2-0-hw_reply_gemini.md`，223 B，wrapper 退出码 **2**，`gemini=False`（attempt=3 exit=1 len=223，身份/完成/格式检查失败）。
+- 回执原文逐字：
+  ```
+  生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+  WebChannel 会话已建立并关闭 (SID=mbP-bv...hDTQ)
+  执行阶段: FAILED
+  服务端错误:
+    - code=1060 message=Precondition check failed.
+  ```
+- 四项有效判据核验（对照计划 §二 口径）：
+  1. `实际响应模型: 4 Neon`：**未命中**（第 1 行为 `模型=4 Neon (pro)`，非判据字段名）。
+  2. `ROUTED -> STREAMING -> COMPLETED`：**未命中**（`执行阶段: FAILED`）。
+  3. `模型输出:` 非空：**未命中**（无 `模型输出:` 段）。
+  4. `conversationId=c_...`：**未命中**（回执仅 SID，无 conversationId）。
+- 判定：**未放行**。失败原因为服务端错误 `code=1060 Precondition check failed`，非正文打回。
+- 旁证（通道侧故障，非本代理正文问题）：comm log 同时段 B1R 18:23:47、B2 18:25:45、B5 18:27:30、B4R 18:29:14、B1R 18:30:51、C1 18:36:44、DIAGTEST 18:37:45（纯 G2-PING 诊断，无业务正文）均为同一 `exit=1 len=223` / 1060；18:18–18:20 B5/B1R/C1 曾成功。判断为 webchannel 通道前置条件间歇/整体故障，与本步 prompt 内容无关。
+- 待办：通道恢复后由调度方重跑同一 `_diag\r10_b3_g2-0-hw_launch.ps1`（报告/prompt/文件清单已就绪，未改源码）；本步不绕过、不手改会话/锁、不重试到耗尽为止。
+
+---
+
+## §9 19:02 追加深核记录（只读；不依赖 Gemini 通道的工作）
+
+> 通道状态：`r10_gemini_watch.log` 19:04:45 仍 DOWN（`code=1060 Precondition check failed`）。按副总控官 19:02 令：不重试刷屏、不换号、不改 agx 配置、不把 1060 当通过；本章节为不依赖通道的静态排查与补丁草案，**未改业务源码**。
+
+### 9.1 VU0 fast 路径（`vu0_fast.inc` / `vu0_func.inc`）——分类器白名单与回退闭环已核
+
+**分类器白名单（`vu0_fast.inc`）**：
+- Upper `decodeSupportedUpper` `202-256`：白名单 opcode 仅 0x1C/1E/20-27/29/2A 等 FMAC/BC 族；`default: return false`（`244`）。
+- Upper resolved `decodeSupportedUpperResolved` `260-322`：CLIP 与 BC 族映射；`default: return false`（`320`）。
+- Lower `decodeSupportedLower` `336-425`：白名单 NOP `341`、IADDIU `353`、FCGET `359`、JR `363`、JALR `367`、IBEQ `372`、IBNE `378`、IAND/IOR `386-400`、DIV/RSQRT `405-413`、WAITQ `414-418`；未匹配 `return false`（`420`、`423`）。
+- `isLowerNoop` `187-200`：NOP 与 dest 掩码 0 的 MOVE 判空操作。
+
+**回退闭环（已核）**：调用方 `ps2_runtime.cpp:6397-6475`——`6408 if (fastProg)` 走 `vu0fast::executeFast`，否则 `6416 m_vu0.execute` 通用解释器；`6436/6457` 两分支同构（checkOn/fastOn），`fastProg==nullptr` 落 else 通用路径；分类器未覆盖的指令由 `return false` 拦截，不进入 fast 执行器，**无静默跳过**。fast 开关 `PS2X_VU0_FAST`（=0 恢复通用），校验开关 `PS2X_VU0_FAST_CHECK`（`161-166`）。
+
+**执行器状态边界（`vu0_func.inc` 注释 `64-71`）**：`execFmacFast` 只更新 FMAC 结果与 MAC/status；**不碰** FlgRing、`vu0_clip_flags`、`vu0_q`、`vu0_r`、`vi`、cycle 计数。这些状态由通用解释器或 fast 调用方补齐；凡影响 clip/vi 的指令未在白名单内即由 `return false` 回退。`vu0_func.inc` 的 `run_000/088/cd0/0f0` 等为**固定微码段手写内联内核**（指令序列硬编码进 `execFmacFast` 调用，如 `360-378`、`446-456`、`529-539`、`651+`），仅在分类器匹配该固定序列时进入；其与解释器逐算子一致性属 B5 生成/原生代码分区，本步不深查。
+
+**遗留待核**：fast 执行器对 MAC flag/sticky/clip 的写回口径（与 core `1172-1192`、`1633-1661` 对照）未逐指令复核；`vu0_func.inc` 6 个热入口的立即数/目的掩码解析与解释器未逐位对照。
+
+### 9.2 `vu1_native_hand.inc` 与解释器 / `vu1_hot_ops.h` 一致性——内核辅助函数已核，逐算子未复核
+
+**入口守卫（已核闭环）**：`lbLoop` `335-341` 在 `m_xgkick.active || st.branchPending || st.ebit || m_stopRequested || st.haltAfterDelaySlot` 时 `decline(0)` 回退解释器；其余 Level B 内核（lbFull/lbCopy/lbVert/lbLoop/lb8）同构守卫。
+
+**内核辅助函数（已核口径）**：
+- `lbFmac` `227-292`：经 `vuhot::N4` 归一化，乘积/和逐 lane 算 mac/status4/extra sticky；越界 lane 按 PERF-FZ 规则置零；异常路径 `vuhot::fmacSlow<KIND,DEST>` 兜底写 mac/status4/extra。与 hot_ops 共享同一归一化/慢路径内核。
+- `lbBc` `295-303`：单 lane 广播（shuffle 0x55/0xAA/0xFF）。
+- `lbClamp` `306-310`：MAX 0 后 MIN 到 iReg（`vuhot::N(iReg)`）。
+- `lbFtoi<SCALE>` `313-322`：SCALE 幂二乘精确，`cvttps_epi32`，`>=2^31` 饱和 INT_MAX；边界注释 `315-316`。
+- `lbS16` `333`：`(int16_t)(uint16_t)v`，16 位符号截断；`lbLoop` `343`、索引加载 `373/1254/1386/1387/1819/1964/1966/1983/1985/1988/2062/2065/2074/2076` 多处使用。
+
+**关联点（并入 HW-B3-03，不单列）**：native_hand Level B 内核的 VI 加减/索引同样经 `lbS16` 16 位截断；若 HW-B3-03 最终 oracle 确认 VI 口径为 16 位（见 §10.3），此口径与解释器一致。内核硬编码循环内 vi 为小索引/小计数，大值场景不在该内核假设内。
+
+**遗留待核**：Level B 内核顶点变换/裁剪结果与解释器 `queueClip`/`queueStore` 写回口径未逐算子对照；生成的 `vu1_native_exec_*.cpp` 归 B5。
+
+### 9.3 ES 多项式系数精度（`ps2_vu1_lower.cpp` `13-66`）——覆盖完整，精度未对照真机
+
+**指令覆盖（已核）**：EATANxy `704`、EATANxz `711`、ESUM `718`、ERSQRT `726`、ESQRT `740`、ESIN `747`、ERCPR `754`、EATAN `763`、EEXP `769`，结果经 `queueQ`/`queueP` 入队。
+- `vuEatan` `13-31`：8 系数 arctan 多项式（范围约化到 ±π/4）。
+- `vuEsin` `33-47`：5 系数 sin 泰勒多项式。
+- `vuEexp` `49-66`：6 系数多项式 + 两次平方（2⁴ 缩放）+ 倒数。
+
+**遗留待核（观察项，低风险）**：
+1. 多项式系数为 host 浮点近似，未对照真机 EFU 定点微码表；数值偏差量级无 oracle。
+2. `vuEsin` 未见显式角度约化（mod 2π / 象限折叠）；若微码直接喂大角度输入，多项式在小角度范围外误差放大。真机 ESIN 输入范围限制需 oracle 确认。
+3. ESQRT/ERSQRT/ERCPR 用 host `std::sqrt`/除法，与真机 EFU 定点多项式精度不同；解释器串行模型下方向可接受。
+
+### 9.4 VIF0 `vl==0u` 命中可达路径（`ps2_memory.cpp`）
+
+**代码内可达链（已核闭环）**：
+- DMA 通道分发 `3115-3134`：`0x10008000` = VIF0 → `m_pendingVif0Transfers`（`3134`）；`0x10009000` = VIF1、`0x1000A000` = GIF。
+- 队列消费 `4372-4427`：`chainData` 直传 `4377`；scratchpad 分块 `4392-4407`；RAM 分块 `4409-4425`；三路均调 `processVIF0Data`。
+- FIFO 直写 `2541-2545`：`physAddr==0x10004000`（VIF0_FIFO）→ `processVIF0Data(fifoData, sizeof(fifoData))`。
+- `processVIF0Data` → interpreter VIF0 段 `660-852` → 写入门禁 `807`（`m_vu0Data && pos+totalBytes<=sizeBytes && vl==0u`）。
+
+**可达性结论**：
+- VIF0 数据通道在代码内连通；UNPACK 写块门禁 `vl==0u` 意味着只有 vl=0 的 32 位格式（S-32/V2-32/V3-32/V4-32）才进写块；vl=1/2/3 一律跳过写块但源字节照消耗（F2/R1）。
+- **当前游戏（Ape Escape 3）是否经 VIF0 喂 UNPACK 包，无日志采样证据，标未验证**：日志探针缺口存在，absence of log ≠ absence of payload；本步不把"未命中"写成结论。
+- 旁注（不归 B3 缺陷）：`4421` `processVIF0Data(srcPhys, chunk)` 传物理地址数值，而 `4404` 传 `m_scratchpad+srcPhys` 指针；两处入参口径差异需 DMA/内存分区（B2）核实，本步不下结论。
+
+### 9.5 oracle 条文对照方法与来源
+
+本步补入外部条文均来自可定位公开资料，未以代码相似性反推硬件正确：
+- PS2Tek《VIF UNPACK》https://israpps.github.io/ps2tek/PS2/VIF/UNPACK.html
+- PS2Tek《VIF Commands》https://israpps.github.io/ps2tek/PS2/VIF/Commands.html
+- PS2Tek《VIF IO Registers》https://israpps.github.io/ps2tek/PS2/VIF/IO_Regs.html
+- PS2Tek《VU Registers》https://israpps.github.io/ps2tek/PS2/VU/registers.html
+- PS2SDK `packet2_types.h` https://akuhak.github.io/ps2sdk/group__packet2__types.html
+- PCSX2 1.6.0 `VU1microInterp.cpp`（Debian sources，仅作线程/分支结构旁证；指令语义以 PS2Tek/手册为准）
+
+---
+
+## §10 缺陷条目修订与补丁 diff 草案（方案阶段；均未改源码）
+
+> 口径：以下 diff 为**草案骨架**，待 Gemini 裁决通过后另行调度实施；本步不落地源码、不编译。每条给：文件:行号、严重度、修法草案、复现/oracle 验收方法、与既有 28 条重复判定。风险等级：高=已证实语义错误且当前游戏可能命中；中=语义缺失/口径存疑，命中未验证或待 oracle；低=观察项/近似/整洁项。
+
+### 10.1 HW-B3-01 ｜ VIF0/VIF1 FLUSHE/FLUSH/FLUSHA 无等待/排空/同步语义（维持【中】）
+
+- **文件:行号**：`ps2_vif1_interpreter.cpp` —— VIF0 `707-710`；VIF1 `3037-3041`。
+- **源码原文摘录**：
+  ```cpp
+  // VIF0 707-710（无探针事件，直接 continue）
+  else if (opcode == VIF_FLUSHE || opcode == VIF_FLUSH || opcode == VIF_FLUSHA)
+  {
+      continue;
+  }
+  // VIF1 3037-3041（探针事件后 continue）
+  else if (opcode == VIF_FLUSHE || opcode == VIF_FLUSH || opcode == VIF_FLUSHA)
+  {
+      if (vu3dProbe) recordEpEvent("FLUSH op=0x%02X", opcode);
+      continue;
+  }
+  ```
+- **证据/推导（双来源条文补强）**：
+  - PS2Tek Commands：`10h FLUSHE` "Stalls the VIF until the VU is finished executing a microprogram"；`11h FLUSH (VIF1)` "Stalls VIF1 until the VU is finished executing a microprogram and PATH1 and PATH2 are not active"；`13h FLUSHA (VIF1)` "…PATH1 and PATH2 are not active, and there is no pending transfer request for PATH3"。
+  - PS2SDK `VIFOpcode`：FLUSHE "waits for the state in which the microprogram in VU0/VU1 has been ended"；FLUSH "…transfers to the GIF from PATH1 and PATH2 have been ended after end of microprogram in VU1"；FLUSHA "…no transfer request from PATH3 after the end of micro program in VU1"。
+  - 两处分派仅探针/直接 `continue`：未等待 VU 微程序结束、未排空 VIF 命令流、未同步 producer/消费者。
+- **影响**：穿插 FLUSH 后立即写矩阵/顶点数据时，VIF 可能在 VU 队列未排空时继续打包，造成后续 GS 数据错位；当前游戏是否命中 FLUSH 路径未验证。
+- **风险等级**：中（语义缺失；命中未验证）。条文已双来源确认缺失，待裁决后定级；不预先升高。
+- **补丁 diff 草案**（骨架，不落地）：
+  ```diff
+  // VIF0 707 / VIF1 3037 分派分支内，替换裸 continue：
+  - else if (opcode == VIF_FLUSHE || opcode == VIF_FLUSH || opcode == VIF_FLUSHA)
+  - {
+  -     if (vu3dProbe) recordEpEvent("FLUSH op=0x%02X", opcode);
+  -     continue;
+  - }
+  + else if (opcode == VIF_FLUSHE || opcode == VIF_FLUSH || opcode == VIF_FLUSHA)
+  + {
+  +     // 对照 PS2Tek/PS2SDK：等待 VU 微程序结束；FLUSH/FLUSHA 另待 PATH1/PATH2（FLUSHA 待 PATH3）排空
+  +     vifFlushWait(vu, opcode);          // 待实现：按命令语义阻塞/排空，禁止忙等自旋
+  +     if (vu3dProbe) recordEpEvent("FLUSH op=0x%02X drained", opcode);
+  +     continue;
+  + }
+  ```
+  实现约束：等待/排空须走既有 worker 队列与 `g_waitTicks` 口径（索引归属见 §3.6），不得在 VIF 解释循环内自旋忙等；FLUSHE 不等 PATH，FLUSH 不等 PATH3（E-bit XGKICK 除外），FLUSHA 等 PATH3，三命令语义不可混用。
+- **复现/oracle 验收**：构造含 FLUSHE/FLUSH/FLUSHA 的 VIF 包，在 VU 微程序未结束 / PATH1-2 未空 / PATH3 有请求三种状态下对照参考实现（PCSX2 或真机）VIF 阻塞行为与后续 GS 顶点；验收点：FLUSH 后 VIF 不抢在 VU 排空前打包。
+- **与既有 28 条重复判定**：不重复。ID15=VIF0 UNPACK 写块门禁；本条=FLUSH 同步命令语义缺失。
+
+### 10.2 HW-B3-02 ｜ VIF1 通用循环 PROTECT/CONST 槽仍推进源指针（维持【中·待 oracle】）
+
+- **文件:行号**：`ps2_vif1_interpreter.cpp` —— 源折算 `3352-3360`；通用循环 `3609-3707`；源指针推进 `3701`；写回分支 `3696-3699`。
+- **源码原文摘录**：
+  ```cpp
+  // 3352-3360：cl<wl 时源向量数折算
+  uint32_t sourceVectorCount = writeVectorCount;
+  if (cl < wl) {
+      const uint32_t fullBlocks = writeVectorCount / wl;
+      uint32_t remainder = writeVectorCount % wl;
+      if (remainder > cl) remainder = cl;
+      sourceVectorCount = fullBlocks * cl + remainder;
+  }
+  // 3696-3701：PROTECT 槽不写目标；CONST 槽写 constVal；随后源指针无条件推进
+  if (act[c][0] == ACT_DECODED) d[0] = decoded[0]; else if (act[c][0] == ACT_CONST) d[0] = constVal[c][0];
+  // …lane 1/2/3 同构
+  srcPtr += bytesPerVector;   // 3701：PROTECT/CONST/DECODED 三槽均推进
+  ```
+- **证据/推导**：循环按 `writeVectorCount` 遍历，每槽无条件 `srcPtr += bytesPerVector`；但 `cl<wl` 时源向量数已折算为 `fullBlocks*cl+remainder`。按 PS2 参考语义，PROTECT 槽（不消耗源）与 CONST 槽（不消耗源）不应前移源指针；当前前移可能造成后续向量错位解码。PS2Tek Commands 仅定性 CYCLE "used for skipping/filling writes"，未给逐槽源消耗规则；**PROTECT/CONST 槽源消耗规则待 oracle**。
+- **影响**：`cl<wl` + mask 保护/常量槽时后续向量解码错位；静态不能判当前游戏命中。
+- **风险等级**：中（待 oracle）。
+- **补丁 diff 草案**（骨架，待 oracle 确认后落地）：
+  ```diff
+  - srcPtr += bytesPerVector;   // 3701
+  + // oracle 闭合后：仅 DECODED 槽消耗源；PROTECT/CONST 槽不前移 srcPtr
+  + if (act[c][0] == ACT_DECODED || act[c][1] == ACT_DECODED ||
+  +     act[c][2] == ACT_DECODED || act[c][3] == ACT_DECODED)
+  +     srcPtr += bytesPerVector;
+  ```
+  注意：源折算 `3352-3360` 与 totalBytes `3362-3363` 须同口径复核；CONST 槽若硬件仍消耗源（填充位来自源），草案方向需随 oracle 修正。
+- **复现/oracle 验收**：构造 `cl<wl` + mask spec=3（PROTECT）/1（row CONST）/2（col CONST）/0（DECODED）用例，对照参考实现解码结果与命令流偏移；验收点：PROTECT/CONST 槽不使后续 DECODED 向量错位。
+- **与既有 28 条重复判定**：不重复。ID15=VIF0 写块门禁；本条=VIF1 循环源消耗口径。
+
+### 10.3 HW-B3-03 ｜ **定性反转**：VI 为 16 位硬件寄存器，16 位截断方向正确；原"应保持 32 位"假设作废（降级【低·待核】）
+
+- **文件:行号**：`vu\ps2_vu1_lower.cpp` —— ILW `138`；ISW `152`；IADDIU `164`；ISUBIU `173`；MTIR `564`；MFIR `570`；ILWR `580`/`596`；ISWR `602`；关联 native_hand `lbS16` `333` 及 `343/373/1254/1386/1477/1481/1844/1964/1966/1983/2062/2065` 多处；VU0 fast `decodeSupportedLower` IADDIU `353`。
+- **oracle 反转依据（双来源）**：
+  - PS2Tek《VU Registers》："Each VU contains 32 vector floating-point registers (vf00-vf31) and **16 16-bit integer registers (vi00-vi15)**."；vi00 hardwired 0。
+  - 官方 VU User's Manual（manuals.plus 镜像）："There are 16 16-bit integer registers."
+  - 结论：VI 硬件位宽为 **16 位**，仓库 `int32_t` 存储 + 16 位截断/符号扩展写回，方向与硬件一致；G2-0-HW 首版报告中"PS2 VU VI 为 32 位整数、高 16 位丢失"的前提**不成立，予以撤销**。
+- **现状逐条复核（已回源读码）**：
+  - ILW `138`：`(int32_t)(int16_t)(v & 0xFFFF)`——取内存字低 16 位符号扩展到 32 位存储，符合 16 位 VI。
+  - ISW `152`：`(uint16_t)(vi[it] & 0xFFFF)` 4 lane 同值，经 `queueStore` 掩码写回。
+  - IADDIU `164` / ISUBIU `173`：`(int16_t)(vi[is] ± imm)` 16 位回绕截断，符号扩展到 32 位存储。
+  - MTIR `564`：取 vf 选中 comp 的 32 位字，低 16 位符号扩展（位模式搬运）。
+  - MFIR `570`：VI 16 位符号扩展成 32 位，按位模式 memcpy 到 vf 4 lane，`applyDest` 掩码。
+  - ILWR `580`/ISWR `602`：地址 `(uint32_t)(uint16_t)vi[viS]` 16 位无符号截取后 ×16。
+- **剩余待核疑点（低风险，未证）**：
+  1. **ILW/ILWR 负地址口径**：ILW `148` `(uint32_t)(int32_t)(vi[is]+imm)` 先符号扩展；ILWR `580` `(uint16_t)vi[viS]` 无符号截取。负 VI 值（如 -1）下两条指令地址折算口径是否一致，待 oracle；VU 内存地址实际为小非负值，风险低。
+  2. **IADDIU 立即数拼接**：`162` `(int16_t)(instr&0x7FF) | ((instr>>10)&0x7800)` 为 11 位有符号立即数拼接；位宽与符号规则待对照指令格式 oracle。
+  3. **MTIR 位模式**：取低 16 位是否为硬件实际搬运宽度（PS2Tek 指令页未给逐位表），待核。
+  4. **VU0 fast IADDIU**：`353` 解码后执行器加减口径与解释器 `164` 一致性未逐位对照（并入 §9.1 遗留待核）。
+- **风险等级**：低（16 位截断方向已获 oracle 支持；剩余为边界/位宽疑点，未证）。
+- **补丁 diff 草案**：**暂不需要按 32 位口径改**；待 §10.3 疑点 1/2/3 oracle 闭合后，若仅负地址口径不一致，草案为统一 ILW/ILWR 地址折算：
+  ```diff
+  // ILWR 580：与 ILW 148 同口径（先 int32 符号扩展，再乘 16 掩码）——待 oracle 确认后落地
+  - uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viS]) * 16u;
+  + uint32_t addr = ((uint32_t)(int32_t)m_state.vi[viS]) * 16u;
+  ```
+- **复现/oracle 验收**：构造 VI 小正/负/回绕值过 ILW→ISW、IADDIU 链，对照 PCSX2 或真机；验收点：16 位回绕与符号扩展与硬件一致。
+- **与既有 28 条重复判定**：不重复。ID01=EE BEQL 延迟槽（B5 分区）；本条=VU1 VI 位宽/截断口径（已按 oracle 反转定性）。
+
+### 10.4 HW-B3-04 ｜ VIF1 act 表 wl>3 时 lane 索引 4+ 复用 c=3 行（维持【低】）
+
+- **文件:行号**：`ps2_vif1_interpreter.cpp` —— act 表 `3457-3485`；循环 lane 映射 `3693`。
+- **源码原文摘录**：
+  ```cpp
+  const uint32_t maxC = std::min<uint32_t>(wl, 4u);
+  // c >= maxC 复制 act[3]/constVal[3]
+  const uint32_t c = (cyclePos > 3u) ? 3u : cyclePos;   // 3693
+  ```
+- **证据/推导**：PS2 VIF mask 每分量 2 bit，mask 表仅 4 行（lane 0..3）；WL>3 时 cyclePos 4+ 在库内映射 c=3。硬件 WL>3 的 mask 选择行为待 oracle；当前实现是安全近似还是错位需对照参考实现。
+- **风险等级**：低（WL>3 少见；待 oracle）。
+- **补丁 diff 草案**：oracle 闭合；若硬件同样按 4 lane 掩码复用，记录为现状一致，不改代码；否则按硬件复用规则修正 `3693` 映射。
+- **复现/oracle 验收**（低优先）：WL=5 + mask 全 0 / 全 3 用例对照参考实现。
+- **与既有 28 条重复判定**：不重复。
+
+### 10.5 HW-B3-05 ｜ WAITQ 空过；Q/EFU 等待由后续队列 readyCycle 兜底（维持【低】）
+
+- **文件:行号**：`vu\ps2_vu1_lower.cpp` `554-555`；core `queueQ` `1699-1714`、`queueP` `1716-1738`、就绪检查 `2142-2166`。
+- **源码原文摘录**：
+  ```cpp
+  case 0x3B: // WAITQ
+      return;
+  ```
+- **证据/推导**：WAITQ 指令本身 `return`；Q/EFU 结果在后续读指令经 `readyCycle` 阻塞落地。PS2 WAITQ 等待除法/平方根结果就绪；当前模型靠队列就绪检查兜底，未显式建模 WAITQ 占用周期。WAITQ 与 Q 延迟时序口径待 oracle。
+- **风险等级**：低（队列模型兜底；时序精度待核）。
+- **补丁 diff 草案**：oracle 核对 WAITQ 与 Q 延迟；必要时在 WAITQ 上按 `m_fdiv.readyCycle` 阻塞（草案骨架：
+  ```diff
+  case 0x3B: // WAITQ
+  -    return;
+  +    // 待 oracle：等待 m_fdiv 结果就绪；不阻塞 EFU/P 队列
+  +    if (!m_fdiv.valid || m_fdiv.readyCycle > m_cycle) m_state.waitingFdiv = true;
+  +    return;
+  ```
+  落地前须核 core 就绪消费侧是否识别该等待位。）
+- **复现/oracle 验收**（低优先）：DIV/RSQRT 后紧跟读 Q 指令序列对照参考实现。
+- **与既有 28 条重复判定**：不重复。
+
+### 10.6 HW-B3-06 ｜ Upper 双层 switch 中 op=0x30 在 normal 组当 NOP，外层 0x30-0x33 为死代码（维持【低】）
+
+- **文件:行号**：`vu\ps2_vu1_upper.cpp` —— 内层 `514-520`；外层 `523-529`。
+- **源码原文摘录**：
+  ```cpp
+  case 0x2F:
+  case 0x30: // NOP
+      return;
+  default:
+      reportReservedInstruction(true, instr);
+      return;
+  }
+  // …外层
+  case 0x30: case 0x31: case 0x32: case 0x33:
+  default:
+      reportReservedInstruction(true, instr);
+      return;
+  }
+  ```
+- **证据/推导**：0x30 normal 与 special 归属口径待 oracle；当前 0x30 恒走内层 NOP，外层 0x30 不可达（死代码）。reserved 上报机制存在，未见静默丢弃未知 upper 指令。
+- **风险等级**：低（结构观察；语义待 oracle）。
+- **补丁 diff 草案**：oracle 确认 0x30..0x33 指令归属；清理死代码或补齐分派。
+- **复现/oracle 验收**（低优先）：对照 PCSX2 upper 指令表核对 0x30-0x33。
+- **与既有 28 条重复判定**：不重复。
+
+### 10.7 HW-B3-07 ｜ VIF0 读取未赋值的 `vif0_regs.tops`，TOPS 叠加项口径误用（新增【低】，死代码清理项）
+
+- **文件:行号**：`ps2_vif1_interpreter.cpp` —— VIF0 段 `809-811`；对照 VIF1 `3365-3367`。
+- **源码原文摘录**：
+  ```cpp
+  uint32_t vuAddr = static_cast<uint32_t>(imm & 0x3FFu);
+  if ((imm & 0x8000u) != 0u)
+      vuAddr = (vuAddr + (vif0_regs.tops & 0x3FFu)) & 0x3FFu;   // 811
+  ```
+- **证据/推导**：
+  - PS2Tek《VIF Commands》："bit 15 of IMMEDIATE is set, TOPS is added to the starting address. **This is only applicable for VIF1.**"
+  - PS2Tek《IO Regs》：`VIF1_TOPS 10003CC0h` 仅 VIF1；VIF0 无 TOPS 寄存器。
+  - 全文件 Grep：`vif0_regs.tops` 仅在 `811` 被读取，**从未被赋值**（VIF0 段无 OFFSET/BASE/MSCAL 写 tops 路径），当前恒为 0；故现状不产生实际偏移错误。该叠加项是 VIF1 口径误植到 VIF0 的死代码；若未来给 `vif0_regs.tops` 赋值，才会触发地址偏移错误。
+- **影响**：当前无实际错误；属口径/整洁项。
+- **风险等级**：低（死代码；现状 tops=0）。
+- **补丁 diff 草案**（骨架，待裁决后落地）：
+  ```diff
+  uint32_t vuAddr = static_cast<uint32_t>(imm & 0x3FFu);
+  - if ((imm & 0x8000u) != 0u)
+  -     vuAddr = (vuAddr + (vif0_regs.tops & 0x3FFu)) & 0x3FFu;
+  + // TOPS 叠加仅 VIF1 适用（PS2Tek Commands / IO Regs）；VIF0 不叠 TOPS
+  ```
+- **复现/oracle 验收**：静态核对 VIF0 路径无 TOPS 写入；构造 imm bit15=1 的 VIF0 UNPACK 包，确认目标地址不含 TOPS 偏移。
+- **与既有 28 条重复判定**：不重复。台账 ID15 为 VIF0 解包门禁；本条为 VIF0 TOPS 死代码口径。
+
+---
+
+## §11 T4/T5/T6/T8/T10/T12 oracle 补齐依据与分级
+
+| 编号 | 格式/opcode | 19:02 补入条文依据 | 闭合分级 | 未决/禁止项 |
+|---|---|---|---|---|
+| T4 | S-8 `0x62/72h` USN=1 零扩展 | PS2Tek《UNPACK》S-8 正文为空（无 Input/Output 图示）；S-16 `61/71` 有 `ext` 扩展列可类推 USN 方向；PS2SDK 枚举 `P2_UNPACK_S_8=0x02` 无位布局 | 【暂不能判通过】 | 8 位打包布局、未列 lane 处理待 oracle；禁止把仓库内部 8 位假设写成期望 |
+| T5 | S-8 `0x62/72h` USN=0 符号扩展 | 同 T4；USN=0 符号扩展方向类推 S-16 `0xFF80→FFFFFF80`；8 位 `int8_t` 符号扩展无权威图 | 【暂不能判通过】 | 符号扩展位宽/打包布局待 oracle |
+| T6 | V4-8 `0x6E/7Eh` 打包 8 位连续 | PS2Tek《UNPACK》V4-8 正文为空；V2-32/V3-32 未列 lane 标 `Indetermin.`（不确定，非保留旧值）；PS2SDK `P2_UNPACK_V4_8=0x0E` 无位布局 | 【暂不能判通过】 | 连续打包 stride/ lane 解码待 oracle；不得按 4 字节 stride 取数（R2） |
+| T8 | V4-5 `0x6F/7Fh` VN=3/VL=3 | PS2Tek《UNPACK》V4-5 正文为空；PS2SDK `P2_UNPACK_V4_5=0x0F` 无位布局；本地 `tools/unpack_simd_test.cpp` 仅 VL0/1/2 无 VL3 分支 | 【暂不能判通过】 | **禁止**以仓库 `776/781` 的 4×4/16-bit 内部假设写成期望；须 PCSX2/真机 oracle |
+| T10 | STCYCL CL<WL / =WL / >WL | PS2Tek《Commands》`01h STCYCL`："Sets CYCLE register to IMMEDIATE. CL=bits 0-7, WL=bits 8-15. The CYCLE register is used for skipping/filling writes for UNPACK."；未给逐槽地址/源消耗规则 | 【现状观测】+【暂不能判通过】 | 不可用槽位"保留旧值"、CL<WL 地址回退、源消耗口径待 oracle；两套算法（VIF0 线性 / VIF1 负偏移回退）冲突未裁决 |
+| T12 | FLG/TOPS 偏移寻址 | PS2Tek《Commands》：bit15=TOPS added, **only applicable for VIF1**；《IO Regs》`VIF1_TOPS 10003CC0h` 仅 VIF1，VIF0 无 TOPS 寄存器；PS2SDK OFFSET/BASE/ITOP 寄存器均 VIF1 | **【oracle 支持·已闭合】** | 见 §10.7：VIF0 叠加 tops 为死代码误用；VIF1 TOPS 叠加 `3365-3367` 符合硬件 |
+
+**补充条文（T15 部分闭合）**：PS2SDK `STMOD`="addition decompression mode"；`STROW`/`STCOL`="filling data when decompressed by the VIFcode UNPACK"。行列填充语义有官方手册定性；仓库 VIF0 写块未接入 mode/row/col（F7/F8），填充来源与 lane 选择细节仍待 oracle。
+
+---
+
+## §12 待裁决队列清单与提交纪律
+
+### 12.1 待裁决缺陷队列（7 条；本步未改源码）
+
+| 编号 | 文件:行号 | 严重度 | 一句话 | oracle 状态 |
+|---|---|---|---|---|
+| HW-B3-01 | `ps2_vif1_interpreter.cpp` VIF0 `707-710` / VIF1 `3037-3041` | 中 | FLUSHE/FLUSH/FLUSHA 无等待/排空/同步 | 条文双来源确认缺失；命中未验证 |
+| HW-B3-02 | `ps2_vif1_interpreter.cpp` `3352-3360` / `3609-3707` / `3701` | 中 | PROTECT/CONST 槽仍推进源指针，口径待 oracle | 待 oracle |
+| HW-B3-03 | `vu\ps2_vu1_lower.cpp` `138/152/164/173/564/570/580/596/602`；native_hand `333` 等 | 低 | **已反转**：VI 16 位，截断方向正确；剩余边界疑点待核 | 16 位口径已 oracle；疑点待核 |
+| HW-B3-04 | `ps2_vif1_interpreter.cpp` `3457-3485` / `3693` | 低 | wl>3 时 lane 4+ 复用 c=3 | 待 oracle |
+| HW-B3-05 | `vu\ps2_vu1_lower.cpp` `554-555`；core `1699-1738` / `2142-2166` | 低 | WAITQ 空过，readyCycle 兜底 | 待 oracle |
+| HW-B3-06 | `vu\ps2_vu1_upper.cpp` `514-520` / `523-529` | 低 | 0x30 归 NOP，外层 0x30-0x33 死代码 | 待 oracle |
+| HW-B3-07 | `ps2_vif1_interpreter.cpp` `809-811` | 低 | VIF0 读未赋值 tops，TOPS 叠加死代码误用 | 条文已闭合（TOPS 仅 VIF1） |
+
+### 12.2 提交纪律（通道恢复后执行）
+
+- 通道状态以 `r10_gemini_watch.log` 与副总控官 READY 通知为准；当前 19:04:45 仍 DOWN，**本步不重试、不刷屏、不换号、不改 agx 配置、不把 1060 当通过**。
+- 通道恢复后由本人按原 `r10_b3_g2-0-hw_launch.ps1`（Gemini-only，未传 `-IncludeGpt`、未调 chatgpt-web-mcp、未碰 gpt.lock）重提；prompt 内联关键原始证据。
+- 回执落盘 `_diag\r10_b3_g2-0-hw_reply_gemini.md` 后本人逐字读，核对 4 项判据：① `实际响应模型: 4 Neon`；② `ROUTED -> STREAMING -> COMPLETED`；③ `模型输出:` 非空；④ `conversationId=c_...`。四项全满足且裁决明确「通过/放行」才进下一步；打回照意见修改后同机会内重跑一次；仍非通过如实回报停下。
+- 提交顺序：B5 → B1R → B2 → B3 → B4R → C1；B3 不抢跑。
+- #15（VIF0 解包）编码修改待裁决后另行调度；本步所有 diff 草案仅在报告内，未落地源码。
+
+（B3 · G2-0-HW 静态审计报告结束；本步未改源码，发现项待裁决后另行调度。）
+
+===== END FILE =====

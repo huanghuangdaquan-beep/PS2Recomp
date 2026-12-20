@@ -1,0 +1,729 @@
+﻿===== FILE: r15_builder_d_batch2_audit.md | Size=29857 | Hash=C581B0C45DB0 =====
+# R15 Builder-D Batch2 残余 Bug 审计报告（只读核验，未改产品文件）
+
+- 角色：Builder-D（EE 内存/VIF1 解释器/IOP 内存/运行时入口/调试控制台/RPC）
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`；源码根 `PS2Recomp\`
+- 审计基线备份：`C:\Users\nb\Desktop\zhz3\_diag\r15_backup\`（保留相对路径）
+- 纪律：本轮**仅定位核验**，未修改任何产品文件、头文件、备份与 MD；未执行 cmake/cl/msbuild/ctest/实机程序。所有行号以当前最新源码（含第一轮已落盘改动）Grep/Read 现状为准。
+- 本轮负责核验文件：
+  - `ps2xRuntime/src/lib/ps2_memory.cpp`（5088 行）
+  - `ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp`（4204 行）
+  - `ps2xIOP/src/emulator/core/iop_memory.cpp`（345 行）
+  - `ps2xRuntime/src/lib/dev/dev_console.cpp`（353 行）
+  - `ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp`（3556 行）
+  - `ps2xRuntime/src/lib/ps2_runtime.cpp`（10939 行）
+- 只读基线：`ps2xIOP/src/emulator/core/iop_kernel.cpp`（禁止修改）。
+
+## 0. 结论速览
+
+| 编号 | 核验项 | 判定 | 摘要 |
+|-----:|--------|------|------|
+| 1 | GS 特权寄存器写/读路径 | **部分属实**：write128 已有 GS 分支（任务书“无分支”一说不属实）；write32/64、read32/64 在地址归一之前用原始地址判位，KSEG1/uncached 镜像别名会落空 | 判位弱点属实，风险低 |
+| 2 | 线程 / 静态 new / detach | **属实（分类处置）**：8 处 detached 线程 + 1 处静态 `new VifBufPool`；逐站判定 UAF 条件与可否安全 join；3 处归“需架构级重构”，2 处低风险，3 处探针/日志线程风险低；2 处已正确 stop+join | 未硬改 |
+| 3 | SPR 链 DMA call/ret 无子链栈 | **代码层面属实；实跑相关性未在线验证 → 判定不修（待运行证据）** | 不盲扩嵌套链栈 |
+| 4 | IOP DMA 仅建模 SPU0/SPU1，其余通道无搬运且写 CHCR 无告警 | **属实** | 最小修法：限流告警；搬运属大改，给不盲扩依据 |
+| 5 | EE 侧 IPU DMA 仅探针日志不拷贝 | **属实** | 实跑相关性待确认；完整搬运需 IPU 解码通路，属大改，列缺口 |
+| 6 | SPU DMA irq 常量 0x24/0x28≥32，INTC 锁存守卫跳过（连带问题） | **属实：§4.6 的 INTC OR 锁存对这两路实际未生效**；dispatch 路径不查 INTC 状态，能否命中 guest handler 离线无法核实 | 最小修法待运行期 IRQ 证据，未落地 |
+
+---
+
+## 1. 核验项 1：GS 特权寄存器写/读路径
+
+### 1.1 `isGsPrivReg` 判定未做物理地址归一 — **属实**
+
+- 位置：`ps2xRuntime/src/lib/ps2_memory.cpp:225-228`
+
+```cpp
+inline bool isGsPrivReg(uint32_t addr)
+{
+    return Ps2AddressInRange(addr, PS2_GS_PRIV_REG_BASE, PS2_GS_PRIV_REG_SIZE);
+}
+```
+
+- 证据：`Ps2AddressInRange`（`ps2xRuntime/include/runtime/ps2_address.h:14-17`）只做 `(value - base) < size`，**不做 `&0x1FFFFFFF` 归一**：
+
+```cpp
+static inline constexpr bool Ps2AddressInRange(uint32_t value, uint32_t base, uint32_t size)
+{
+    return (value - base) < size;
+}
+```
+
+- 对比归一规则在 `translateAddress`（`ps2_memory.cpp:1946-1996`）：uncached 镜像 `0x20000000-0x3FFFFFFF` `&PS2_RAM_MASK`；KSEG0/1 `0x80000000-0xBFFFFFFF` `Ps2DirectMappedPhysicalAddress`（`&0x1FFFFFFF`，ps2_address.h:34-37）；KSEG2/3 走 TLB。
+- 影响：GS 特权寄存器窗口基址 `PS2_GS_BASE=PS2_GS_PRIV_REG_BASE=0x12000000`，窗口大小 `0x2000`。KSEG1 别名形如 `0xB2000000 + (addr & 0x1FFFFFFF)`、uncached 镜像形如 `0x32000000 + (addr & 0x1FFFFFFF)`。对这些别名地址调 `isGsPrivReg`：`0xB2000000 - 0x12000000 = 0xA0000000`，不 `<0x2000` → 判为 false，会落空到 RAM/VU/IO 分支。
+
+### 1.2 write128 已有 GS 分支 — **“write128 无 GS 分支”一说不属实**
+
+- 位置：`ps2_memory.cpp:2520-2539`
+
+```cpp
+void PS2Memory::write128(uint32_t address, __m128i value)
+{
+    if (address & 15) { throw ...; }
+    // AE3-GS128: GS privileged registers are written with 128-bit SQ stores as well
+    // ... Split into two 64-bit stores that reuse write64's GS/CSR handling.
+    if (isGsPrivReg(address))
+    {
+        const uint64_t lo = static_cast<uint64_t>(_mm_extract_epi64(value, 0));
+        const uint64_t hi = static_cast<uint64_t>(_mm_extract_epi64(value, 1));
+        write64(address, lo);
+        write64(address + 8, hi);
+        return;
+    }
+    ...
+}
+```
+
+- 结论：write128 已在 2532 行判位并拆高/低 64-bit 写，**不存在“无 GS 特权寄存器分支”**。注意它内部调用的 `write64(address,…)` / `write64(address+8,…)` 会再次用原始地址判位（见 1.3），对 GS 基址 `0x12000000` 本身命中正常；仅在别名场景下复现 1.1 的弱点。
+
+### 1.3 write32 / write64 / read32 / read64 在归一前判位 — **属实（弱点）**
+
+- 位置与现状：
+
+| 方法 | 判位行号 | 归一（translateAddress）行号 | 现状 |
+|------|--------:|-----------------------------|------|
+| `read32` | 2135 | 2160 | `if (isGsPrivReg(address))` 在归一之前，原始地址判位 |
+| `read64` | 2191 | 2202 后 | 同上 |
+| `write32` | 2384 | 2418 | 同上 |
+| `write64` | 2458 | 2479 后 | 同上 |
+
+- 关键片段（write32 2384-2406，read64 2191-2200 同构）：
+
+```cpp
+if (isGsPrivReg(address))
+{
+    uint32_t off = address & 7;
+    const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+    ...
+    return;
+}
+...
+const bool scratch = isScratchpad(address);
+uint32_t physAddr = translateAddress(address);
+```
+
+- 问题：判位用的是未归一的 `address`；一旦走 KSEG1/uncached 镜像别名，`address - PS2_GS_PRIV_REG_BASE` 包络/越界，`isGsPrivReg` 判 false，GS 寄存器写/读被误投到 RAM/VU/IO 分支。此外 `regOff = address - PS2_GS_PRIV_REG_BASE` 也依赖地址落在基址之上，别名场景下偏移计算同样错误。
+
+### 1.4 最小修法（待放行后再落盘）
+
+- 方向 A（推荐，改动最小）：在 `isGsPrivReg` 内部先做物理归一，再判窗口。复用现成 helper `Ps2PhysicalAddress`（ps2_address.h:39-42）：
+
+```cpp
+inline bool isGsPrivReg(uint32_t addr)
+{
+    const uint32_t phys = Ps2PhysicalAddress(addr); // KSEG0/1 掩位 &0x1FFFFFFF；kuseg 原样
+    return Ps2AddressInRange(phys, PS2_GS_PRIV_REG_BASE, PS2_GS_PRIV_REG_SIZE);
+}
+```
+
+- 方向 B：在 read32/64、write32/64 判位之前先 `uint32_t phys = translateAddress(address)`，用 `phys` 判位并计算 `regOff`；代价是热路径上多一次归一。
+- 配套复查：归一后 `address - PS2_GS_PRIV_REG_BASE` 必须替换为 `phys - PS2_GS_PRIV_REG_BASE`，否则别名修复后偏移仍错。
+
+### 1.5 风险
+
+- 低。方向 A 只收敛判位集合，不改变 RAM/VU/IO 既有分支；需复查 kuseg 直写 `0x12000000` 的既有路径不被归一误伤（`Ps2PhysicalAddress` 对 `<0x80000000` 原样返回，等价于现状）。
+- 边界：KSEG2/3（TLB 映射）别名不在 `Ps2PhysicalAddress` 归一范围内；若真机经 TLB 映射访问 GS 寄存器，需在判位前走 TLB 查表，当前静态分析无法确认本作是否如此用。
+
+---
+
+## 2. 核验项 2：线程 / 静态 new / detach 全量排查
+
+### 2.1 全量 `detach()` 清单（本轮负责文件 + 边界外观测）
+
+在 `ps2xRuntime/src` 全量 grep `.detach()`，共 12 处：
+
+| # | 文件:行号 | 线程函数 / lambda | 捕获 / 状态 | 处置分类 |
+|--:|----------|-------------------|-------------|----------|
+| 1 | `ps2_memory.cpp:1195` | `vif1Worker` | 引用静态 `Vif1AsyncState st`；间接经 `this` 回调访问 m_rdram/m_gsVRAM | **需架构级重构**（UAF 条件见 2.2） |
+| 2 | `ps2_memory.cpp:1321` | `dma1CopierWorker` | 同上 | **需架构级重构** |
+| 3 | `ps2_vif1_interpreter.cpp:1528` | `vpExec2ThreadFunc` | 仅 static ring/atomic/callback，**未捕获 PS2Runtime\*** | 需架构评估（低风险） |
+| 4 | `ps2_vif1_interpreter.cpp:1565` | `vpExecThreadFunc` | 同上 | 需架构评估（低风险） |
+| 5 | `dev/dev_console.cpp:351` | `commandThreadLoop(PS2Runtime *rt)` | 持 PS2Runtime\* 裸指针 | 需架构评估（条件窄，可安全 join） |
+| 6 | `Kernel/Syscalls/RPC.cpp:2779` | 匿名 lambda `[rdram]` | 5 秒延迟探针，捕获 rdram 基址 | 低风险（短生命周期探针） |
+| 7 | `ps2_runtime.cpp:1427` | 日志后台 flush 线程 lambda | 全局日志缓冲，无 PS2Runtime\* | 低风险（进程退出由 atexit flush） |
+| 8 | `ps2_runtime.cpp:11438` | AN1 观察线程 lambda | 全局 `g_an1*` 状态/按键/触发文件 | 低风险（探针线程） |
+| 9 | `gs/ps2_gif_arbiter.cpp:607` | `gsAsyncWorker` | 边界外观测（非本轮文件），常驻 detached | 交由对应 Builder 复核 |
+| 10 | `probe_prof.cpp:997` | `samplerThread` | 边界外观测 | 同上 |
+| 11 | `probe_ae.cpp:4251` | 匿名 lambda | 边界外观测 | 同上 |
+| 12 | `render/rd_fsr_vk.cpp:171` | 匿名 lambda | 边界外观测 | 同上 |
+
+### 2.2 `ps2_memory.cpp`：vif1Worker / dma1CopierWorker — **需架构级重构（存在 UAF 窗口）**
+
+#### 2.2.1 静态 `new VifBufPool`（任务书线索：约 803/879/1182/1308，行号已漂移）
+
+- 位置：`ps2_memory.cpp:885-894`
+
+```cpp
+struct VifBufPool // leaked on purpose like Vif1AsyncState (detached worker)
+{
+    std::mutex m;
+    std::vector<std::vector<uint8_t>> v;
+};
+VifBufPool &vifBufPool()
+{
+    static VifBufPool *p = new VifBufPool();
+    return *p;
+}
+```
+
+- 事实：这是本轮负责文件内**唯一**的静态 `new`。Vif1AsyncState 第一轮已由 `static new` 改为静态值对象（`ps2_memory.cpp:812-816`，`static Vif1AsyncState s_state;`）。`new VifBufPool()` 注释明确“detached worker 有意泄漏”。
+- 其余堆分配均为 PS2Memory 自有数组，析构释放：`m_rdram` 567、`m_scratchpad` 571、`iop_ram` 579、`m_gsVRAM` 599、`m_vu0Code` 602、`m_vu0Data` 603、`m_vu1Code` 607、`m_vu1Data` 608。
+
+#### 2.2.2 两个 worker 均为无限循环、无 stop 标志、无 join
+
+- `vif1Worker`：`ps2_memory.cpp:1070-…`，`for(;;)` 1090；等待 `st.cvWork`（1097）。detach 在 1195。
+- `dma1CopierWorker`：`ps2_memory.cpp:1214-…`，`for(;;)` 1225；等待 `st.cvCopierWork`（1230）。detach 在 1321。
+- 析构：`~PS2Memory()` 475-506 释放上述数组，但**不通知、不 join** 这两个 worker。worker 经 `vifAsync()` 引用 `st`，并通过第一轮固化的回调 `s_vif1Process` / `s_vif1WalkChain` / `s_vif1DrainArbiter` 等触达 `this`（m_rdram、m_gsVRAM 等）。
+
+#### 2.2.3 UAF 判定
+
+- 稳态（进程退出）：两个 worker 由 OS 回收；`VifBufPool` 与 `Vif1AsyncState` 是静态/静态值存储，不在析构释放范围内，worker 对 `st` 的引用在进程生命周期内稳定。
+- 中途析构 / 重置路径：若 PS2Memory 在 worker 仍持有在飞 job（链遍历、拷贝、GS 排空）时被析构，worker 会继续解引用已释放的 `m_rdram`/`m_gsVRAM`/VU 数组 → **UAF 属实**。当前代码没有任何停机点：worker 只等工作队列，没有退出条件谓词；析构也未排空队列。
+
+#### 2.2.4 能否安全改 join+stop+排空
+
+- **当前不能直接 join**：worker 阻塞在 `cvWork.wait(...)` / `cvCopierWork.wait(...)`，若析构线程直接 join 而 worker 恰在等队列，会永久死锁。
+- 安全改造前提（属架构级重构，本轮不落地）：
+  1. 在 `Vif1AsyncState` 增加 `std::atomic<bool> stop`；
+  2. worker 等待谓词改为 `!st.q.empty() || st.stop`（copier 同理对 `st.copierQ`），收到 stop 后排空队列再退出；
+  3. 析构先置 `stop`、`cvWork`/`cvCopierWork` `notify_all`，再 `join` 两个线程；排空谓词可复用现有 `cvIdle`（`ps2_memory.cpp:1549`：`st.q.empty() && !st.busy && st.copierQ.empty() && !st.copierBusy`）；
+  4. `VifBufPool` 改回栈/静态值对象即可随进程释放，无需 worker 归还。
+- 风险：中-高。worker 与 EE 主循环、GS arbiter 之间有 `s_vif1DrainArbiter`/`ps2_gs_async_fence` 排空耦合；join 顺序必须与 GS 排空、VIF 同步（第一轮 §5.2）一致，否则可能在 GS 队列未排空时回收内存。**在 Critic 与总控放行前不得硬改。**
+
+### 2.3 `ps2_vif1_interpreter.cpp`：vpExec / vpExec2 — **需架构评估（低风险）**
+
+- `vpExec2ThreadFunc`：`2591-…`，`for(;;)` 2596；`vpPopEvent1(ev)` 2599；detach 在 1528。
+- `vpExecThreadFunc`：`2436-…`，`for(;;)` 2449；`vpPopEvent(ev)` 2453；detach 在 1565。
+- 状态依赖：两个函数只读写静态 ring（`vpRecRing`/`s_vpShadow` 等）、atomic 计数与注册回调，**未捕获 `PS2Runtime*` 裸指针**，也不持有 PS2Memory 堆数组。
+- UAF 判定：低。静态 ring 在进程生命周期内稳定；中途析构场景下 worker 最多消费陈旧事件，不易直接解引用已释放内存。
+- 可否安全 join：同样缺 stop 标志；若要纳入统一停机，需补退出谓词与 join，风险低于 2.2（无 GS/arbiter 排空耦合）。当前维持 detached，稳态可接受。
+
+### 2.4 `dev/dev_console.cpp`：commandThreadLoop 持裸指针 — **需架构评估（条件窄，可安全 join）**
+
+- 安装：`dev_console.cpp:338-352`
+
+```cpp
+void ps2xDevConsoleInstall(PS2Runtime &rt)
+{
+    if (s_consoleInstalled.exchange(true)) return;
+    s_origAreaUpdate = rt.lookupFunction(kAreaUpdateAddr);
+    if (s_origAreaUpdate) rt.replaceFunction(kAreaUpdateAddr, &devConsoleAreaUpdateWrapper);
+    std::thread(commandThreadLoop, &rt).detach();
+}
+```
+
+- 循环：`173-232`，`while (!rt->isStopRequested())` 188；每 200ms 轮询命令文件 230；命中命令调 `executeCommandLine(*rt, line)` 221。
+- 早退：175-184，未设 `PS2X_DEV_CMD` 环境变量（且无 `logs\dev_cmd.txt`）时线程**立即 return**，不进入循环。
+- UAF 判定：在 `PS2X_DEV_CMD` 启用的条件下，线程持 `rt` 裸指针；`~PS2Runtime()`（`ps2_runtime.cpp:2596-2645`）reset IOP 子系统、关音频/窗口，但**从不 join 该 detached 线程**。若线程处于 `executeCommandLine(*rt,…)` 解引用期，rt 成员被析构释放 → UAF 属实。触发条件较窄：需显式启用调试命令通道、且恰在析构窗口内有命令被消费。
+- 最小安全修法（待放行）：模块级保存 `std::thread` 句柄（不再 detach）；`~PS2Runtime` 或重置路径先请求停止、等待线程退出后 join；线程退出条件复用 `isStopRequested()`。风险低，不涉及 worker 队列排空。
+
+### 2.5 `RPC.cpp:2773-2779`：5 秒延迟探针 — **低风险**
+
+- 现状：
+
+```cpp
+if (rdram)
+{
+    std::thread([rdram]() {
+        for (int sec = 1; sec <= 5; ++sec) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            uint32_t d30 = *reinterpret_cast<const uint32_t *>(rdram + (ae3MapData(0x00771BB8u) & 0x01FFFFFFu));
+            probe_ae::onBpDev30Log(d30);
+        }
+    }).detach();
+}
+```
+
+- 判定：捕获 `rdram` 基址，5 秒内若 PS2Memory 被析构，探针解引用已释放内存 → 理论 UAF；线程寿命短、纯探针用途，实际风险低。
+- 可选最小修法：改为同步在关闭路径记录，或把该延迟采样纳入运行期生命周期管理（join 短线程 / 引用计数）。本轮不落地。
+
+### 2.6 `ps2_runtime.cpp`：日志 flush 线程 / AN1 观察线程 — **低风险**
+
+- 日志后台 flush：`1421-1427`，`for(;;)` 100ms 调 `ps2xFlushLog()`；只触达全局日志缓冲，无 `PS2Runtime*` 捕获；`std::atexit([](){ ps2xFlushLog(); })` 1420 在退出时兜底 flush。
+- AN1 观察线程：`11390-11438`，`for(;;)` 100ms 轮询 F9/F10 按键与 `an1_reset.txt`/`an1_dump.txt` 触发文件，操作全局 `g_an1Map/g_an1First/g_an1Seq`；无裸指针捕获。
+- 判定：两者为后台探针/日志线程，状态为全局存储；进程退出由 OS 回收。风险低，维持现状。
+
+### 2.7 `ps2_runtime.cpp`：ft3Thread / gameThread — **已正确 stop+join，无缺陷**
+
+- `ft3Thread`：9302 创建；停止标志 `ft3Stop` 9284；退出等待 `ft3Cv.wait_for(..., ft3Stop)` 9345；停止置位 11022-11025；`join` 11026-11027。
+- `gameThread`：9234 创建；`requestStop()` 11032；`join` 11033-11035。
+- 结论：这两条线程有明确停机点并在析构路径 join，不在本批问题清单内。
+
+### 2.8 本批文件静态 `new` / 裸 new 复查结论
+
+- `ps2_memory.cpp`：除 2.2.1 的 `static VifBufPool *p = new VifBufPool();` 892 外，其余 `new` 均为 PS2Memory 自有数组（析构释放）。
+- `ps2_vif1_interpreter.cpp`：grep `new ` 0 命中。
+- `iop_memory.cpp`：grep `new `/`.detach()` 0 命中。
+- `dev_console.cpp`：仅 351 一处 detach，无 `new`。
+- `RPC.cpp`：仅 2779 一处 detach，无 `new`。
+- `ps2_runtime.cpp`：grep `= new ` 0 命中；detach 见 2.6。
+
+---
+
+## 3. 核验项 3：SPR 链式 DMA call/ret 无子链栈
+
+### 3.1 代码定位 — **代码层面属实**
+
+- 函数：`tryProcessScratchpadDma`，`ps2_memory.cpp:4098-…`；通道常量 4100-4102：
+
+```cpp
+static constexpr uint32_t kSprFromChannel = 0x1000D000u;
+static constexpr uint32_t kSprToChannel  = 0x1000D400u;
+if (channelBase != kSprFromChannel && channelBase != kSprToChannel) return false;
+```
+
+- 标签解析与跳转：`4151-4181`。`tagQwc`/`tagId` 4151-4152；`toSPR` 侧标签 ID 分支 4172-4181：
+
+```cpp
+switch (tagId)
+{
+case 0: mainAddr = tagAddr & 0x7FFFFFF0u; break;                       // refe
+case 1: mainAddr = tadr + 16u; nextTadr = mainAddr + bytes; break;     // cnt
+case 2: mainAddr = tadr + 16u; nextTadr = tagAddr & 0x7FFFFFF0u; break; // next
+case 3:
+case 4: mainAddr = tagAddr & 0x7FFFFFF0u; break;                       // ref / refs
+case 7: mainAddr = tadr + 16u; break;                                  // end
+default: mainAddr = tadr + 16u; nextTadr = mainAddr + bytes; break;    // call/ret unsupported: treat as cnt
+}
+```
+
+- 事实：PS2 DMA 标签 ID 中 5=CALL、6=RET 未被建模；落入 `default` 按 CNT 处理，**没有返回地址栈**。真实 DMAC 上 CALL 压入当前链后继标签地址并跳转子链，RET 弹出返回；当前实现只做单层线性遍历。
+- 另外 `fromSPR`（4136-4141、4166-4169、4207-4209）仅以 ID 7（end）停止，未区分 CALL/RET。
+
+### 3.2 实跑相关性判定 — **判定不修（待运行证据）**
+
+- 依据：
+  1. 本轮纪律不跑游戏/不做运行期追踪；静态分析无法确认本作 SCAJ_201.44 是否驱动 ch8/9，更无法确认其标签流中是否出现 CALL/RET。
+  2. 现有探针（4155-4163、4114-4115）已按通道/标签打印；若实跑中 SPR 链被触发，可由运行期日志判断标签 ID 分布。
+  3. CALL/RET 属嵌套链协议，补栈涉及链遍历控制流、深度上限与 end 清栈，改动面与回归风险均高于单点缺陷；在缺少“本作确实走到 CALL/RET”证据前盲扩，容易引入难定位的 DMA 链错乱。
+- 结论：**代码缺口属实，但当前判“判定不修”**；需运行期探针/追踪确认 SPR 链及 CALL/RET 标签是否在本作出现后，再决定是否补栈。
+
+### 3.3 若后续确认相关，最小修法方向（备查，不落地）
+
+- 在 `tryProcessScratchpadDma` 内引入 `std::vector<uint32_t> retStack;`：
+  - CALL：压入当前链后继标签地址（`nextTadr`/`sadr` 后继），跳转 `tagAddr` 对应子链；
+  - RET：弹出返回地址，恢复遍历；
+  - 链深度设硬上限（如 256），end 标签清空栈；
+- 风险：中-高。需复查 fromSPR/toSPR 两侧 SADR/TADR 推进与子链嵌套时的拷贝边界；与 VIF1 链遍历（`s_vif1WalkChain`）语义保持一致。
+
+---
+
+## 4. 核验项 4：IOP DMA 仅建模 SPU0/SPU1，其余通道无搬运且写 CHCR 无告警
+
+### 4.1 现状 — **属实**
+
+- 位置：`ps2xIOP/src/emulator/core/iop_memory.cpp:232-282`。
+- 已建模通道常量（10-14）：
+
+```cpp
+constexpr uint32_t kDmaSpu0Chcr = 0x1F8010C8u;
+constexpr uint32_t kDmaSpu1Chcr = 0x1F801508u;
+constexpr uint32_t kDmaStart     = 1u << 24u;
+constexpr int      kDmaSpu0Irq  = 0x24;
+constexpr int      kDmaSpu1Irq   = 0x28;
+```
+
+- 触发判定（250-254）：
+
+```cpp
+m_hardware[address] = value;
+if ((address != kDmaSpu0Chcr && address != kDmaSpu1Chcr) || (value & kDmaStart) == 0u)
+    return;
+const bool secondCore = address == kDmaSpu1Chcr;
+m_hardware[address] = value & ~kDmaStart;
+```
+
+- 事实：除 SPU0/SPU1 两个 CHCR 外，其他 IOP DMA 通道（CDVD、DEV9、SIF0、SIF1、SIF2 等）写 CHCR 只落 `m_hardware`（249），**不构造 `DmaStart`、不搬运、无任何告警日志**。
+- 全文件 grep 确认：`iop_memory.cpp` 内无 SIF/CDVD/DEV9 通道寄存器模型；DICR（DMA 中断寄存器，真机 0x1F8010F4）在本文件内未建模。
+
+### 4.2 最小修法（告警，低风险，待放行）
+
+- 在 250 分支之前，识别“DMAC CHCR 窗口内、非 SPU0/SPU1、且 DmaStart 位 `1<<24` 置位”的写，走限流探针：
+  - 按通道 CHCR 基址去重，每通道最多打印 N 次（复用第一轮 `recordDmaTranslateFailure` 风格的 atomic 计数 + 前若干次 stderr/日志）；
+  - 日志内容：`[iop-dma] unimplemented channel CHCR=0xXXXXXXXX chcr=0xXXXXXXXX`；
+  - 不实现搬运，不伪造完成中断。
+- 说明：本轮未枚举真机各通道 CHCR 精确地址表；识别窗口与通道表应在运行期探针捕获后回填，避免凭猜寄存器号。
+
+### 4.3 搬运实现为何属大改、不盲扩 — 正确性评估
+
+- 缺建模要素：各通道源/目的地址寄存器、BCR 块计数、标签链（CNT/NEXT/REF/REFS/REFE/CALL/RET）、DICR 逐通道中断标志/掩码、与 EE 侧 SIF 握手与中断时序。
+- 当前 IOP 子系统只固化了 SPU2 两块 SPU DMA 环（`iop_libsd.cpp` 的 `transChannel`/`startBlockTrans`/`stopBlockTrans`）；CDVD/DEV9/SIF0-2 的数据通路、缓冲与同步均未落地。
+- 风险：在缺真机/SDK 寄存器表与运行期样本的情况下盲写搬运，极易产生静默数据错乱（源/目的错位、块计数错误、中断误触发），且难以定位。故本轮**只补告警，不扩搬运**；缺口如实列下：
+  - CDVD 通道：无搬运、无 CHCR 告警；
+  - DEV9 通道：无搬运、无 CHCR 告警；
+  - SIF0 / SIF1 / SIF2 通道：无搬运、无 CHCR 告警；
+  - DICR 0x1F8010F4：未建模（逐通道 flag/mask/master flag 均缺）。
+
+---
+
+## 5. 核验项 5：EE 侧 IPU DMA 仅探针日志不拷贝
+
+### 5.1 现状 — **属实**
+
+- 位置：`ps2_memory.cpp:3038-3102`（IPU 探针块）。通道判定 3052：
+
+```cpp
+if (ipuProbeOn() && (channelBase == 0x1000B000u || channelBase == 0x1000B400u))
+```
+
+- `0x1000B000` = IPU 通道 3（IPU_TO，探针 3083-3098）；`0x1000B400` = IPU 通道 4（IPU_FROM，探针 3063-3080）。块内只做地址解析、首 16/32 字节十六进制转储、MPEG 起始码探测与计数累加（`g_ipuProbeDma3`/`g_ipuProbeDma4`/`g_ipuProbeZeroOut`），**不做任何 src↔dst 拷贝**。
+- 对照：真正入队搬运的通道在 3128-3148，仅 GIF `0x1000A000`、VIF1 `0x10009000`、VIF0 `0x10008000`；IPU 两个通道不在入队集合内。
+- 全文件 grep：`ipuProbe*` 计数/汇总均为探针用途（31-110 等）；`ps2_memory.cpp` 内无 IPU 数据拷贝路径。
+
+### 5.2 实跑相关性与处置 — **缺口如实列出；完整搬运属大改，不盲扩**
+
+- 静态分析无法确认 Ape Escape 3 是否经 IPU 走 MPEG 视频解码；需运行期探针（`PS2X_IPU_LOG=1`）看 `dma3`/`dma4` 计数是否非零。
+- 完整修法需要 IPU 解码通路：MPEG1/2 帧/宏块重建、解码缓冲与 GS 上屏衔接；当前运行时没有 IPU 解码后端，单点补 DMA 拷贝不足以产出画面。
+- 本轮最低风险动作：保留并核对现有探针计数汇总（3065/3083/3094、`ipuProbeMaybeSummary` 3101），供运行期判断 IPU 通道是否被触发；**不补搬运、不伪造解码完成**。
+- 缺口记录：IPU_TO / IPU_FROM 两路 DMA 无数据搬运；IPU 命令/FIFO 解码（`g_ipuProbeCmdOfmMask`、`g_ipuProbeFifoInCount`/`OutCount` 仅为计数）未实现。
+
+---
+
+## 6. 核验项 6：SPU DMA INTC 位映射连带问题（§4.6 修复是否实际生效）
+
+### 6.1 代码证据链
+
+#### 6.1.1 中断常量与锁存守卫
+
+- `iop_memory.cpp:13-14`：
+
+```cpp
+constexpr int kDmaSpu0Irq = 0x24;
+constexpr int kDmaSpu1Irq = 0x28;
+```
+
+- 0x24=36，0x28=40，均 ≥32。锁存逻辑 272-277：
+
+```cpp
+const uint32_t dmaIrq = secondCore ? static_cast<uint32_t>(kDmaSpu1Irq)
+                                    : static_cast<uint32_t>(kDmaSpu0Irq);
+if (dmaIrq < 32u)
+    m_interruptStatus |= (1u << dmaIrq);
+```
+
+- INTC 状态/掩码为 32 位字：`iop_memory.h:86-87`：
+
+```cpp
+uint32_t m_interruptStatus = 0;
+uint32_t m_interruptMask  = 0;
+```
+
+#### 6.1.2 intrman 注册 / 分发键
+
+- `iop_intrman.cpp:37` `RegisterIntrHandler` 按 `a0` 键存 handler；46-47 `EnableIntr` 仅在 `a0 < 32u` 时置掩码位：
+
+```cpp
+case 4: // RegisterIntrHandler
+    m_handlers[static_cast<int>(a0)] = {a2, a3, cpu.gpr[28]};
+    ...
+case 6: // EnableIntr
+    m_enabled[static_cast<int>(a0)] = true;
+    if (a0 < 32u)
+        m_memory.setInterruptMask(m_memory.interruptMask() | (1u << a0));
+```
+
+- 分发 95-112：`dispatchInterrupt(int irq,…)` 按 `irq` 键查 `m_enabled`/`m_handlers`，**不查 INTC 状态字**。
+
+#### 6.1.3 IOP 调度两条路径
+
+- `iop_emulator.cpp:294-295`：DMA 完成按 `dma->irq` 入 `pendingDmaInterrupts` 映射：
+
+```cpp
+if (const auto dma = memory.takeDmaStart())
+    pendingDmaInterrupts[dma->irq] = totalCycles + dma->delayCycles;
+```
+
+- 门控 333-344：`checkInterrupt` 判 `memory.interruptControl() != 0 && (memory.interruptStatus() & memory.interruptMask()) != 0`，置 COP0.Cause 后抛异常。
+- 分发 662-665：`servicePendingDmaInterrupts` 对完成的 `irq` 调 `intrman.dispatchInterrupt(irq, *this)`。
+- 对照：定时器 irq 为 `iop_timrman.cpp:38` `kIrqs{4,5,6,14,15,16}`，全部 <32。
+
+### 6.2 真实位映射（PS2Tek 公开文档，供核对）
+
+依据 PS2Tek IOP Interrupts / IOP DMA 条目（`https://israpps.github.io/ps2tek/PS2/IOP/Interrupts.html`、`https://israpps.github.io/ps2tek/PS2/IOP/DMA.html`）：
+
+- IOP `I_STAT`（0x1F801070）位映射中，**bit 3 = DMA（DMAC 主中断）**，**bit 9 = SPU2**；位 0/1/2 为 TMR0/1/2、bit 4=SFIFO、bit 5=VBLANK、bit 6=DVD、bit 7=SIO0、bit 8=SIO1、bit 10=PIO、bit 11=VBLANK end……
+- DMAC 逐通道完成标志/掩码在 DICR（0x1F8010F4）：bits 24-30 = ch0-6 完成标志，bits 16-22 = ch0-6 掩码，bit 23 = 主使能，bit 31 = 主标志；`DICR.31` 置位后才向 INTC 发 IRQ3（DMA）。
+- 结论：**真实 INTC 位表里不存在 36/40 这两个源号**；SPU0/SPU1 作为 IOP DMAC 通道，其完成中断归到 DMAC 主中断（IRQ3/bit 3），逐通道标志在 DICR。SPU2 自身中断（IRQ9/bit 9）对应语音结束/AR 结束等，不等同于块搬运完成。
+
+### 6.3 §4.6 修复是否实际生效 — **部分未生效（INTC 锁存对这两路被守卫跳过）**
+
+- 因 `kDmaSpu0Irq=36`、`kDmaSpu1Irq=40` 均 ≥32，`iop_memory.cpp:276` 的 `dmaIrq < 32u` 守卫为假，`m_interruptStatus` **不会被 SPU DMA 置位**。即第一轮 §4.6 的“按位 OR 锁存 INTC_STAT”对 SPU0/SPU1 实际没有可观测效果：`checkInterrupt` 的 `status & mask` 门不会被 SPU DMA 武装。
+- 但需注意：分发路径（`pendingDmaInterrupts` → `dispatchInterrupt(irq)`）**不读 INTC 状态字**，只按 irq 键查 intrman 表。guest BIOS/libsd 注册 SPU 搬运完成 handler 时用的 IRQ 号，本轮离线无法核实：
+  - 若 guest 以 IRQ3（DMAC）注册，则 emulator 用键 36/40 查表**不会命中**，handler 不触发；
+  - 若 guest 以 SPU2 IRQ9 注册，同样因键不匹配而不命中。
+- 因此本项不能仅凭静态代码判定“音频中断已断”或“已通”；真实命中情况必须以运行期 intrman 注册表（`RegisterIntrHandler` 的 a0）为准。
+
+### 6.4 最小正确修法方向（待放行，先取运行期 IRQ 证据）
+
+1. **先取证**：运行期记录 guest 对 SPU0/SPU1 块搬运完成注册的 intrman 键号（IRQ3 还是 IRQ9），以及 DICR 逐通道 flag/mask 的实际写入。
+2. **常量归位**：依据取证结果，把两路完成中断归到真实 INTC 源号（0-31 范围内）；DMAC 通道完成走 IRQ3/bit 3，DICR 逐通道标志另建模；若 SPU 搬运完成实际走 SPU2 IRQ9，则用 9。**不得凭猜改常量。**
+3. **守卫保持**：`dmaIrq < 32u` 守卫保留；OR 锁存与 `pendingDmaInterrupts` 键号使用同一修正后的源号，避免“状态位”和“分发键”脱节。
+4. 配套：补 DICR（0x1F8010F4）逐通道 flag/mask/master 标志模型，再让 INTC bit 3 的置位条件对齐真机（master enable && 任一通道 flag）。
+
+### 6.5 风险
+
+- 中。若误把 SPU 搬运完成从 IRQ9 改到 IRQ3（或反之），音频中断分发键失配，表现为语音/背景音乐不响应或 DMA 完成回调丢失；必须以运行期注册表为准。在证据到手前，本轮**不落地修改** `kDmaSpu0Irq`/`kDmaSpu1Irq` 与锁存逻辑。
+
+---
+
+## 7. 本轮未决事项与边界声明
+
+1. 所有结论基于当前最新源码静态核验；未编译、未运行游戏、未跑 ctest/实机。
+2. 第 3、5 项的“是否影响本作实跑路径”需运行期探针（SPR 链标签 ID 分布、IPU dma3/dma4 计数）确认；当前判定不修/列缺口，不盲扩。
+3. 第 6 项的真实分发命中情况需运行期 intrman 注册表取证；最小修法方向已列，等待 Critic 独立复核与总控放行。
+4. 边界外观测的 detached 线程（gif_arbiter:607、probe_prof:997、probe_ae:4251、rd_fsr_vk:171）不在 Builder-D 文件边界内，已在 2.1 列出，交对应 Builder 复核。
+5. 备份目录 `_diag\r15_backup\`、只读基线 `iop_kernel.cpp`、MD `zhz3_dx11.md` 本轮均未改动。
+
+===== END FILE =====
+===== FILE: r15_builder_d_batch2_report.md | Size=16340 | Hash=B3A8D105770D =====
+# R15 Builder-D 第二批修复报告（Critic 放行后执行）
+
+- 角色：Builder-D（EE 内存 / VIF1 解释器 / IOP 内存 / 运行时入口 / 调试控制台 / RPC）
+- 裁决依据：`_diag\r15_critic_report.md` §14–16（D·GS 归一 ALLOW_FIX；D·iop_memory 两项 ALLOW_DIAG_ONLY；dev_console:351 ALLOW_FIX；其余 ARCH_DEFER / NOT_A_BUG）
+- 纪律：本轮**只改名下文件**；备份 `_diag\r15_backup\` 未动；未执行 cmake/cl/msbuild/ctest/实机程序；`iop_kernel.cpp` 未改。
+- 改动文件：
+  1. `ps2xRuntime/src/lib/ps2_memory.cpp`
+  2. `ps2xIOP/src/emulator/core/iop_memory.cpp`
+  3. `ps2xRuntime/src/lib/dev/dev_console.cpp`
+  4. `ps2xRuntime/src/lib/ps2_runtime.cpp`（仅 extern 声明 + 析构路径 join 调用，2 处新增）
+
+---
+
+## 1. 放行修复明细
+
+### 1.1 D·GS 特权寄存器归一（ALLOW_FIX，全路径一并修）
+
+**问题**：`isGsPrivReg` 与各读写路径直接用原始地址判窗口、算偏移；KSEG1/KSEG0 别名与 uncached 镜像别名在归一之前判位，别名写 GS 寄存器会落空到 RAM/VU/IO 分支。
+
+**修复点（ps2_memory.cpp）**：
+
+| 站点 | 行号 | 改动 |
+|------|-----:|------|
+| `isGsPrivReg` | 225-230 | 谓词内先 `Ps2PhysicalAddress(addr)` 归一，再 `Ps2AddressInRange` 判窗口 |
+| `gsRegPtr` | 279-285 | 入参再做一次防御性归一；`off` 由归一后 `phys - BASE` 计算 |
+| `read32` GS 分支 | 2139-2154 | `phys` 归一；`off`/`regOff`/`gsRegPtr` 全部用 `phys` |
+| `read64` GS 分支 | 2197-2205 | `regOff`/`gsRegPtr` 用 `phys` |
+| `write32` GS 分支 | 2390-2411 | `off`/`regOff`/`gsRegPtr` 用 `phys`；probe 回调保留原始 `address` |
+| `write64` GS 分支 | 2466-2482 | `regOff`/`gsRegPtr` 用 `phys`；probe 保留原始 `address` |
+| `write128` GS 分支 | 2531-2540 | 既有分支保留；拆高低 64 位委托 `write64`，由 write64 内归一覆盖别名 |
+| `writeIORegister` GS 分支 | 2818-2835 | `off`/`regOff`/`gsRegPtr` 用 `phys` |
+| 读 helper GS 分支 | 5164-5180 | `off`/`regOff`/`gsRegPtr` 用 `phys` |
+
+**归一语义（与 Critic §14 D 项一致）**：
+- KSEG0/1（`≥0x80000000`）：`&0x1FFFFFFF` 归一物理地址；
+- KUSeg / uncached RDRAM 镜像（`0x20000000-0x3FFFFFFF`）：原样返回；GS 特殊区无 uncached 别名，镜像地址在此判 **false** 属架构正确；
+- KSEG2/3 TLB 别名不在本轮范围。
+
+**关键 diff（节选）**：
+
+```diff
+-        return Ps2AddressInRange(addr, PS2_GS_PRIV_REG_BASE, PS2_GS_PRIV_REG_SIZE);
++        // 与 KUSeg 原样返回。GS 特殊区没有 uncached 别名，故镜像地址在此判 false（架构正确）。
++        return Ps2AddressInRange(Ps2PhysicalAddress(addr), PS2_GS_PRIV_REG_BASE, PS2_GS_PRIV_REG_SIZE);
+```
+
+```diff
+     inline uint64_t *gsRegPtr(GSRegisters &gs, uint32_t addr)
+     {
+-        uint32_t off = (addr - PS2_GS_PRIV_REG_BASE) & ~0x7u;
++        const uint32_t phys = Ps2PhysicalAddress(addr);
++        uint32_t off = (phys - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+```
+
+```diff
+     if (isGsPrivReg(address))
+     {
++        const uint32_t phys = Ps2PhysicalAddress(address);
++        uint32_t off = phys & 7;
++        const uint32_t regOff = (phys - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+-        uint32_t off = address & 7;
+-        const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+         if (regOff == kGsCsrRegOffset) { ... }
+-        uint64_t *reg = gsRegPtr(gs_regs, address);
++        uint64_t *reg = gsRegPtr(gs_regs, phys);
+```
+
+**归一地址自检样例（uint32 语义，PowerShell 复算）**：
+
+| 输入 address | 归一 phys | 落入 GS 窗口 | 说明 |
+|-------------:|----------:|:------------:|------|
+| `0x12000000` | `0x12000000` | True | KUSeg 直写，行为不变 ✓ |
+| `0xB2000000` | `0x12000000` | True | KSEG1 别名，归一后命中 ✓ |
+| `0x92000000` | `0x12000000` | True | KSEG0 别名，归一后命中 ✓ |
+| `0x32000000` | `0x32000000` | False | uncached RDRAM 镜像，正确拒入 GS ✓ |
+
+> 自检脚本按 `[uint32]` 无符号比较；`0x80000000` 以上才掩位。复算输出：
+> `addr=0x12000000 phys=0x12000000 inGs=True`
+> `addr=0xB2000000 phys=0x12000000 inGs=True`
+> `addr=0x92000000 phys=0x12000000 inGs=True`
+> `addr=0x32000000 phys=0x32000000 inGs=False`
+
+**风险**：低。归一收敛判位集合，不改变 RAM/VU/IO 既有分支；KUSeg 原样返回等价于旧行为。唯一未覆盖：KSEG2/3 经 TLB 映射访问 GS 寄存器的场景，需运行期确认。
+
+### 1.2 D·iop_memory SPU DMA INTC 锁存脱节诊断（ALLOW_DIAG_ONLY，禁猜位）
+
+**问题**：`kDmaSpu0Irq=0x24`(36)、`kDmaSpu1Irq=0x28`(40) 均 ≥32；`<32u` 守卫恒假，INTC_STAT 的 OR 锁存对这两路未生效，MD §4.6 的 INTC 武装实际未作用于真实通道。
+
+**处置（iop_memory.cpp:312-326）**：
+- **不改** `kDmaSpu0Irq`/`kDmaSpu1Irq` 常量；**不猜**真实 INTC 位号；保留既有 dispatch 路径（`pendingDmaInterrupts → dispatchInterrupt(irq)`，该路径不读 INTC 状态字）。
+- 在守卫 `else` 分支加按核心去重限流诊断：每路核心首次越界打印一次 stderr，明确标注 §4.6 因 irq 越界未生效、真实映射待运行期 intrman 注册表取证。
+
+```diff
+         if (dmaIrq < 32u)
+         {
+             m_interruptStatus |= (1u << dmaIrq);
+         }
+         else
+         {
++            // DIAG (ALLOW_DIAG_ONLY): kDmaSpu0Irq/0x28 = 36/40 均 ≥32，INTC_STAT 为 32 位，OR 锁存被
++            // 守卫跳过；MD §4.6 的 INTC 武装对这两路未生效。真实源号（DMAC 完成归 IRQ3/bit3，逐通道标志在
++            // DICR；SPU2 中断 IRQ9）必须以运行期 intrman 注册表（RegisterIntrHandler a0）为准，本轮不改
++            // 常量、不猜位。dispatch 路径（pendingDmaInterrupts→dispatchInterrupt）不读 INTC 状态字。
++            static std::atomic<uint32_t> s_oobReported{0u};
++            const uint32_t oobBit = secondCore ? 2u : 1u;
++            if ((s_oobReported.fetch_or(oobBit, std::memory_order_relaxed) & oobBit) == 0u)
++                std::fprintf(stderr, "[iop-dma] irq %u (0x%02X) >= 32: INTC_STAT latch skipped (MD §4.6 ineffective; real IRQ mapping pending runtime evidence)\n",
++                             dmaIrq, dmaIrq);
+         }
+```
+
+**风险**：低（纯诊断，无行为变更）。真实位映射待取证：DMAC 完成归 IRQ3/bit3，逐通道 flag/mask 在 DICR（0x1F8010F4）；SPU2 中断 IRQ9/bit9。DICR 建模属后续大改，本轮不落地。
+
+### 1.3 D·IOP DMA 未建模通道 CHCR 告警（ALLOW_DIAG_ONLY）
+
+**问题**：除 SPU0/SPU1 外，CDVD/DEV9/SIF0-2 等通道写 CHCR 只落 `m_hardware`，无搬运、无告警。
+
+**处置（iop_memory.cpp:253-287）**：
+- 对 DMAC CHCR 窗口内、非 SPU0/SPU1、DmaStart 位（`1<<24`）置位的写，按 CHCR 基址去重限流告警（每通道最多打印一次）；**不搬运、不伪造完成中断、不改寄存器语义**。
+- 通道 CHCR 地址表来源：PS2Tek IOP DMA（通道块 `MADR+0x00 / BCR+0x04 / CHCR+0x08 / TADR+0x0C`）。表内仅收录未建模通道；SPU0/SPU1 两个已建模 CHCR 不在告警表。
+
+```diff
+         m_hardware[address] = value;
+
++        // DIAG (ALLOW_DIAG_ONLY): 其余 IOP DMAC 通道未建模搬运。CHCR 启动位 (1<<24) 置位时按通道
++        // 地址去重限流告警；不搬运、不伪造完成中断、不改寄存器语义。通道 CHCR 表见 PS2Tek IOP DMA。
++        if ((value & kDmaStart) != 0u && address != kDmaSpu0Chcr && address != kDmaSpu1Chcr)
++        {
++            static constexpr uint32_t kUnmodeledChcr[] = {
++                0x1F801088u, // ch0  MDECin
++                0x1F801098u, // ch1  MDECout
++                0x1F8010A8u, // ch2  SIF2
++                0x1F8010B8u, // ch3  CDVD
++                0x1F8010D8u, // ch5  PIO
++                0x1F8010E8u, // ch6  OTC
++                0x1F801518u, // ch8  DEV9
++                0x1F801528u, // ch9  SIF0
++                0x1F801538u, // ch10 SIF1
++                0x1F801548u, // ch11 SIO2in
++                0x1F801558u, // ch12 SIO2out
++            };
++            ...
++            return;
++        }
++        if ((value & kDmaStart) == 0u)
++            return;
+```
+
+**风险**：低。告警仅在 CHCR 启动位置位时触发；若后续真机/探针发现 CHCR 基址与本表不符，以运行期捕获为准回填，不影响既有 SPU 路径。
+
+### 1.4 5.5·dev_console.cpp:351 命令线程可 join（ALLOW_FIX）
+
+**问题**：原 `std::thread(commandThreadLoop, &rt).detach()`；线程持 `PS2Runtime*` 裸指针，析构路径不 join，存在析构期解引用已释放 `rt` 的 UAF 窗口。
+
+**修复（dev_console.cpp）**：
+
+| 站点 | 行号 | 改动 |
+|------|-----:|------|
+| 模块级状态 | 43-44 | 新增 `std::atomic<bool> s_devConsoleStop` 与 `std::thread s_devConsoleThread` |
+| 循环退出谓词 | 190 | `while (!rt->isStopRequested() && !s_devConsoleStop)` |
+| 安装 | 353-354 | 移除 `detach()`；句柄存入 `s_devConsoleThread` |
+| 关停导出 | 357-361 | 新增 `ps2xDevConsoleShutdown()`：先置停，`joinable()` 守卫后 `join()`，防重复 join |
+
+**ps2_runtime.cpp 接线**：
+- 18 行：`extern void ps2xDevConsoleShutdown();`
+- 2605 行：`~PS2Runtime()` 在 `requestStop()` 之后、`m_iopSubsystem.reset()` 之前调用 `ps2xDevConsoleShutdown()`。
+
+**diff（节选）**：
+
+```diff
+-    std::thread(commandThreadLoop, &rt).detach();
++    // 不再 detach：句柄保存到模块级静态线程，析构/重置路径经 ps2xDevConsoleShutdown() 先置停再 join。
++    s_devConsoleThread = std::thread(commandThreadLoop, &rt);
++}
++
++void ps2xDevConsoleShutdown() // FEAT-DF: 先置停再 join，joinable() 守卫防重复 join
++{
++    s_devConsoleStop.store(true, std::memory_order_release);
++    if (s_devConsoleThread.joinable())
++        s_devConsoleThread.join();
++}
+```
+
+**析构顺序**：`requestStop()` → `ps2xDevConsoleShutdown()`（等命令线程退出当前命令）→ `m_iopSubsystem.reset()` / `m_iopHost.reset()`。命令线程在 IOP 子系统拆除前回收，避免裸指针 UAF。
+
+**风险**：低。无 worker 队列排空耦合；线程 200ms 轮询，join 等待窗口有限；`PS2X_DEV_CMD` 未启用时线程本就早退，`joinable()` 为 false 直接 no-op。
+
+---
+
+## 2. ARCH_DEFER 分类与理由（本轮不硬改）
+
+> 裁决见 Critic §14 表 5.5 各行；以下条目维持 detached/现状，未加 stop 标志、未 join，避免死锁或在途任务破坏。
+
+| 条目 | 位置 | 现状 | 延后理由 / 后续前提 |
+|------|------|------|---------------------|
+| `vif1Worker` | `ps2_memory.cpp:1195` | 无限 `for(;;)` 等 `cvWork`，无 stop 标志，detach | 直接 join 永久死锁；需先补 atomic stop、等待谓词改 `!q.empty() || stop`、排空谓词复用 `cvIdle`、析构 `notify_all` 后 join；join 顺序须与 GS 排空/VIF 同步一致。属架构级重构 |
+| `dma1CopierWorker` | `ps2_memory.cpp:1321` | 无限 `for(;;)` 等 `cvCopierWork`，无 stop 标志，detach | 同上；与 vif1 一并纳入统一停机方案 |
+| `VifBufPool` 静态 `new` | `ps2_memory.cpp:892` | `static VifBufPool *p = new VifBufPool();` 有意泄漏 | 随 vif1/copier 停机改造一并改回栈/静态值对象；独立拆除无意义 |
+| `vpExecThreadFunc` | `ps2_vif1_interpreter.cpp:1565` | 无限 pop-event 循环，detach | 未捕获 `PS2Runtime*`、UAF 面低；但同样缺 stop 谓词，纳入统一停机方案，本轮维持 detached |
+| `vpExec2ThreadFunc` | `ps2_vif1_interpreter.cpp:1528` | 无限 pop-event 循环，detach | 同上 |
+| RPC:2779 延迟探针 | `Kernel/Syscalls/RPC.cpp:2773-2779` | 5 秒采样线程，捕获 `rdram`，detach | 低风险探针；状态为全局/基址，OS 回收兜底；本轮保留进程级，禁止硬 join；列入后续统一生命周期改造 |
+| 日志后台 flush 线程 | `ps2_runtime.cpp:1421-1427` | 100ms flush 全局日志缓冲，detach | 无 `PS2Runtime*` 捕获；`std::atexit` flush 兜底；低风险，后续统一方案再排期 |
+| AN1 观察线程 | `ps2_runtime.cpp:11390-11438` | 100ms 轮询按键/触发文件，操作全局 `g_an1*`，detach | 全局状态探针；低风险，同上 |
+
+**边界外观测（非本轮名下文件，交对应 Builder）**：`gs/ps2_gif_arbiter.cpp:607`（gsAsyncWorker，ARCH_DEFER）、`probe_prof.cpp:997`、`probe_ae.cpp:4251`、`render/rd_fsr_vk.cpp:171`（FSR 看门狗 Critic 已判 ALLOW_FIX，归 C/E 侧执行）。
+
+---
+
+## 3. NOT_A_BUG / 待运行取证 分类与理由
+
+| 条目 | 位置 | 判定 | 理由与缺口留档 |
+|------|------|------|----------------|
+| SPR 链 CALL/RET 无子链栈 | `ps2_memory.cpp:4121-4210`（`tryProcessScratchpadDma`） | **NOT_A_BUG（本轮不修，留档待证）** | 代码缺口属实：标签 ID 5=CALL/6=RET 落入 default 按 CNT 处理，无返回地址栈。但静态分析无法确认本作 SCAJ_201.44 标签流出现 CALL/RET；现有探针已记录通道/标签 ID。禁止盲扩嵌套 ret 栈；待运行期标签 ID 分布证据后再评估。若后续确认相关，最小修法见第二批审计报告 §3.3（返回栈 + 深度上限 + end 清栈） |
+| EE IPU DMA 仅探针不拷贝 | `ps2_memory.cpp:3038-3102`；入队集合 3128-3148 | **NOT_A_BUG（本轮不修，留档待证）** | 通道 `0x1000B000`(IPU_TO)/`0x1000B400`(IPU_FROM) 不入队搬运，仅探针日志。完整搬运需 IPU MPEG 解码通路（帧/宏块重建 → GS 上屏），单点拷贝不出画面；保留 `PS2X_IPU_LOG=1` 探针计数供运行期判断 dma3/dma4 是否被触发；不伪造解码完成 |
+| SPU DMA 真实 INTC 位映射 | `iop_memory.cpp:13-14, 312-326` | **NOT_A_BUG（待运行取证，本轮禁猜位）** | 常量 0x24/0x28=36/40 无对应真实 INTC 位；DMAC 完成归 IRQ3/bit3，逐通道标志在 DICR（0x1F8010F4），SPU2 中断 IRQ9/bit9。dispatch 是否命中 guest handler 必须以运行期 `RegisterIntrHandler` 实际 a0 为准；离线无法判定音频中断通断。DICR 建模属后续大改。本轮仅加脱节诊断，未改常量、未猜位 |
+
+---
+
+## 4. 静态检查输出（未编译）
+
+### 4.1 括号 / 线程句柄自检
+
+```
+ps2_memory.cpp:       lines=5448 braces 843/843 d=0 parens 3058/3058 d=0 detach=2
+iop_memory.cpp:       lines=427  braces 64/64   d=0 parens 260/260  d=0 detach=0
+dev_console.cpp:      lines=362  braces 63/63   d=0 parens 159/159  d=0 detach=0
+ps2_runtime.cpp:      lines=11689 braces 1763/1763 d=0 parens 7587/7590 d=-3 detach=2
+```
+
+- `ps2_memory.cpp` 残留 `detach=2`：vif1Worker / dma1CopierWorker（ARCH_DEFER，未动）。
+- `ps2_runtime.cpp` 残留 `detach=2`：日志 flush 线程 / AN1 观察线程（ARCH_DEFER，未动）。
+- `ps2_runtime.cpp` 圆括号 diff `-3`：与备份基线一致（备份同为 `-3`，差异来自字符串字面量/注释内括号计数），非本轮引入；本轮新增 2 行括号配平（extern 声明、析构调用各一对）。
+- `dev_console.cpp` `detach=0`：原 detach 已移除；`joinable()` 守卫防重复 join。
+- 备份对照：`iop_memory.cpp` 备份 232/232 配平 → 当前 260/260；`dev_console.cpp` 备份 153/153 → 当前 159/159，均无新增不平衡。
+
+### 4.2 改动范围核对
+
+- `ps2_memory.cpp`：仅 GS 归一相关站点；未触碰 VIF1 worker、DMA 链、IPU 探针、SPR 链逻辑。
+- `iop_memory.cpp`：仅新增 `<atomic>`/`<cstdio>` 包含、未建模通道告警、INTC 越界诊断；SPU 触发搬运与 DmaStart 结构未改。
+- `dev_console.cpp`：仅线程生命周期改造；命令解析、warp 状态机未改。
+- `ps2_runtime.cpp`：仅 18 行 extern、2605 行 shutdown 调用；其余运行时路径未改。
+- 未编译、未跑 ctest/实机；编译链接结果以总控串行产出日志为准。
+
+## 5. 未决 / 移交总控
+
+1. SPU DMA 真实 INTC 源号：待运行期 intrman 注册表取证后回填，禁止本轮猜位（Critic §16.3）。
+2. 全部 ARCH_DEFER 项的统一停机握手方案，需与 EeScheduler PresentLatchWorker 生命周期对齐后再排期（Critic §16.4）。
+3. SPR CALL/RET、EE IPU DMA 是否影响本作实跑路径，需运行期探针（标签 ID 分布、IPU dma3/dma4 计数）确认后再评估。
+4. KSEG2/3 TLB 别名访问 GS 寄存器的场景本轮未覆盖，需运行期证据。
+
+===== END FILE =====

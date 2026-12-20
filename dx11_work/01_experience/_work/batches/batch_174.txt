@@ -1,0 +1,279 @@
+﻿===== FILE: w9_report.md | Size=16719 | Hash=B3314899B40E =====
+# W1 ISO 资源盘点报告：`g/hk/movie/new_dolby_pl2.str` 缺失/黑屏攻坚
+
+- 轮次：第 6 轮 · W1（只读分析，未改源码、未编译、未运行游戏 exe）
+- 日期：2026-12-16
+- ISO：`C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso`（2,207,350,784 字节 ≈ 2.056 GiB）
+- 工程：`C:\Users\nb\Doubao\chats\2026-12-16\new-chat`
+- 分析脚本/产物目录：`C:\Users\nb\Doubao\chats\2026-12-16\new-chat\_diag\`
+
+---
+
+## 1. 结论速览（TL;DR）
+
+1. **文件在 ISO 里真实存在，且未被精简**：
+   `debug/hk/movie/new_dolby_pl2.str`
+   - VFI 相对扇区 `298526`，**绝对 ISO LSN = 301939**，大小 **1,968,128 字节（961 扇区）**。
+   - 首 4 字节为 `73 74 72 00`（ASCII `str\0`），是合法 PS2 STR 电影；`0x800` 处为流数据，与 `RPC.cpp:2660` 的 `.str` 起始偏移 `0x800` 逻辑吻合。
+2. **不存在 `g/` 目录，也不存在 `g/hk/...` 路径或别名**：
+   - ISO9660 根目录只有 4 个文件，**没有 `debug`/`g`/`hk`/`movie` 实体目录**；这些路径全部是 `DATA.BIN` 内 VFI 虚拟文件系统的路径。
+   - VFI 共 **266 个目录、3997 个文件**；顶层只有 `bin`、`debug` 两个组件，`debug` 下**只有 `hk` 一个区域**（无 `us`/`jp`）。全量目录中没有任何名为 `g` 的目录，也没有 `g/...` 前缀的文件。
+   - 全 ISO 2.21 GB 原始字节扫描：`g/hk/movie` 命中 **0** 次；`new_dolby` 仅 1 次（VFI 索引内的文件名）。
+3. **不是大小写问题**：VFI 内文件名本就是小写 `new_dolby_pl2.str`，`normalizeGamePath()` 也会统一转小写；请求与磁盘在大小写层面一致。
+4. **日志里的 `g/hk/...` 是路径指针偏移 4 字节造成的假象（高度可疑的运行时 bug）**：
+   最新日志 `run_r6trace_err.log:960-964` 的原始请求字节显示，游戏实际发送的是
+   `debug/hk/movie/new_dolby_pl2.str`，路径起始于包内偏移 **`0x1C`**；
+   而 `RPC.cpp:2618` 的 Open 分支用 `src + 0x20` 取路径，正好跳过 `debu` 4 字节，于是 `find()` 收到 `g/hk/movie/...` 并返回 NOT FOUND。
+   同文件 `RPC.cpp:2550` 的探针路径解析已对 opcode 0x03 特判为 `0x1C`（`opcode == 0x03 ? 0x1C : 0x20`），但 Open 处理分支（2618 行）仍是 `0x20`，两处不一致。**本轮按要求未修改源码**，仅记录定位。
+5. **VFI 没有独立索引文件**：索引就在 ISO 内 `DATA.BIN`（LSN 3413）开头 63 个扇区；工程内不存在 `.vfi`/`names.txt`/`filelist` 等外部清单。`VfiArchive::find()` 无 `g↔debug` 前缀重写、无别名表；其“按文件名兜底”还存在比较对象错误（拿裸文件名与完整请求路径比较，带目录的请求永远不匹配）。
+
+> 对黑屏因果链的含义：光盘资源完整，黑屏不是“亚版精简掉电影”。直接原因是 CID1 Open 把路径读成 `g/hk/...` → `find()` 失败 → 电影播放器未启动；若要修复，方向是对齐 Open 分支的路径偏移（或在 `find()` 增加 `g/`→`debug/` 前缀兼容），而不是补文件/改大小写。
+
+---
+
+## 2. 分析方法与可复现脚本
+
+| 脚本 | 作用 |
+|---|---|
+| `_diag/parse_iso_vfi.py` | 解析 PVD/根目录（含 `.`/`..` 的 `0x00`/`0x01` 处理、LSN 防环），定位 `DATA.BIN`，解析其前 63 扇区 VFI 头/目录表/文件表，输出全量清单 |
+| `_diag/quick_checks.py` | 扫描亚版 ELF `SCAJ_201.44` 中的路径格式串、dump 电影头、列出 `debug/` 下区域目录、检查是否存在 `g` 目录 |
+| `_diag/scan_raw.py` | 全 ISO 分块（64 MiB + 128 B 重叠）大小写不敏感原始字节扫描，输出命中偏移与上下文 |
+| `_diag/parse_iso.ps1` | 初版 PowerShell ISO9660 解析（因未跳过 `0x00/0x01` 的 `.`/`..` 导致递归死循环，已由 Python 版取代；保留作过程记录） |
+
+运行方式（只读）：
+
+```powershell
+python C:\Users\nb\Doubao\chats\2026-12-16\new-chat\_diag\parse_iso_vfi.py
+python C:\Users\nb\Doubao\chats\2026-12-16\new-chat\_diag\quick_checks.py
+python C:\Users\nb\Doubao\chats\2026-12-16\new-chat\_diag\scan_raw.py
+```
+
+产物：
+
+- `iso_root.txt` / `iso_tree.txt`：ISO9660 根与全树（本盘根下无任何子目录）
+- `vfi_dirs.txt`：VFI 全部 266 个目录（relOff/parent/first/subtree/路径）
+- `vfi_files.txt`：VFI 全部 3997 个文件（绝对 LSN、相对扇区、大小、完整虚拟路径）
+- `vfi_str_movie.txt`：全部 `.str` 与 `movie/`、`dolby` 条目（67 行）
+- `vfi_movie.txt`：宽过滤（含 `debug/` 等）结果，3986 行，仅作留档
+- `raw_scan.txt`：全 ISO 原始字节扫描结果
+
+---
+
+## 3. ISO9660 物理结构（PVD / 根目录）
+
+PVD（扇区 16，偏移 2048×16）：
+
+- 类型 `1`，标识 `CD001`，逻辑块大小 **2048**，卷标为空（全空格）。
+- 根目录记录：LSN **261**，大小 **336** 字节。
+- 扇区 17 为终止描述符（type=255），**无 Joliet/SVD**（非 UDF；标准 ISO9660）。
+
+根目录实际条目（`iso_root.txt`）：
+
+| 类型 | LSN | 大小(字节) | ISO 路径 |
+|---|---:|---:|---|
+| DIR | 261 | 336 | `/` |
+| FILE | 3413 | 2,179,360,768 | `/DATA.BIN` |
+| FILE | 3278 | 275,345 | `/IOPRP300.IMG` |
+| FILE | 271 | 6,157,436 | `/SCAJ_201.44`（亚版主程序） |
+| FILE | 270 | 57 | `/SYSTEM.CNF` |
+
+**ISO9660 层面不存在 `debug/`、`g/`、`hk/`、`movie/` 目录**；`debug/hk/...` 是 `DATA.BIN` 内部 VFI 虚拟文件系统的路径，不能用普通光盘目录浏览看到。
+
+---
+
+## 4. DATA.BIN 内 VFI 虚拟文件系统
+
+### 4.1 VFI 头（DATA.BIN LSN=3413，前 63 扇区 = 129,024 字节）
+
+```
+magic      = b'VFI\x00'
+version    = 1
+sectors    = 63
+build_id   = 0x010A0F9D
+fileTabOff = 0x3E94
+dirTabOff  = 0x1E3CC
+dirEndOff  = 0x1F508
+目录数 = 266    文件数 = 3997
+```
+
+> 注意：`tools/vfi/vfi.py` 里的默认 `DATA_BIN_DEFAULT_LSN=3576` 是美版 `ApeEscape3.iso` 的值；**本亚版实际为 3413**（C++ 运行时是通过 `IsoDisc::find("DATA.BIN")` 动态取 LSN，不受默认值影响）。
+
+### 4.2 顶层与区域结构
+
+VFI 根（rel=0）下只有：
+
+- `bin`（`bin/irx/3.0`，IOP 模块）
+- `debug`（rel=36）
+
+`debug/` 下**仅有 `hk`**（`debug/hk`，rel=50），没有 `debug/us`、`debug/jp`。`debug/hk` 二级目录包括：
+
+```
+cinema/  demo/  etc/  fortune/  minigame/  movie/  player/  sound/  stage/  ...
+```
+
+（完整 266 个目录见 `vfi_dirs.txt`。）
+
+`debug/hk/movie` 目录记录：`rel=952, parent=50, firstFile=1730, subtree=14`。
+
+### 4.3 目标电影与全部 movie/.str 条目
+
+**目标文件（精确匹配，全 VFI 唯一含 `dolby`/`pl2` 的条目）：**
+
+```
+LSN=301939  relSec=298526  SIZE=1968128  debug/hk/movie/new_dolby_pl2.str
+```
+
+首 32 字节：`73 74 72 00 00 00 00 00 fb 00 00 00 6a 17 00 00 0e 00 00 00 00 c8 02 00 00 18 02 00 00 60 03 00`（`str\0` 头）。
+
+`debug/hk/movie/` 目录共 44 个条目，其中 22 个 `.str`：
+
+| LSN | 大小 | 路径 |
+|---:|---:|---|
+| 276006 | 53,110,784 | debug/hk/movie/new_advertise.str |
+| **301939** | **1,968,128** | **debug/hk/movie/new_dolby_pl2.str** |
+| 302900 | 38,109,184 | debug/hk/movie/new_million.str |
+| 321508 | 22,577,152 | debug/hk/movie/new_play01.str |
+| 332532 | 32,999,424 | debug/hk/movie/new_play02.str |
+| 348645 | 24,709,120 | debug/hk/movie/new_play03.str |
+| 360710 | 25,212,928 | debug/hk/movie/new_play04.str |
+| 373021 | 35,973,120 | debug/hk/movie/new_play05.str |
+| 390586 | 29,341,696 | debug/hk/movie/new_play06.str |
+| 404913 | 40,421,376 | debug/hk/movie/new_rc4.str |
+| 424650 | 82,921,472 | debug/hk/movie/new_scene01.str |
+| 465139 | 17,061,888 | debug/hk/movie/new_scene02.str |
+| 473470 | 87,386,112 | debug/hk/movie/new_scene03.str |
+| 516139 | 50,176,000 | debug/hk/movie/new_scene04.str |
+| 540639 | 76,228,608 | debug/hk/movie/new_scene05.str |
+| 577860 | 56,141,824 | debug/hk/movie/new_scene06.str |
+| 605273 | 62,851,072 | debug/hk/movie/new_scene07.str |
+| 635962 | 48,920,576 | debug/hk/movie/new_scene08.str |
+| 659849 | 21,129,216 | debug/hk/movie/new_scene09.str |
+| 670166 | 28,379,136 | debug/hk/movie/new_scene10.str |
+| 684023 | 8,009,728 | debug/hk/movie/new_scene11.str |
+| 687934 | 48,580,608 | debug/hk/movie/new_scene12.str |
+
+另有 `blank.bin`/`blank.sbt` 与 `scene01..11.bin/.sbt` 等配套文件（完整 44 行见 `vfi_str_movie.txt`）。
+
+`debug/hk/demo/` 下还有 23 个 `.str`（`s001a_b.str` … `s016a_c.str`，LSN 7817–107745）。全 VFI 共 **45 个 `.str`**。
+
+### 4.4 日志中成功路径的实际对应
+
+| 日志请求路径 | VFI 实际条目 | LSN | 大小 |
+|---|---|---:|---:|
+| `debug/hk/static/character.pck.sz` | 同名 | 1066053（rel 1062640） | 471,725 |
+| `debug/hk/etc/publogo/publogo.pck.sz` | 同名 | 248469（rel 245056） | 5,852 |
+
+`run_sregg2_err.log:62-83` 可见 `Getstat/ReadPath` 对这些文件成功读取（CRC32 校验通过）。说明 `debug/hk/...` 前缀在该盘上是正确且可用的；唯独电影 Open 出现 `g/hk/...`。
+
+### 4.5 是否存在 `g/` 别名
+
+- VFI 顶层组件仅 `bin`、`debug`；266 个目录中**没有任何名为 `g` 的目录**，也没有以 `g/` 开头的文件路径。
+- `debug/hk/player/` 下存在 `g_ape`、`g_cow`、`g_hro`、`g_kfu`、`g_knt`、`g_mgc`、`g_nin`、`g_nrm` 等**文件名前缀**（角色模型，g 通常指 gorilla 形态），与 `g/hk/...` 目录无关，勿混淆。
+- 全 ISO 原始字节扫描 `g/hk/movie` = **0 命中**；`debug/hk/movie` 连续串也为 0（VFI 把目录名与文件名分表存储，本就不会出现完整连续路径）。
+
+---
+
+## 5. 全 ISO 原始字节扫描（`scan_raw.py`，2.21 GB / 17 s）
+
+| 模式 | 命中数 | 说明 |
+|---|---:|---|
+| `new_dolby` | 1 | `0x0006B01F8`（≈7,012,856），位于 DATA.BIN 内 VFI 文件表，上下文 `...new_dolby_pl2.str...new_million.str...` |
+| `dolby` | 11 | 多数在 ELF/索引：`mgs_dolby_pl2`、`dolby_pl2`、`/movie`、`debug/%s/movie/new_%s.str` 等；其余为音频选项字符串 |
+| `g/hk/movie` | 0 | 光盘上不存在该字面量 |
+| `debug/hk/movie` | 0 | 目录/文件名分表存储，无连续完整路径（符合预期） |
+| `hk/movie/new` | 0 | 同上 |
+| `movie/new_` | 1 | `0x00061BE01`，ELF 内格式串 `debug/%s/movie/new_%s.str` |
+
+亚版 ELF `SCAJ_201.44`（LSN 271）中的关键字符串（文件偏移）：
+
+- `0x5945F8`：`debug/%s/movie/new_%s.str`（电影路径模板，区域由 `%s` 注入）
+- `0x59BE00`：`debug/%s/`（区域根前缀模板）
+- `0x594478`：`dolby_pl2`；`0x594270`：`mgs_dolby_pl2`
+- `0x594618`：`/movie`
+
+即：**游戏自身的电影路径模板生成的是 `debug/<区域>/movie/new_<名>.str`，亚版区域为 `hk`，期望结果正是 `debug/hk/movie/new_dolby_pl2.str`**。
+
+---
+
+## 6. VFI 实现位置与索引形态（任务第 3 点）
+
+- 实现：`ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/Kernel/Stubs/VfiArchive.h`
+  - 单例 `ps2x::vfi::VfiArchive::instance()`；`initialize()`（417-544 行）先用 `IsoDisc::instance().find("DATA.BIN")` 取 LSN，再 `readSectors(m_dataBinLsn, 63, ...)` 读索引，校验 `VFI\0`，解析目录表（`dirTabOff=0x1E3CC`）与文件表（`fileTabOff=0x3E94`），以规范化完整路径为键填入 `m_filesByPath`。
+  - `find()`（596-685 行）顺序：① 精确匹配；② 无 `.sz` 时尝试 `norm+".sz"` 并透明解压；③ 有 `.sz` 时去 `.sz`；④ 遍历 `m_files` 用 `f.name` 比较。
+- Python 镜像工具：`ApeEscape3_Recomp/tools/vfi/vfi.py`（默认 LSN 3576 为美版；亚版需用 3413 或让其自动发现）。
+- **没有独立索引文件**：全工程 Glob `**/*.{vfi,names.txt,filelist*,file_list*}` 无结果；VFI 索引内嵌于 `DATA.BIN` 前 63 扇区。
+- 与本次问题相关的两个实现细节（仅记录，未修改）：
+  1. `normalizeGamePath()`（335-376 行）只做小写化、`\`→`/`、去 `cdrom0:/host0:/cdrom:/host:` 前缀、去前导 `/`、去 `;1`；**没有 `g/`↔`debug/` 重写，也没有别名表**。
+  2. 兜底④（667-683 行）比较的是 `normalizeGamePath(f.name)`（裸文件名，如 `new_dolby_pl2.str`）与完整请求 `norm`（如 `g/hk/movie/new_dolby_pl2.str`），二者必然不等；因此即使磁盘上有同名文件，带目录的错误前缀请求也无法靠文件名兜底命中。
+
+---
+
+## 7. 日志字节级证据：`g/hk` 是偏移 4 字节的读取错位
+
+最新运行 `_diag/run_r6trace_err.log`（2026-12-16 22:05）：
+
+```
+960: [CID1:trace request] srcExtra=0x009c4220 size=64 (aligned=64) op=0x3 slot=0x007204bc seq=110
+961:   req bytes[64]:
+      40 00 00 00 03 00 00 00 bc 04 72 00 6e 00 00 00
+      01 00 00 00 b6 01 00 00 04 00 00 00
+      64 65 62 75 67 2f 68 6b 2f 6d 6f 76 69 65 2f 6e 65 77 5f 64 6f 6c 62 79 5f 70 6c 32 2e 73 74 72 00 00 00 00
+962: [CID1:Open] NOT FOUND: 'g/hk/movie/new_dolby_pl2.str'
+963: [CID1:trace reply] ... res=0xffffffff
+```
+
+- 偏移 `0x1C`（28）起的 ASCII 为 `debug/hk/movie/new_dolby_pl2.str\0`（`64 65 62 75 67` = `debu`）。
+- 偏移 `0x20`（32）起为 `g/hk/movie/new_dolby_pl2.str`（`67 2f 68 6b` = `g/hk`）——正是日志打印与 `find()` 实际使用的字符串。
+- `RPC.cpp:2618`（case 0x03 Open）：`const char *pathPtr = ... src + 0x20;`，随后 2621 行 `VfiArchive::find(path)`、2624 行打印 NOT FOUND。
+- 同一文件 `RPC.cpp:2550` 的探针路径解析已区分：
+  `opcode == 0x03 ? src + 0x1C : src + 0x20`（0x08 仍用 0x20）。
+  即探针侧知道 0x03 路径在 `0x1C`，但真正的 Open 处理分支没有同步，疑似未完成的修复/不同 SKU 包布局差异。
+
+跨运行稳定复现（非偶发内存损坏）：
+
+- `run_sregg2_err.log:513`
+- `run_r5final2_err.log:528`
+- `run_r5final3_err.log:531`
+- `run_r5fix_err.log:514`
+- `run_r6trace_err.log:962`
+
+同一批日志中 `debug/hk/static/character.pck.sz`、`debug/hk/etc/publogo/publogo.pck.sz` 等经 Getstat/ReadPath 正常读取（如 `run_sregg2_err.log:62-83`），说明 VFI 索引、DATA.BIN 读取与 `debug/hk` 前缀本身均正常；问题集中在 opcode 0x03 Open 的路径偏移（或该亚版 CID1 包布局与运行时假设不一致）。
+
+> 备注：`_diag/w10_report.md`、`w12_report.md` 为前序轮次报告，其中“`g/`→`debug/` 前缀重写”“映射到 `debug/us/movie/...`”等建议，在本亚版盘上需修正：本盘**只有 `debug/hk`，没有 `debug/us`**；且原始请求字节表明更直接的根因是 `0x1C/0x20` 偏移错位。
+
+---
+
+## 8. 候选路径与别名汇总（任务第 2 点）
+
+| 候选 | 是否存在 | 说明 |
+|---|---|---|
+| `debug/hk/movie/new_dolby_pl2.str` | ✅ 存在 | LSN 301939，1,968,128 B，唯一 dolby 条目 |
+| `g/hk/movie/new_dolby_pl2.str` | ❌ 不存在 | 日志实际查找串；`g/` 是 `debug/` 被截掉前 4 字节后的残串 |
+| `g/hk/movie/` 目录 | ❌ 不存在 | VFI 无 `g` 目录；ISO9660 无 `g` 目录 |
+| `debug/hk/movie/` 目录 | ✅ 存在 | rel=952，44 个条目 |
+| `debug/us/movie/new_dolby_pl2.str` | ❌ 本盘不存在 | 亚版仅含 `debug/hk`；美版 LSN 301578 是另一张盘 |
+| `debug/jp/...` | ❌ 不存在 | 同上 |
+| 大小写变体（`NEW_DOLBY_PL2.STR` 等） | 无需考虑 | VFI 名称本身小写，且规范化统一小写 |
+| 外部 `.vfi`/`names.txt`/`filelist` 索引 | ❌ 不存在 | 索引内嵌 DATA.BIN 前 63 扇区 |
+
+---
+
+## 9. 建议的下一步（仅建议，本轮未执行）
+
+1. **优先核对/修复 opcode 0x03 的路径偏移**：将 `RPC.cpp:2618` 的 `src + 0x20` 与 2550 行对齐为 `src + 0x1C`（或按 `cmdSize`/包结构动态判定），并用 `PS2X_CID1_TRACE=1` 复跑确认 Open 命中 `debug/hk/movie/new_dolby_pl2.str`、随后出现 seek/read 与 `0x800` 流偏移日志。
+2. 若暂时不改偏移，可在 `VfiArchive::find()` 增加兼容：当规范化路径以 `g/` 开头且对应 `debug/` 下存在同名文件时重写（仅作临时兜底；注意 `g/` 也可能是合法前缀，需限定 `g/hk/` 或按区域表映射）。
+3. 不建议按 w12 报告把电影映射到 `debug/us/...`：该路径在本亚版 ISO 上不存在。
+4. 修复后验证黑屏是否推进：电影 Open 成功 → CID1 seek/read 流 → sceMpeg 解码/GS 图元恢复；若仍黑屏，再沿 w12 报告的电影播放状态机（`movie=0`、`0x772188` 等）继续。
+
+---
+
+## 10. 产物清单（均在 `_diag/`）
+
+- `parse_iso_vfi.py`、`quick_checks.py`、`scan_raw.py`、`parse_iso.ps1`（可复现脚本）
+- `iso_root.txt`、`iso_tree.txt`（ISO9660 根/全树）
+- `vfi_dirs.txt`（266 个 VFI 目录）、`vfi_files.txt`（3997 个 VFI 文件）
+- `vfi_str_movie.txt`（45 个 .str + movie 目录条目）、`vfi_movie.txt`（宽过滤留档）
+- `raw_scan.txt`（全 ISO 字节扫描）
+- `w9_report.md`（本报告）
+
+===== END FILE =====

@@ -1,0 +1,555 @@
+﻿===== FILE: r10_b2_g1-s2_report.md | Size=10572 | Hash=875288C6F4A9 =====
+# B2 G1-S2 报告（只读 G1 分析与设计）—— 最终版
+
+- 子代理：#B2（GS 前端 / GIF 仲裁）
+- 阶段/步骤：阶段3 G1 - Step 2
+- 报告时间：2026-12-18 16:23 (UTC+8)
+- **最终判定：通过（双通道均明确放行进入 G2 提案准备；不授权立即实施）**
+  - Gemini 4 Neon：身份有效，裁决「本步裁定：通过」。
+  - GPT-6.1 Terra：身份有效（JSON model/answerTier/response 校验通过），裁决「本步【对／通过】。同意 B2 完成 G1 Step 2，进入 G2 提案准备；不授权立即实施」。
+- 完整证据（当前文件:行号 + 原始数字）：`C:\Users\nb\Desktop\zhz3\_diag\r10_b2_g1-s2_evidence.md`。
+
+## 1. 回执路径、身份字段与裁决原文
+
+### 1.1 Gemini 4 Neon —— 通过
+
+- 回执：`C:\Users\nb\Desktop\zhz3\_diag\r10_b2_g1-s2_reply_gemini.md`（5,264 B，16:15:06）
+- 身份字段（原文）：`执行阶段: ROUTED -> STREAMING -> COMPLETED`；`实际响应模型: 4 Neon`；`会话坐标: conversationId=c_7fce6fcbb02a0ced requestId=r_b9aceb71a87349ab responseId=rc_1fec483654e1e726`；`模型输出:` 后正文非空。
+- 裁决原句（第 47-48 行）：「**本步裁定：通过。** 放行结论：同意子代理 #B2 完成 G1（Step 2）只读分析与设计，放行进入 G2 提案与新一轮双通道门禁准备阶段（须待通道 B GPT-6.1 Terra 同步通过本步；在 G2 双通道正式批准前，继续保持只读，不修改源码、不编译、不运行 runner）。」
+
+### 1.2 GPT-6.1 Terra —— 通过
+
+- 回执：`C:\Users\nb\Desktop\zhz3\_diag\r10_b2_g1-s2_reply_gpt.md`（2,166 B response，16:22:20）；原始 JSON：`C:\Users\nb\Desktop\zhz3\_diag\r10_b2_g1-s2_reply_gpt.json`
+- 身份字段（JSON 实测解析）：`model=GPT-6.1 Terra`（match=True）；`answerTier=6.1 Terra 极高`（match=True）；`response.Length=2166`（>100）；`conversationId=6b24ecdf-f154-83e8-aec2-feb1b00eaabd`。
+- 裁决原句（第 6 行）：「本通道裁决：本步【对／通过】。同意 B2 完成 G1 Step 2，进入 G2 提案准备；不授权立即实施。G2 编码仍须先通过全体 G1 Gate，并就具体工作项取得新一轮双通道批准。」
+- Gemini 附件核验（第 33 行）：含 `实际响应模型: 4 Neon`、`COMPLETED`、`conversationId=c_7fce6fcbb02a0ced` 和明确「本步裁定：通过」。
+
+## 2. 分析结论摘要（详见 evidence 文件）
+
+### 2.1 问题 05：SubmitRun 计时与 draws 口径（gs_frontend.cpp）
+
+- 提交路径 `flushPendingDraws()` 8535-8590：8549 `gqS0=__rdtsc()`；8550 `SubmitRun(...)`；8551 `zpktFlush(...)`；8552 `splitRunSubmit(...)`；8553 `g_gqSubmit += __rdtsc()-gqS0`；8554 `g_gqDraws += m_runPrims.size()`。
+- 结论：submit 停表区间**确实包含两次诊断钩子**（8551/8552）；**draws 累加图元数**（`m_runPrims.size()`），不是驱动绘制调用数；一次非空 flushPendingDraws 对应一次 SubmitRun（一批），draws 不统计批次。build 计时 7437/7452 在 lean 开启时跳过，build_ms=0 不代表构建无耗时。
+- 指标拆分（G2 方向）：图元数（沿用 draws 语义）/ 批次数（新增，每非空 SubmitRun 计 1）/ 驱动绘制数（后端侧 B1，前端不可见）。停表修正：submit_run_ms 只包 SubmitRun，两诊断钩子另计 diag_ms。
+
+### 2.2 问题 10：GIF 仲裁容量边界与唤醒风险（ps2_gif_arbiter.cpp，633 行）
+
+- 软上限 47-51：`kGsAsyncMaxBytes`，env `PS2X_GS_QUEUE_MB`，默认 8 MB。
+- 生产者背压 276-293：282 谓词 `queuedBytes < kGsAsyncMaxBytes`；287 `queuedBytes += d.size()`；292-293 `workerWaiting` 通知 `cvWork`。
+- 消费者 298-420：cvWork 等待 324/369；扣减 339/413；cvIdle 通知条件 344/416：`idleWaiters && (ticketWaiters || q.empty() || queuedBytes <= 3/4 cap)`。
+- 结论：① **容量只看已有字节，不拦截单包超软上限**（queuedBytes=0 时超 8MB 单包也能通过，无单包上限/拆分/拒绝路径）；② cvWork 未发现丢唤醒（标志位与等待同临界区）；③ **cvIdle 存在收窄的通知饥饿窗口**：出队后队列非空、无票据等待、字节仍 >3/4 cap 时不通知，生产者谓词已成立却可能继续挂起；④ 未发现双向等待/嵌套相反等待（仅在所检查路径内，不能当作全局无风险证明）。
+- 测试规格（交 B5）：小容量队列；多包连续入队计数一致；初始休眠消费者唤醒不丢包；超大包基线对照；背压唤醒窗口观测；栅栏/票据返回条件。
+
+### 2.3 PERSIST_RUN 静态核对
+
+- `persistOn()` 586-590 默认关；`persistRunActive()` 591-594 = `persistOn() && !ps2xRdActive()`。
+- 四屏障：包结束 RAII `RunFlush` 5963-5981；图像上传 7556-7558；VRAM 快照 3794-3799；Present 锁存 4159-4163。计数/打印 1225-1273（`[gs:persist]`）。
+- R9 `r9_g2_b2_report.md`、`r9_g2_c1_persist_check.md` 结论与当前源码一致；旧行号已偏移，以当前文件:行号为准。
+- 未覆盖风险：跨包状态/serial 合并错挂；读回窗口残留图元；tbp0/fbp 别名转换；除 RD 外其他接管路径未逐一核对（未验证）；reset/teardown retained run 清空路径未读（未验证）。
+
+### 2.4 开启配置正确性验收方案
+
+- 固定输入 GIF 流（普通几何/Sprite/图像上传/scissor/纹理 RT 往返/跨包状态切换），帧号包序固定；基线 persist 关 vs 实验 persist 开，在 vsync 锁存点（4165/4166 同一边界）与关键包边界采样 VRAM 快照、图元数/批次数、寄存器状态、zpkt/split 计数。
+- 覆盖：包边界、状态变化、读回、别名、重置。
+- 故障注入证明检测有效：丢弃屏障 / 强制跨状态切换 / 改写图元顶点或 PRIM / 快照前不 flush；检测器须在对应帧/包边界报出不一致。
+- 代理指标：SubmitRun 图元哈希/图元数/批次数对齐；最终以帧对齐 VRAM 快照 + 关键寄存器状态逐帧 diff 全绿为准。框架跑通前不得终验、不得默认化。
+
+### 2.5 计时口径与线程归属
+
+- `[wait]` 行 `ps2_memory.cpp:1612`：vif1_fence=[0]、vif1_enqueue=[1]、gs_fence=[2]、gs_backpressure=[3]、vif1_worker_busy=[4]、vif1_worker_idle=[6]；[5] 为计数对应 n=。
+- 线程归属：vif1_* 属 VIF1/EE worker；gs_fence/gs_backpressure 是生产者在 GS 异步队列前的阻塞；不得统称 GS worker 等待。GsWorker（arbiter 300）busy/idle 由 `g_gsqBusy/g_gsqIdle`（`[gsq]` 行 `ps2_memory.cpp:1701`）统计。
+- zpkt 子集：zpktEnd 727-730；732 `appended==0u`；734 `++zero`；736 `++image`（nloop0 735、vreg 737 同分支）。**image ⊆ zero**（非反之）。obs3 `image=26546 zero=33363` ≈ 79.6%，与子集口径一致。
+
+## 3. 总指挥附加条件 / 纠偏项（带入 G2，逐条落实）
+
+### 3.1 Gemini 补充项（不构成打回）
+
+1. **跨写者联动拆单（问题 05）**：`[gsq2]` 输出字段涉及 `ps2_memory.cpp:1708`（B4）；G2 提案明确 B2 只改 `gs_frontend.cpp/h` 统计与导出接口，B4 同步更新日志格式化与解析脚本。
+2. **唤醒语义细化（问题 10）**：放宽 cvIdle 通知至 `queuedBytes < cap` 时，须区分生产者背压等待者与栅栏/票据等待者（避免 `notify_one` 误唤醒栅栏等待者导致生产者继续挂起），并评估 `notify_all` 在小包高频下的锁竞争；超大包策略选型前先确认实测 GIF 包尺寸分布，防止错误拆分破坏原子性。
+3. **补齐两处小缺口**：G2 提案或交接 B5/B1 时，补 `SKIP_SCISSOR` 源码位置及专属故障注入用例（scissor 边界变化/越界裁剪回归）；涉及 PERSIST_RUN 改动前补核 reset/teardown 清空路径与非 RD 接管路径。
+
+### 3.2 GPT 补正项（G2 实施审批前必须处理）
+
+1. **不要要求两组逐次 SubmitRun 哈希或批次数相等**：PERSIST_RUN 的目的之一就是改变批次划分；应比较与批次划分无关、保序的规范化图元及其有效状态，批次数作为观察指标；只有明确应保持不变的计数才断言相等。
+2. **采样不得改变待测行为**：包边界快照可能触发 flush，掩盖跨包问题；区分非侵入的包事件记录与会触发屏障的检查点；保留不在每包强制 flush 的跨包用例。
+3. **补充 SKIP_SCISSOR 专项**：确认源码位置，设计开关独立及必要组合的对照、裁剪边界变化和已知错误注入；PERSIST_RUN 不得代替其验收。
+4. **明确注入与检测对应关系**：每种注入选择能造成可观察差异的输入，规定检测位置、超时及失败报告；仅计数相等或某次注入未产生可观察后果，不能证明检测器有效。
+5. **背压通知与超大包**：放宽背压通知前保留栅栏/票据等待者正确通知，避免共用条件变量误用 notify_one；测试受控构造 ≥cap → (3/4 cap, cap) 窗口，覆盖批处理/非批处理并验证最终进度。超大包告警/拆分/同步回退均为候选、非已批准；拆分和回退必须先证明 GIF 顺序、原子性及线程语义。
+6. **跨区改动分别报批**：测试源与注册 B5；日志范围 B4；后端计数 B1。
+
+## 4. 未验证项（如实标注，不臆断）
+
+- PERSIST_RUN reset/teardown 时 retained `m_runPrims` 是否被正确清空/提交：未读该路径（未验证）。
+- 除 `ps2xRdActive()` 外的其他接管/后端切换路径是否需强制经典 flush：未逐一核对（未验证）。
+- 后端一次 SubmitRun 实际下发的驱动绘制调用数：属 B1，前端不可见（未验证）。
+- `ps2_memory.cpp` 报告行改造：属 B4（未改动）。
+- GPT/Gemini 自身无法在本机复测 HEAD、工作区状态与源码行号；本步结论以 B2 本机实测摘录为准。
+
+## 5. 本轮 B2 写入文件清单（绝对路径）
+
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b2_g1-s2_prompt.md`（8,605 B）
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b2_g1-s2_evidence.md`（18,481 B，完整证据）
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b2_g1-s2_report.md`（本报告）
+- 回执（封装脚本生成，本人只读核验）：
+  - `C:\Users\nb\Desktop\zhz3\_diag\r10_b2_g1-s2_reply_gemini.md`（5,264 B，通过）
+  - `C:\Users\nb\Desktop\zhz3\_diag\r10_b2_g1-s2_reply_gpt.md`（通过）
+  - `C:\Users\nb\Desktop\zhz3\_diag\r10_b2_g1-s2_reply_gpt.json`（身份字段见 §1.2）
+
+## 6. 门禁状态
+
+- G1 Step 1：通过（双通道回执见 S1 报告）。
+- G1 Step 2：通过（双通道回执见本报告）；G2 编码须经新一轮全体双通道门禁批准，在此之前保持只读。
+
+===== END FILE =====
+===== FILE: r10_b2_g2-0_status.md | Size=3219 | Hash=387061669090 =====
+# B2 G2-0 状态记录（通道阻塞，未裁决）
+
+- 记录时间：2026-12-18 18:50 (UTC+8)；本文件为阻塞现场记录，**不是**通过报告。
+- 任务：G2-0 C1 携带项清零（SKIP_SCISSOR 静态定位 + N1/N2 口径对齐）。
+
+## 已完成（只读分析与材料，已落盘）
+
+- Prompt：`C:\Users\nb\Desktop\zhz3\_diag\r10_b2_g2-0_prompt.md`（中性表述，证据内联）。
+- 证据：`C:\Users\nb\Desktop\zhz3\_diag\r10_b2_g2-0_evidence.md`（SKIP_SCISSOR 四段定位、zpkt 两口径算术、全 33 窗 gsq/gsq2 重算 + 锚点行号）。
+- 分析结论已在证据文件中固化；通道恢复后可直接重提，无需返工。
+
+## 阻塞事实（四次 wrapper 均 Gemini 失败）
+
+| 轮次 | 时间 | 结果 | 回执 |
+|---|---|---|---|
+| 1 | 18:25:45 | gemini=False attempt=3 exit=1 len=223 | `r10_b2_g2-0_reply_gemini.md`；备份 `r10_b2_g2-0_reply_bak_attempt1\` |
+| 2 | 18:39:29 | gemini=False attempt=3 exit=1 len=223 | 备份 `r10_b2_g2-0_reply_bak_attempt2\` |
+| 3 | 18:49:03 | gemini=False attempt=3 exit=1 len=223 | 备份 `r10_b2_g2-0_reply_bak_attempt3\` |
+| 4 | 18:56:07 | gemini=False attempt=3 exit=1 len=223 | 备份 `r10_b2_g2-0_reply_bak_attempt4\` |
+
+失败体（三次一致）：
+```
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=...)
+执行阶段: FAILED
+服务端错误:
+  - code=1060 message=Precondition check failed.
+```
+
+## 本机侧自检（只读，未改配置/未重登）
+
+- `agx status`：Cookie 文件 `C:\Users\nb\.config\agx\cookie.txt` 存在；17 键；核心登录=完整；WebChannel 签名=可用；上次同步 18:48:34；已登录；账号 huangh....com；账号池单账号、状态「就绪」。
+- 本地监听：代理 0.0.0.0:65532（PID 948）在听；网关 127.0.0.1:18080（PID 18904）在听，`/v1/models` 返回 401（存活，未鉴权）。
+- 同窗口其他代理（B1R/B3/B4R/B5/C1/DIAGTEST）自 18:23 起同样 code=1060；18:49 后无新成功记录；B2 排除：非 prompt 触发、非会话登记损坏、非本机进程/锁残留。
+- 判定：上游 webchannel 账号/模型前置条件不满足（1060 Precondition check failed，agx 源码未把 1060 映射到登出/额度类排障项），属基础设施侧；B2 无权执行重登/换号/代理切换。
+
+## 合规记录
+
+- 未改任何源码/CMake/脚本/测试/配置；未编译；未启动 runner；未做 git 写操作。
+- 仓库 `git status --porcelain`：18 行（6 M + 12 ??），比 G1 基线 17 行多 1 个未跟踪项；B2 未在仓库内写入；多出的 ?? 项疑似其他代理/构建产物，待副总控官核查。
+- 退出时无 B2 wrapper 进程、无残留 `r10_locks` 锁。
+
+## 待副总控官/基础设施处置
+
+1. 修复上游 webchannel 前置条件（账号会话签名 / 代理转发 / 必要时重登）。
+2. 通道恢复后，按既有 wrapper 重提 G2-0（prompt/证据已在盘）；回执落盘后由 B2 逐字核验四项判据（4 Neon / COMPLETED / 模型输出非空 / conversationId）并给明确裁决。
+3. G2-0 通过后再开 G2-0-HW 硬件静态审计；当前不预跑、不改源码。
+
+===== END FILE =====
+===== FILE: r10_b2_g2-0-hw_report.md | Size=22918 | Hash=3C517F0A6507 =====
+# B2 G2-0-HW 报告：PS2 硬件静态审计与 diff 草案（只读 · 未提交裁决）
+
+- 子代理：#B2（GS 前端 / GIF 仲裁）
+- 阶段：G2-0-HW（只读静态审计；diff 草案仅写报告，未改源码、未编译、未启动 runner）
+- 基线：仓库 `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`；HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；`git status --porcelain` 18 行（6 M + 12 ??，多出的 `build-test` 为副总控官 18:42 管理的配置中间目录，非越界写入）。
+- 战区：`PS2Recomp\ps2xRuntime\src\lib\gs\ps2_gif_arbiter.cpp`（633 行）、`gs_frontend.cpp`（8,692 行）及随头文件；后端归 B1R，runtime/memory/脚本归 B4R，VU1/VIF 归 B3，测试源/注册归 B5。
+- 状态：本报告**未经 Gemini 裁决**；按调度排在 G2-0 通过之后单独提交。所有修法均为草案，G2 实施前须经新一轮双通道门禁批准。
+
+## 一、分区审计结果
+
+### 1.1 `ps2_gif_arbiter.cpp`（异步队列 / 背压 / 唤醒 / 票据 / 栅栏 / 缓冲池）
+
+| 子区 | 行号 | 静态核对结论 |
+|---|---|---|
+| 异步开关 | 128-138 | `PS2X_GS_ASYNC`，atomic 缓存 -1 初值；首调竞态仅可能重复读 env，良性。 |
+| 批取出开关 | 145-158 | `PS2X_GS_BATCHPOP`，默认 ON；worker 一次最多取 64 包（376-381）。 |
+| 合并开关 | 204-220 | `PS2X_GIF_COALESCE`，默认 ON；合并块上限 64 KiB（200）。 |
+| 软上限 | 47-51 | `PS2X_GS_QUEUE_MB`，默认 8 MB；`strtoul` 无范围校验。 |
+| 生产者背压 | 276-293 | 谓词 282 `queuedBytes < kGsAsyncMaxBytes`；287 `queuedBytes += d.size()`；290 入队；292-293 `workerWaiting` 通知 `cvWork`。 |
+| 消费者（非批） | 317-346 | `cvWork` 等待 324；出队 328-329；扣减 339；`busy` 330/341；`cvIdle` 通知条件 344。 |
+| 消费者（批） | 360-418 | `cvWork` 等待 369；批量出队 376-381；扣减 413；`busy` 387/415；`cvIdle` 通知条件 416。 |
+| 栅栏等待 | 424-438 | 谓词 435 `q.empty() && !busy`；`g_waitTicks[2]`。 |
+| 票据等待 | 460-482 | ticket=`enqueuedPkts`；谓词 479 `processedPkts >= ticket`；477-478 同时记 `idleWaiters`/`ticketWaiters`。 |
+| 缓冲池 | 54-123 | 回收桶 256 B–1 MiB；`t_gsRecycleStash` thread-local；池上限 64 MiB（176）。 |
+| 已核对无问题 | — | `cvWork` 未发现丢唤醒（等待与标志同临界区）；`cvIdle` 用 `notify_all`（345/417），不存在 `notify_one` 误唤醒栅栏/票据等待者；检查路径内未发现双向等待或嵌套相反等待。 |
+
+### 1.2 `gs_frontend.cpp`（GIF packet / tag / 图像描述符 / EOP / 寄存器写入 / 状态记忆 / 计数停表）
+
+| 子区 | 行号 | 静态核对结论 |
+|---|---|---|
+| 包入口 | 5992-5996 | `data||sizeBytes<16||!m_backend` 早退；先试 native image upload。 |
+| tag 遍历 | 6019-6024 | 循环 `offset+16 <= sizeBytes`；`tagLo/Hi` 小端读；`nloop` 0x7FFF、`flg` 58-59、`nreg` 60-63，`nreg==0` 归一为 16（6031-6032，符合 GS 规格）。 |
+| PRIM 前置 | 6036-6040 | `pre` 位 46；置位时写 `GS_REG_PRIM`（47 起 11 位）。 |
+| 寄存器表 | 6047-6049 | `nreg` 个寄存器号自 `tagHi` 每 4 位解出；`zpktTag` 分类 6050。 |
+| PACKED 快路径 | 6069-6131 | 纯顶点跳过 / 非顶点逐寄存器写；6087-6088、6105-6106 越界 `return`。 |
+| LEAN 主导形 | 6137-6377 | 64 B/顶点；verify 路径双跑比对 6163-6318；非 verify 路径 6322-6376。 |
+| 通用 REGLIST | 6381-6392、6396-6452 | 逐寄存器 8 B/项；奇偶填充 6442-6443。 |
+| IMAGE 描述符 | 6470-6477 | `imageBytes=nloop*16`；越界截断为 `sizeBytes-offset`；`processImageData` 6475。 |
+| EOP 位 | 6479-6483 | 仅 `ps2xRdActive()` 时按 EOP 位（tagLo>>15）复位 `s_rdCurSerial`；经典路径无对应动作（见 HW-B2-10 待核）。 |
+| IMAGE 上传落地 | 7548-7559 | `persistRunActive() && !m_runPrims.empty()` 记屏障；`flushPendingDraws()` 后 `UploadImage`。 |
+| 寄存器写分发 | 7055-7147 等 | SCISSOR 7121-7129（双上下文 ci）；FRAME/ALPHA/TEST/TEXCLUT/XYOFFSET/PRMODE 等按上下文或当前态写入；未知寄存器在 6947-6948 标 `m_stateDirty`。 |
+| 状态记忆 | `m_ctx[2]` / `m_prim` / `m_texa` / `m_curR…m_curA/S/T/Q/U/V/fog` | 跨 tag 保持；顶点队列 `m_vtxQueue` 环形（6361）。未在 gs 目录定位到名为 PSE 的独立记忆结构（见 §1.3）。 |
+| 计数/停表 | 23、3046、8549-8554 | `g_gqBuild/g_gqSubmit/g_gqDraws`；导出 `ps2_gs_front_stats` out[0]=build/out[1]=submit/out[2]=draws，读时清零；提交停表 8549→8553，draws 8554。 |
+
+### 1.3 GIF/DMA 链边界（归属外区，不在 B2 源码内定位缺陷）
+
+- **DMA 通道 / DMA chain 环回与标签**：其实现不在 `src/lib/gs/` 目录；B2 仅核 GIF 描述符解析、IMAGE/EOP、寄存器写入与前端内状态记忆。DMA 通道调度、chain 环回、标签解析归属 B4R（runtime/memory/调度脚本）与 B3（VIF1），跨区改动分别报批。
+- **PSE 记忆**：在 `src/lib/gs/` 全目录未检索到 `PSE`/`pse` 符号；任务书所述「寄存器写入与 PSE 记忆」在本战区对应前端上下文/寄存器状态结构（`m_ctx`/`m_prim`/当前顶点态）。若任务书另有专指 PSE 结构，归属待副总控官核定。
+- 本报告不对 DMA 链/外区结构凭空列缺陷。
+
+### 1.4 开关路径矩阵
+
+| 开关 | env 名 | 读取点 | 默认 | 生效路径 | 战区 |
+|---|---|---|---|---|---|
+| PERSIST_RUN | `PS2X_GS_PERSIST_RUN` | frontend 586-590；`persistRunActive()` 591-594 = `persistOn() && !ps2xRdActive()` | 关 | 包结束 RAII 5963-5981；图像上传 7556-7558；VRAM 快照 3794-3799；Present 锁存 4159-4163；计数打印 1225-1273 | B2 |
+| SKIP_SCISSOR | `PS2X_GS_SKIP_SCISSOR` | frontend 577-581 | 关 | 早退分支 8485-8493；判定 `skipNote()` 1097-1199；计数 1204-1218 | B2 |
+| ASYNC | `PS2X_GS_ASYNC` | arbiter 128-138 | 关 | 276-293 / 298-420 | B2 |
+| BATCHPOP | `PS2X_GS_BATCHPOP` | arbiter 145-158 | 开 | 360-418 批量取出 | B2 |
+| GIF_COALESCE | `PS2X_GIF_COALESCE` | arbiter 204-220 | 开 | 199-201、227-258 校验 | B2 |
+| RUNBATCH | `PS2X_DX11_RUNBATCH` | dx11 backend 2052 | 关 | 后端 SubmitRun 整段上传 + 槽位偏移绘制（B1R） | B1R |
+| SKIP_EMPTY | `PS2X_DX11_SKIP_EMPTY` | dx11 backend 2039 | 0（legacy） | 后端四分支零像素跳过位掩码（B1R） | B1R |
+
+## 二、缺陷清单（HW-B2-NN）
+
+> 格式：编号 / 文件:行号 / 原文摘录 / 缺陷 / 影响 / 风险等级 / 修法 diff 草案（报告-only，未实施）/ 复现·验收 / 与 28 条重复判定。
+
+### HW-B2-01 · 单包超软上限不拦截（#10 重复）
+
+- **文件:行号**：`ps2_gif_arbiter.cpp:282,287,47-51`
+- **原文摘录**：
+  ```cpp
+  st.cvIdle.wait(lock, [&] { return st.queuedBytes < kGsAsyncMaxBytes; }); // 282
+  ...
+  st.queuedBytes += d.size();                                              // 287
+  const size_t kGsAsyncMaxBytes = []() { ... mb * 1024u * 1024u; }();     // 47-51
+  ```
+- **缺陷**：背压谓词只看「已有字节」，不校验单包 `d.size()`。队列空时一个超过软上限的大包也能通过；无单包上限、拆分或拒绝路径。
+- **影响**：病理 GIF（单包 >8 MB）可使队列水位突破配置软上限，内存压力上升；FIFO 顺序不受影响，但容量边界失真。
+- **风险等级**：中（并发条件风险，触发依赖畸形/超大 GIF 包）。
+- **修法 diff 草案**（报告-only，G2 批准后实施）：
+  ```diff
+  // 276-293 生产者循环内，入队前补单包守卫（候选：告警计数 / 上限钳制 / 有序拆分）
+  + if (d.size() >= kGsAsyncMaxBytes) {
+  +     // 候选 A：告警 + 计数（不改行为，先可观测）
+  +     g_gifOversizePkts.fetch_add(1, std::memory_order_relaxed);
+  + }
+  // 候选 B（须先证明 GIF 顺序/原子性/线程语义）：按保持包内 tag 顺序有序拆分；
+  // 候选 C：同步回退到调用线程处理，不入异步队列。
+  // 拆分/回退未批准前不得写入默认路径。
+  ```
+- **复现/验收**（交 B5）：小容量队列（如 `PS2X_GS_QUEUE_MB=1`）；构造单包 ≥cap 的 GIF 描述符；观测 `queuedBytes` 峰值、阻塞次数、最终进度；批/非批两路径各跑；验收：超大包有明确告警/回退记录，不出现无界增长，顺序与基线一致。
+- **重复判定**：与台账 #10 同源（容量只看已有字节，允许单包超软上限）。
+
+### HW-B2-02 · cvIdle 收窄通知饥饿窗口（#10 重复）
+
+- **文件:行号**：`ps2_gif_arbiter.cpp:344,416`
+- **原文摘录**：
+  ```cpp
+  if (st.idleWaiters != 0u && (st.ticketWaiters != 0u || st.q.empty() || st.queuedBytes <= kGsAsyncMaxBytes / 4u * 3u))
+      st.cvIdle.notify_all();   // 344（批路径 416 同条件）
+  ```
+- **缺陷**：出队后队列非空、无票据等待者、字节仍 >3/4 cap 时不通知。生产者背压谓词 `queuedBytes < cap` 可能已成立，但生产者继续挂起，要等后续包出队或超时才被唤醒。
+- **影响**：收窄窗口内的进度饥饿；生产者线程延迟唤醒，背压指标失真；不丢数据，FIFO 不变。
+- **风险等级**：中（并发唤醒条件风险，窗口存在但不保证每次命中）。
+- **修法 diff 草案**（报告-only）：
+  ```diff
+  - if (st.idleWaiters != 0u && (st.ticketWaiters != 0u || st.q.empty() || st.queuedBytes <= kGsAsyncMaxBytes / 4u * 3u))
+  + // 候选：放宽到生产者谓词成立即通知；栅栏/票据等待者分类保留，避免共用 cv 误用 notify_one
+  + if (st.idleWaiters != 0u && (st.ticketWaiters != 0u || st.q.empty() || st.queuedBytes < kGsAsyncMaxBytes))
+        st.cvIdle.notify_all();
+  // 评估：放宽后小包高频场景下 notify_all 的锁竞争；必要时区分背压等待者/票据等待者独立条件变量。
+  ```
+- **复现/验收**（交 B5）：受控构造 ≥cap → 回落至 (3/4 cap, cap) 窗口；批/非批各测；验证生产者在谓词成立后尽快被唤醒、最终进度不饥饿；记录唤醒次数/阻塞时长。
+- **重复判定**：与台账 #10 同源（消费者休眠/唤醒条件风险）。台账另列「双向等待」，本次静态检查在已读路径内**未复现**双向等待/嵌套相反等待，需 B5 复现确认。
+
+### HW-B2-03 · submit 停表夹带两次诊断钩子（#05 重复）
+
+- **文件:行号**：`gs_frontend.cpp:8549-8553`
+- **原文摘录**：
+  ```cpp
+  const uint64_t gqS0 = __rdtsc();                                  // 8549
+  m_backend->SubmitRun(m_runState, m_runPrims.data(), m_runPrims.size()); // 8550
+  gs_r9diag::zpktFlush(static_cast<uint32_t>(m_runPrims.size()));   // 8551
+  gs_r9diag::splitRunSubmit(static_cast<uint32_t>(m_runPrims.size())); // 8552
+  g_gqSubmit.fetch_add(__rdtsc() - gqS0, std::memory_order_relaxed); // 8553
+  ```
+- **缺陷**：submit 停表区间包含 `zpktFlush`、`splitRunSubmit` 两次诊断调用；`g_gqSubmit`（submit_ms）混入诊断开销。
+- **影响**：提交耗时指标失真；lean/诊断开关切换时 submit_ms 不可直接比较；非功能错误。
+- **风险等级**：低-中（诊断准确性）。
+- **修法 diff 草案**（报告-only）：
+  ```diff
+  const uint64_t gqS0 = __rdtsc();
+  m_backend->SubmitRun(...);
+  const uint64_t gqS1 = __rdtsc();
+  + g_gqSubmit.fetch_add(gqS1 - gqS0, std::memory_order_relaxed); // 仅 SubmitRun
+  gs_r9diag::zpktFlush(...);
+  gs_r9diag::splitRunSubmit(...);
+  + // 诊断钩子另计 g_gqDiag（新增计数，不并入 submit_ms）
+  ```
+- **复现/验收**：固定输入基线 vs 插桩后；核对 submit_ms 不再随诊断开关跳变；诊断耗时单列可见。
+- **重复判定**：与台账 #05 同源（提交计时含两次诊断调用）。
+
+### HW-B2-04 · draws 口径=图元数，未拆批次/驱动调用（#05 重复）
+
+- **文件:行号**：`gs_frontend.cpp:8554,23,3046`
+- **原文摘录**：
+  ```cpp
+  g_gqDraws.fetch_add(m_runPrims.size(), std::memory_order_relaxed); // 8554
+  std::atomic<uint64_t> g_gqBuild{0}, g_gqSubmit{0}, g_gqDraws{0};    // 23
+  out[0]=build; out[1]=submit; out[2]=draws;                          // 3046
+  ```
+- **缺陷**：`g_gqDraws` 累加图元数（`m_runPrims.size()`），既不是批次数，也不是后端驱动绘制调用数；指标名 `draws` 易被误读为真实绘制次数。
+- **影响**：运维/性能分析误读；跨开关、跨后端对比口径不一致。驱动调用数属后端侧（B1R），前端不可见。
+- **风险等级**：中（指标含义/可观测性）。
+- **修法 diff 草案**（报告-only）：
+  ```diff
+  // 新增三类计数，导出接口拆分（头文件/报告行随 B4R 同步）
+  + std::atomic<uint64_t> g_gqPrims{0}, g_gqBatches{0};
+  ...
+  if (m_runPrims.empty()) return;
+  ...
+  + g_gqPrims.fetch_add(m_runPrims.size(), ...);
+  + g_gqBatches.fetch_add(1, ...);            // 每个非空 SubmitRun 计 1 批
+  // 后端驱动绘制调用数由 B1R 在后端回传，前端不臆造。
+  // 兼容旧字段：draws 保留为 prims 别名，标注口径；旧日志消费方随报告更新。
+  ```
+- **复现/验收**：固定输入；核对 prims=图元数、batches=非空提交次数；后端绘制调用数以 B1R 回传为准；三组口径在日志中分别命名，不再混用 `draws`。
+- **重复判定**：与台账 #05 同源（draws 累加图元数非驱动绘制数）。
+
+### HW-B2-05 · 重复 include（新 · 低）
+
+- **文件:行号**：`ps2_gif_arbiter.cpp:2-4`
+- **原文摘录**：
+  ```cpp
+  #include "probe_ae.h"
+  #include "probe_ae.h"
+  #include "probe_ae.h"
+  ```
+- **缺陷**：同一头文件在相邻三行重复包含。头文件有 include guard 时编译无害，属冗余。
+- **影响**：可读性/洁净度；无功能影响。
+- **风险等级**：低（代码整洁）。
+- **修法 diff 草案**（报告-only）：删除 3、4 行重复行，保留第 2 行。
+- **复现/验收**：清理后编译通过；预处理器展开无重复声明告警。
+- **重复判定**：28 条内无对应项，**新增**。
+
+### HW-B2-06 · IMAGE 短包静默截断，无审计告警（新 · 低-中）
+
+- **文件:行号**：`gs_frontend.cpp:6470-6477`
+- **原文摘录**：
+  ```cpp
+  else if (flg == GIF_FMT_IMAGE)
+  {
+      uint32_t imageBytes = nloop * 16;
+      if (offset + imageBytes > sizeBytes)
+          imageBytes = sizeBytes - offset;
+      processImageData(data + offset, imageBytes);
+      offset += imageBytes;
+  }
+  ```
+- **缺陷**：畸形/截断 IMAGE 包静默按剩余字节上传，无错误计数、无审计标记；`UploadImage` 收到的是不完整图像数据。
+- **影响**：纹理上传部分内容缺失时无显式信号；排障只能靠画面异常反推。
+- **风险等级**：低-中（畸形包防御；正常游戏包不触发）。
+- **修法 diff 草案**（报告-only）：
+  ```diff
+  if (offset + imageBytes > sizeBytes) {
+  +   gs_audit::recordGifTruncatedImage(nloop, imageBytes, sizeBytes - offset); // 新增审计计数
+  +   ps2xSafeLog("[gs:gif] IMAGE truncated nloop=%u expect=%u got=%u\n", ...);
+      imageBytes = sizeBytes - offset;
+  }
+  ```
+- **复现/验收**（交 B5）：构造 nloop*16 超出包体的 IMAGE tag；验收截断路径有计数/日志；基线画面与无截断对照一致。
+- **重复判定**：28 条内无对应项，**新增**。
+
+### HW-B2-07 · tag 中途越界 `return`，部分写状态未回滚/未记账（新 · 低）
+
+- **文件:行号**：`gs_frontend.cpp:6087-6088, 6105-6106, 6167-6171, 6325-6326, 6385-6386, 6415-6416, 6427-6428`
+- **原文摘录**（代表）：
+  ```cpp
+  if (offset + 16 > sizeBytes)
+      return;                       // 6105-6106 / 6325-6326 / 6385-6386
+  ```
+- **缺陷**：tag 载荷中途越界时直接 `return`，已写入的寄存器/顶点态不回滚，也无中断审计记录。包入口 `validatePackedGifPacket`（3415-3419）已前置遍历校验，正常路径不易命中；该 `return` 为防御性兜底。
+- **影响**：若前置校验被绕过，残留部分写状态可能影响后续图元；当前证据不足以判定现实命中。
+- **风险等级**：低（防御性健壮性）。
+- **修法 diff 草案**（报告-only）：越界分支补 `gs_audit::packetAborted(tagIdx, reason)` 记账；评估是否在返回前回滚本 tag 已写状态（与前置校验联动，避免重复兜底）。
+- **复现/验收**（交 B5）：构造截断包绕过/不绕过前置校验两例；验收中断有记账；状态残留路径在测试中显式标注。
+- **重复判定**：28 条内无对应项，**新增**（候选低优先级）。
+
+### HW-B2-08 · 队列容量 env 解析无范围/溢出校验（新 · 低）
+
+- **文件:行号**：`ps2_gif_arbiter.cpp:47-51`
+- **原文摘录**：
+  ```cpp
+  const unsigned long mb = e ? std::strtoul(e, nullptr, 10) : 8ul;
+  return static_cast<size_t>(mb == 0ul ? 8ul : mb) * 1024u * 1024u;
+  ```
+- **缺陷**：`strtoul` 未检查 ERANGE/上限；极大值/非数字串可能经类型转换产生异常水位；`mb==0` 回退 8 MB，但空串/负数/垃圾值未区分。
+- **影响**：配置误用场景下容量边界失真；正常 env 不触发。
+- **风险等级**：低（配置健壮性）。
+- **修法 diff 草案**（报告-only）：解析后 clamp 到合理区间（如 1–256 MiB），非法值回退默认并打日志；检查 `errno==ERANGE`。
+- **复现/验收**：注入边界/非法 env 值；验收容量落在钳制区间、默认回退生效、有日志。
+- **重复判定**：28 条内无对应项，**新增**。
+
+### HW-B2-09 · coalesce 合并边界核对项（非缺陷，登记备查）
+
+- **文件:行号**：`ps2_gif_arbiter.cpp:227-258, 194-201`
+- **核对结论**：合并校验最多看前 64 个 tag；IMAGE（flg=2）与 PATH2 direct HL 拒绝合并；native image upload 形状仅在缓冲首包检测；顺序保持：开放缓冲在非合并包前与每次 flush 前封存（271、注释 198）。
+- **备注**：未发现顺序/原子性违反；若 G2 考虑扩大合并范围，须先复核 PATH2/IMAGE 边界与首包检测前提。
+- **重复判定**：台账 #10 合并前提的补充核对，非新缺陷。
+
+### HW-B2-10 · EOP 位记账路径待核（非定论）
+
+- **文件:行号**：`gs_frontend.cpp:6479-6483`
+- **原文摘录**：
+  ```cpp
+  if (ps2xRdActive() && ((tagLo >> 15) & 1ull) != 0ull)
+  {
+      s_rdCurSerial = 0u;
+      s_rdFastGeomLastSerial = 0u;
+  }
+  ```
+- **待核点**：EOP 位（tagLo>>15）仅在 RD 激活时复位 serial；经典（非 RD）路径下 EOP 是否需要对应包边界记账，本次静态核对未下结论。需对照 GS 手册 EOP 语义与现有 packetEnd/RAII 屏障覆盖范围后再定是否为缺陷。
+- **风险等级**：待核（不评级）。
+- **重复判定**：28 条内无直接对应项；列为待核候选。
+
+## 三、#10 仲裁：可复现测试规格 + 修法草案（交 B5 落测试）
+
+### 3.1 测试规格（受控构造，覆盖批/非批）
+
+1. **小容量基线**：`PS2X_GS_QUEUE_MB=1`；空队列入小包，验 `queuedBytes` 单调、FIFO 顺序与基线一致。
+2. **背压触发**：连续入队至 ≥cap；验生产者在 282 谓词阻塞、`g_gsqBlocked`/`g_waitTicks[3]` 增长；消费者逐步排空后生产者唤醒。
+3. **唤醒窗口**（对应 HW-B2-02）：受控构造 ≥cap → 回落至 (3/4 cap, cap) 窗口；记录生产者阻塞时长与唤醒次数；验谓词成立后尽快唤醒、最终进度不饥饿。批路径（BATCHPOP=ON）与非批路径（BATCHPOP=0）各跑。
+4. **超大包**（对应 HW-B2-01）：单包 ≥cap；观测峰值水位、是否告警/回退；验收无界增长不出现，包内顺序不被拆分破坏。
+5. **栅栏/票据等待**：`ps2_gs_async_fence`、`ps2_gs_async_wait_ticket` 并发调用；验等待者在队列排空/票据达成后正确唤醒，不误唤醒、不泄漏等待。
+6. **观测指标**：`g_gsqBusy/g_gsqIdle/g_gsqBlocked/g_gsqPeak/g_gsqPkts`；`[gsq]`/`[gsq2]` 行；线程归属标注（生产者等待 ≠ GsWorker 忙等）。
+
+### 3.2 修法草案（汇总 HW-B2-01/02，G2 批准后实施）
+
+- 背压通知放宽到 `queuedBytes < cap`；区分背压等待者/票据等待者，评估独立 cv 与 `notify_all` 竞争。
+- 单包守卫：先上告警/计数可观测；拆分/同步回退须先证明 GIF 顺序、原子性与线程语义，未批准前不进默认路径。
+- 不改 FIFO 顺序；所有并发改动须过栅栏/票据等待回归。
+
+## 四、#05 前端停表/计数口径草案（交 B4R 同步报告行，B1R 回传驱动调用数）
+
+1. **计时拆分**：submit_ms 仅包 `SubmitRun`；`zpktFlush`/`splitRunSubmit` 诊断钩子另计 diag_ms（HW-B2-03）。
+2. **计数三分**：prims（图元数，沿用现 `m_runPrims.size()`）/ batches（非空 SubmitRun 次数，每批 +1）/ driver_draws（后端驱动绘制调用数，B1R 回传，前端不臆造）。
+3. **导出兼容**：旧 `draws` 字段保留为 prims 别名并标注口径；日志报告行（`ps2_memory.cpp:1708` 一带）由 B4R 同步字段命名与解析。
+4. **验收**：固定输入下 prims/batches 可对账；submit_ms 不随诊断开关跳变；driver_draws 与后端实测一致。
+
+## 五、未验证 / 待核项（G2 实跑闭合前不得标已证）
+
+1. HW-B2-06/07/08/10 均为静态推断，现实命中路径未在本机复现；须 B5 受控用例确认。
+2. PERSIST_RUN reset/teardown 时 retained `m_runPrims` 清空/提交路径；除 RD 外其他接管/后端切换路径是否需强制经典 flush（沿用 G1 S2 未验证项）。
+3. 后端一次 SubmitRun 实际驱动绘制调用数（B1R，前端不可见）。
+4. DMA 通道/chain 环回标签语义（B4R/B3 战区）；本报告未核。
+5. 通道模型无法在本机复测 HEAD/工作区/行号；本报告结论以 B2 本机只读摘录为准。
+
+## 六、待裁决队列汇总（编号 · 严重度 · 重复判定）
+
+| 编号 | 主题 | 风险等级 | 28 条判定 |
+|---|---|---|---|
+| HW-B2-01 | 单包超软上限不拦截 | 中 | 重复 #10 |
+| HW-B2-02 | cvIdle 通知饥饿窗口 | 中 | 重复 #10 |
+| HW-B2-03 | submit 停表夹带诊断钩子 | 低-中 | 重复 #05 |
+| HW-B2-04 | draws=图元数，口径未拆 | 中 | 重复 #05 |
+| HW-B2-05 | 重复 include | 低 | 新增 |
+| HW-B2-06 | IMAGE 短包静默截断 | 低-中 | 新增 |
+| HW-B2-07 | 中途越界 return 状态残留 | 低 | 新增 |
+| HW-B2-08 | 队列容量 env 无范围校验 | 低 | 新增 |
+| HW-B2-09 | coalesce 边界核对 | 非缺陷（备查） | #10 补充核对 |
+| HW-B2-10 | EOP 记账路径待核 | 待核 | 候选待核 |
+
+- 队列合计：10 条（中 2、低-中 2、低 2、非缺陷备查 1、待核 1；其中重复 #10 两条、重复 #05 两条，新增低风险 3 条、待核 1 条）。
+- 本报告产物：`C:\Users\nb\Desktop\zhz3\_diag\r10_b2_g2-0-hw_report.md`。
+
+===== END FILE =====
+===== FILE: r10_b3_g1-s1_report.md | Size=7780 | Hash=A1526BD5DCA0 =====
+# B3 G1-S1 报告：通道连通/身份自检 + 范围登记
+
+- 子代理：#B3（战区 VU1 / VIF）
+- 阶段：G1（只读证据/复现/设计），Step 1
+- 报告时间：2026-12-18 16:22（UTC+8）
+- 最终判定：**通过（双通道均明确「对/通过」+ 放行进入 Step 2）**
+
+## 一、基线实测命令与退出码（本人亲自执行，仓库根 `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`）
+
+| # | 命令 | 退出码 | 原始输出摘录 |
+|---|---|---:|---|
+| 1 | `git -C C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp log -1` | 0 | HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；Author Silvern1fan，Mon Dec 7 18:57:15 2026 -0300；`Merge pull request #28 from Yuukii-i/recomp/scenery-shadows` |
+| 2 | `git -C ... status --porcelain` | 0 | `status_lines=17`（`M CMakeLists.txt`、`M PS2Recomp`、`M config.toml`、`M tools/clang_recomp/CMakeLists.txt`、`M tools/fix_hidden_entries.py`、`M tools/split_returns.txt` + 11 项未跟踪） |
+| 3 | `Get-FileHash -Algorithm SHA256 build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe` | 0 | bytes=173,209,600；mtime=2026-12-18 00:04:58；SHA256=`F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61` |
+| 4 | `ctest -N`（build 目录） | 0 | `Test project C:/Users/nb/Desktop/zhz3/ApeEscape3_Recomp/build`；**Total Tests: 0** |
+
+## 二、范围清单与哈希（G1 只读）
+
+### A. B3 归属文件（任务书 §6 B3 行四个主文件；G1 只读，G2 修改须另行审批）
+
+| 文件（相对 PS2Recomp\ps2xRuntime\src\lib\） | bytes | mtime | SHA256 |
+|---|---:|---|---|
+| ps2_vif1_interpreter.cpp | 202147 | 2026-12-16 22:45:04 | `243C3CD10EE2A96ED458B5DFE5183AC65077E10D785DDB4C2E24A12F81EBC520` |
+| vu\vu1_func.inc | 333774 | 2026-12-17 16:13:27 | `51CB68BB1D4AC08F881D1EE60C220F45B7DEA29C06EFD46D876F4E0D866E7CDB` |
+| vu\ps2_vu1_core.cpp | 364186 | 2026-12-16 22:45:18 | `18E290C5FBDBC6FABF7FDBF1D5BC602CA7313C0EE1F67E6BB9B43FC2C5C40788` |
+| vu\ps2_vu1_upper.cpp | 17893 | 2026-12-16 22:46:29 | `809B254DCCDA00B82452FF9E03172EC6C2FEAD49FF8C4A12B95A7362AE211208` |
+
+### B. 只读分析候选（不视为 B3 可写范围；将来若需修改先核归属，跨区改动报双通道由相应所有者实施）
+
+`vu\ps2_vu1_detail.h`（1329B）、`vu\vu1_flag_ring.h`（2257B）、`vu\vu1_hot_ops.h`（24645B）、`vu\vu1_native_api.h`（3347B）、`vu\vu1_native_hand.inc`（109121B）、`vu\ps2_vu1_lower.cpp`（28969B）、`vu\vu0_func.inc`（57273B）、`vu\vu0_fast.inc`（85704B）。
+
+## 三、双通道回执核验（§7.4；回执绝对路径 + 身份字段原文 + 裁决原文）
+
+### 通道 A：Gemini 4 Neon
+- 回执：`C:\Users\nb\Desktop\zhz3\_diag\r10_b3_g1-s1_reply_gemini.md`
+- 身份字段原文：
+  - `实际响应模型: 4 Neon`
+  - `执行阶段: ROUTED -> STREAMING -> COMPLETED`
+  - `会话坐标: conversationId=c_ef2d5e8ff7ad3a34`（requestId=r_c27e53d67b55fc03，responseId=rc_bc454209fec4a3d4）
+  - `模型输出:` 后正文非空（452 tok）
+- 裁决原文（逐字）：
+  > **本步裁定：【对 / 通过】**
+  > **放行状态：放行进入 Step 2（只读 G1 分析与设计）**
+- 证据复述：G0修订2版；HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；脏文件 17 行；exe SHA 前缀 `F4844031E6BF`；Total Tests: 0；台账 ID 15 由 B3 认领；归属仅四个主文件。
+
+### 通道 B：GPT-6.1 Terra
+- 回执：`C:\Users\nb\Desktop\zhz3\_diag\r10_b3_g1-s1_reply_gpt.md`；JSON：`C:\Users\nb\Desktop\zhz3\_diag\r10_b3_g1-s1_reply_gpt.json`
+- 身份字段原文：
+  - `"model": "GPT-6.1 Terra"`
+  - `"answerTier": "6.1 Terra 极高"`
+  - `"conversationId": "6b24ec7f-edac-83e8-b6c5-1fd8f17b55e7"`
+  - response 长度 1023 字符（>100），JSON 可解析
+- 裁决原文（逐字）：
+  > 本次提交的内容审查：【对／通过】；同意进入 Step 2 开展只读 G1 分析与设计。
+- 证据复述：G0修订2版；HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；17 行；`F4844031E6BF`；Total Tests: 0；台账 ID 15；四个归属主文件。
+- GPT 附加说明（非打回项）：两项身份凭据由调用方/封装脚本核验——Gemini 退出码以 wrapper comm log 为准（`gemini=True`），GPT model/tier 以原始 JSON 为准（已核验通过）；在此之前门禁状态记「待凭据核验」，凭据核验完成后即正式放行。
+
+### Wrapper 记录（`r10_comm_log.md`，2026-12-18 16:20:15）
+> `- 2026-12-18 16:20:15 | B3/G1-S1 | gemini=True (ok conv=c_ef2d5e8ff7ad3a34 attempt=1) -> ...r10_b3_g1-s1_reply_gemini.md | gpt=True (ok attempt=1 chars=1023 meta=GPT-6.1 Terra | 6.1 Terra 极高) -> ...r10_b3_g1-s1_reply_gpt.md`
+- 退出码 0；stdout 含 `DUAL_CHANNEL_REPLIES_RECEIVED`。wrapper 不替代对错裁决，裁决以两通道回执原文为准。
+
+## 四、总指挥附加条件 / 纠偏项（逐条登记，Step 2 遵守）
+
+1. **子模块基线闭环**：Step 2 取证时以只读命令补记 `PS2Recomp` 子模块的 HEAD 与 status 摘要；G1 结束复核登记哈希。`M PS2Recomp` 与主仓 17 行状态不能证明子模块内部状态或全部源码未变化。
+2. **ctest 口径**：Total Tests: 0 仅表示本构建目录当次未注册 CTest 测试，不代表项目无测试源、不代表已有测试均失败。测试源与注册属 B5 唯一写者。
+3. **未验证边界**：在拿到 Step 2 证据前，VIF0 游戏命中情况、格式语义、线程归属一律标「未验证」；不得把 vif1_worker_busy 写成 GS worker，跨线程时间不可相加，busy 不证明 GPU 满载。
+4. **范围纪律**：归属仅四个主文件；八个同区/VU0 侧文件为只读分析候选。任何 G2 修复须另行审批；B5 负责测试源与测试注册。
+5. **Prompt 口径（纠偏令固化）**：正文保持中性；「仅致 GPT 通道」角色说明放文末并注明「通道 A Gemini 请忽略本节」；Gemini 无附件，关键证据必须内联正文。
+
+## 五、重提历史（不拼接旧回执；每次以本次提交证据为准）
+
+| 次序 | 时间(UTC+8) | 后台任务 | 通道 A 结果 | 通道 B 结果 | 处置 |
+|---|---|---|---|---|---|
+| 1 | 13:39:19 起 | 6718ec6e-e2a0-46a1-a277-64aa6854ae56 | ok 放行（conv c_ef2d5e8ff7ad3a34），备份 `r10_b3_g1-s1_reply_gemini_run1.md` | 未获回执：GPT 段等锁 1800s 超时，`gpt=False (exception: timeout waiting for lock gpt)`，wrapper exit 2 | 判未放行；等通道恢复后重提 |
+| 2 | 14:46:52 起 | 9599cc74-bbc9-403b-b613-4e216167dc3c | 等锁超时 False（122B 失败回执，备份 `..._run2.md`） | 获回执但裁决「暂不放行」（门禁证据不足循环口径 + 范围收紧意见），备份 `r10_b3_g1-s1_reply_gpt_run1.md/.json`，wrapper exit 2 | 按纠偏改 prompt、收紧范围后重提 |
+| 3 | 15:47:54 起 | 2b9d3157-866f-4491-854e-41742eccb4fa | ok 放行（2396B，备份 `r10_b3_g1-s1_reply_gemini_run3.md`） | 三次 attempt 均 480s 超时/无有效回执；wrapper 挂起，由 TaskStop 终止并清理本人进程；无有效 GPT 回执 | 结构修正 prompt 后重提 |
+| 4 | 16:17:33 回执 / 16:20:15 记录 | a81cda2a-c2da-4df8-aee5-4c1381f723d4 | **gemini=True**（ok conv=c_ef2d5e8ff7ad3a34 attempt=1），明确【对/通过】放行 | **gpt=True**（ok attempt=1 chars=1023，GPT-6.1 Terra | 6.1 Terra 极高），明确【对／通过】同意进入 Step 2 | **双通道通过，进入 Step 2** |
+
+## 六、未决/风险（Step 2 跟踪）
+
+- GPT 提示其运行环境无该 Windows 仓库/可执行文件，未独立重跑基线命令；基线数值以本人本机实测为准，Step 2 取证时复核子模块状态。
+- VIF0 解包当前游戏是否命中、格式/掩码/符号扩展实现细节、三线程身份与 wait/worker 字段归属：Step 2 只读核查后在 S2 证据文件中给出文件:行号与原始摘录。
+
+===== END FILE =====

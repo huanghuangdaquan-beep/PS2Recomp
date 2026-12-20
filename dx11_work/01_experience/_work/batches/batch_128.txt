@@ -1,0 +1,452 @@
+﻿===== FILE: r5_summary.md | Size=5295 | Hash=87E79A9655E3 =====
+# R5 攻坚小结：EE/boot 停滞与 GS 不 kick 根因修复
+
+## 结论（根因）
+1. **主根因（EE 死等握手）**：亚版 `ae3_version_map.h` 把 US 的 IOP sreg 镜像块地址 0x0076A6C0 映射为 "TENTATIVE" 的 0x006DB8C0。
+   亚版真实镜像块是 **0x718FC0**：游戏 `sub_004311F8(a0)` 就是 `*(u32*)(0x718FC0 + a0*4)` 的 getter
+   （sreg[31]@0x71903C、sreg[30]@0x719038）。HLE `sceSifSendCmd SETSREG/HANDSHAKE` 写的是 0x6DB8C0，
+   游戏在 `sub_001DBF2C` 0x1DC0F8 轮询 `while (getSreg(31)==0)` 永远读到 0 → EE 自旋（ee_ms≈481，FPS=4，
+   kicks=0/prims=0/pixels=0，pmode=0x0）。修：`case 0x0076A6C0u: return 0x00718FC0u;`（保留 PS2X_SREG_MIRROR 覆盖）。
+2. **第二卡点（SG2 RPC 0x11223344）**：通过握手后游戏 `SifBindRpc(0x11223344)`；默认 `PS2X_SG2_LLE=1` 时
+   `sg2iopm1.irx` 的 IOP LLE 加载得到 `handled=1 id=-1 start=-1`，`canBindRpc=false`，HLE SG2_AUDIO 又被
+   `if (!isSg2LleEnabled())` 跳过 → bind 返回 server=0，游戏死循环重试并刷屏 `[rpc:bind] UNIMPLEMENTED / refused`
+   （1GB/100s 日志，ee_ms≈917）。修：`initRpcHleServices(runtime)`，当 LLE 不可绑定时注册 HLE SG2_AUDIO 回退。
+3. 其他本轮修复：
+   - `ps2_memory.cpp write128` 缺 GS 特权寄存器分支（`sq` 写 0x1200xxxx 被静默丢弃）→ 加 isGsPrivReg 分支拆两次 write64。
+   - 探针错页：`probe_ae.cpp` 与 `ps2_runtime.cpp` 共 7 处 `0x12001000+0x70/0x80/...` 改回 `0x12000000` 基址。
+   - 标题锁存恢复：`ps2xRendererFailureRecovered()`（平台侧）+ `gs_cpu_backend.cpp` 显示重新有效时调用 → 成功出帧后标题从
+     `[RENDERER FAILURE: gs-display]` 恢复为 `Ape Escape 3 Recomp - FPS: ..`。
+   - `ps2_runtime.cpp` stall:diag 常开新增 `[stall:lib] [stall:timer] [stall:gs] [stall:intc]` 诊断行；
+     `ee_scheduler.h` 新增 `pendingTimerInterruptsForDiag()`。
+
+## 修复前后对照（实跑）
+- 修复前（19:47 exe，_diag/run_final2_normal_err.log）：ee_ms≈481，FPS=4，kicks=0，prims=0，pmode=0x0 dispfb1=0x1400 display1=0x1bf27f00000000，
+  stall fns = 0x4311f8 0x438da0 0x439100 0x438d90；T31=0。
+- 插桩运行（20:54 exe，_diag/run_stall5_err.log）：eePc=0x001dc0f8 eeRa=0x001dc100，T30=0 T31=0，Timer2 c=80c1 m=0382 p=0000，cause11(#1) fires=21→517。
+- env 验证 1（PS2X_SREG_MIRROR=0x718FC0，_diag/run_sregmir_err_head.txt）：T31=1 T30=0x80，越过握手，开始 CID1 CDVD 读盘（character.pck 等），
+  随后卡在 `[rpc:bind] UNIMPLEMENTED / refused sid=0x11223344` 刷屏（1GB log）→ 二次卡点确认。
+- env 验证 2（+ PS2X_SG2_LLE=0，_diag/run_sregg2_err.log）：kicks=1134，FPS≈30，gpuPrims=4355，pmode=0x8063 dispfb1=0x1070 display1=0x37f9ff0203228c，presents=960 empty=10。
+- 终版默认环境（21:15:50 exe，无任何 env 覆盖，_diag/run_r5fix_err.log + shot_r5fix_*.png，150s）：
+  - 标题恢复/无失败：`Ape Escape 3 Recomp - FPS: 28 (GS 179)` → 30 fps；`[renderer-recovered] display live again (gs-display): cleared latched failure 'gs-display'`(L388)
+  - `[fps] FPS: 30 (GS frames/sec), kicks=3324, vsyncTick=6653`；`[dx11] presents=720 empty=10 gpuPrims=3635`；`[gs-display]` 不再出现
+  - 真实画面：`shot_r5fix_46s.png / _win.png` = “Sony Computer Entertainment Inc. Presents” 白字标题画面（FPS 28, GS 179）
+  - `[frame:dump] Dumped publogo at tick=224 hash=0x903dc03f to frames/frame_publogo.png`
+  - `[stall:gs] pmode=0000000000008063 dispfb1=0000000000001070 display1=0037f9ff0203228c`
+
+## 终版补充（Critic 复核后的 P1 修复）
+- `ps2_runtime.cpp:4637-4655` 的 `stub_sceSifGetSreg` override（0x4388F8）原读硬编码旧地址 `0x0076A6C0 + reg*4` → 改为 `ae3SregMirrorAddr() + reg*4`（同一 SREG 根因，消除双轨）。
+- 终版 exe：173,093,376 B  2026-12-16 21:33:25  SHA256 A33FD56FC9B365B22D9D70942684963EF7A78D1DE23F8A1BE089CC893168461E；build_fix.log warning/error=0。
+- 终版默认环境实跑：_diag\run_r5final2_err.log（95s）：L39 HANDSHAKE sreg[31]=1；L408 `[renderer-recovered] display live again (gs-display): cleared latched failure 'gs-display'`；L411 `Dumped publogo at tick=237 hash=0x47cf2083`；L528 `[CID1:Open] NOT FOUND: 'g/hk/movie/new_dolby_pl2.str'`；末尾 kicks=1062 FPS 29-30。
+- _diag\run_r5final3_err.log（85s，Interval=3）：t=65.9s 标题 `Ape Escape 3 Recomp - FPS: 7 (GS 43)`，meanR=1.80；截图 **shot_r5final3_66s_win.png / shot_r5final3_66s.png** = “Sony Computer Entertainment Inc. Presents”（1600x900 整窗，标题栏无 RENDERER FAILURE），t=70s 起黑屏（movie 缺失阶段）。
+
+## 构建
+- （Critic r5 复核的 21:15:50 版）exe: 173,093,376 B  2026-12-16 21:15:50
+  SHA256 F04E25DF73D48435251AA39DC67E73FA5D07B1A9B4173510C52746F179090C08；_diag\build_fix.log warning/error=0
+- 终版 21:33:25 版见上。
+
+## 遗留
+- 46s 之后屏幕为黑：日志 `[CID1:Open] NOT FOUND: 'g/hk/movie/new_dolby_pl2.str'`（Dolby logo .str 电影未找到），
+  EE 仍在 30fps/kicks 增长但画面黑，疑似等待/跳过该 movie 的路径，属下一阶段问题（不在本轮 EE 停滞范围内）。
+- `[stall:diag]` 的 scene 追踪变量 cur/vtable 始终 0（与出帧无关），指标口径可后续对齐。
+===== END FILE =====
+===== FILE: r7_b1_report.md | Size=37624 | Hash=9B72EA6E3720 =====
+# 第 7 轮蜂群优化 · B1（DX11 提交墙）实施报告
+
+- 执行者：B1（本机唯一可写 `ps2_dx11_gs_backend.cpp`）
+- 时间：2026-12-17 09:2x（UTC+8）
+- 唯一改动源码：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp`（改前 2064 行，改后 2567 行 / 107458 字节）
+- 报告：`C:\Users\nb\Desktop\zhz3\_diag\r7_b1_report.md`
+- 未改任何头文件 / CMake / gs_frontend.cpp / gs_cpu_backend.cpp；无越界改动。
+
+---
+
+## 0. 结论摘要（先看这里）
+
+1. **单 TU 编译通过**：`r7_compile_tu.ps1 -Tag b1_v2` → **exit=0**，0 warning / 0 error；obj=`C:\Users\nb\Desktop\zhz3\_diag\r7_b1_v2.obj`（1,509,230 字节，mtime 2026-12-17 09:27:49），日志=`C:\Users\nb\Desktop\zhz3\_diag\r7_b1_v2_compile.log`。（首次 b1_v1 因两个编译错误失败，已修复，见 §7。）
+2. **观测补齐（默认生效，不改渲染行为）**：`[dx11]` 统计从硬编码每 120 present 改为 `PS2X_DX11_STAT_EVERY`（默认 10）；退出时析构强制打印一行；新增 `avgBatch`、fb9 四分支细分（`fb9out/fb9empty/fb9degen/fb9bbox`）、`skipEmpty`、`pushSkip/bindSkip/dynMap/runCalls/runPrims`；`cyc` 四段由裸 TSC  ticks 改为 `cycMs{}`（累计毫秒）+ `cycRate{}`（区间 ms/s）。
+3. **fb9 全裁剪/退化图元回读**：四个 `fillPrimFields` 返回 false 的分支已逐一对照 CPU 后端证明**两侧都写 0 像素**（§4）。新增 `PS2X_DX11_SKIP_EMPTY`（**默认 0=旧行为**；`1`=四个已证明分支全开，或 1..15 位掩码单选）。开启后这些图元不再 `cpuDraw()->pullGpu()`（4MB CopyResource + Map READ + memcpy），改为只计数 `skipEmpty`。**未经总控 `PS2X_GS_COMPARE=1` 实跑等价前，默认保持关闭。**
+4. **方案 4（flush/push/bind 合并）经核对原本就已实现**，本次只补 `pushSkip/bindSkip` 计数用于证实，无行为改动（§5.4）。
+5. **方案 2（dynamic ring）**：`PS2X_DX11_DYNAMIC_RING=1`（默认 0）把 primsBuf 改为 `D3D11_USAGE_DYNAMIC + CPU_ACCESS_WRITE`，上传走 `Map(WRITE_DISCARD)`（D3D11 规定 DYNAMIC 不能再用 UpdateSubresource）。
+6. **方案 1（run 级批量上传 + slot 偏移提交）**：`PS2X_DX11_RUNBATCH=1`（默认 0）覆盖 `SubmitRun`：整 run 一次加锁、phase1 预填全部 slot、一次上传、phase2 按 bbox 合批并通过新增的 slot-base cbuffer（b0）+ `SV_InstanceID` 偏移绘制。`PS2X_GS_COMPARE=1` 时自动回退逐图元路径（ref 比对需要）。
+7. **方案 3（UAV 原子并行合批）未做**：HD4400 无 ROV、同 Draw 内重叠像素无顺序保证；本次严格保留“bbox 不相交才合批”的约束，没有提交任何未验证的并行合批。
+8. **未做游戏实跑**（纪律：不启动 ps2EntryRunner）。所有新路径默认关闭，需总控按 §8 的 A/B 清单串行实跑 + COMPARE 验证后再决定是否翻默认值。
+
+---
+
+## 1. 根因证据（文件:行号）
+
+### 1.1 提交墙与平均批大小
+
+来自 `_diag\run_opt_after2_err.log`（mtime 2026-12-17 00:29:47）最后一条 `[dx11]`：
+
+```
+[dx11] presents=120 empty=10 gpuPrims=1054321 gpuDraws=1008395 cpuPrims=2840
+fb1=0 ... fb9=2840 ovl=983914 full=0 ext=24481 stDiff=23830
+```
+
+- `avgBatch = gpuPrims/gpuDraws = 1054321/1008395 ≈ 1.0455`（旧日志无该字段，本次新增）。
+- `ovl=983914`（bbox 重叠触发 flush）占全部 flush 的绝大多数；`full=0`，说明 256 槽容量从未成为瓶颈，**每次 flush 基本只装 1 个图元**。
+- `cpuPrims=2840 == fb9=2840`：所有 CPU 回退都来自 reason 9（`fillPrimFields` 失败），且每个都走 `cpuDraw()`→`pullGpu()` 全量回读。
+- 同窗口 `[gsq2] draws=432980 submit_ms=24095`（约 55.6µs/prim）；`[wait] vif1_fence=24169 gs_backpressure=23987`，窗口 17854ms 中 backpressure 占约 99%。
+
+### 1.2 为什么旧日志里没有 cyc 段（已查清，非截断）
+
+- 旧日志 `run_opt_after2_err.log` 最后写入 **00:29:47**；任务开始时目标源码 mtime 为 **00:33:07**（早于本次编辑的原始文件，85344 字节）。即**跑出该日志的二进制早于 cyc 统计加入源码**，不是运行时被截断。
+- 本次编辑前的源码中 cyc 段本就是**无条件编译**的：`ps2_dx11_gs_backend.cpp`（旧）`Present()` 内 `if ((callNo % 120u)==0u)` 块的格式串含 `cyc{push=%llu upd=%llu bind=%llu draw=%llu}`，无 `#ifdef` 包裹。
+- 日志写入函数 `ps2xSafeLog`（`ps2_runtime.cpp:1430-1448`）使用 `char buf[4096]`，`vsnprintf` 截断上限 4095 字节。本次新格式单行约 900~1000 字符，**远低于 2KB/4KB 上限**，不会被截断。
+- 旧格式硬编码每 120 present 才打印（4fps 下约 30 秒一行），也是“看起来缺失”的原因之一。本次改为默认每 10 present，并在析构时强制打印。
+
+### 1.3 fb9 回读路径（改前）
+
+- `gpuDraw()` 在 `fillPrimFields` 返回 false 时 `flushPending()` 后 `return 9`（改前约 1970-1974；改后 `ps2_dx11_gs_backend.cpp:2285` 起，失败分支在 2300 附近）。
+- `Submit()` 对 `reason>0` 一律 `++fallback_[reason]; cpuDraw(batch)`（改前 1261-1266；改后 `submitOneLocked` 1389-1405）。
+- `cpuDraw()`（`ps2_dx11_gs_backend.cpp:1824` 起）在 `dxReady_` 时先 `pullGpu()`：`CopyResource(vramBuf→vramStaging)`（4MB）+ `Map(READ)` + 逐页 memcpy，然后才 `cpu_->Submit()`。对“本就不产生像素”的图元，这是纯浪费，且把 GS 线程阻塞在回读上。
+
+---
+
+## 2. 改动清单（文件:行号，改前 → 改后）
+
+> 行号为改后文件（2567 行）。所有新增计数均为整数累加，热路径无字符串格式化、无文件 I/O；格式化只在每 N present 与析构时发生。
+
+### 2.1 观测（默认生效，行为不变）
+
+| 位置 | 改前 | 改后 |
+|---|---|---|
+| `ps2_dx11_gs_backend.cpp:43-55` | 仅记录 BATCH/COMPARE 环境变量 | 补充 STAT_EVERY/SKIP_EMPTY/DYNAMIC_RING/RUNBATCH 文档 |
+| `:119-136` | 无失败原因枚举 | 新增 `FillFail`（1 sprite-outside / 2 sprite-empty / 3 tri-degen / 4 tri-bbox-empty）与 `RunSlotInfo` |
+| 构造函数 `:1271-1300` | 只读 BATCH/BATCH_MAX/MAXCLUT/COMPARE | 解析 `PS2X_DX11_STAT_EVERY`(默认10)、`PS2X_DX11_SKIP_EMPTY`(默认0)、`PS2X_DX11_DYNAMIC_RING`(默认0)、`PS2X_DX11_RUNBATCH`(默认0)；构造时 `calibrateTscHz()`（`:1234-1252`，QPC+Sleep15ms 校准 TSC）；创建日志打印全部开关 |
+| 析构 `:1307-1310` | 无 | `~GSDx11Backend()` 调 `dumpStats("exit", lastCallNo_, lastEmpty_)`，try/catch 兜底 |
+| `Present()` `:1655-1663` | `if(callNo%120==0)` 内联约 30 行格式串 | 记录 `lastCallNo_/lastEmpty_`；`if(callNo%statEvery_==0) dumpStats("periodic",...)` |
+| `dumpStats()` `:2493-2582` | 不存在 | 单行输出：`presents/empty/gpuPrims/gpuDraws/avgBatch/cpuPrims/skipEmpty`、`fb1..fb9`、`fb9out/fb9empty/fb9degen/fb9bbox`、`ovl/full/ext/stDiff`、`push/ppages/pushSkip/binds/bindSkip/unbinds`、`cycMs{push,upd,bind,draw}`、`cycRate{...}ms/s`、`sp/tr/area/runCalls/runPrims/dynMap/why`。`avgBatch=gpuPrims/gpuBatches`；ms=TSC ticks×1000/tscHz；rate=区间 ticks 差折算 ms/s |
+| `pushGpu()` `:1747-1753` | `if(!hostNewer_.any()) return;` | 早退时 `++dPushSkip_`（证明无脏页时不 unbind/不上传） |
+| `bindGpuState()` `:2112-2118` | `if(gpuStateBound_||!dxReady_) return;` | 早退时 `++dBindSkip_`（证明已绑定时不重复发 shader/SRV/UAV） |
+| `noteFillFail()` `:2349-2361` | 无 | 按原因累加 `fb9Out_/fb9Empty_/fb9Degen_/fb9Bbox_` 并写 `lastFillWhy_`；`gpuDraw` 失败分支（`:2300` 附近）与 run 路径共用 |
+
+### 2.2 fb9 零像素跳过（默认关，`PS2X_DX11_SKIP_EMPTY`）
+
+- `fillPrimFields` 签名增加 `uint32_t &failWhy`（`:1929-1933`），四个 `return false` 前写入对应原因：
+  - sprite 全在 scissor 外：`:1953-1957`（`FILL_SPRITE_OUTSIDE`）
+  - sprite clamp 后 bbox 空：`:1962-1966`（`FILL_SPRITE_EMPTY`）
+  - 三角形 `|denom|<0.001f`：`:2021-2025`（`FILL_TRI_DEGEN`）
+  - 三角形 clamp 后 bbox 空：`:2030-2034`（`FILL_TRI_BBOX_EMPTY`）
+- 逐图元路径 `submitOneLocked` `:1389-1405`：`reason==9` 且 `skipEmptyMask_` 命中对应 bit 时 `++skipEmpty_`，**不再 `cpuDraw`**；否则保持原 `cpuDraw`。
+- run 路径 `SubmitRun` phase2 同样判定（`:1530-1544`）。
+- 掩码：环境变量 `1` → `0xF`（四分支全开）；其它数值按低 4 位掩码；`0`/未设 = 旧行为。位定义：bit0 sprite-outside、bit1 sprite-empty、bit2 tri-degen、bit3 tri-bbox-empty。
+
+### 2.3 方案 1：run 级批量上传 + slot 偏移（默认关，`PS2X_DX11_RUNBATCH`）
+
+- 新增 `SubmitRun` 覆盖（`:1415` 起）。默认（关）直接 `GSRasterBackend::SubmitRun(...)`，即基类逐图元 `Submit`（每图元一把锁），**语义与旧版完全一致**。
+- 开启后：
+  1. 整 run 一把 `m_`；若 `ref_`（COMPARE）、`!dxReady_`、RD 接管、任一图元顶点数不足，或 `count>512`，回退逐图元 `submitOneLocked`（`:1432-1456`）。
+  2. `runBegin` 只调一次（同 run 状态相同；CLUT 上传/flush 副作用与逐图元一致，`:1458-1470`）。
+  3. phase1 纯填充：每个 slot 写入 `runSlots_[i*80]`（一维 512×80，`:2480`），bbox/失败原因存 `runInfo_`（`:130-136`、`:2481`）。
+  4. 若全部失败，回退逐图元路径以保留完整 CPU 回读语义（`:1490-1503`）。
+  5. 一次 `uploadRunSlots(count*320)`（`:2363-2384`，DEFAULT 用 UpdateSubresource、DYNAMIC 用 Map DISCARD），计时进 `dCycUpd_`。
+  6. phase2 按程序顺序处理：失败图元先 `flushPending` 再按 SKIP_EMPTY 决定跳过或 `cpuDraw`；成功图元走 `accumulateRunSlot`（`:2386-2418`，bbox 重叠/full 时 flush，逻辑与 `gpuDraw` 尾部一致）。
+  7. `flushPending` 在 `runMode_` 下不再上传，改为 `updateSlotBase(batchFirst_)`（`:2224-2230`、`:2156-2171`），把本批首个 run 槽位写入 cbuffer b0。
+- HLSL：VS（`:266`、`:280`）与 PS（`:299`、`:946`）新增 `cbuffer Cb : register(b0){ uint g_slotBase; }`，索引由 `iid*STRIDE` 改为 `(iid+g_slotBase)*STRIDE`。
+  - 关键事实：D3D11 的 `SV_InstanceID` 每次 Draw 从 0 开始，**不包含** `StartInstanceLocation`（已联网核实，见 §9），因此必须用 cbuffer 传基址，不能依赖 `DrawInstanced` 的 StartInstanceLocation。
+- 资源：primsBuf 容量由 256 槽扩到 `kRunMaxPrims=512` 槽（`:1195-1205`，160KB）；新增 16 字节 `slotCb`（`:1208-1220`），在 `bindGpuState` 绑定到 VS/PS b0（`:2124-2136`）。默认 `g_slotBase=0`，旧路径索引不变。
+- 新增计数 `runCalls/runPrims`。
+
+### 2.4 方案 2：dynamic ring（默认关，`PS2X_DX11_DYNAMIC_RING`）
+
+- `makeStructured` 增加 `usage/cpuAccess` 可选参数（`:1038-1056`）；`initDx11Ctx(failReason, dynamicPrims)`（`:1063`）在开启时把 primsBuf 建成 `D3D11_USAGE_DYNAMIC + D3D11_CPU_ACCESS_WRITE`（`:1195-1205`）。
+- `flushPending` 上传分支（`:2234-2246`）与 `uploadRunSlots`（`:2369-2378`）在 dynamic 模式用 `Map(WRITE_DISCARD)`+memcpy+Unmap，计数 `dynMap`；DEFAULT 模式仍用 `UpdateSubresource`。
+- 正确性要点：DYNAMIC 资源禁止 `UpdateSubresource`（D3D11 规则），代码按模式二选一；Map DISCARD 期间 SRV 仍绑定是允许的（运行时重命名），Unmap 后 Draw 看到新数据；buffer 只在 Map/Unmap 之间写，不存在“映射中 Draw”。
+
+### 2.5 方案 4：flush/push/bind（核对结论：已实现，仅补观测）
+
+- 每个 flush 只调用一次 `pushGpu()`（`:2221`）；`hostNewer_` 为空时 `pushGpu` 直接早退（`:1748`），**不会** `unbindGpuState`（unbind 只在有脏页时于 `:1756` 附近发生）。
+- `bindGpuState()` 每次 flush 都被调用（`:2254`），但 `gpuStateBound_` 为真时早退（`:2115`），不重复发 shader/SRV/UAV/viewport。
+- 本次新增 `pushSkip/bindSkip` 计数，总控可直接从日志确认“绝大多数 flush 走早退”。**未改任何提交顺序或资源状态。**
+
+### 2.6 方案 3：未实施（按禁令）
+
+HD4400 无 ROV，同一 Draw 内重叠像素的 UAV 原子 RMW 无顺序保证。本次**保留**“仅当 bbox 两两不相交才合批”的约束（`bboxOverlapsBatch`，`:2185` 附近；`gpuDraw` 与 `accumulateRunSlot` 均在重叠时 flush）。没有提交任何“同 run 精确几何覆盖证明无像素重叠”的新合批，也没有默认开启的并行合批实验开关。
+
+---
+
+## 3. 开关表
+
+| 环境变量 | 默认 | 取值 | 作用 | 设 0/不设时的行为 |
+|---|---|---|---|---|
+| `PS2X_DX11_STAT_EVERY` | `10` | 1..100000 | 每 N 个 present 打印一行 `[dx11]`；析构强制打印 | 每 10 present（旧版为 120） |
+| `PS2X_DX11_SKIP_EMPTY` | `0` | `1`=四分支全开；1..15 位掩码 | 命中的 fb9 零像素分支跳过 `cpuDraw/pullGpu`，计 `skipEmpty` | 旧行为：每个 fb9 都 cpuDraw+pullGpu |
+| `PS2X_DX11_DYNAMIC_RING` | `0` | `1` | primsBuf 改 DYNAMIC，Map DISCARD 上传 | DEFAULT + UpdateSubresource |
+| `PS2X_DX11_RUNBATCH` | `0` | `1` | 覆盖 SubmitRun：单锁+整 run 上传+cbuffer 偏移绘制 | 基类逐图元 Submit（每图元一锁） |
+| `PS2X_GS_COMPARE` | 未设 | `1` | 独立 CPU ref 逐帧比对 VRAM（`[dx11cmp]`）；同时强制 RUNBATCH 回退逐图元 | 不比对 |
+| `PS2X_DX11_BATCH` | 开 | `0` | 关闭合批（每图元一 Draw） | 合批开（既有逻辑，未改语义） |
+| `PS2X_DX11_BATCH_MAX` | `256` | 1..256 | 合批上限 | 256 |
+| `PS2X_DX11_NODRAW` | 未设 | `1` | 只走 CPU/上传不发 Draw（既有调试开关） | 正常 Draw |
+
+> 所有新路径默认关闭的理由：任务书 §5/§7 与 agx 答复要求“未经总控实跑 + PS2X_GS_COMPARE 证明等价，默认必须关”。SKIP_EMPTY 虽有静态零像素证明（§4），但仍需总控 COMPARE 实跑确认后才能把默认翻成 1。
+
+---
+
+## 4. fb9 四分支零像素证明（GPU 与 CPU 双侧）
+
+`fillPrimFields` 只在以下 4 处返回 false；失败时**在 memcpy 槽位之前返回**，因此该图元不会进入任何 GPU Draw（`gpuDraw` 先 flush 旧批再 return 9）。CPU 后端 `GSCpuBackend` 对同一几何使用**相同的坐标/阈值/裁剪**，逐分支核对如下：
+
+| 分支 | DX11 位置 | 触发条件 | CPU 对照（gs_cpu_backend.cpp，未改） | CPU 是否写像素 |
+|---|---|---|---|---|
+| sprite 全在 scissor 外 | `:1953-1957` | `ux1<sx0 \|\| x0>sx1 \|\| uy1<sy0 \|\| y0>sy1` | `:2553-2555` 同一条件 `return;`（在任何像素循环前） | 否 |
+| sprite clamp 后 bbox 空 | `:1962-1966` | `bminX>bmaxX \|\| bminY>bmaxY` | 坐标/span/clamp 与 DX11 逐行同构（`:2534-2560`）；且该分支在“全在外”判定之后，数学上不可达（区间已相交）；若仍触发，外层像素循环 `for x=drawX0..drawX1` 不执行 | 否 |
+| 三角形退化 | `:2021-2025` | `fabs(denom)<0.001f` | `:4171-4173` **同一阈值** `if(std::fabs(denom)<0.001f) return;`，位于像素循环与任何 VRAM 写之前 | 否 |
+| 三角形 clamp 后 bbox 空 | `:2030-2034` | `bminX>bmaxX \|\| bminY>bmaxY` | clamp 同式（`:4161-4169`）；`for(y=minY;y<=maxY;++y)`（`:4195` 附近）在 minY>maxY 时零次迭代，每行 x 区间也为空 | 否 |
+
+补充说明（诚实披露）：
+
+- 退化三角形在 GPU 着色器侧理论上存在 NaN 导致 barycentric 早退失效的边界，但该图元在 C++ 侧 `fillPrimFields` 就被拦截、**根本不会提交给 GPU**；因此“GPU 产生 0 像素”由“未提交”保证，不依赖着色器数值行为。
+- 跳过 `cpu_->Submit()` 会少计 `g_profPrims`、`probe_ae::onBhGsRasterTime/onBhGsPacket` 与 `DrawPrimitive` 内的 `t_texelEpoch++`（`gs_cpu_backend.cpp:937-942`、`:1238`）。这些是性能/探针计数，不影响 VRAM 与后续绘制：纹理采样缓存以 epoch 为键，下一次真实 Draw 会递增 epoch，不会命中旧缓存。
+- `cpuDraw` 末尾对 scissor 矩形标记 `hostNewer_`（约 `:1855-1858`）是保守脏页标记；跳过 CPU 写入后 host VRAM 未变，不标记是正确的（下次真实 CPU 写仍会标记）。
+- 若总控 COMPARE 发现任一分支有像素差异，应把对应 bit 从掩码移除（例如只保留 `PS2X_DX11_SKIP_EMPTY=4` 仅开退化分支），无需改代码即可回退单分支。
+
+### 4.1 改前/改后计数预期（基于 run_opt_after2 实测）
+
+- 改前：`cpuPrims=2840`、`fb9=2840`、`gpuPrims=1054321`、`gpuDraws=1008395`。
+- `PS2X_DX11_SKIP_EMPTY=1` 且四分支全部命中时：`fb9` 仍为 2840（fallback 计数在跳过前累加），`skipEmpty≈2840`，`cpuPrims` 由 2840 降到接近 0（若存在非 fb9 的 CPU 回退则保留其数量），`gpuPrims` 不变（fb9 本就不计入 gpuPrims）；`fb9out+fb9empty+fb9degen+fb9bbox` 应等于 2840。
+- 每帧 Present 的 `pullGpu` 仍会发生（显示需要），但 fb9 触发的额外 4MB 回读（`cpuDraw` 内那次）应消失；`[gsq2] submit_ms` 与 `[wait] gs_backpressure` 需总控实测确认下降幅度。
+
+---
+
+## 5. 正确性自证、风险与回退
+
+### 5.1 已做的静态自证
+
+- 四分支 CPU 同构对照（§4）。
+- D3D11 规则：DYNAMIC 缓冲只 Map 不 UpdateSubresource；cbuffer 16 字节、b0 无冲突；`SV_InstanceID` 不含 StartInstanceLocation，故用 cbuffer 基址（§2.3）。
+- run 路径程序顺序：phase1 纯填充无副作用；phase2 严格按 i 顺序，失败图元先 `flushPending` 再 cpuDraw/skip，保证“先画完更早的 GPU 批次，再回读”。
+- 锁：RUNBATCH 开启时整 run 持 `m_`；外部入口（Present/LoadClut/Transfer/ReadVram 等）都在同一把锁上，不会与 run 中途的 flush/cpuDraw 交错。
+- COMPARE：`ref_!=nullptr` 时 RUNBATCH 自动回退逐图元，`ref_->Submit` 顺序与旧版一致；SKIP_EMPTY 仍在 `submitOneLocked` 内生效，由 `compareFrames` 逐帧比对。
+
+### 5.2 风险点
+
+1. **RUNBATCH 为新热路径，未实跑**：phase1 预填与 phase2 绘制之间，CLUT 上传只在 runBegin 一次（同 run 状态相同，前端保证）；若前端实际在同一 `SubmitRun` 内改变 CLUT/状态（与“same state run”前提不符），会出错。缓解：默认关；COMPARE 验证；异常时 `PS2X_DX11_RUNBATCH=0` 立即回退。
+2. **cbuffer 偏移**：若 `g_slotBase` 未在每次 flush 正确更新（例如某条 flush 路径绕过 `flushPending`），会读错 slot。已核对所有 GPU 提交都经 `flushPending`（Present/Reset/LoadClut/Transfer/ReadVram/cpuDraw/gpuDraw 等）；`updateSlotBase` 在其中统一调用。COMPARE 可捕获花屏/错图。
+3. **DYNAMIC ring 重命名**：理论上 Map DISCARD 期间旧分配仍被 GPU 读取是安全的；但 HD4400 老驱动若有异常，可能表现为闪烁/花屏。默认关，`PS2X_DX11_DYNAMIC_RING=0` 回退。
+4. **SKIP_EMPTY 的 CPU 探针计数差异**（§4 末）：不影响渲染，但 `[prof] prims` 等诊断值会偏小；报告中以 `skipEmpty` 为准。
+5. **TSC 校准**：构造时 Sleep 15ms 一次性开销；若 QPC 失败则 `tscHz_=0`，`cycMs/rate` 输出 0（不影响其它字段与渲染）。
+6. **未做离线 C++ 单测**：本机无 g++/clang++（已确认），单 TU 编译脚本只做编译不链接；bbox/denom 判定的正确性以源码逐行对照（§4）替代。未编造测试输出。
+
+### 5.3 回退开关（全部即时生效，无需重编）
+
+- 关闭 run 级路径：`PS2X_DX11_RUNBATCH=0`（或不设）。
+- 关闭 dynamic ring：`PS2X_DX11_DYNAMIC_RING=0`。
+- 恢复 fb9 全量 CPU 回读：`PS2X_DX11_SKIP_EMPTY=0`（或不设）；也可用位掩码只关某一分支。
+- 恢复逐图元合批旧行为：`PS2X_DX11_BATCH=0`。
+- 全部新逻辑关闭后，仅保留观测字段（新增计数为 0、格式串变化），渲染提交路径与改前一致。
+
+### 5.4 越界改动
+
+无。未修改头文件、CMake、`gs_frontend.cpp`、`gs_cpu_backend.cpp` 或任何 `build/` 目录；未运行 cmake --build、未启动游戏进程。
+
+---
+
+## 6. 编译验证
+
+命令（总控提供的脚本，参数来自 build/compile_commands.json）：
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 `
+  -Src "C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp" `
+  -Tag b1_v2
+```
+
+输出：
+
+```
+exit=0
+ps2_dx11_gs_backend.cpp
+obj=C:\Users\nb\Desktop\zhz3\_diag\r7_b1_v2.obj bytes=1509230 mtime=2026-12-17 09:27:49
+log=C:\Users\nb\Desktop\zhz3\_diag\r7_b1_v2_compile.log
+```
+
+- 编译日志无 warning/error（`Select-String 'warning|error'` 无命中）。
+- 首次 b1_v1 失败原因与修复（供审计）：
+  1. `runSlots_[i]` 把一维数组的第 i 个 uint 当指针 → 改为 `&runSlots_[i*kPrimStride]`；
+  2. 嵌套结构 `RunSlotInfo` 声明在方法之后，参数类型不可见（C4430/C2143）→ 移到匿名命名空间、`FillFail` 之后（`:130-136`）。
+- 备注：脚本打印的源路径是旧联接路径 `C:\Users\nb\Doubao\chats\2026-12-16\new-chat\...`，该目录已由总控建目录联接映射到 `C:\Users\nb\Desktop\zhz3`，实际编辑的是桌面路径同一文件。
+
+---
+
+## 7. 总控实跑验收清单（串行，同一时刻仅 1 个游戏进程）
+
+> 由总控用 `capture_game.ps1`（或等价启动方式）跑；脚本会设置 `PS2X_GS_DX11=1/PS2X_DX11=1/PS2X_GS_ASYNC=1/...`，但**不会清除**调用方已设的 `PS2X_DX11_*`，子进程继承当前 PowerShell 环境变量。建议每档跑相同时长（如 60~120s）、同一存档/同一画面段，便于对比。
+
+### 7.1 基线（确认观测与旧数字）
+
+```powershell
+$env:PS2X_DX11_STAT_EVERY='10'
+Remove-Item Env:PS2X_DX11_SKIP_EMPTY -ErrorAction SilentlyContinue
+Remove-Item Env:PS2X_DX11_DYNAMIC_RING -ErrorAction SilentlyContinue
+Remove-Item Env:PS2X_DX11_RUNBATCH -ErrorAction SilentlyContinue
+# 然后按总控既有方式启动 capture_game.ps1 -Tag b1_base -Seconds 120
+```
+
+看 `run_b1_base_err.log`：
+- 每 10 present 一行 `[dx11]`，含 `avgBatch`、`cycMs`、`cycRate`、`fb9out..bbox`、`pushSkip/bindSkip`。
+- 期望：`fb9out+fb9empty+fb9degen+fb9bbox == fb9`；`pushSkip` 应远大于 `push`（无脏页早退），`bindSkip` 应远大于 `binds`。
+- 记录 `cycMs{push,upd,bind,draw}` 累计与 `cycRate`，作为后续优化的拆分基线。
+
+### 7.2 fb9 跳过（先 COMPARE 等价，再看性能）
+
+A. 等价性（必须先过）：
+
+```powershell
+$env:PS2X_GS_COMPARE='1'
+$env:PS2X_DX11_SKIP_EMPTY='1'   # 或先 '4' 只开退化分支做最小验证
+# tag b1_skip_cmp
+```
+
+- 期望：日志无 `[dx11cmp]` VRAM 差异（或差异数与基线 COMPARE 完全一致、不随开关增加）；截图/画面与基线一致。
+- 若有差异：把掩码改小（如 `PS2X_DX11_SKIP_EMPTY=4` 仅退化），定位具体分支；不要全量开启。
+
+B. 性能（COMPARE 通过后）：
+
+```powershell
+Remove-Item Env:PS2X_GS_COMPARE
+$env:PS2X_DX11_SKIP_EMPTY='1'
+# tag b1_skip
+```
+
+- 期望：`skipEmpty` 增长、`cpuPrims` 较基线显著下降（理想接近 0）；`[gsq2] submit_ms`、`[wait] gs_backpressure` 下降；FPS 上升。`gpuPrims/gpuDraws/avgBatch` 基本不变（fb9 本就不进 GPU 批）。
+
+### 7.3 dynamic ring（默认关，单独 A/B）
+
+```powershell
+$env:PS2X_DX11_DYNAMIC_RING='1'
+# tag b1_dyn
+```
+
+- 期望：`dynMap` 增长；`cycMs.upd` 下降或持平；画面无花屏（可与 b1_base 截图对比）。
+- 建议同时跑一次 `PS2X_GS_COMPARE=1`（tag b1_dyn_cmp）确认 VRAM 等价。
+
+### 7.4 run 级批量（默认关，单独 A/B）
+
+```powershell
+$env:PS2X_DX11_RUNBATCH='1'
+# tag b1_run
+```
+
+- 期望：`runCalls>0`、`runPrims` 增长；`cycMs.upd` 下降（整 run 一次上传）；`gpuDraws`/`avgBatch` 可能因重叠 flush 仍接近基线（重叠图元无法合并 Draw，这是 UAV 顺序约束决定的，不是 bug）；`cycMs.draw` 与 FPS 变化以实测为准。
+- 必须跑 `PS2X_GS_COMPARE=1`（tag b1_run_cmp）：COMPARE 下 RUNBATCH 自动回退逐图元，因此该档主要验证“回退路径不被破坏”；**run 快路径本身的等价性**需在不带 COMPARE 时用截图/逐帧 VRAM 导出（若总控有该手段）与基线对比。若画面异常，立即 `PS2X_DX11_RUNBATCH=0`。
+
+### 7.5 组合与翻默认
+
+- 可组合 `SKIP_EMPTY=1 + DYNAMIC_RING=1`（tag b1_combo），但需分别有单变量数据后再组合。
+- 只有当某路径在总控实跑中：① COMPARE/截图等价；② 性能正向或中性；③ 无崩溃/花屏，才建议把对应默认值从 0 改为 1（改默认需重新单 TU 编译 + 总控全量构建）。
+
+### 7.6 建议的日志提取命令
+
+```powershell
+Select-String -Path .\_diag\run_b1_*_err.log -Pattern '\[dx11\]|\[gsq2\]|\[wait\]|\[dx11cmp\]' |
+  Select-Object -Last 20 | ForEach-Object { $_.Line }
+```
+
+---
+
+## 8. 未验证项 / 已知限制（不掩饰）
+
+1. 未启动游戏、未做任何运行时 A/B；所有“期望数字”是基于旧日志的推算，实际收益以总控实测为准。
+2. RUNBATCH 快路径未经运行验证（编译通过 + 静态审查）；其与前端 `SubmitRun`“同状态 run”前提的契合度需总控确认（`gs_frontend.cpp:7153` 调用点在边界外，本次未改）。
+3. 未做离线 C++ 数值单测（本机无 g++/clang++）；fb9 等价性为源码逐行对照证明，最终以 `PS2X_GS_COMPARE=1` 为准。
+4. `[prof] prims` 等 CPU 探针计数在跳过 fb9 时会少计（§4），属诊断口径差异。
+5. 旧 `run_opt_diag2_err.log`（00:50）中未检索到新格式 `[dx11] presents=` 行（该次运行可能未进入 DX11 渲染或日志被重定向），本报告性能基线采用已确认的 `run_opt_after2_err.log`。
+6. 未修改 `gs_frontend.cpp`（`SubmitRun` 调用点 `gs_frontend.cpp:7153`），因此 `[gsq2] submit_ms`、`[wait]` 的计时点与调用方式保持原样；run 级优化的实际收益需在这些既有指标上观察。
+
+---
+
+## 9. 参考依据
+
+- 任务书：`C:\Users\nb\Desktop\zhz3\第7轮蜂群优化任务书.md`（§0 硬指标、§1.1 R1、§2 战神 MD、§4 边界、§5 B1、§7 高压验收）。
+- 总控答复：`C:\Users\nb\Desktop\zhz3\_diag\agx_reply_round7b.md`（UAV 手动 RMW 无顺序保证、HD4400 无 ROV、先补观测、严格区间仅作有验证实验）。
+- 日志：`_diag\run_opt_after2_err.log`、`_diag\run_opt_diag2_err.log`。
+- 既有报告：`_diag\opt_dx11_report.md`、`_diag\opt_critic_report.md`（仅阅读；旧 bat 路径已失效，未使用）。
+- CPU 对照：`PS2Recomp\ps2xRuntime\src\lib\gs\gs_cpu_backend.cpp:2534-2560`（sprite 坐标/裁剪）、`:4161-4195`（triangle clamp/denom/像素循环）、`:926-942` 与 `:1238`（Submit/DrawPrimitive 探针与 epoch）。
+- 日志缓冲：`PS2Recomp\ps2xRuntime\src\lib\ps2_runtime.cpp:1430-1448`。
+- `SV_InstanceID` 语义：D3D11 中每次 Draw 从 0 开始、不含 `StartInstanceLocation`（HLSL 文档与第三方说明一致），故 run 偏移用 cbuffer 而非 StartInstanceLocation。
+
+---
+
+# R7-B1 修复轮 1（Critic 红队打回重做，2026-12-17 10:02）
+
+> 本节为首版报告的增量修复记录，**保留首版全部内容不删改**；与首版冲突之处以本节为准。触发原因：Critic 抓到 RUNBATCH 快路径运行期必错的 slotCb 用法缺陷。
+
+## F1. 根因定位（文件:行号，修复前 → 修复后）
+
+- **缺陷**：slotCb（VS/PS 共用的 `b0` 常量缓冲，HLSL `cbuffer Cb { uint g_slotBase; }`）在创建时为 `D3D11_USAGE_DEFAULT`（修复前 `ps2_dx11_gs_backend.cpp:1212`），却在 `updateSlotBase()` 中用 `Map(..., D3D11_MAP_WRITE_DISCARD, ...)` 更新（修复前 `:2161`）。
+- **D3D11 规范依据**：`D3D11_MAP_WRITE_DISCARD` 仅对 `D3D11_USAGE_DYNAMIC`（且 `CPUAccessFlags=D3D11_CPU_ACCESS_WRITE`）的资源合法；对 `USAGE_DEFAULT` 资源调用 `Map` 会返回 `E_INVALIDARG`。原代码 `if (SUCCEEDED(...))` 无 else，失败被静默吞掉，`g_slotBase` 保持初值 0；run 内第二次起的 flush 仍以 base=0 绘制，`SV_InstanceID` 从 0 索引到错误槽位 → 花屏/错图。
+- **为何 COMPARE 查不出**：`PS2X_GS_COMPARE=1` 时 RUNBATCH 自动回退逐图元路径（`SubmitRun` 内 `ref_ != nullptr` → `needPerPrim`，见 `:1426-1438`），slotCb 快路径根本不执行，故 COMPARE 等价性通过不代表 RUNBATCH 运行期正确。
+- **修复后行号**：创建 `:1206-1226`（`USAGE_DYNAMIC` + `CPU_ACCESS_WRITE`，`:1218-1220`）；`updateSlotBase` `:2224-2248`（返回 bool、HRESULT 检查、首条日志、粘性标记）。
+
+### 为何选 DYNAMIC+Map 而非 DEFAULT+UpdateSubresource
+
+- 该 cbuffer 仅 16 字节、每个 flush（批）更新一次，属典型高频小常量更新；`WRITE_DISCARD` 重命名可避免 GPU 仍在读旧分配时的同步停顿，与 primsBuf dynamic ring 的既有选择一致。
+- 常量缓冲对齐：`kSlotCbBytes=16`（`:116`），是 `D3D11_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT`（16）的整数倍；HLSL 单个 uint 的 cbuffer 实际占 16 字节，创建时 `pSysMem=&zero` 初始数据对 DYNAMIC 资源合法。
+- 备选 DEFAULT+`UpdateSubresource` 也合法（UpdateSubresource 可用于 DEFAULT），但每次 flush 都走驱动拷贝且无重命名语义；本路径默认关闭、仅实验，选 DYNAMIC 与 primsBuf 统一，便于 `PS2X_DX11_DYNAMIC_RING` 开关语义一致。
+
+## F2. Map 失败不再静默：计数 + 首条日志 + 两级回退
+
+新增成员（`:2604-2610`）：`slotFail_`（累计）、`slotFailLogged_`（首条一次性日志）、`slotCbBroken_`（粘性，本会话永久禁用 run 偏移）、`dDynMapFail_`、`dynMapFailLogged_`、`runSlotFail_`（单次 run 内失败）、`runFailFirst_`（未绘制批的首槽索引）。
+
+1. **`updateSlotBase`（`:2224-2248`）**：`Map` 失败时 `++slotFail_`、置 `slotCbBroken_=true`，首次打印 `[dx11] slotCb Map(WRITE_DISCARD) failed hr=0x%08lX; ...`，返回 false；成功才 memcpy+Unmap 并返回 true。
+2. **flushPending run 分支（`:2305-2322`）**：`updateSlotBase` 失败时**绝不 Draw**（避免用旧 base 画错槽），置 `runSlotFail_=true`、`runFailFirst_=batchFirst_`，丢弃本批脏页并 `return`（不合并 `gpuColor_/gpuZ_`、不 `++gpuBatches_`，因为没有任何 GPU 写发生）。
+3. **SubmitRun 入口（`:1424-1428`）**：`slotCbBroken_` 为真时直接走基类逐图元 `SubmitRun`（精确旧语义），后续 run 不再尝试偏移路径。
+4. **SubmitRun phase2 后缀重提（`:1542-1614`）**：
+   - 每个 run 开始复位 `runSlotFail_/runFailFirst_`（`:1545-1546`）。
+   - fill-fail 分支在 `flushPending` 后若发现失败，**在 cpuDraw 之前** break，`abortAt=i`（`:1559-1566`），避免重复 CPU 回读。
+   - 正常累积分支在 `accumulateRunSlot` 后检查，失败则 `abortAt=runFailFirst_`（`:1581-1589`）；循环结束的收尾 flush 失败同样记录（`:1591-1596`）。
+   - 退出 run 模式后清空可能残留的半批状态（`batchPending_=0`、`batchColor_/batchZ_`，`:1603-1605`），从 `abortAt` 起用 `submitOneLocked` 逐图元重提未绘制后缀（`:1606-1613`）。已成功绘制的更早批次不重放（`abortAt` 即首个未绘制批的起点）。
+5. **run 级上传失败（`uploadRunSlots` 改 bool，`:2473-2500`；调用点 `:1518-1533`）**：phase1 整 run 上传 Map 失败时，尚无任何 Draw，直接整 run 逐图元重提并返回。
+6. **legacy dynamic primsBuf Map 失败（`:2326-2350`）**：同样不再用旧缓冲 Draw，计数 `dDynMapFail_`、首条日志、清脏页返回；设备移除由下一帧 `latchDeviceRemoved()`（`:1775` 起）置 `dxReady_=false` 后走 CPU。
+7. **观测输出**：`dumpStats` 行尾新增 `slotFail=%llu dynMapFail=%llu slotBroken=%u`（格式串 `:2660` 附近、实参 `:2685-2687`）。热路径仍只有整数自增；字符串格式化仅在每 N present 与析构时发生。
+
+> 说明：`gpuPrims_` 在累积时已自增，若 run 中途 Map 失败走后缀重提，该一次性异常路径的 `gpuPrims_` 会比实际 GPU Draw 数偏大（诊断口径，不影响渲染正确性）；正常设备（Map 不失败）无此差异。
+
+## F3. 全量 D3D11 资源用法对照（逐条）
+
+| 资源 | 创建用法 | 更新/读取方式 | 结论 |
+|---|---|---|---|
+| `tablesBuf`（页表，`:1190`） | `makeStructured` 传 init → `IMMUTABLE`（`:1042`） | 仅创建时写入，无 Map/Update | 合法 |
+| `clutBuf`（`:1197`） | `makeStructured` init=null → `DEFAULT`+`BIND_SHADER_RESOURCE`（`:1042-1044`） | `UpdateSubresource` box（`:2104` 附近） | 合法；DEFAULT 可用 UpdateSubresource，不可 Map |
+| `primsBuf` 默认（`:1200-1203`） | `DEFAULT`+SRV | `UpdateSubresource` box：legacy `:2358`、run `:2497` 附近 | 合法；与 dynamic 分支互斥 |
+| `primsBuf` dynamic（`PS2X_DX11_DYNAMIC_RING=1`） | `DYNAMIC`+`CPU_ACCESS_WRITE`+SRV | `Map(WRITE_DISCARD)`：legacy `:2332`、run `:2483`；失败均不 Draw | 合法；DYNAMIC 下不调用 UpdateSubresource（分支互斥） |
+| `slotCb`（`:1215-1225`） | **修复后** `DYNAMIC`+`CPU_ACCESS_WRITE`+`CONSTANT_BUFFER`，16B | `Map(WRITE_DISCARD)`（`:2229`），失败不 Draw 且粘性回退 | 修复前 DEFAULT+Map 非法（E_INVALIDARG），现已修正 |
+| `vramBuf`（UAV） | DEFAULT（含 UAV bind） | `pushGpu` 先 `unbindGpuState()` 解除 UAV 绑定再 `UpdateSubresource`（`:1757-1765`） | 合法；避免 UAV 与 Update 同时绑定的 hazard |
+| `vramStaging`（`:1162-1163`） | `STAGING`+`CPU_ACCESS_READ` | `CopyResource(vramStaging,vramBuf)`（`:1805`）后 `Map(READ)`（`:1807`），失败 latch 设备移除 | 合法；CopyResource 要求同维度/格式，二者均为 2048²×4B |
+| 常量缓冲绑定 | VS `VSSetConstantBuffers` 与 PS `PSSetConstantBuffers`（`:2141-2145` 附近） | Map DISCARD 重命名时保持绑定，D3D11 允许；下一 Draw 取新数据 | 合法 |
+
+补充：`UpdateSubresource` 的返回类型是 `void`（无 HRESULT 可查），因此 DEFAULT 路径无法在调用点捕获失败；设备移除/重置由 `GetDeviceRemovedReason()` 在 `latchDeviceRemoved()` 统一 sticky 处理（`:1775-1794`），与既有 VK 后端策略一致。
+
+## F4. 编译验证（b1_v3）
+
+- 命令：`pwsh -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 -Src "C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp" -Tag b1_v3`
+- 结果：**exit=0**；日志 `C:\Users\nb\Desktop\zhz3\_diag\r7_b1_v3_compile.log`（无 warning/error）。
+- obj：`C:\Users\nb\Desktop\zhz3\_diag\r7_b1_v3.obj`，1513855 字节，mtime 2026-12-17 10:02:57。
+- 源码：`ps2_dx11_gs_backend.cpp`，114256 字节，mtime 2026-12-17 10:02:14。
+- 首版 b1_v2（exit=0）产物保留：`r7_b1_v2.obj` / `r7_b1_v2_compile.log`；b1_v1 失败留档 `r7_b1_v1_compile.log`。
+
+## F5. 总控实跑验收（RUNBATCH=1，**不带 PS2X_GS_COMPARE**）
+
+> 原因：COMPARE=1 会让 RUNBATCH 自动回退逐图元，无法覆盖本次修复的 slotCb 运行期路径。需总控串行跑 240s 进战斗段并截图对比（同一时刻仅 1 个游戏进程；子进程继承调用方 `$env:`）。
+
+1. **A 基线（默认全关）**：不设 `PS2X_DX11_RUNBATCH`，tag `b1v3_base`，跑 240s 战斗段，截图若干。日志确认新字段：`slotFail=0 dynMapFail=0 slotBroken=0`，且 `runCalls=0 runPrims=0`（RUNBATCH 关）。
+2. **B RUNBATCH 开（无 COMPARE）**：`$env:PS2X_DX11_RUNBATCH="1"`，**不设** `PS2X_GS_COMPARE`，tag `b1v3_run`，同场景同输入跑 240s，与 A 同时间点截图逐张对比。
+   - 判定字段（每 10 present 一行 + 退出兜底）：
+     - `runCalls>0`、`runPrims>0`（run 快路径确实执行）；
+     - **`slotFail=0`、`dynMapFail=0`、`slotBroken=0`**（本次修复点；若 slotFail 增长说明仍有 Map 失败，`slotBroken=1` 后会自动回退，画面应仍正确但 run 收益消失）；
+     - `cycMs{push=.. upd=.. bind=.. draw=..}` 与 `cycRate{...}ms/s`：对比 A 的 `upd`（每图元 UpdateSubresource）应下降；`[gsq2] submit_ms`、`[wait] gs_backpressure` 同步观察；
+     - `gpuPrims/gpuDraws/avgBatch`：avgBatch 应明显大于 1（run 内多图元合批），`cpuPrims` 不应因 run 路径异常上涨（fb9 回退除外）。
+   - 画面判定：截图无错槽/花屏/错位/闪烁；战斗特效、UI、血条、文字与 A 一致。若出现任何错图，立即 `PS2X_DX11_RUNBATCH=0` 回退（无需重编译），并保留含 `slotFail`/`runCalls` 的日志。
+3. **C 叠加 SKIP_EMPTY（可选）**：`PS2X_DX11_RUNBATCH=1 PS2X_DX11_SKIP_EMPTY=1`，tag `b1v3_runskip`，建议同时 `PS2X_GS_COMPARE=1`（此组合下 RUNBATCH 因 ref_ 回退，主要验证 SKIP_EMPTY）；期望 `skipEmpty` 增长、`cpuPrims`/`fb9` 下降且 COMPARE 无 mismatch。
+4. **D dynamic ring（可选）**：`PS2X_DX11_DYNAMIC_RING=1`（可与 B 叠加），tag `b1v3_ring`；期望 `dynMap` 增长、`dynMapFail=0`、无设备移除/花屏。
+
+## F6. 本轮未验证项（不掩饰）
+
+- 未启动游戏；RUNBATCH 无 COMPARE 的画面一致性与性能收益仍需总控 240s 实跑截图 + 日志确认。
+- slotCb Map 失败的后缀重提逻辑为静态推导 + 编译通过；正常 DYNAMIC 设备上该失败不可达（仅设备移除/重置），故后缀重提分支无法在本机主动触发验证。
+- 未做离线 C++ 单测（本机无 g++/clang++）。
+- 首版报告 §8 的未验证项继续有效（SKIP_EMPTY/DYNAMIC 需 COMPARE 实跑；`[prof]` 口径差异等）。
+
+===== END FILE =====

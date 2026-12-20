@@ -1,0 +1,888 @@
+﻿===== FILE: yuanbao-repair-plan-2026-10-29.md | Size=67894 | Hash=2E46269A2BF2 =====
+# 元宝诊断：6 个卡点的修复方案 + 8 条 AI 修复提示词
+
+- 日期：2026-10-29
+- 来源：腾讯元宝网页版（专家模式 / Hy3），经本地 `yuanbao-chat-mcp` 两轮问答 + 一轮返工
+- 输入：本仓库 `docs/` 下全部中文/英文文档（`工程总结-性能优化与日版移植-2026-10-29.md`、`performance-audit-i3-4170.md`、`research/*.md`、`AGENTS.md`）
+- 性质：**外部意见，未在本仓库验证过**。第 6 节列出了我核对出的、与仓库实况不符的地方，落地前先看那一节。
+
+---
+
+## 1. 提炼出来的 6 个待修问题
+
+| # | 问题 | 现象（文档原文证据） | 出处 |
+|---|---|---|---|
+| 1 | 日版 boot 卡在 GS 同步等待环 | `[gsregs] call 00294690 did not return (pc=002946f8)`；主线程 dormant 在 0x183550；画面纯紫 | 工程总结 9.2–9.7、10.8 |
+| 2 | pad 自动化测试从未激活 | `GOW_PAD_TEST=1` 无 `[gow-pad2:test]` 行、无 `gow_pad_test_N.ppm` | 工程总结 9.5 |
+| 3 | VU1 x64 JIT 半成品、整体禁用 | `VU1X_SUPPORTED=0`，pairEffect 调用点漏改、isMacW/flagSrc 未定义 | 工程总结 10.1 #2/#3、11.1 R1 |
+| 4 | 构建期 JPN overrides 与 unity TU 冲突 | `unity_24` 重定义 `GowPadSocket`；21 个未声明符号 | 工程总结 10.1 #5/#6、10.5 |
+| 5 | 优化补丁缺实测 / 部分未开始 | 39–43 已落地待实测；45 未达验收线；46/47 未开始 | optimization-tasks-2026-10-29 |
+| 6 | 工程化缺口（想上游化） | port_overrides 不重命名符号、sync 不清理跨 edition、find_functions 在 SCE 段失效、build.ps1 无镜像开关 | 工程总结 10.5 |
+
+> 问题 1 是唯一的阻塞项：2、5、6 的一部分都被它压着（游戏推进不了 → 帧率测不了、pad 脚本发不出力）。
+
+---
+
+## 2. 元宝给出的根因倾向
+
+**问题 1 的裁决：B（GS 后端覆盖缺口）优先，A（函数边界错位）不能排除，但一次运行可同时判死。**
+
+它支持 B 的四条依据（值得记一下这种"读现象形状"的推理）：
+
+- 三次 stderr 形状完全一致、终点固定在 0x183550 一个单点包装上 → 是"条件永不真"的确定性形态，不是跳进垃圾代码后的崩坏；
+- 若是 A，错位代码通常会写错寄存器/内存后继续乱跑，分支轨迹至少出现一次异常跳转或非法目标，而现在轨迹是干净的死等；
+- 纯紫 + 帧缓冲从未被写 → 死等发生在第一次有效 GS 提交之前，正好是 boot 早期 GIF 初始化 / CSR 同步这一段；
+- 美版能过、日版不能过，而两版 0x100008–0x290000 地址相同、97.4% 函数尺寸一致 → 游戏段代码几乎等价，差异更可能在"日版特有排列的 GIF packet 序列"的响应上。
+
+A 仍留一线的理由：backfill 只覆盖 SCE 段，游戏段从未被审计过；且若某个写 GS 寄存器的例程本身被截短，写进去的特权寄存器值就是错的，现象与 B 无法区分。
+
+**四类判读（这是全篇最有用的一张表，已经固化进 P1）：**
+
+| 观测形状 | 结论 | 下一步 |
+|---|---|---|
+| `poll_hits == 0`，`[boot-poll]` 一条都没有 | 未命中 | 放宽过滤到 0x279df0–0x294700 整段再跑一次；检查 pc 解算用的符号表 |
+| 有 `[boot-poll]`，但 `reg_addr` 不是 GS_CSR/GIF_STAT（落在普通 RAM/栈/常量区） | **A** 函数边界错位 | 反查该地址归属，确认 0x294690 / 0x183550 是否落在错误函数边界 |
+| `reg_addr` 正确，`val` 呈全 0 或重复错值，且无任何合法 GS 中断位 | **A**（代码错位后被写坏） | 追写入者：谁把该地址写成 0，查 store 日志与函数边界 |
+| `reg_addr` 正确，FIELD/FINISH/VSYNC 恒 0，且全程无同 reg 的 `[csr-set]` | **B** 后端缺事件 | 在 gs_vsync / gs_finish_done / gif_stat_update 补置位 |
+| 有同 reg 的 `[csr-set]`（before→after 已置位），但 guest 读到的仍是 0 | **B 变体**：没同步回镜像 | 修映射层（mmio 地址 / 字节序 / 位域偏移 / 宽度掩码），别动状态机 |
+
+---
+
+## 3. 方案摘要（按问题）
+
+### 3.1 问题 1 —— 一次运行定 A/B（约 1–1.5h）
+
+钩子设计：guest 侧每个采样点记 `pc / reg_addr / val / hits`；后端每个置位点记 `tsc / reg / before / after / site`；`thread_local` 原子计数 + 编译期定长环形 buffer（不 malloc、不加锁、退出时统一 flush），`GOW_POLL=1` 门控，未设时编译成空。硬上限 4096 条后冻结，防止卡死轮询把缓冲冲爆。
+
+**A 路径**：静态审计 + 从卡点倒推。先反汇编 0x2946f8 所在例程找出它读的寄存器 R，再全段搜"谁写 R / 谁写 GIF_TAG / 谁写 GS_IMR"，把写者地址拿去 `funcmap-jpn.csv` 查内部偏移；若写者落在某函数尾巴之后或序言之前 → 该函数边界错了。静态审计四步：
+
+1. **目标采集**（两版各自独立，不依赖函数表）：扫 0x100008–0x290000 的 4 字节对齐字，收 `jal`/`j`/`jr` 目标 → `target_set`；收函数序言特征（`addiu sp,sp,-imm` / `sd ra,imm(sp)` / `sw ra,imm(sp)`）→ `candidate_entry`。段内所有 target 必须与某个 entry 重合（容差 ≤4 字节，覆盖延迟槽）。
+2. **与美版交叉验证**：每个日版 entry 用 `remap_edition.py` 映到美版；美版不是函数起点 → `target-of-branch-not-entry`；日版表里没有 → `missing-function`（高置信）；有但两版尺寸差 >8 → `size-drift`。
+3. **覆盖性证明**：`covered = ∪[start, start+size)`，`holes = 段内 \ covered`；holes 里只要有一个地址 ∈ `target_set` 就是铁定漏函数，直接报错；holes 全落在延迟槽/尾部 nop 填充区 → 打印 `AUDIT CLEAN: N holes, 0 target-hits`。
+4. **局部精查**：对 0x279df0 / 0x279e30 / 0x294690 三个例程确认 `[start,end)` 被完整覆盖，且 end 没有吞掉下一个 jal 目标。
+
+**B 路径**：只补置位点，不重写状态机。它给了一张"boot 早期会被轮询的位 → 置位条件 → 后端该在哪置"的对照表：
+
+| guest 轮询的位 | 含义 | 置位条件（硬件） | 后端必须置位的点 | 对时字段 |
+|---|---|---|---|---|
+| `GS_CSR.FINISH` (bit1) | PATH 画完 | GIF PATH 最后一个 TAG 的 LOOP/EOP 消费完，GS 内部 pipeline flush | `gs_finish_done()` / `gif_path_flush_end()` | 写 CSR 的调用栈 + FINISH 计数 |
+| `GS_CSR.VSYNC` (bit3) | VBlank 上升 | CRT 时序到垂直消隐 | `gs_vsync_tick()`，需与 host 帧节奏或软件仿真 VBlank 节拍挂钩 | VSync 计数器是否 >0 |
+| `GS_CSR.FIELD` (bit2) | 当前场 | VSync 翻转时 toggle | 同上，与 FIELD 奇偶同步翻转 | FIELD 奇偶值 |
+| `GS_CSR.GSVSYNC` / `GSVSYNCERR` | GS 内部 VSync | SMODE 使能后 GS 时钟产生 | `gs_smode_update()` 写 SMODE 后触发 | SMODE 寄存器镜像 |
+| `GIF_STAT.M3P/M3R/M2P/M2R` (0–3) | PATH 忙/满 | 发 packet 时置、消费完清 | `gif_send_path()` / `gif_fifo_pop()` | PATH 编号 + 剩余 FIFO 深度 |
+| `GS_CSR.HSINT/VSINT/MSINT` (8/9/10) | 中断挂起 | 对应 SIGNAL 写 + 使能位 | 仅在 guest 真写过 GS_IMR 使能后才允许置 | IMR 当前值 + 哪个 SIGNAL pending |
+
+四个最可能的漏点（按概率）：
+1. **VSYNC 从不 tick**——软件帧缓冲后端没有驱动 `gs_vsync_tick()`，FIELD/VSYNC 永远 0（第三个 ra 0x183694 很可能就是等 VSYNC 的调用方）；
+2. **FINISH 置了但被 IMR 掩掉**——FINISH/VSYNC 是状态位，不受 IMR 屏蔽，只有中断请求位受 IMR 影响，检查 CSR 读路径是否错把它们 & 掉了；
+3. **GIF PATH 状态没推进**——PATH3 的 FIFO 消费完后 `GIF_STAT.M3R` 没清；
+4. **写顺序**——GS 特权寄存器有"先 PMODE/SMODE 再 ENABLE"的依赖，日版 packet 顺序若不同，ENABLE 没生效则 VSync 不产生。
+
+### 3.2 问题 2 —— 先证明 env 链没断（30 分钟）
+
+不推进游戏也能独立验证：加一个宿主侧探针（GS 初始化之前调一次），打印 `GOW_PAD_TEST` 的值、是否 present、pid；同一条 launch 脚本跑"有导出"和"故意不导出"两次。若 present=0 却明明导出过，按顺序查三处：PowerShell `Start-Process` 新建环境块吃掉变量（Windows 最常见）、运行时实际跑的是另一个 exe、`Set-EnvironmentVariable` 作用域。
+
+1 修好后的恢复顺序：**空操作脚本（state=0）→ 单按键（state=11 单独一个脚本）→ 完整 11 态循环**，任一步断就是 pad 链本身的问题，与 1 解耦。
+
+### 3.3 问题 3 —— VU1 JIT 恢复（3h + 2–4h 验证）
+
+顺序不可颠倒：① 让主构建先绿（测试文件用 `#if VU1X_SUPPORTED` 收口或换解释器桩）→ ② 补两处调用点（实参按解释器 `pairEffect` 的传法填，不许在这里"优化"语义）→ ③ 位精确性门（3 seed × exact/x64 六个 digest 逐位相同，差一位就 revert）→ ④ 分阶段开 JIT（`GOW_VU1=jit-single` 单块 → `jit-all` → 日版不参与 JIT 验收）。
+
+**放弃标准**（它给得比文档里的更明确）：fuzz 出现 ≥1 位差异且 2 小时定位不到；真实微码命中率 <60% 且提升 <2fps；维护成本让单次改动调试时间超过收益周期。放弃后转解释器优化：三操作数解码移出热循环（44 的惰性解码已验证 40µs→<1µs）、macFlag 查表化、computed goto 分派。
+
+### 3.4 问题 4 —— overrides 两层隔离（3–4h）
+
+根因说得很准：**sync 是累加式而不是声明式**——拷当前 edition 的 overrides 但不销毁上一个 edition 的产物，于是 unity TU 同时看到 `GowPadSocket` 的美/日两份定义；21 个未声明符号是二阶效应（桥按函数名引用，而函数表按 edition 重命名后桥没跟上，靠后处理脚本"全量重命名"救回属于掩问题）。
+
+- 文件级：sync 里先 `rmtree(overrides/)` 再拷，文件名强制带 edition 后缀（`GowPadSocket.jpn.cpp`），让"重复定义"变成"根本不存在同名文件"；
+- 符号级：桥里所有函数引用用带 edition 的 mangled 名（`gow_fn_00183550_jpn`），生成开头用 `#if defined(GOW_EDITION_JPN)` 包裹；**退役那个全量重命名脚本**；
+- 前置暴露：`check_overrides.py` 放在 cmake 之前（`|| exit 1`），断言"文件不重名"+"桥引用的每个 `gow_fn_XXXX` 都在当版 funcmap 里"，把 20 分钟白编译降到第 1 分钟失败。
+
+### 3.5 问题 5 —— 测量编排三层
+
+| 层 | 范围 | 手段 |
+|---|---|---|
+| L1 链接期微基准 | 39 / 40 / 42（44 已有数据） | 每补丁一个 `micro/<num>_<name>.cpp`，链接 tree-patched vs tree-base（复用 `vu1_change_cost.cpp` 的框架），rdtsc 取中值 |
+| L2 帧级离屏 | 41 / 43 | 美版固定场景 + 固定帧数，帧时间中值 + p95，3 次取中；差异 <2% 算噪声 |
+| L3 等日版能跑 | 46 / 47 | 与日版改动重叠，等 1 关闭后再开，否则分不清是状态机修好了还是补丁副作用 |
+
+**45 的判定**：给它两个工作日上限——fuzz 全绿 + 栈分析覆盖率 ≥80% + 相对解释器 ≥+3fps 就合；否则保持 `VU1X_SUPPORTED=0`，把 44 的思路下沉到解释器，关掉这条分支。**不要"一直调"**。
+
+### 3.6 问题 6 —— 四条工程化缺口
+
+| 项 | 做法 | 成本 |
+|---|---|---|
+| port_overrides 同步重命名 | 加 `--rename-symbols <funcmap.csv>`，按地址长度降序替换避免 `0x18355` 误伤 `0x183550`；同时退役下游重命名脚本 | 2h |
+| sync 清跨 edition | 同 3.4 | 0（已计） |
+| find_functions 在 SCE 段失效 | 保留 jr-ra 启发式，**追加 SCE 段二次切分**：以另一版的跳转目标 + 本版 `jal` 目标 + 序言特征三个来源取并集，只有"两版字节完全一致"的区间才接受切分，不接受的区域保留旧结果并 warn，不静默合并。backfill 从"事后兜底"变成"算法的一等约束" | 3h |
+| build.ps1 镜像 + https 探针 | `-UseGithubMirror` 改写 URL；`Assert-GitHttps` 在真正 clone 前跑一次 `git ls-remote` 并缓存结果，失败即 exit（不再等编译到 90% 才炸） | 1.5h |
+
+---
+
+## 4. 执行顺序（它给的依赖图）
+
+```text
+P0 ──(串行，必须先跑)──▶ P1
+                    ├─ 只有未命中 / reg 不对 / 值被写坏 → P2（A 路径：函数边界）
+                    └─ reg 对、位恒 0、无置位事件   → P3（B 路径：GS 状态机）
+P2、P3 各自独立成 patch，可并行开发，但都依赖 P1 的观测锚点 ──▶ P4
+P4（env/pad 探针）与 P5（overrides 门禁，纯 tools）可并行
+P5、P4 都绿 ──▶ P6（VU1 JIT 门禁链）
+P6 冒烟通过 ──▶ P7（L1 微基准，当回归基线放最后）
+
+关键串行链：P0 → P1 → {P2|P3} → P4 → P6 → P7；P5 可与 P4 并行。
+回退：P6 任一门断 → 先修 P6，不进 P7；P1 观测本身不稳 → 重做 P1，不进 P2/P3。
+```
+
+---
+
+## 5. 8 条 AI 修复提示词
+
+用法：每条整段复制给编码代理（它看不到这次对话，提示词已写成自包含）。已做的两处批量修正：补丁号整体后移一位（仓库已有 48 号，本轮从 49 起）、构建目录 `C:\gow-build` → 实际存在的 `C:\gbp`。
+
+---
+
+### P0 开工前置：仓库状态快照（只读，15 分钟内收工）
+
+```text
+角色与目标
+你是一个只做仓库侦察的编码代理。目标：在 gow-src-upstream 仓库的 feat/lowend-i3-4170 分支上，
+产出一份"现在能不能动手"的状态快照。你只能读文件、跑 git/ls/glob/grep 与只读的构建目录探测命令，
+绝对不能改任何文件、不能 git commit、不能跑构建、不能生成或改 patch。
+
+背景事实
+- 仓库根：gow-src-upstream，分支 feat/lowend-i3-4170（先 git rev-parse --abbrev-ref HEAD 确认）。
+- 运行时不在本仓库：engine/runtime.toml 钉住 runtime 仓库 + commit；fetch 阶段克隆到 engine/runtime/，
+  然后按文件名顺序应用 engine/patches/*.patch。现有补丁编号 01–48。
+- 构建入口 build.cmd 或 tools/pipeline/build.ps1，参数
+  -Stages fetch,discs,configure,recomp,sync,build,optimize,native,launcher -Game gow1。
+  构建目录 C:\gbp 或 C:\gbp-<hash>，路径不能含中文/空格/长路径。
+- 游戏档案：games/gow1/game.toml（含 [[editions]] 与 [runtime.editions.jpn]）、
+  games/gow1/funcmap-jpn.csv、games/gow1/recomp-jpn.template.toml。
+- 本机 i3-4170 四线程，window 隐藏跑；完整编译 10–25 分钟、运行 2–6 分钟。
+  没有 cmake 或 ninja 时禁止尝试构建，只读探测即可。
+
+定位
+先用 glob 确认这些路径真的存在，再读：
+  engine/runtime.toml
+  engine/patches/          （ls 看 01-48 是否连续、有没有中间断号）
+  games/gow1/game.toml
+  tools/edition/          （build_edition.py / remap_edition.py / port_overrides.py）
+  tools/pipeline/build.ps1
+  C:\gbp\ 与 C:\gbp-* （若存在，看是否残留上一次产物、是否属于当前 commit）
+用 git status --short --branch 与 git log --oneline -5 看工作区与 HEAD。
+
+步骤
+1. git rev-parse --abbrev-ref HEAD 与 git rev-parse HEAD，记录分支与 commit。
+2. git status --short --branch；若有未提交改动，逐条列出路径与状态（M/D/A/??），不要动它们。
+3. ls engine/patches/，按文件名排序，确认最大编号 N、是否有缺号、是否有 49-*.patch 已被占用。
+4. 读 engine/runtime.toml：抽出 runtime 仓库 URL 与 commit（或 rev），与 engine/runtime/ 的 HEAD 比对
+   （若 engine/runtime 存在且是 git 仓库），记录"runtime 已克隆 / 未克隆 / commit 匹配 / 不匹配"。
+5. 检查构建目录：ls C:\gbp 与 ls C:\gbp-*，记录存在哪个、其 .gitignore 或 stamp/version
+   是否对应当前 commit（找不到 commit 信息就写"无法判定"）。
+6. 探测工具链：where cmake、where ninja、where clang++/cl（按 PATH 顺序）；只记录"有/无 + 版本"，
+   不安装、不构建。
+7. 只读 grep：在 engine/ 与 tools/ 里搜 boot-poll、csr-set、audit_funcbound、check_overrides、
+   看你即将在 P1–P7 动的东西是否已经存在同名脚本或桩。记录命中路径与行号。
+
+验收
+以下全部为真才算通过，把结果写进报告：
+- 分支与 commit 已记录，且就是 feat/lowend-i3-4170（不是则明确标红）。
+- engine/patches/ 编号区间与下一个可用号（应为 49）已给出。
+- runtime.toml 的 rev 与 engine/runtime 实际 HEAD 的匹配结论已给出（未克隆也算有效结论）。
+- 构建目录状态：可用 / 需重建 / 不存在，三选一并给理由。
+- cmake/ninja 有无已记录。
+- 工作区改动清单完整，你没有创建、修改、删除任何文件（git status 输出与开头一致）。
+若 cmake/ninja 缺失，后续 P5–P7 中"跑构建/跑测试"的步骤你必须降级为静态判据，不得强行构建。
+
+禁止
+- 禁止 git add / git commit / git checkout -b / git reset 任何写操作。
+- 禁止创建、编辑、删除 engine/patches/*、engine/runtime/*、games/gow1/* 中任何文件。
+- 禁止跑 build.cmd / build.ps1 的 build/configure/recomp 阶段，禁止跑 cmake/ninja/make。
+- 禁止猜测路径：glob 找不到就写"未找到"，不要用你以为的路径硬读。
+- 禁止为了"干净"而删 C:\gbp。
+
+报告格式（≤12 行）
+BRANCH: <分支> @ <commit>
+WORKTREE: <clean / N 条改动>  清单: <路径列表>
+PATCHES: 01..<N>，下一可用号 <M>，缺号 <列表或 none>
+RUNTIME: toml-rev=<...>  runtime-head=<...或n/a>  匹配=<是/否/未克隆>
+BUILDDIR: <路径> 状态=<可用/需重建/不存在> 理由=<...>
+TOOLCHAIN: cmake=<有 vX.Y / 无> ninja=<有/无>
+P1-P7桩: <已存在路径 / 全无>
+决策: <可直接进 P1 / 需先处理 X 再进 P1>
+差异预警: <与 P0 事实不符的点，无则写 none>
+```
+
+### P1 boot-poll / csr-set 双观测钩子，一次运行定 A/B
+
+```text
+你是一个能读写仓库、能跑命令的编码代理。本次任务只加观测钩子，不改渲染或模拟语义：只允许新增只读采样代码和一个运行时开关，禁止修改任何状态机、位运算、浮点路径、mmio 映射与 pipeline 协议。目标是在一次卡死运行里，用 guest 侧轮询读数 + 后端 CSR/GIF_STAT 置位两条时间线，把根因判为 A（函数边界错位）/ B（后端覆盖缺口）/ B-变体（置位了但 guest 读不到）/ 未命中（钩子没命中），四选一。
+
+背景事实（写死，不要重新推导）：
+- 仓库 gow-src-upstream，分支 feat/lowend-i3-4170。
+- 运行时在 engine/runtime/，rev 由 engine/runtime.toml 钉死；任何运行时改动必须落成 engine/patches/NN-name.patch。下一个可用号预计 49。英文注释头写在 `diff --git` 之前，写清 what / why / measured，一件补丁一件事。
+- 构建：tools/pipeline/build.ps1 -Game gow1，构建目录 C:\gbp。
+- 契约红线：stdout 只出 `=== <step> ===` / `@@progress`；出错必须 `ERROR: <msg>` 并 exit 1，不得吞错。
+- 数值红线：VU1 / GS / 音频位必须精确；禁止把乘加拆成 FMA、禁止 maddss/fmadd 合并。
+- 本机 i3-4170 四线程：编译 10–25 分钟，运行 2–6 分钟。耐心等，不要并行抢核。
+
+定位（先 grep/glob 确认真实路径，再动手，禁止凭名字猜）：
+1. 找出 gsregs 里读 GS 寄存器的统一入口（load/peek/mmio read 那一处），以及 0x294690 / 0x002946f8 / 0x183550 / 0x279df0 / 0x279e30 在 map 与 listing 中落在哪个函数、哪几条指令。任何地址与符号对不上（漂移、长度不符、0x183550 不是 36 字节区间）都列为差异报告，绝不许硬写死。
+2. 找出 GS 后端四个写入点：gs_csr_write、gif_stat_update、gs_vsync、gs_finish_done（名字可能不同，以 grep 结果为准），确认它们写的是后端状态还是同时回写 guest 可见镜像。
+
+步骤：
+1. 新增一个自包含源文件（如 engine/runtime/src/diag/boot_poll.cpp）与一个头文件，只在该文件里定义：
+   - thread_local 原子计数 poll_hits、csr_set_hits；
+   - 编译期定长环形 buffer（比如 4096 槽，sizeof 一槽 ≤ 32 字节），纯栈/静态存储，不用 malloc、不加锁、不调用 printf；
+   - 用 GOW_POLL=1 门控：未定义时，三处采样点编译成空（static inline no-op），零开销。
+2. guest 侧采样点两处：
+   (a) gsregs 读寄存器入口内，仅当 pc==0x002946f8 命中时记录；
+   (b) 0x183550 包装区间内（按 listing 确认起止，含 kind=2 的循环体），只记该区间。
+   每槽记：pc（uint32）、reg_addr（uint32，解算出 GS_CSR=0x1200xxxx / GIF_STAT 的真实地址）、val（uint32，读到的原始值）、hits（当前计数）、tsc。
+   命中数到 4096 立即冻结（不再写 buffer，只原子增一个 overflow 计数），防止卡死轮询把缓冲冲爆。
+3. 后端置位点四处各插一个采样：记 tsc / reg（名字字符串或枚举）/ before（写前后端状态）/ after（写后）/ site（__func__ + 行号）。同样受 GOW_POLL=1 门控。
+4. 进程退出路径（或收到退出信号、dormant 检测触发时）把 buffer 一次性 flush 到 stderr，前缀 `[boot-poll]` 与 `[csr-set]`，格式机器可 grep：
+   [boot-poll] pc=002946f8 reg=0x12001000(GS_CSR) val=0x00000000 hits=4123 tsc=...
+   [boot-poll] pc=00183560 reg=0x12001000(GS_CSR) val=0x00000000 hits=1 tsc=...
+   [csr-set] site=gs_vsync:182 reg=GS_CSR before=0x00000000 after=0x00000800 tsc=...
+   单帧 flush 与格式化总开销目标 <0.1ms；不要在轮询热路径里做 snprintf，先在 buffer 里存整数，退出时再格式化。
+5. 判读分支表（按下面顺序，看到第一条命中即定案）：
+
+   观测形状                                       结论      下一步
+   ----------------------------------------------------------------------------------------------------------
+   poll_hits==0 或 [boot-poll] 完全没出现          未命中    放宽过滤到 0x279df0–0x294700 整段再跑一次，并检查 pc 解算是否用了错误符号表
+   [boot-poll] 有值，但 reg_addr 不是 GS_CSR/       A        反查该地址归属（map + 交叉引用），确认 0x294690/0x183550 是否落在错误函数边界，修符号与调用约定
+   GIF_STAT（是普通 RAM/栈/常量区）
+   reg_addr 正确，val 呈全 0 或重复错值、             A        追写入者：谁把该地址写成 0，查 store 日志与函数边界，不改 GS 后端
+   且无任何合法 GS 中断位
+   reg_addr 正确，val 中 FIELD/FINISH/VSYNC 恒 0，   B        GS 后端缺事件：在 gs_vsync / gs_finish_done / gif_stat_update 补置位逻辑，先确认 vsync 定时器与 FINISH 中断是否被吞
+   且全程无 [csr-set] 同 reg 记录
+   有 [csr-set] 同 reg（before→after 已置位），     B-变体   修映射层：mmio 镜像地址、字节序、位域偏移、宽度的对齐/掩码；禁止动状态机，用 atomic store + 正确 endian 回写
+   但 guest val 仍为 0
+
+6. 生成 engine/patches/49-boot-poll-csr.patch：
+   - diff --git 之前写英文头：
+     // patch: 49-boot-poll-csr
+     // what: add GOW_POLL=1 dual-trace hooks on guest GS poll and backend CSR/GIF_STAT set
+     // why: distinguish A (wrong function boundary / clobbered read) from B (backend never sets) and B-variant (set but not mirrored)
+     // measured: <0.1ms/frame overhead when enabled, zero when GOW_POLL unset
+   - 只含新增文件 + 三处调用点 + 退出 flush 注册，不夹带其他改动。
+   - 运行 `git apply --check engine/patches/49-boot-poll-csr.patch` 必须干净通过；再跑一次构建确认链接不过期。
+
+验收（一次运行定案）：
+1. 构建并运行：设 GOW_POLL=1，跑日版 SCAJ_973.99 直到卡死/进程退出，stderr 重定向到 boot-poll.log。
+2. 筛日志：
+   grep -c "\[boot-poll\]" boot-poll.log        # 应为 >0；等于 0 → 未命中
+   grep -m5 "\[boot-poll\]" boot-poll.log        # 看 reg_addr 是不是 GS_CSR / GIF_STAT
+   grep -o "reg=0x[0-9a-f]*([A-Z_]*)" boot-poll.log | sort | uniq -c
+   grep -c "\[csr-set\]" boot-poll.log           # 后端有没有置位事件
+   grep "\[csr-set\]" boot-poll.log | grep -E "GS_CSR|GIF_STAT" | head
+   # 按 tsc 排序后比对：同一 reg 的 [csr-set] after 值，是否在随后 [boot-poll] val 里出现
+3. 实验成功的定义：日志里能同时看到 [boot-poll] 的真实 reg_addr+val 与 [csr-set] 的 before/after，且按上表四条分支能唯一落到 A / B / B-变体 / 未命中 之一，并给出对应下一步。不依赖 boot:early / boot:done 这类阶段判据（本次卡点两者都已发生，阶段二分无效）。
+4. 给出报告（见格式），并附 patch 名与 `git diff --stat` 输出。
+
+禁止：
+- 最终物必须是 engine/patches/49-boot-poll-csr.patch，禁止直接改 engine/runtime/ 后就地提交，禁止把运行时改动藏在构建产物里。
+- 禁止在浮点 / VU1 / GS 运算路径插入 maddss、fmadd 或任何乘加合并。
+- 禁止新增高频 printf、malloc、mutex、spinlock、文件系统写；buffer 必须静态 + 原子 + 退出时一次性 flush。
+- 禁止改动 pipeline 输出协议（`===` / `@@progress` / `ERROR:` 格式）。
+- 禁止地址漂移时硬写死 0x294690 / 0x002946f8 / 0x183550 / 0x279df0；对不上就报告差异并停手。
+
+报告格式（≤10 行）：
+POLL_HITS: <n> (overflow=<0/1>, pc=002946f8=<n>, 0x183550..=<n>)
+POLL_REG: <addr> (<GS_CSR|GIF_STAT|OTHER=0x...>)  val=0x<xx>  bits[FIELD=<b> FINISH=<b> VSYNC=<b>]
+CSR_SET_SEEN: <yes|no>  reg=<GS_CSR|GIF_STAT>  sites=<gs_vsync:182,...>  after=0x<xx>
+VERDICT: <A | B | B-变体 | 未命中>  —— <一句话依据与下一步>
+PATCH: engine/patches/49-boot-poll-csr.patch  diffstat: <N files, +M/-K lines>
+SAMPLE_SITES: gsregs_read:<file>:<line>, gs_vsync:<file>:<line>, gs_finish_done:<file>:<line>, flush:<file>:<line>
+OVERHEAD: <0.1ms/frame (measured on i3-4170, GOW_POLL=1)>
+
+如果你发现事实与上述不符，先停下来报告差异，不要猜着改。
+```
+
+### P2 audit_funcbound.py：静态函数边界审计（P1 的 A 路径）
+
+```text
+角色与目标
+你只写一个独立的静态审计脚本 tools/edition/audit_funcbound.py（以及它必需的
+单测/数据文件，若有），用于从 funcmap-jpn.csv + recomp-jpn.template.toml +
+已编译产物符号里检出"函数边界被截断/重叠/跨段"的嫌疑项。
+这是 P1 判定为 A 类（boot 早期 / 符号加载期异常）后的根因定位工具，不是修复器：
+只读分析，绝不改 engine/runtime、不改补丁、不改游戏档案。
+
+背景事实
+- 游戏档案：games/gow1/funcmap-jpn.csv（函数表）、games/gow1/recomp-jpn.template.toml、
+  games/gow1/game.toml（含 [[editions]] 与 [runtime.editions.jpn]）。
+- 构建目录 C:\gbp（-<hash>），产物里通常有符号/map/listing；路径无中文/空格/长路径。
+- 地址过滤参考：0x294690、0x002946f8、0x183550、0x279df0 —— 脚本要把落在这几个地址
+  附近（±0x40）的符号标成高优，但不要硬编码成唯一输入，它们是命令行 --hot 参数默认值。
+- 红线：脚本本身不接触 VU1/GS 数值计算；只做文本与整数区间运算。
+- 运行环境：本机无 cmake/ninja 时照样要能跑（纯 Python 3），不要假设构建已成功。
+
+定位
+先 glob 确认：
+  games/gow1/funcmap-jpn.csv
+  games/gow1/recomp-jpn.template.toml
+  games/gow1/game.toml
+  tools/edition/build_edition.py 、 remap_edition.py （读它们以复用解析逻辑，不要复制粘贴大段代码）
+再 grep 构建目录里 *.map / *.lst / *.sym / recomp 输出的函数区间文件，
+确认实际符号源格式（字段顺序、地址是 hex 还是 dec、是否有 size 列）。找不到就降级为"仅 CSV+TOML 模式"。
+
+步骤
+1. 建 tools/edition/audit_funcbound.py，单文件、Python 3、零第三方依赖。
+   用法：
+     audit_funcbound.py --game gow1 --builddir C:\gbp [--hot 0x294690 0x183550 ...] [--json]
+2. 解析三源：
+   a) funcmap-jpn.csv：每行 名称/地址/大小或标志（按实际表头自适应，读不到 size 就标 size=unknown）；
+   b) recomp-jpn.template.toml：抽出函数段/重写块/地址区间相关表项；
+   c) game.toml 的 [[editions]] 与 [runtime.editions.jpn]，确认当前 edition 名与基址。
+   d) 若构建目录有 map/listing，合并符号区间 [addr, addr+size)。
+3. 检查项，每项给级别 warning/error：
+   - 重叠：区间 [a,a+s) 与 [b,b+t) 交非空且符号不同；
+   - 截断：size=0 或 size 明显小于阈值（阈值按指令字长推导，可命令行调）且落在代码段；
+   - 跨段：函数区间跨越两个已知段（以 map 段表判定）；
+   - 孤立：funcmap 里有、recomp 模板里无引用且无 override，反之亦然（warning）；
+   - 热点邻近：与 --hot 地址距离 < 0x40 的，级别升为 error 并标 HOT。
+4. 输出人类可读表：LEVEL | SYM | ADDR | SIZE | 问题 | 证据行号；
+   --json 时输出 {errors:[...], warnings:[...], hot:[...], summary:{...}}，
+   退出码：0 无 error，1 有 error（这是脚本自身契约，不是 pipeline 的 ERROR: 协议）。
+5. 在同目录加 audit_funcbound_test.py 或 __main__ 的 self-test：
+   用 heredoc/临时文件造一份 3 行 CSV + 一份最小 toml，断言"重叠应报 error、无重叠应 0 error"。
+6. 不做任何修复动作，不写 engine/patches/，不编辑 funcmap/recomp 文件。
+
+验收
+- python tools/edition/audit_funcbound.py --game gow1 --builddir C:\gbp 能跑完并退出 0 或 1
+  （构建目录不存在时：明确提示 "builddir 缺失，仅跑 CSV+TOML 模式"，仍退出 0/1 按发现的问题定）。
+- 对造的 self-test 输入，输出与断言一致。
+- 把 0x294690/0x002946f8/0x183550/0x279df0 作为 --hot 默认集跑一次，
+  报告里 HOT 行要带"实际符号名（若解析到）/unknown"。
+- 脚本不 import 任何非标准库；grep 确认没有写入 funcmap/recomp/runtime 的 open(..., 'w')。
+- 输出不含 `===` / `@@progress` pipeline 前缀，避免与构建日志混淆。
+
+禁止
+- 禁止修改 games/gow1/funcmap-jpn.csv、recomp-jpn.template.toml、game.toml。
+- 禁止生成或改动 engine/patches/*，禁止改 engine/runtime 源码。
+- 禁止自动"补全" size 或重写地址区间；发现缺失只报，不猜值。
+- 禁止调用 build.ps1 / cmake / ninja；只读构建目录已有产物。
+- 禁止把地址写死成唯一判定逻辑；--hot 只是优先级提升。
+
+报告格式（≤10 行）
+SCRIPT: tools/edition/audit_funcbound.py  + test=<有/无>  依赖=<stdlib only>
+SOURCES: csv=<ok/缺失> toml=<ok/缺失> map=<找到路径或n/a>
+RUN: <命令>  退出码=<0/1>
+ERRORS: <N>  WARNINGS: <M>
+HOT_HITS: <符号@地址 列表，或 none>
+TOP_ISSUE: <最可疑的一条：符号/地址/问题/证据>
+差异预警: <CSV 字段数、map 格式等与预期不符的点，无则写 none>
+```
+
+### P3 GS 状态机补置位点：P1 的 B 路径
+
+```text
+角色与目标
+你只定位并打桩（不启用）GS 状态机里"首帧黑屏/卡死"的补置位点，对应 P1 判定的 B 类信号
+（boot:done 已出现、frame tick 停在某个 CSR 值）。最终物是
+engine/patches/50-gs-state-resume.patch：一个默认关闭、只补置一次的状态恢复点。
+你不得改 GS 渲染数学、不得合并乘加、不得改现有状态转移的语义。
+
+背景事实
+- 运行时源码在 engine/runtime/，由 engine/runtime.toml 钉 rev；改动必须进 engine/patches/，
+  编号接 P1 之后（P0 确认下一个号，预计 50），一件补丁一件事。
+- 观测锚点：P1 的 PollProbe_FrameTick(csr) 已落地。CSR 值你只读不解释错乱位。
+  地址 0x183550、0x279df0 是候选热点，先用 grep/nm/addr2line 确认落在
+  GS 的 CSR 读写或 vsync/传输完成路径上，再决定插桩位置。
+- 数值红线：VU1/GS/音频必须位精确；禁止 maddss/fmadd/FMA，禁止把多次写合并成一次、
+  禁止重排写顺序。补置必须"写回原寄存器字段的同值或明确的安全复位值"，
+  且只在"已确认卡在同一 CSR 相位 ≥N 帧"时触发一次。
+- 构建：tools/pipeline/build.ps1 ... -Game gow1；构建目录 C:\gbp（-<hash>），无中文/空格/长路径。
+- 本机 i3-4170 四线程、window 隐藏跑；补置门控必须无锁、原子标志、单次触发。
+
+定位
+先在 engine/runtime/ 里 grep/glob 再读：
+  gsCSR、GS_CSR、WriteCSR、ReadCSR、GSVSync、gsTransfer、gsState、GSState、FlushPath、
+  FeedGS、SIGNAL / FINISH / VSYNC / field 相关枚举与位定义
+用 grep -n 0x183550 0x279df0 在 map/listing/symbol 文件里定符号；
+读该符号所在函数与其调用者，画出"首帧 CSR 相位"的 3–5 个状态节点。
+
+步骤
+1. 基于 engine/runtime 当前 HEAD（与 runtime.toml 一致）建临时分支；不一致就停。
+2. 新增 gs_state_resume.cpp/.h（或并入既有 GS 文件，二选一，优先单文件）：
+     bool GS_TryResumeOnce(uint32_t csr);  // 内部原子 once-flag
+   规则：仅当连续 N 帧（默认 N=4，编译期常量，可用 GOW_GS_RESUME_FRAMES=4 覆盖）
+   读到同一"等待位"仍置位时，写回该位的安全清除序列（按硬件手册的写-1-clear 语义，
+   先读掩码、只清那一位、不碰其他位）。若无法从现有头文件确认位定义，标记为
+   "需确认位定义"，不要猜值 —— 此时补丁只放桩，不放魔法常数。
+3. 在 FrameTick 之后的 GS 主循环点插一行：
+     if (GOW_GS_RESUME && GS_TryResumeOnce(csr)) { /* 空，仅记录 */ }
+   默认 GOW_GS_RESUME=0，编译期死代码消除；开启时也是单次，不热路径。
+4. 加一个只读诊断：首次触发时通过 P1 的 PollProbe 机制输出
+   `POLL|gs:resume|<csr>`，不复写、不新增日志通道。
+5. 生成 engine/patches/50-gs-state-resume.patch：
+   注释头：
+     # what: add one-shot GS state-resume site for stuck-first-frame (off by default)
+     # why:  P1 B-path: boot done but frame tick hangs on CSR phase; recover once, no state change when off
+     # measured: <触发次数 0（默认关）/ 或实测单次耗时>
+   patch 只含 gs_resume 相关代码与那一处调用。
+6. git apply --check 验证；若 48 号补丁未落地先说明依赖，不强行应用。
+
+验收
+静态判据（优先）：
+- 50-*.patch 存在，注释头三行齐全，diffstat ≤ 2 文件（1 新增 + 1 调用点）。
+- 默认关闭：grep GOW_GS_RESUME 确认被 `#if 0` / `if (false)` / 编译期常量 0 保护，
+  无开启路径时零指令进入 GS 热循环。
+- 位操作是 read-mask-write 且只清目标位：贴出那 3 行代码，证明没碰其他 CSR 位。
+- 无 maddss/fmadd/FMA，无写序重排（没有跨该写操作的 adjacent store 合并）。
+- 未改 P1 的 pollprobe 文件（两个补丁互不污染）。
+可跑判据（有工具链时）：
+- GOW_GS_RESUME=1 GOW_POLL=1 跑一次，正常流程下 POLL|gs:resume 出现 0 次；
+  人为在调试器把等待位保持住，才出现 1 次且只 1 次。记录帧数与耗时。
+
+禁止
+- 禁止改 GS 的 raster/blend/texture 数学，禁止任何浮点 FMA 或乘加合并。
+- 禁止把"安全复位值"写成魔数 0xFFFFFFFF 或全清 CSR；只允许写-1-clear 目标位。
+- 禁止在补丁里夹带其他 GS 清理、格式调整、重命名。
+- 禁止直接改 engine/runtime 后就地提交；成果只能是 patch 文件。
+- 禁止改动 pipeline 的 `===`/`@@progress`/`ERROR:` 或 LoadingScreen 文本。
+
+报告格式（≤10 行）
+PATCH: engine/patches/50-gs-state-resume.patch  diffstat=<...>
+SITE: <函数名+行号>  CSR符号=<...>  等待位=<已确认位定义 / 待确认>
+HOT_ANCHOR: 0x183550@<sym> 0x279df0@<sym>
+DEFAULT: off (GOW_GS_RESUME=0)  触发=once  帧阈值=N=<4>
+BIT_OP: <贴 read-mask-write 三行摘要>
+RUN: <开启后 resume 触发 0 次（默认）/ 实测 1 次场景>
+判定: <可合入 / 需先确认位定义，仅桩>
+差异预警: <符号/位定义与预期不符的点，无则写 none>
+```
+
+### P4 env 探针 + pad 自动化恢复顺序
+
+```text
+角色与目标
+你只实现"环境可重复性探针 + pad（手柄）输入自动化恢复顺序"这两件事，
+让低配机上的卡死能在无人值守跑测时自动判别"环境错了"还是"需要喂一个 pad 事件"。
+你只能新增探针代码与一个幂等的恢复例程，不改输入映射语义、不改渲染/模拟数值路径。
+成果是 engine/patches/51-env-pad-probe.patch（编号接 P0 确认，预计 51）。
+
+背景事实
+- 运行时在 engine/runtime/，rev 由 engine/runtime.toml 钉死；改动只以 patch 形式进
+  engine/patches/，预计 51 号，一件事一个补丁。
+- 构建：tools/pipeline/build.ps1 ... -Game gow1；构建目录 C:\gbp（-<hash>），
+  路径无中文/空格/长路径。本机 i3-4170 四线程、window 隐藏跑，所以探针必须便宜、
+  不弹窗、不抢焦点。
+- 观测基础：P1 的 POLL 通道已存在，本任务复用 `POLL|env:<key>|<val>` 与
+  `POLL|pad:<state>|<ts>`，不新造日志协议。
+- 数值红线：禁止在音频/VU1/GS 浮点路径插任何 maddss/fmadd/FMA；pad 状态用整数位域。
+- 契约：不破坏 `=== <step> ===` / `@@progress` / `ERROR: <msg>` + exit 1；
+  恢复例程失败时必须走 ERROR 路径并带明确 msg，退出码 1。
+
+定位
+先 grep/glob 再读：
+  engine/runtime/ 下 pad / Pad、PAD、input、joystick、USB、evdev、xinput、
+    env、GetEnv、SDL_Getenv、SDL_Init、window、focus、iconic、minimized
+  确认：pad 初始化函数、帧内 pad 采样函数、窗口最小化/失去焦点回调、
+  "等待 pad 输入"的循环或超时判定位置。
+  同时确认 P1 的 PollProbe_Dump / POLL 宏的实际头文件路径与调用约定。
+
+步骤
+1. 在干净 runtime 临时分支上，新增 envprobe.cpp/.h：
+     void EnvProbe_Snapshot();   // 首次调用时采集一次，之后 no-op
+   采集项（只采便宜、稳定的）：进程 pid、线程数、可执行基址、是否有显示器/窗口、
+   窗口 iconic/minimized 状态、环境变量 GOW_* 白名单值（不泄完整 env）、
+   CPU 亲和性/可用逻辑核数、runtime rev 字符串。
+   输出 `POLL|env:<key>|<val>`，仅 GOW_POLL=1 时生效。
+2. 新增 pad_rescue.cpp/.h：
+     enum PadRescueState { IDLE, WAITING, INJECTED, ACKED, TIMEDOUT };
+     PadRescueState PadRescue_Tick(uint32_t frame_no, bool pad_present);
+   规则（幂等、单次）：
+   - 仅在"pad 不存在 / 无输入 ≥ M 帧（默认 M=300，约 5 秒@60fps）"且
+     "窗口已 foreground、env 探针显示有显示器"时，注入一次默认 pad 事件
+     （等同于"任意键/开始键按下再松开"的中性序列，具体扫描码用现有枚举，
+      找不到枚举就只置"模拟 pad connected"标志，不捏造键码）。
+   - 注入后状态 INJECTED；下一帧 pad 有采样 → ACKED 并停；超时会 → TIMEDOUT
+     且调用 PollProbe_Dump 后走 ERROR 路径：
+     fprintf(stderr, "ERROR: pad rescue timed out after %u frames\n", frame_no); exit(1);
+   - 默认 GOW_PAD_RESCUE=0，编译期死代码，零开销。
+3. 在 pad 采样入口与"等待输入"循环的每帧起点各插一行 PadRescue_Tick，
+   保证只走一次恢复、不重复注入。
+4. EnvProbe_Snapshot() 插在 boot:done 之后（紧邻 P1 的 PollProbe_BootEnd 调用点），
+   若 P1 尚未合入，就在同一点位插，并在报告里声明与 P1 的点位冲突需 rebase。
+5. 生成 engine/patches/51-env-pad-probe.patch，注释头：
+     # what: env snapshot probe + idempotent pad-auto-rescue (both off by default)
+     # why:  distinguish env/headless/window issue from "stuck waiting for pad"; resume once, fail loud
+     # measured: <snapshot 采集耗时 ns，或 "static only">
+6. git apply --check 通过；确认 patch 不含 P1/P3 的改动。
+
+验收
+静态判据：
+- 51-*.patch 只含 envprobe + pad_rescue + 两处调用；diffstat ≤ 3 文件。
+- 默认关闭：GOW_POLL=0 或 GOW_PAD_RESCUE=0 时，两个模块都编译成空/no-op，
+  grep 确认热路径无函数调用残留。
+- 恢复是单次：状态机只有 IDLE→INJECTED→ACKED/TIMEDOUT 一条线，
+  无循环重注入；贴出状态转移片段。
+- 超时走 `ERROR: pad rescue timed out ...` + exit(1)，格式与契约一致。
+- 无浮点、无 FMA、无 malloc/锁在帧路径；不弹窗、不抢焦点（窗口 API 调用都带"查询不激活"语义）。
+可跑判据（有工具链时）：
+- GOW_POLL=1 跑一次正常流程：有 `POLL|env:` 行、pad rescue 状态始终 IDLE、
+  无 ERROR。记录 env 快照关键字段。
+- 用测试桩把 pad_present 恒假、窗口 foreground，跑 M+10 帧：
+  应恰好注入 1 次 → TIMEDOUT → ERROR + exit 1。
+
+禁止
+- 禁止捏造 pad 扫描码/键位；找不到现有枚举就只标记 connected，不要猜值。
+- 禁止采集并打印完整环境变量、用户名、机器名等敏感信息；只白名单 GOW_* 与无害字段。
+- 禁止弹 MessageBox、ShowWindow(SW_RESTORE) 抢焦点、改窗口尺寸。
+- 禁止在 VU1/GS/音频路径加任何浮点归约或 FMA。
+- 禁止把 env/pad 逻辑写进 game.toml；游戏专有输入映射才进 game.toml，这里是通用机制。
+
+报告格式（≤10 行）
+PATCH: engine/patches/51-env-pad-probe.patch  diffstat=<...>
+POINTS: env-snapshot=<函数+行号> pad-tick=<函数+行号>
+DEFAULT: poll=off rescue=off
+STATE: <IDLE→INJECTED→ACKED/TIMEDOUT 是否单向>
+ENV_FIELDS: <采集的 key 列表，确认无敏感项>
+RUN: <正常跑：IDLE；注入桩跑：TIMEDOUT+exit1，或"未构建仅静态">
+差异预警: <pad 枚举/窗口 API 与预期不符的点，无则写 none>
+```
+
+### P5 overrides 文件级/符号级隔离 + check_overrides.py 前置断言
+
+```text
+角色与目标
+你只做两件事：一是把"文件级 / 符号级 overrides"的语义在
+tools/edition/port_overrides.py（及其输入格式）里理清并加固隔离边界，
+二是新增 tools/edition/check_overrides.py 作为可前置运行的断言门。
+游戏专有值只允许来自 games/gow1/game.toml（含 [runtime.editions.jpn]），
+你的脚本不得把任何游戏值硬编码进 tools/。这是纯工具层改动，不产运行时 patch。
+
+背景事实
+- 工具：tools/edition/{build_edition.py, remap_edition.py, port_overrides.py}；
+  游戏档案 games/gow1/game.toml（[[editions]]、[runtime.editions.jpn]）、
+  games/gow1/funcmap-jpn.csv、games/gow1/recomp-jpn.template.toml。
+- 构建目录 C:\gbp（-<hash>），路径无中文/空格/长路径；脚本要能在无 cmake/ninja 时跑。
+- 编号约定：本任务不占 engine/patches 编号（是 tools/ 改动）；若你发现必须改运行时，
+  停下来——那是另一个补丁，本任务不做。
+- 红线：脚本只做文本/整数/TOML 校验；不接触 VU1/GS/音频数值，不引入浮点归约。
+- 契约：脚本退出码 0=通过、1=断言失败；输出不要用 `===` / `@@progress` 前缀，
+  避免冒充 pipeline 步骤。
+
+定位
+先 glob 再读：
+  tools/edition/port_overrides.py       （主战场：搞清它现在吃哪些输入、产出什么）
+  tools/edition/build_edition.py
+  tools/edition/remap_edition.py
+  games/gow1/game.toml
+  games/gow1/recomp-jpn.template.toml
+  games/gow1/funcmap-jpn.csv
+grep 关键字：override、Overlay、symbol、file、edition、jpn、allowlist、blocklist、
+  runtime.editions，看清现有隔离是"整文件覆盖"还是"符号级精细覆盖"，以及有没有优先级规则。
+
+步骤
+1. 在 port_overrides.py 里（或新模块 port_policy.py，二选一并保持一致）明确两种粒度：
+   - 文件级：对整个目标文件生效，标记 scope=file，必须显式列源文件绝对/相对路径，
+     不允许通配符越过游戏目录边界（禁止 "../"、禁止指向 engine/runtime 以外任意路径）。
+   - 符号级：scope=symbol，必须给 symbol + 所属文件 + 地址区间（可选），
+     只覆盖该符号，不污染同文件其他符号。
+   用 dataclass 表达 Override 并记录 source_origin（来自哪个 game.toml / csv 行号）。
+2. 加断言（都在加载期抛 AssertionError，转成退出码 1）：
+   a) 冲突检测：同一 scope=symbol 的两条 override 目标符号+文件相同且语义不同 → error，
+      并给出两处源位置行号；
+   b) 边界检测：任何 target path 不以 games/<game>/ 开头（或不在允许的构建输出树内）
+      → error，拒绝 ../ 与绝对路径逃逸；
+   c) 游戏值外泄检测：扫描 tools/edition/ 下新增/改动的 .py 文件，
+      若出现 0x294690/0x183550/0x279df0 等具体游戏地址或 jpn 专属符号字面量 → error
+      （这些只许在 games/gow1 里）；
+   d) 未引用检测：override 指向的符号在 funcmap/recomp 模板里都找不到 → warning，
+      若 --strict 则 error；
+   e) edition 一致性：override 声明的 edition 必须在 game.toml [[editions]] 中，
+      且 [runtime.editions.jpn] 存在时才允许 jpn scope。
+3. 新增 tools/edition/check_overrides.py：
+     check_overrides.py --game gow1 [--strict] [--builddir C:\gbp]
+   顺序执行：加载 game.toml → 加载 port_overrides 的 override 列表 → 跑 a–e →
+   若构建目录存在，用 map/listing 校验符号地址区间不重叠（复用 P2 的区间逻辑，但不要依赖 P2 脚本，
+   自己实现最小版，避免耦合）。
+   输出表：LEVEL | RULE | TARGET | 源位置 | 说明；末尾一行
+   `check_overrides: PASS (<N> overrides)` 或 `check_overrides: FAIL (<n> errors)`。
+4. 加 self-test：临时写一个 minimal game.toml + overrides 片段，
+   覆盖"符号冲突=FAIL / 路径逃逸=FAIL / 正常符号级=PASS / 文件级不过度覆盖=PASS"四个用例。
+5. 把 check_overrides.py 注册成可前置门：在 build.ps1 的 configure/recomp 之前
+   **只加调用桩**（一行注释 + 条件调用），默认不阻断（环境变量 GOW_CHECK_OVERRIDES=1 才跑），
+   不要改 pipeline 的 `===` 输出格式，若调用则自己输出
+   `=== check-overrides ===` 这一行作为步骤头（这是本任务新增的、明确允许的步骤名），
+   之后仍遵守 @@progress 风格（可选单行）。确认不破坏既有步骤文本前缀。
+
+验收
+- tools/edition/check_overrides.py 存在且零第三方依赖；--help 可用。
+- python check_overrides.py --game gow1 在干净仓库退出 0，输出 PASS 与 override 数。
+- self-test 四用例结果与预期一致（冲突/逃逸 FAIL，正常/文件级 PASS）。
+- 游戏专有值隔离：grep -rn "0x294690\|0x183550\|0x279df0" tools/edition/ 应为 0 命中
+  （脚本里只把它们当作"禁止出现"的扫描模式串，不把它们当数据）。
+- port_overrides.py 的改动：scope 字段与断言有测试覆盖；diffstat 清晰，不夹带格式清理。
+- 未生成 engine/patches/*，未改 engine/runtime、games/gow1 的数据文件。
+- 若接了 build.ps1 桩，GOW_CHECK_OVERRIDES 未设时行为完全等价于改动前（跑一遍证明无输出差异）。
+
+禁止
+- 禁止把 jpn 地址、符号名、魔法值写进 tools/edition 的任何 .py（除测试夹具的字符串）。
+- 禁止让 override 用通配符或 ../ 逃逸到 engine/runtime 或仓库外；发现就硬拒。
+- 禁止改动 games/gow1/game.toml、funcmap-jpn.csv、recomp-jpn.template.toml 来"适配脚本"。
+- 禁止改 VU1/GS/音频数值路径，本任务全程整数/字符串。
+- 禁止把 check_overrides 做成默认阻断构建；它默认只读报告，需显式开关才 fail。
+
+报告格式（≤10 行）
+SCRIPT: tools/edition/check_overrides.py  + 接入 build.ps1=<是/否，默认阻断=否>
+POLICY: scope=file 边界=<规则摘要> scope=symbol 冲突检测=<规则摘要>
+RULES: a冲突 b边界 c外泄 d未引用 e edition → 各 <ok/补充>
+SELFTEST: 4/4 通过=<是/否>
+ISOLATION: tools/edition 中游戏地址字面量命中=<0 / 异常列表>
+RUN: <命令> 退出码=<0/1> 输出=<PASS/FAIL 摘要>
+差异预警: <现有 port_overrides 输入格式与预期不符的点，无则写 none>
+```
+
+### P6 VU1 x64 JIT 恢复的门禁链
+
+```text
+角色与目标
+你只给 VU1 x64 JIT 建一条"恢复即验证"的门禁链：编译期开关 + 等价性门 + 性能门 +
+烟雾门，任一门关断就回退解释路径并给出可定位的 ERROR。你不改 JIT 生成的机器码语义，
+不合并乘加，不破坏位精确。成果是 engine/patches/52-vu1-jit-gate.patch（编号接 P0 确认），
+并让 tools/test 里已有 vu1-equiv.sh / vu1-ir-measure.sh / jit-smoke.ps1 /
+vu1_x64_fuzz_test / vu1_change_cost.cpp 能被这条链驱动（只改接线，不改它们核心逻辑）。
+
+背景事实
+- 运行时在 engine/runtime/，rev 钉在 engine/runtime.toml；本任务改动只进
+  engine/patches/52-vu1-jit-gate.patch，一件事一个补丁。
+- 测试工具（只读调用，不改实现）：
+    tools/test/vu1_x64_fuzz_test、tools/test/vu1-equiv.sh、
+    tools/test/vu1-ir-measure.sh、tools/test/jit-smoke.ps1、
+    tools/test/vu1_change_cost.cpp、tools/test/sound_regression.cpp
+- 构建：tools/pipeline/build.ps1 ... -Game gow1；构建目录 C:\gbp（-<hash>），
+  路径无中文/空格/长路径。本机 i3-4170 四线程、window 隐藏跑；
+  没有 cmake/ninja 时不要构建，只做静态可验证的接线与门禁逻辑审查。
+- 数值红线（最高优先）：VU1 必须位精确。禁止 maddss/fmadd/FMA，禁止把
+  mul+add 合并，禁止重排浮点指令、禁止用 -ffast-math / 近似函数。
+  门禁本身不得引入浮点归约，只比较整数化的"指纹"（如 32 位 CRC/校验和按字比对）。
+- 指令集：只用 SSE4.2 / AVX2 / GL4.3 兼容写法；检测 CPU 特性失败时必须回退，
+  不允许假设 AVX2 一定存在（i3-4170 实际支持集以 cpuid 查询为准，脚本里查，别猜）。
+- 契约：门断时输出 `ERROR: vu1-jit-gate: <stage>: <msg>` + exit 1；
+  不破坏 `===` / `@@progress` 协议。
+
+定位
+先 grep/glob 再读：
+  engine/runtime/ 下 VU1、vu1、JIT、jit、x64、CodeCache、AsmJit、Emit、Interp /
+    Fallback / SlowPath，以及 USE_JIT / VU_JIT 类宏
+  确认：JIT 入口函数、解释器入口、缓存失效点、"是否启用 JIT"的原子/标志、
+  float 指令发射函数（mul/madd/ADD/SUB/MUL 等）——后一类只做静态确认，不修改。
+读 tools/test/vu1-equiv.sh 与 jit-smoke.ps1 的入口参数与退出码约定，
+vu1_x64_fuzz_test / vu1_change_cost.cpp 的编译目标与输入格式。
+
+步骤
+1. 干净 runtime 临时分支上，新增 vu1_jit_gate.cpp/.h，提供：
+     enum Vu1GateStage { GATE_CPU, GATE_EMIT, GATE_EQUIV, GATE_SMOKE, GATE_COST };
+     bool Vu1Jit_TryEnter();          // 门总开关：cpuid 检查 + 黑名单 + 一次初始化
+     void Vu1Jit_OnMismatch(uint64_t pc, uint32_t got, uint32_t expect);  // 回退+报错
+   默认 GOW_VU1_JIT=2（2=门开启、失败时回退；0=全解释；1=强制 JIT 不回退用于调试）。
+2. cpuid 探测：运行时查 SSE4.2/AVX2（OSXSAVE + XCR0 的 YMM 位），任一不满足 →
+   Vu1Jit_TryEnter 返回 false，记录 `POLL|vu1:gate|cpuid:<mask>`，走解释器，不算 ERROR。
+3. 发射期（GATE_EMIT）：若 AsmJit/发射器返回失败或缓存分配失败 → 回退该块，不崩。
+4. 等价门（GATE_EQUIV）：块首次 JIT 执行后，用与解释器相同的输入跑一遍解释路径得
+   "指纹"（按 32 位字逐字 CRC32C，SSE4.2 的 crc32 指令可用），
+   与 JIT 输出指纹比对；不一致 → Vu1Jit_OnMismatch，回退该块并输出
+   `ERROR: vu1-jit-gate: equiv mismatch @pc=<pc> got=<x> expect=<y>`，exit 1（仅强制模式 1 才 exit，
+   模式 2 只回退+记日志，避免误杀；这个语义写清在注释头）。
+5. 烟雾/性能门（GATE_SMOKE / GATE_COST）：接 tools/test 的 jit-smoke.ps1 与
+   vu1-ir-measure.sh 作为构建后可选步骤（不写进运行时，只写 build.ps1 的条件桩）：
+   - 构建成功后、launcher 前，若 GOW_VU1_GATE=1，跑
+     `jit-smoke.ps1 -Game gow1 -BuildDir C:\gbp` 与
+     `vu1-equiv.sh --builddir C:\gbp`（无 bash 环境则只跑 .ps1/.exe，明确写清跳过项）。
+   - vu1_change_cost.cpp 编译运行，报告 "JIT us/block vs interp"，差异只作记录，
+     不因为变慢就 fail（数值正确优先）。
+6. 静态断言文件里放：
+     static_assert(!kMergeMadd, "VU1 JIT gate: FMA/madd merge forbidden");
+   并在发射器里 grep 确认没有调用 maddss/fmadd 类 intrinsic（你贴 grep 结果当证据）。
+7. 生成 engine/patches/52-vu1-jit-gate.patch，注释头：
+     # what: VU1 x64 JIT recovery gate: cpuid -> emit -> equiv -> smoke/cost, fallback on mismatch
+     # why:  low-end i3-4170: JIT must be bit-exact and safely degradable; gate fails loud, no FMA
+     # measured: <equiv 指纹比对耗时/帧 或 "static only, no cmake/ninja">
+   patch 只含 gate 代码、Vu1Jit_TryEnter 的调用点与 build.ps1 的条件桩（桩可单列但同号补丁内说明）。
+
+验收
+静态判据（无工具链也必须可验）：
+- 52-*.patch diffstat 聚焦 gate 文件 + JIT 入口 1 处调用 + 构建桩；不碰发射器的 mul/madd。
+- 默认模式 2：cpuid 不足 → 解释器，无 ERROR；等价不一致 → 回退该块、记日志、
+  exit 仅在模式 1 发生（注释与代码一致）。
+- grep 补丁内无 _mm_fmadd* / maddss / -ffast-math / fused-multiply-add 字面；
+  发射器文件 unchanged（git diff --stat 证明）。
+- 回退路径不抛浮点异常、不持有锁；指纹用 CRC32C 整数指令。
+- build.ps1 桩：GOW_VU1_GATE 未设时零行为差异；设 1 时才调测试，且测试失败
+  输出 ERROR 前缀并退出 1。
+可跑判据（有工具链时）：
+- GOW_VU1_JIT=0：全程解释，vu1 测试通过（基线）。
+- GOW_VU1_JIT=2：jit-smoke + vu1-equiv 通过，无 mismatch；vu1_change_cost 给出对比。
+- 人造一个发射错误（临时改测试桩，不改主补丁）：模式 2 回退、模式 1 exit 1，
+  两条都符合预期。记录各门耗时。
+
+禁止
+- 禁止改 VU1 浮点语义、禁止 maddss/fmadd/FMA、禁止 mul+add 合并、禁止 -ffast-math。
+- 禁止假设 AVX2 存在；禁止用 AVX-512 指令。
+- 禁止在 gate 里做耗时指纹（逐块全量比对可以，但必须按块惰性、可关闭）；
+  禁止在主循环 malloc。
+- 禁止把游戏专有 VU 程序块地址写死进 gate；pc 只作诊断输出，阈值走配置。
+- 禁止改 sound_regression.cpp 的音频数值逻辑；它只是可被门禁链调用的旁观测试。
+
+报告格式（≤10 行）
+PATCH: engine/patches/52-vu1-jit-gate.patch  diffstat=<...>
+MODES: 0=interp 1=jit-force-fail 2=jit-gate-fallback（默认=2）
+GATES: cpuid=<pass/fail规则> emit=<...> equiv=<指纹算法> smoke=<接脚本> cost=<接脚本>
+FMA_CHECK: 补丁内 maddss/fmadd 命中=<0>  发射器文件改动=<否>
+FALLBACK: <cpuid不足→解释器 / 不一致→回退+日志，模式1→exit1>
+RUN: <GOW_VU1_GATE=1 输出摘要，或"未构建仅静态">
+差异预警: <JIT入口/工具脚本参数与预期不符的点，无则写 none>
+```
+
+### P7 L1 微基准编排
+
+```text
+角色与目标
+你只写一套 L1 微基准编排：用 tools/profile/sampler.cpp 的风格与
+tools/test 里现有 vu1_change_cost.cpp / vu1-ir-measure.sh 的能力，给 P1–P6 的改动
+提供"改动前后同一二进制、同一输入、同一机器"的低成本微基准，跑在 i3-4170 上、
+window 隐藏、单次 2–6 分钟。你不改被测实现，不碰 VU1/GS/音频数值语义，
+只产出可重复跑的编排脚本与一份差值报告。
+
+背景事实
+- 仓库工具：tools/profile/sampler.cpp、tools/test/vu1_change_cost.cpp、
+  tools/test/vu1-ir-measure.sh、tools/test/jit-smoke.ps1、
+  tools/test/vu1_x64_fuzz_test、tools/test/sound_regression.cpp。
+- 构建：tools/pipeline/build.ps1 -Stages fetch,discs,configure,recomp,sync,build,optimize,native,launcher
+  -Game gow1；构建目录 C:\gbp（-<hash>），路径无中文/空格/长路径。
+- 补丁链（由 P0 确认编号，预计）：engine/patches/49-boot-poll-csr.patch、
+  50-gs-state-resume.patch、51-env-pad-probe.patch、52-vu1-jit-gate.patch。
+  基准构建 = 全部关闭（GOW_POLL=0 GOW_GS_RESUME=0 GOW_PAD_RESCUE=0 GOW_VU1_JIT=0），
+  实验构建 = 逐个开启一个维度，禁止一次开多个变量。
+- 数值红线：微基准只读计数器/时间戳/采样 buffer，禁止插入 maddss/fmadd/FMA、
+  禁止用 RDTSC 裸读不做对齐（用稳定时钟或 sampler 既有抽象），
+  禁止把 benchmark 结果当"优化依据"去改数值算法。
+- 本机 i3-4170 四线程、window 隐藏跑；采样开销本身要可量化，
+  基准脚本要设 CPU 亲和性（绑到固定逻辑核）、关睿频/省电不可强求，
+  但要记录"是否观察到频率漂移"作为置信度字段。
+- 契约：编排脚本退出 0=跑完（即使回归也只标 REGRESSION）、1=跑测过程失败；
+  输出不冒充 pipeline 的 `===`/`@@progress`，除非显式包一层步骤头。
+
+定位
+先 glob 再读：
+  tools/profile/sampler.cpp        （复用其采样/输出格式，别复制大段）
+  tools/test/vu1_change_cost.cpp   （输入、迭代次数、输出字段）
+  tools/test/vu1-ir-measure.sh     （如何调用、参数、结果解析）
+  tools/test/jit-smoke.ps1
+  engine/patches/48-* 49-* 50-* 51-* （确认开关宏名：GOW_POLL / GOW_GS_RESUME /
+    GOW_PAD_RESCUE / GOW_VU1_JIT，以实际补丁为准）
+确认 sampler 输出的时间单位、是否线程安全、是否已有 "mark begin/end" API。
+
+步骤
+1. 新增 tools/bench/l1_bench.ps1（PowerShell，跑在 Windows 构建机上）与
+   tools/bench/l1_report.py（Python 3，零依赖，解析结果），单变量编排：
+     l1_bench.ps1 -Game gow1 -BuildDir C:\gbp -Suite <boot|gs|pad|vu1> -Baseline
+     l1_bench.ps1 -Game gow1 -BuildDir C:\gbp -Suite <同名> -Experiment <开关名>=<值>
+   -Baseline 与 -Experiment 必须成对，脚本自己检查只开一个开关。
+2. 每个 Suite 的被测面（只读、不改实现）：
+   - boot：从 PollProbe 的 boot:early→boot:done 时间戳差（ms），跑 5 次取中位数；
+   - gs：   P3 的 gs:resume 触发路径在"未触发"下的开销 = 空转帧循环 N 帧时间差；
+   - pad：  PadRescue_Tick 在 IDLE 分支的周期计数，跑 1e5 次取每调用 ns；
+   - vu1：  vu1_change_cost 的 JIT-vs-interp 每 block 微秒 + vu1-ir-measure 的 IR 阶段耗时。
+   用 sampler 的 mark 包裹被测段；不要在热循环里加 printf。
+3. 环境快照：跑前调用 P4 的 EnvProbe_Snapshot 等价采集（或直接读 /proc、Get-CimInstance
+   的只读字段），记录：逻辑核数、亲和性、进程优先级、构建 commit、补丁列表与开关值、
+   是否隐藏窗口。频率漂移判据：连续两次空闲时间戳差偏离中位数 >5% → 标 confidence=low。
+4. 报告 l1_report.py 输出 CSV + 终端表：
+   Suite | Switch | median_ms | p95_ms | N | delta_vs_baseline | confidence | verdict
+   verdict 只有：FLAT（|delta|<5% 且在噪声带）、REGRESSION（>+10%）、WIN（<-10%，罕见才成立）、NOISY。
+   阈值写死在脚本顶部常量，并注明"仅统计显著，不改数值算法"。
+5. 在仓库根加 benchmarks/l1.md（或写进 tools/bench/README.md，二选一，先 glob 看有没有）：
+   记录命令、开关矩阵、噪声带、最近一次 i3-4170 结果。不要提交大体积日志，
+   CSV 进 .gitignore 或不跟踪。
+6. 不改任何 engine/patches/*、不改 sampler.cpp 的核心采样算法
+   （若 sampler 缺 API，只加 thin wrapper，且先说明是否会变成新补丁）。
+
+验收
+- tools/bench/l1_bench.ps1 与 l1_report.py 存在，--help 可用，零第三方依赖。
+- 约束可机器验证：脚本解析自己的调用参数，若 -Experiment 出现多个开关或同时缺
+  -Baseline 对照，立即 exit 1 并提示"single-variable only"。
+- 跑一次 -Suite boot -Baseline 再跑一次 -Experiment GOW_POLL=1，
+  报告给出 median/p95/delta/confidence/verdict，且两次构建的开关差异是唯一变量
+  （读构建产物的宏定义或 stub 符号佐证）。
+- 数值安全：grep 脚本与 wrapper 无 maddss/fmadd/FMA、无 -ffast-math、
+  无浮点归约做计时；计时用整数周期或 sampler 既有抽象。
+- 输出不污染 pipeline：没有裸 `===` 前缀，除非你显式包成
+  `=== l1-bench ===`（这是本任务允许的新步骤名）。
+- 不修改 games/gow1/*、engine/runtime/*、已有 patches；若发现要改 sampler 核心，
+  停下来单列，不塞进本任务。
+
+禁止
+- 禁止一次开多个开关做"综合对比"；必须单变量、成对。
+- 禁止用 benchmark 结果去"优化"VU1/GS/音频数值路径或合并乘加。
+- 禁止裸 RDTSC 不加同步/不做多次取中，禁止把单次读数当结论。
+- 禁止提交构建产物、CSV 原始日志、核心 dump 到仓库。
+- 禁止使用 cmake/ninja 若本机缺失；此时只交付脚本与静态检查，标 RUN=deferred。
+
+报告格式（≤10 行）
+BENCH: tools/bench/l1_bench.ps1 + l1_report.py  依赖=<stdlib only>
+SUITES: boot/gs/pad/vu1=<各支持状态>
+RUN: <命令>  N=<迭代>  开关=<单变量>
+RESULT: Suite=<..> baseline=<med ms> exp=<med ms> delta=<..> p95=<..> confidence=<high/low> verdict=<..>
+NOISE: 频率漂移=<是/否> 亲和性=<绑核情况>
+ARTIFACTS: <CSV 路径，已 gitignore / 未跟踪>
+差异预警: <sampler API / 开关宏名与预期不符的点，无则写 none>
+```
+
+### 尾部
+
+```text
+执行依赖图（10 行以内）
+
+P0 ──(串行，必须先跑)──▶ P1
+                          ├─ 输出只有 boot:early，无 boot:done / frame → P2（A 路径：符号边界）
+                          └─ boot:done 有、frame 卡在某 CSR        → P3（B 路径：GS 状态机）
+P2、P3 都落地后（各自独立成 patch，可并行开发，但都依赖 P1 的 POLL 锚点）──▶ P4
+P4（env/pad 探针）与 P5（overrides 门禁，纯 tools，无运行时依赖）可并行
+P5、P4 都绿 ──▶ P6（VU1 JIT 门禁链；依赖 P5 的 check_overrides 不阻断、P4 的 env 快照口径）
+P6 冒烟通过 ──▶ P7（L1 微基准，逐开关单变量，放最后当回归基线）
+关键串行链：P0 → P1 → {P2|P3} → P4 → P6 → P7，P5 可与 P4 并行。
+回退：P6 任一门断 → 先修 P6，不进 P7；P1 观测本身不稳 → 先重做 P1，不进 P2/P3。
+```
+
+
+---
+
+## 6. 落地前必须知道的 8 处差异（我核对过）
+
+元宝看不到仓库，有些前提是它按常规猜的。以下是我拿实际仓库对过的结果，**按这个改完再执行**：
+
+1. **补丁号整体后移一位。** 仓库里已经有 48 个补丁（最后一个是 `48-gow-edition-aware-widescreen-addresses.patch`），元宝按"01–47"估的，所以它说的 48/49/50/51 分别是 **49/50/51/52**。文档里已批量替换，但 P0 会再实测一次，以 P0 的输出为准。
+2. **构建目录不是 `C:\gow-build`。** 实际在用的是 `C:\gbp`（`-BuildRoot C:\gbp -ToolsDir C:\gbp-tools`），另有 `C:\gow-build-analyzer`、`C:\gow-build-clang` 两个旧产物目录。提示词里已统一改成 `C:\gbp`；如果你要继续用 analyzer/clang 那两个，自己改回去。
+3. **`tools/edition/` 已经有一批同类脚本**：`check_override_symbols.py`、`rename_overrides_functions.py`、`backfill_sce_functions.py`、`audit_override_addresses.py`。所以 P5 里"新建 `check_overrides.py`"应该改成**并进现有的 `check_override_symbols.py`**，否则又多一个重复的门。P2 的 `audit_funcbound.py` 是新的，没有重名（但它和 `audit_override_addresses.py` 职责要划清：前者查函数边界，后者查 override 里的地址）。
+4. **工作区当前不干净**：`AGENTS.md`、`docs/tested-hardware.md`、`engine/README.md`、`games/gow1/game.toml`、`games/gow1/gow_overrides-jpn.cpp`、`games/gow1/recomp-jpn.template.toml` 都是 M，另有未跟踪的 `.dsh/`、`.scratch/`、`docs/performance-audit-i3-4170.md` 等。P0 会把它们列出来；**开工前先决定这批改动是提交还是留着**，否则 P0 的"工作区干净"判据永远不过。
+5. **P1 的第一版定义漂过（已修正）。** 元宝第二轮的 P1 把 A/B 写成"boot 早期 / 游戏线程已起"的阶段二分，和第一轮的四类根因判读表冲突——而这次卡点里 boot 早期和主循环都已经发生过了，那种二分查不出任何东西。我让它重写了一次，本文档里用的是**重写版**（四类判读 + `POLL_REG`/`CSR_SET_SEEN`/`VERDICT` 报告字段）。
+6. **P3「补置位点」的性质要说清。** 写-1-clear 把等待位掩掉，本质是"让程序继续走下去"，不是修复根因。如果真是 B，正确做法是补**置位事件**（3.1 那张表），不是替 guest 清标志。建议 P3 只当**验证假设的实验**，`GOW_GS_RESUME` 永远默认关、不进主线。
+7. **元宝猜了一批函数名**：`gsregs` 的统一读入口、后端 `gs_csr_write` / `gif_stat_update` / `gs_vsync` / `gs_finish_done`。这些是它按常规命名推测的，它自己在提示词里也写了"以 grep 结果为准"——照提示词执行就行，**别照着这些名字去改代码**。
+8. **成本数字要打折看。** 它给的 1.5h / 3h / 6.5h 是按"AI 代理连续干活 + 编译 10–25 分钟"算的，不含你人工确认、review、等编译的间隙。排期建议按 ×1.5 估。
+
+另外一条不算差异、但值得记住的判断：**问题 1 的三个嫌疑里，"函数边界审计"是唯一能离线做完的**（P2 的脚本不依赖游戏能跑）。所以哪怕 P1 一次运行判不出来，P2 也值得先做——它跑一次几分钟，就能把"表里有没有缺函数"这个问题永久闭掉。
+
+---
+
+## 7. 附录：原始材料
+
+| 文件 | 内容 |
+|---|---|
+| `C:\Users\nb\WorkBuddy\2026-10-29-21-50-18\ask1.md` | 第一轮提问（6 个问题 + 全部现象与已排除项） |
+| `ans1_raw.md` | 第一轮回答：6 条修复方案全文（本文第 3 节是它的摘要） |
+| `ask2.md` | 第二轮提问（要求转成 8 条提示词） |
+| `ans2_raw.md` | 第二轮回答：P0–P7 提示词原文（本文第 5 节，已做编号/路径修正） |
+| `ask3b.md` | 第三轮提问（要求重写判读规则） |
+| `ans3b_raw.md` | 第三轮回答：重写后的 P1 |
+| `yuanbao_bridge.py` | 直连元宝 MCP 的 stdio 桥（见下） |
+
+**关于元宝 MCP**：`~/.workbuddy/mcp.json` 里 `yuanbao-chat` 是 `disabled: true`，本次没有启用它（启用需要重启宿主），而是用 `yuanbao_bridge.py` 直接拉起 `C:\Users\nb\Desktop\yuanbao-chat-mcp\server.py`，按 stdio 协议调 `send_message` 等工具。下次想复用：`python yuanbao_bridge.py --list` 看工具，或写一个 plan.json 批量调用（格式见脚本 docstring）。
+
+===== END FILE =====

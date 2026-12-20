@@ -1,0 +1,202 @@
+﻿===== FILE: 第9轮G1呈报与G2任务书（草案）.md | Size=20513 | Hash=7CAFAF42F55E =====
+# 第 9 轮 G1 呈报与 G2 任务书（草案 · 待总指挥 Gemini 4 Neon 裁定）
+
+- 时间：2026-12-17 18:0x（JST）
+- 起草：副总控官（MainAgent）→ 呈报 **总指挥（Gemini 4 Neon，agx webchannel，conversationId=c_c1382c99a12ea545）** 裁定「对/错/修正」后才派 6 子代理开工 G2。
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（《捉猴啦3》SCAJ_201.44 亚洲版静态重编译；机器：i3-4170 2C4T + Intel HD4400 + 12GB + Win10）
+- **铁律（用户本轮指令）**：6 个子代理（B1–B5 + C1 Critic）；**每一步 Gate 必停**，子代理每一步都要先问总指挥（调用 agx / Gemini 4 Neon），总指挥判「对/错」后才准走下一步，不能让子代理走偏。
+
+---
+
+## 0. 本轮（第 9 轮）进度与 Gate 状态
+
+| Gate | 内容 | 状态 |
+|---|---|---|
+| G0 | 任务书草案呈报总指挥 → 裁定「条件通过 + 4 修正」 | 已完成（2026-12-17 15:57，`_diag\agx_reply_r9_step0.md`） |
+| G1 | 6 子代理只读全仓 + 观测开关（默认关）+ C1 红队复审 | **已完成并 C1 PASS**（`_diag\r9_c1_review_g1.md` §9.4「可呈报总指挥」） |
+| G1-实跑 | 总控串行采集战斗窗口数据（本轮新增 `r9_g1_obs3`，240s） | **已完成**（`_diag\r9_g1_obs3_*.log`） |
+| G1-呈报 | 本文件 + `_diag\agx_prompt_r9_step1.md` | **本次呈报，待总指挥裁定** |
+| G2 | 编码 + 单 TU 编译 + Critic 静态审查 | 待总指挥放行 |
+
+### 0.1 G1 六子代理交付（均已完成，证据在 `_diag\`）
+
+- **B1**（`r9_b1_report.md`，48.7KB；唯一改 `ps2_dx11_gs_backend.cpp`）：新增 4 个默认关纯观测开关 `PS2X_DX11_HW_RT_SURVEY=1` / `PS2X_DX11_SURVEY_EVERY` / `PS2X_DX11_UPD_DIAG=1` / `PS2X_DX11_UPD_EVERY`；14 行 `[dx11:hwrt_survey]`（type/z/fb/zpsm/z32/tex/alpha/atest/overlap/other/reject/funnel/whitelist）+ 1 行 `[dx11:upd_diag]`；单 TU 编译 r9b1_v2 exit=0。
+- **B2**（`r9_b2_report.md`；唯一改 `gs_frontend.cpp`）：`PS2X_GS_ZPKT_AUDIT=1` / `PS2X_GS_SPLITDIAG=1` / `PS2X_GS_SKIPDIAG=1`（默认关，只计数）；静态追清 zeroPkt 链路。
+- **B3**（`r9_b3_report.md`；唯一改 `vu1_func.inc`）：`PS2X_VU1_HIST=1`（entryPc/空 kick/联合直方图）；单 TU 编译 exit=0。
+- **B4**（`r9_b4_report.md`；唯一改 `ps2_memory.cpp`）：`PS2X_DMA_AUDIT=1`；`PS2X_STALL_DIAG_FIX` 评估；单 TU 编译 exit=0。
+- **B5**（`r9_b5_report.md`；只改 `_diag\r9_*.ps1/.py`）：`r9_ab_matrix.ps1`、`r9_parse_summary.ps1`（14-section SURVEY 解析 + B2/B3/B4 标签 + 3× 统计/降级）、`r9_pixdiff.py/.ps1`；`-SelfTestR8` 49 PASS / 0 FAIL。
+- **C1**（`r9_c1_review_g1.md` 83KB）：B1/B5 返修后 P1 全部闭环，**G1 判定 PASS 可呈报**；§8.8 列出 G2 前必须闭环的 P0 清单（UAV→HW 页交接 pullGpu、Z24→D32F/像素中心/noperspective、ZTST 方向、AFAIL/ABE/ALPHA 语义、ring 回绕同步、B2 包末 flush 顺序安全 + COMPARE 零差异）。
+- 整树 `ps2EntryRunner.exe`（17:27:25，173,200,896 B）已含 G1 观测代码，本轮 obs3 实跑即用它。
+
+---
+
+## 1. 全 md + 全代码巡检（副总控官本次直接读取范围）
+
+### 1.1 md（全部任务书/文档/报告）
+
+- 根目录 7 篇：`部署进度与后续步骤.md`、`第7轮蜂群优化任务书.md`、`第8轮蜂群优化任务书.md`、`第8轮蜂群性能优化完整报告.md`（272KB，含 §12 三层墙建模 / §13 INST_SLOT / §14 HW_RT M1 0 批量）、`第9轮蜂群优化任务书.md`、`DX11渲染后端技术文档.md`、`亚洲版适配与构建技术文档.md`。
+- `_diag\` 85 篇：agx 往来（round7/7b/8/r9_step0）、r7/r8/r9 各子代理报告与 Critic 审查、r9 G1 全量报告与 `r9_c1_review_g1.md`。
+- `ApeEscape3_Recomp\`：`NOTES.md`（176KB）、`PLAN.md`（36KB）、`README.md`、`docs\`（87 篇，含 EE_RENDER_MAP/EE_GFX_DATA_MODEL/AUTONOMOUS_LOG 等）、`docs\tasks\`（207 篇历史任务单）、`docs\reports\`（21 篇）。
+
+### 1.2 代码（全部源码域已点名/抽查，热路径逐段读原文）
+
+- 非生成源码 2157 个文件（~55MB），其中 `PS2Recomp\ps2xRuntime\src\lib\` 155 个文件；`recomp_source\` 生成代码 23,245 文件（361MB，重编译输出）。
+- 本轮直接读原文的热路径：
+  - `gs\ps2_dx11_gs_backend.cpp`（5,134 行 / 243KB，整个 DX11 GS 后端 + 内嵌 HLSL `kPsSrcA/B/C`）：`readPsm/writePsm`（页表 StructuredBuffer 查表 + `vram[]` UAV）、`sampleTexture`（双线 4 点 × `readPsm`）、`shade()`（double-single Z、逐像素整段着色）、`rmw()`（ATST/ABE/alpha/depth/Z 全在 PS 里逐像素做）、`main()`（`SV_InstanceID`→slot）、`SubmitRun`（run 批量：`uploadRunSlots` 一次 `UpdateSubresource` + `slotCb` Map + 按 bbox 重叠切子批 `DrawInstanced`）、`flushPending/updateSlotBase`、`dumpStats`（`cycMs/cycRate` 口径：窗口差分/墙钟）、`surveyW0M1/W1/W2/W3/surveySafety`（G1 新增）。
+  - `gs\gs_frontend.cpp`（`processGIFPacket` 入口锁 + `flushPendingDraws` 包末提交、`m_backend->SubmitRun` L8315、`m_backend->Present` L4127）。
+  - `ps2_memory.cpp`（`[wait]` / `[gsq2]` / `[dmaaudit]` 打印口径 L1590-1720）。
+  - `ps2_runtime.cpp`（`[fps]` = 每 ≥1000ms 的 `s_fpsCounter` 窗口、`[prof]`、vblank latch/`hasNewFrame`、present 判定）。
+  - `ps2_dx11_present.cpp`（`[dx11p]` 宿主 present 层，`swap->Present`）。
+  - `vu\vu1_func.inc`（VU1 fast 引擎；G1 hist 计数点）。
+
+### 1.3 第 8 轮的结论（作为本轮基线口径，来自 `第8轮蜂群性能优化完整报告.md` §1/§12）
+
+- 负载为真实负载：`r8_obs`（60 帧窗）≈44.8k prims/帧、dup=0.45%、off640=6.45%、offScissor=8.92%、zeroTri=0.28%、avgCoveredPx≈6.89M/帧、covered/area=0.516。
+- 三层墙（r8 探针）：T0 3.93 FPS（`r8_base` SKIP_EMPTY=4 RUNBATCH=1）；`NULL_PS`→2.9×；`PERF_PROBE=2`（去 Draw）→5.85 FPS；`INST_SLOT+PERF_PROBE=2`→6.857 FPS。
+  - W1 = GPU 像素/UAV（bbox 四边形全像素 `shade()` + 逐像素 rmw + UAV 写隐式屏障）；
+  - W2 = CPU 提交（每 run `uploadRunSlots`≈63–66µs/run + 每子批 `slotCb` Map/DrawInstanced 调用）；
+  - W3 = EE/VU1/VIF（r8 判为下游症状，非独立墙）。
+- `avgBatch=1.044` 是闭区间 bbox 相交的几何必然（ovl≈97%）→ 每图元一次 DrawInstanced。
+- `HW_RT M1`（`PS2X_DX11_HW_RT=1`）在 r8 实测 `batches=0`：`reject{zWrite=3,178,412}` 95.8% 被拒（99.9% 含 notTri）。
+- `DYNAMIC_RING=1` 更差（upd=773 ms/s）不翻默认；INST_SLOT 未证实净收益，默认 0。
+- 排除项：VU1（idle 33.3%，prims/kick 9.04，fallback=0）、VIF1 DMA（无重复消费）、EE 热点（无 MMIO 轮询）、COP1 回退（0）、native-hit 隐藏入口（0 命中）。
+
+---
+
+## 2. 本轮新实测：`r9_g1_obs3`（240s，战斗窗口 SURVEY 首次采到）
+
+命令（总控串行，仅 1 个 `ps2EntryRunner.exe`）：
+`capture_game.ps1 -Root C:\Users\nb\Desktop\zhz3 -Seconds 240 -Tag r9_g1_obs3 -NoRunPrefix -ExtraEnvJson '{"PS2X_DX11_RUNBATCH":"1","PS2X_DX11_SKIP_EMPTY":"4","PS2X_DX11_HW_RT_SURVEY":"1","PS2X_DX11_UPD_DIAG":"1","PS2X_GS_ZPKT_AUDIT":"1","PS2X_VU1_HIST":"1","PS2X_DMA_AUDIT":"1"}'`
+启动行：`[dx11] GS raster backend created (batch=on max=256 statEvery=10 skipEmptyMask=0x4 dynRing=0 runBatch=1 tscHz=3699993579) probe=0(frameDiag=0 primDiag=0 covPx=0 instSlot=0 hwRt=0 hwSurvey=1 surveyEvery=60 updDiag=1 updEvery=60)`
+日志：`_diag\r9_g1_obs3_err.log`（3,040 行）、`_diag\r9_g1_obs3_out.log`、`_diag\r9_g1_obs3_summary.json`（46 张截图）。
+
+### 2.1 帧率与总体
+
+- `[fps]` 分布（171 行）：`3×50 4×70 5×42 6×5 10×1 15×2 16×1` → 战斗稳态 **3–5 FPS**；窗口标题同步 `FPS: 3–5 (GS …)`。
+- 240s 内 `[dx11] presents=270`（empty=10）；窗口标题 GS 计数 88s→240s：220→636（+416 / 152s ≈ 2.7/s）。
+- 结束行：`presents=270 … gpuPrims=9260834 gpuDraws=8871643 avgBatch=1.044 cpuPrims=0 skipEmpty=28244 … fb9=28244(fb9degen) ovl=8615977 ext=255666 push=4546 ppages=74744 pushSkip=17738741 binds=4674 bindSkip=8866969 unbinds=4674 cycMs{push=3270.6 upd=19649.4 bind=286.5 draw=70947.6} cycRate{push=20.9 upd=143.6 bind=2.0 draw=461.3}ms/s sp=3402 tr=9257432 area=2256024090 runCalls=234752 runPrims=9288486 slotFail=0 slotBroken=0`
+
+### 2.2 战斗窗口 SURVEY（win=1/2/3 = present 60–120 / 120–180 / 180–240）
+
+| 指标 | win=1 | win=2 | win=3 |
+|---|---:|---:|---:|
+| prims / 60 presents | 2,197,208 | 2,952,278 | 2,715,585 |
+| → prims / 帧 | 36,620 | 49,205 | 45,260 |
+| fillFailAttempts（退化 tri） | 6,054 | 8,561 | 8,591 |
+| type t4/t5/t6 | 2,176,385 / 20,193 / 630 | 2,922,049 / 29,498 / 731 | 2,684,795 / 30,069 / 721 |
+| zte1（Z 测开） | 100% | 100% | 100% |
+| ztst1/ztst2/ztst3 | 630 / 2,196,578 / 0 | 731 / 2,951,547 / 0 | 721 / 2,714,864 / 0 |
+| zmask1（不写 Z） | 106 | 122 | 120 |
+| fbpsm | 0(CT32):100% | 0:100% | 0:100% |
+| zpsm | **48(PSMZ32):100%** | 48:100% | 48:100% |
+| z32 hiNz（高 8 位非 0） | 259（0.012%，hiMax=255） | 1,206（0.041%） | 872（0.032%） |
+| tme1 | 2,173,140 (98.9%) | 2,920,689 (98.9%) | 2,684,264 (98.8%) |
+| texpsm 0 / 19(T8) / 20(T4) | 5,994 / 1,589,950 / 577,196 | 7,930 / 2,128,721 / 784,038 | 7,800 / 1,904,818 / 771,646 |
+| abe1（混合开） | 2,196,807 (99.98%) | 2,951,791 (99.98%) | 2,715,104 (99.98%) |
+| alpha kind1 / kind2 / kind3 | 2,158,197 / 13,938 / 24,672 | 2,896,765 / 22,596 / 32,430 | 2,660,698 / 22,246 / 32,160 |
+| comboTop（asel,bsel,csel,dsel） | 0,1,0,1:2,158,504 | 0,1,0,1:2,897,130 | 0,1,0,1:2,661,059 |
+| ate1（alpha 测开） | 1,413,524 (64.3%) | 1,912,084 (64.8%) | 1,692,810 (62.3%) |
+| atst1(ALWAYS)/atst0(NEVER)/atst6/atst7 | 2,119,279 / 56,268 / 21,661 / 7,728 | 2,845,344 / 77,898 / 29,036 / 10,164 | 2,608,967 / 78,058 / 28,560 / 10,080 |
+| afail0/1/2 | 795,593 / 1,401,415 / 200 | 1,056,298 / 1,895,737 / 243 | 1,038,615 / 1,676,729 / 241 |
+| **fge（雾开）** | **2,134,390 (97.1%)** | **2,864,947 (97.0%)** | **2,628,256 (96.8%)** |
+| **colclamp** | **2,197,208 (100%)** | **2,952,278 (100%)** | **2,715,585 (100%)** |
+| date / pabe / fba / dthe | 1,288 / 0 / 0 / 0 | 1,694 / 0 / 0 / 0 | 1,680 / 0 / 0 / 0 |
+| overlap texFb / texZ | 3,598 / 154 | 4,724 / 1,074 | 4,485 / 116 |
+| funnel step7_atstAfail | 2,128,267 (96.86%) | 2,856,734 (96.76%) | 2,621,222 (96.53%) |
+| **funnel step8_abe0** | **0 (0.00%)** | **0 (0.00%)** | **0 (0.00%)** |
+| **whitelist w0_m1 / w1 / w2 / w3 cov** | **0 / 0 / 0 / 0** | **0 / 0 / 0 / 0** | **0 / 0 / 0 / 0** |
+| reject r8_abe / r12_fge / r14_colclamp | 2,196,807 / 2,134,390 / 2,197,208 | 2,951,791 / 2,864,947 / 2,952,278 | 2,715,104 / 2,628,256 / 2,715,585 |
+
+> 结论（读数据即可得）：战斗场景 99.97% 是三角带、100% CT32、100% PSMZ32（高字节 99.97% 干净）、99% 带纹理（T8/T4 调色板）、**99.98% 开 ABE 标准混合**、**97% 开雾 FGE**、**100% COLCLAMP=1**、96.4% ATST=ALWAYS、~100% 写 Z。
+> **G1 任务书首版白名单（W1/W2/W3）在战斗窗口覆盖率 = 0.00%**：`surveySafety()` 要求 `!fge && !colclamp && !abe`——被 `colclamp=100%`、`fge≈97%` 一票否决，即使 W2 放开了 ABE 也过不去。`预计 resolve/帧` 因此无从谈起（label 恒 UAV，swTotal=60 全是帧边界）。
+> 对比 pre-battle 窗口（win=0：1698 prims/60 帧，zpsm=48:1698、hiNz=717、fge=0、colclamp=1698、abe1=1144）——菜单/过场与战斗的分布完全不同，不能用它替代。
+
+### 2.3 UPD 分解（`[dx11:upd_diag]`，60 presents/窗）
+
+| 字段 | win(120) | win(180) | win(240) |
+|---|---:|---:|---:|
+| runs | 52,959 | 73,718 | 70,849 |
+| → runs/帧 | 883 | 1,229 | 1,181 |
+| runPrims | 2,197,088 | 2,952,082 | 2,715,400 |
+| bytes / bytesPerFrame | 703,068,160 / **11.72MB** | 944,666,240 / **15.74MB** | 868,928,000 / **14.48MB** |
+| **runSlotsMsPerFrame** | **58.24** | **79.15** | **75.94** |
+| **slotCbMsPerFrame** | **12.18** | **14.62** | **13.99** |
+| otherMsPerFrame | 3.59 | 4.61 | 4.14 |
+| runSlotsUsPerRun | 66.0 | 64.4 | 64.3 |
+| slotCbUsPerRun | 13.8 | 11.9 | 11.8 |
+| slotCbMaps（60 帧） | 2,097,037 | 2,817,190 | 2,588,398 |
+| → slotCbMaps/帧 | 34,951 | 46,953 | 43,140 |
+| slotCbHits / legacyUploads | 1,860 / 0 | 2,523 / 0 | 2,188 / 0 |
+
+### 2.4 `[dx11]` cyc 分解（按 presents 差分 / 10 presents）
+
+- presents 230→240 / 240→250 / 250→260 / 260→270 的 `cycMs` 增量：
+  - push ≈ 151→154 ms/10 present → **≈15 ms/帧**；
+  - upd ≈ 1,014→1,059 ms/10 → **≈101–106 ms/帧**；
+  - bind ≈ 11–15 ms/10 → **≈1.1–1.5 ms/帧**；
+  - draw ≈ 3,202→3,402 ms/10 → **≈320–340 ms/帧**；
+  - 合计 **≈440–463 ms/帧**（cycRate 总 ≈610–625 ms/s）。
+- `gpuDraws` 差：presents 230→240 为 +440,263 → **≈44,026 draw/帧** ≈ gpuPrims（avgBatch=1.044）；draw 340ms / 44k ≈ **7.7µs/draw**（DrawInstanced 驱动提交）。
+
+### 2.5 `[wait]` / `[gsq2]`（战斗段）
+
+- `[wait] window_ms=4138 EE ms: vif1_fence=3867 (n=12) vif1_enqueue=0 gs_fence=0 gs_backpressure=3740 | vif1_worker_busy=3944 vif1_worker_idle=195`
+  → EE **93–95%** 时间阻塞在 vif1_fence；VIF1/GS worker **95–97%** busy（idle 仅 0.17–0.20s/4.1s）。
+- `[gsq2] draws=280411 build_ms=0 submit_ms=3571`（最近 4.1s 窗：submit_ms 占 86%）。
+
+### 2.6 `[gs:zpkt]`（zeroPkt 93% 实测归因）
+
+`win=240 pkts=35648 zero=33363 pct=93.59 | nloop0=0 image=26546 vreg=0 skipped=0 deferred=0 queued=0 | runOpen=0 serialDiff=0 flush=0 flushPrims=0 | lockWaitZeroCycles=4401478 outsideFlush=0 outsidePrims=0 | raTop=0x7ff7e0ee46b2:33363`
+（win=120 / 180 同型：zero 24,415/26,243=93.03%、32,784/35,201=93.13%，image=19,421 / 26,081）
+→ **93% 空包 = GIF 图像上传包（image）**，`runOpen=0、flush=0、flushPrims=0` → **不触发额外 SubmitRun，不占提交锁**（lockWaitZeroCycles≈4.4M cycles / 60 帧 ≈ 1.2ms/60 帧 ≈ 20µs/帧）。G0「快赢①」被数据否决：无可捡收益。
+
+### 2.7 `[vu1:hist]`（末窗）
+
+`win=65664 ok=65664 idle=22089(33.6%) kicks=61341 emptyKick=15696(25.58%) imageKick=0 regOnlyKick=15696 prims=552405 prims/kick=9.00`
+`entryPc: 0008=61683 0040=3981`；`emptyKickPc: 0008=15696`；`[vfunc] taken=1714560 fallback=0`
+→ VU1 空 kick 占 25.6%（全部 pc=0008、regOnly），idle 33.6%；`fallback=0`。候选清理（G2 验证后才谈收益）。
+
+### 2.8 `[dmaaudit]`（末窗）
+
+`window_ms=4138 kicks=6544 ch=[3830,0,0,0,2714,0,0,0] zeroQwc=0 emptyChain(v0=0,v1=0,gif=0) prescan(chains=12,ticks=16753414) gif(submit=10348,bytes=37002208,qw1=660,reject=0) emptyFlush=36 | cum_kicks=216078 cum_gif=344574 cum_gifBytes=1253366528`
+→ 无空 DMA 包（zeroQwc=0/emptyChain=0），gif submit ≈8.7–8.8MB/s，prescan ticks ≈4.5ms/4.1s（0.1%）。
+
+### 2.9 配置漂移问题（必须由总指挥裁定口径）
+
+- `capture_game.ps1` 的 `$baselineEnv`（L138-149）与 `启动游戏_DX11.bat` **都没有** `PS2X_DX11_RUNBATCH=1` / `PS2X_DX11_SKIP_EMPTY=4`；代码里两者默认 = 0（`runBatch_=false` L2008；`skipEmptyMask_=0` L1995）。
+- 结果：本会话前的 `r9_g1_obs`/`r9_g1_obs2`（90s/128s）是在 **runBatch=0、skipEmpty=0**（逐图元 legacy 路径）下跑的 → 不能当 r8 默认基线（任务书 §6 写的是 SKIP_EMPTY=4 RUNBATCH=1）；其上 `runCalls=0 runPrims=0`、`upd 356–397 ms/s` 等数字不可与 r8 基线比。本轮 obs3 用 `-ExtraEnvJson` 显式注入两开关后恢复 runBatch=1（`runCalls=234752 runPrims=9288486`）。
+- 用户正常点 `启动游戏_DX11.bat` 时拿到的仍是 runBatch=0/skipEmpty=0 的配置。
+
+---
+
+## 3. 副总控官对「为什么只有 3 帧」的判断（请总指挥判对/错/漏）
+
+1. **瓶颈在 GS/VIF1 提交 worker 线程，不在 EE 逻辑也不在 VU1**：`[wait]` EE 93–95% 阻塞在 vif1_fence；worker busy 95–97%（idle 0.18s/4.1s）；DMA 无空包；VU1 fallback=0、idle 33.6%；zeroPkt 不占锁。→ 帧率由「GS worker 提交 1 帧所需时间」决定。
+2. **单帧预算（战斗窗，每 present/frame 口径）≈ 440–460ms 的提交线程实测项 + 其余 Present/GPU 等待**：
+   - **W1 GPU/驱动侧（最大）**：每 present ~44,000 次 `DrawInstanced`（avgBatch=1.044，ovl≈97% bbox 全重叠，无法合批）→ `draw` **320–340 ms/帧**（≈7.7µs/draw）；再叠加 GPU 侧 UAV 逐像素 `shade()`+`rmw()`+隐式屏障（r8 探针：去 PS/UAV 付 2.9×）。两者都归 W1「HW_RT 没生效 + 无合批」。
+   - **W2 上传**：`upd` **101–106 ms/帧** = `uploadRunSlots` 58–79ms/帧（66µs/run × 883–1229 runs/帧，`UpdateSubresource` 11.7–15.7MB/帧）+ `slotCb` Map/Unmap 12–15ms/帧（35k–47k 次/帧，13µs/次）+ other 3.6–4.6ms。
+   - **W3 其余**：`push` 15ms/帧、`bind` 1.1–1.5ms/帧；剩 ~250ms/帧尚未在 cyc 段里（present/pullGpu/GPU 排空等待，属 W1 下游）。
+3. **HW_RT M2 作为「打 W1 的主线」目前直接被白名单 0 覆盖卡死**：战斗窗 100% COLCLAMP=1、97% FGE、99.98% ABE(kind1 标准混合)、64% ATE。若照 G0 的「首版白名单」实现（surveySafety 的 `!fge && !colclamp` 等），G3 必重演 M1「0 批量」。
+   → **要 ≥80% 覆盖，白名单必须同时放行：COLCLAMP=1（99.98%，硬件 UNORM 输出天然 clamp，语义安全）、ABE kind1 `Cs*As+Cd*(1-As)`（98.2%，A=0..0x80→saturate(As*255/128)）、FGE 雾（97%，VS 插值 fog 因子 + FOGRGB 混合，无 discard）、ATST=ALWAYS（96.4%，免 discard）；AFAIL/ABE kind2/3、tex 重叠(0.16%)、z32hi(0.03%)、date 等回退 UAV。**
+4. **W2 单独先做也值得**：`runSlots+slotCb ≈ 75–98 ms/帧`，`INST_SLOT=1` 可先拿掉 12–15ms/帧的 35k–47k 次 slotCb Map（需 3× 配对 A/B 验证净收益）；4–8MB `DYNAMIC` 环形 + `WRITE_NO_OVERWRITE` 把 66µs/run×~1000 runs 的 `UpdateSubresource` 压下去；再叠加 B2 的 run 合并（current 39.6→更大）。
+5. **快赢核对**：`zeroPkt=93%` 已证为图像上传（无收益，不做了）；VU1 `emptyKick=25.6%`（regOnly，pc=0008）可作 B3 候选；ATST=NEVER 2.6–2.9%（56k–78k/60帧）可交 B2 免画（但只占 2.6% 图元，收益小）。
+
+---
+
+## 4. 请总指挥裁定（逐条「对/错/修正」）
+
+1. 第 3 节「为什么只有 3 帧」的判断对不对？漏了什么？W1/W2 的拆分数（draw 320–340ms、upd 101–106ms、push 15ms）与主次排序是否认同？
+2. **G1 是否放行 G2**？（G1 必交①覆盖率已实测：W1/W2/W3 全 0%；PSMZ32 高字节 99.97% 干净；AFAIL/ATST 分布已出；② `upd` 分解已出；③ zeroPkt=图像上传已实测；④ 零写冲突设计稿 B1/B2 已出）——还是要求先改白名单 + 重跑一次 SURVEY 再放行？
+3. **HW_RT M2 白名单修正**：是否同意首版放行 `COLCLAMP=1` + `ABE kind1` + `FGE 雾` + `ATST=ALWAYS`（+ 原已放行的 CT32/Z32 高字节干净/无 tex 重叠/无 date 等）？还是先把雾/混合放一放、先做 W2 上传环？
+4. **默认口径**：是否把 `PS2X_DX11_RUNBATCH=1`、`PS2X_DX11_SKIP_EMPTY=4` 写进 `启动游戏_DX11.bat` / `capture_game.ps1` 基线（或直接把代码默认翻 1）？
+5. G2 六子代理任务书（按您 G0 修正 + 本次数据重排）请过目：
+   - B1：R9-2 环形上传（`DYNAMIC` 4–8MB + `WRITE_NO_OVERWRITE`，66µs/run→目标 upd ≤15ms/帧）+ INST_SLOT 3× 配对 A/B；R9-1 HW_RT M2（按您裁定的白名单 + P0 清单：UAV→HW pullGpu 交接、Z24→D32F、ZTST 方向、ABE/ATST、resolve/ring 同步），单 TU 编译。
+   - B2：`gs_frontend.cpp` run 合并（split 原因直方图先量化）+ `PS2X_GS_SPLITDIAG/SKIPDIAG` 实跑数据回填 + ATST=NEVER 免画（小）；不改语义前先出带开关实现。
+   - B3：VU1 `emptyKick` (25.6%, regOnly) 是否可安全早退的依赖论证（有开关 + COMPARE 零差异）；`PS2X_VU1_HIST` 已交付。
+   - B4：`PS2X_STALL_DIAG_FIX` 玩法验证；其它只读。
+   - B5：`r9_ab_matrix.ps1` 3× 配对 + `PS2X_GS_COMPARE=1` 首次实跑核查；SURVEY/addendum。
+   - C1：G2 静态审查（P0 六条逐条）；每 Gate 复核；无实测即 FAIL。
+6. 每步 Gate 机制（子代理每步先问您）：G2a 设计/接口确认 → G2b 单 TU 编译 → G2c C1 静态审查 → G3 总控串行实跑 → G4 终验；每次由子代理把证据（文件:行号 / 编译 exit / 日志原行）发给您判对错，您放行才走下一步。
+
+（副总控官 · 2026-12-17 18:0x JST）
+===== END FILE =====

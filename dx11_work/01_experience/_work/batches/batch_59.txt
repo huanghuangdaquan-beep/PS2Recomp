@@ -1,0 +1,500 @@
+﻿===== FILE: 修复说明.md | Size=20425 | Hash=DF02938915B7 =====
+# 修复说明（PS2 DX11 GS 后端优化参考文档 审校清单）
+
+- 审校对象：`C:\Users\nb\Downloads\ps2_dx11_gs_hw_rt_w2_ringbuffer.md`（只读，未改动）
+- 对照项目：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp`（288KB，只读）及同目录 `gs_frontend.cpp`、`gs_cpu_backend.cpp`、`include\runtime\gs\gs_types.h`
+- 交付修复版：`ps2_dx11_gs_hw_rt_w2_ringbuffer_修复版.md`（错误代码就地改正，行内标注 `[FIX-n]`）
+- 约束遵守：未修改 `ApeEscape3_Recomp` 下任何文件；未执行 git 改状态操作；未构建、未启动游戏；未改动 Downloads 原文件。
+
+## 严重级别定义
+
+- **编译错误**：无法通过编译/链接，或类方法/资源闭环缺失。
+- **逻辑错误**：状态机/控制流判断方向错误，会导致错误路径切换或资源漏绑。
+- **正确性风险**：静态可判定的语义/口径偏差，可能在特定图元/场景下产生错误画面或合批错误。
+- **性能隐患**：资源生命周期/驱动开销风险，未必立即出错但可能引发停顿或数据破坏。
+- **文档表述**：注释/字段/前提说明不准确或缺失，不直接影响编译，但影响落地判断。
+- **[待实测确认]**：静态审查无法在不构建/不运行游戏前提下证实，需回归探针验证的条目。
+
+---
+
+## 逐条修复清单
+
+### FIX-1 — 头文件缺少标准库头（编译错误）
+
+- **原文位置**：第 2 节代码块，`#include` 段（原文第 22–27 行）；`std::memcpy` 见原文第 213 行，`std::min` 见原文第 606 行。
+- **问题描述**：`std::memcpy` 声明于 `<cstring>`，`std::min` 声明于 `<algorithm>`；头文件块未包含，`std::memcpy` 在 `Dx11RingBuffer::AllocateAndCopy` 内直接使用，编译报未声明/找不到 `std::memcpy`。
+- **依据**：C++ 标准库头文件约定；原文第 3 节 cpp 段虽含 `<algorithm>`，但头文件段（第 2 节）独立于 cpp 被包含，不能依赖 cpp 段补头。
+- **修复方式**：头文件块补 `#include <cstring>` 与 `#include <algorithm>`（修复版第 2 节）。
+- **严重级别**：编译错误。
+
+### FIX-2 — `UpdateDrawConstantBuffer` 未闭环、`m_cbRing` 未使用（编译错误/闭环）
+
+- **原文位置**：第 3 节 `OptimizedGsBatcher`，钩子声明原文第 670 行；`m_cbRing` 成员原文第 681 行、初始化第 507 行；调用点原文第 600 行。
+- **问题描述**：`UpdateDrawConstantBuffer(const GsHwDrawCB&)` 仅在类内声明、无定义，链接期符号缺失；`m_cbRing` 在 `Init` 中创建后再未被引用，属于死资源；常量缓冲实际上传路径未落地。
+- **依据**：D3D11 后端现有代码使用 `VSSetConstantBuffers/PSSetConstantBuffers`（项目 `ps2_dx11_gs_backend.cpp` L3462/L3470/L3902）；纯 DX11.0 无 `ConstantBufferOffsetting` 特性时，CB 环形偏移绑定不可用，需专用 CB Map DISCARD/UpdateSubresource 兜底。
+- **修复方式**：在修复版中给出闭环实现：`UpdateDrawConstantBuffer` 经 `m_cbRing.AllocateAndCopy` 分配并同时绑定 VS/PS；注释注明设备不支持 CB 偏移时退回专用 CB 的 Map DISCARD；`m_cbRing` 被真正使用。
+- **严重级别**：编译错误（链接闭环缺失）。
+
+### FIX-3 — RingBuffer 对齐量非 2 的幂，掩码失效（逻辑错误）
+
+- **原文位置**：第 3 节 `FlushHwRtBatch` 顶点环分配调用（原文第 586 行，`alignment = sizeof(GsHwVertex)`）；`AllocateAndCopy` 对齐掩码原文第 200 行。
+- **问题描述**：`sizeof(GsHwVertex)` = 40（pos16 + uv8 + color16），不是 2 的幂；对齐掩码 `(m_offset + alignment - 1) & ~(alignment - 1)` 仅在 `alignment` 为 2 的幂时成立，40 非 2 幂时掩码 `~39 = 0xFFFFFFD8` 不能产出 40 字节对齐偏移，分段边界错乱。
+- **依据**：位掩码对齐的数学前提（2 的幂）；D3D11 顶点缓冲 stride/偏移按字节对齐即可，16B 对齐满足需求。
+- **修复方式**：`AllocateAndCopy` 内对非法/非 2 幂对齐量回退到 16B；调用点显式传 16u。
+- **严重级别**：逻辑错误。
+
+### FIX-4 — 状态对象创建忽略 HRESULT，失败返回空指针（正确性风险）
+
+- **原文位置**：第 3 节 `GetOrCreateBlendState` 原文第 649 行；`GetOrCreateDepthState` 原文第 664 行。
+- **问题描述**：`CreateBlendState`/`CreateDepthStencilState` 返回值未检查；创建失败时 `state` 为空，`state.Get()` 返回空指针，随后 `OMSetBlendState/OMSetDepthStencilState` 绑定空状态，行为未定义。
+- **依据**：D3D11 规范要求检查 `HRESULT` 并在失败时回退默认状态。
+- **修复方式**：两处均改为先取 `HRESULT`，`FAILED` 时返回 `nullptr`，由调用方回退默认状态（修复版注释注明）。
+- **严重级别**：正确性风险。
+
+### FIX-5 — `GsHwDrawCB.invTexSize` 未初始化（正确性风险）
+
+- **原文位置**：第 3 节 `FlushHwRtBatch` 填充 CB 段（原文第 593–599 行）；CB 结构定义原文第 170 行。
+- **问题描述**：`alphaRef/atst/tfx/tcc/doubleSrc/useTexture` 均被赋值，`invTexSize[2]` 保持默认 0；CB 中残留未初始化字段，纹理相关计算（若着色器使用倒数尺寸）结果不可预期。
+- **依据**：D3D11 常量缓冲内容须整体有效；项目 `gs_frontend.cpp` L7721-7722 已有纹理宽高（1 << tw / 1 << th）可用于倒数尺寸。
+- **修复方式**：`GsPrimSubmitInput` 增 `texW/texH` 字段；开批时记录；提交前显式填充 `invTexSize`，无纹理时置 0。
+- **严重级别**：正确性风险。
+
+### FIX-6 — HW_RT→UAV 切换漏调 `TransitionHwRtToUav`（逻辑错误）
+
+- **原文位置**：第 3 节 `SubmitPrimitive` UAV 分支（原文第 518–527 行）。
+- **问题描述**：切换条件为 `!m_pendingVerts.empty() && m_activeKey.path != Uav_Software`：当 `m_pendingVerts` 已空（上一批刚 flush）但 `m_lastExecutedPath` 仍是 HW_RT 时，既不 flush 也不执行 `TransitionHwRtToUav`，直接进入 UAV 软路径，RTV/DSV/HW 混合状态未解绑，UAV 绑定冲突。
+- **依据**：状态机切换应以"上次实际执行路径"为准；项目现有 M1 路径同样区分 HW_RT 与 UAV 的绑定切换（`ps2_dx11_gs_backend.cpp` 路径切换段）。
+- **修复方式**：改为依据 `m_lastExecutedPath != Uav_Software` 判断；pending 非空时先 `FlushHwRtBatch()`，再 `TransitionHwRtToUav()`。
+- **严重级别**：逻辑错误。
+
+### FIX-7 — UAV 路径不回写 `m_lastExecutedPath`（逻辑错误）
+
+- **原文位置**：第 3 节 UAV 分支（原文第 518–527 行）；`m_lastExecutedPath` 成员原文第 694 行。
+- **问题描述**：进入 UAV 路径后未把 `m_lastExecutedPath` 置为 `Uav_Software`；下一次 HW_RT 图元在第 530 行判断 `m_lastExecutedPath == Uav_Software` 时恒为假，`FlushUavFallback/TransitionUavToHwRt` 永不触发，UAV 待提交内容与绑定状态残留。
+- **依据**：状态机一致性要求每次路径执行后回写当前路径；`m_lastExecutedPath` 初始值 `HwRt_EarlyZ` 也说明该字段本应承担"上次执行路径"语义。
+- **修复方式**：UAV 分支 `SubmitToUavFallback(in)` 之后显式 `m_lastExecutedPath = Uav_Software`。
+- **严重级别**：逻辑错误。
+
+### FIX-8 — 准入漏斗遗漏多项拒绝条件（正确性风险）
+
+- **原文位置**：第 3 节 `EvaluateHwRtPath`（原文第 442–492 行）。
+- **问题描述**：漏斗仅核对 COLCLAMP、DATE、ATST/AFAIL、混合白名单与深度映射；未拒绝 PABE、FBA、FGE(FOG)、DTHE、非常规帧缓冲 PSM、TEX-FB/TEX-Z 页重叠、非法裁剪盒。这些图元在 CPU/UAV 路径才有正确处理，误入硬件光栅会产生错误画面。
+- **依据**：项目 `surveySafety`（`ps2_dx11_gs_backend.cpp` L568-572）拒绝 `date/pabe/fba/dthe/fbmsk/scissorBad/texCfgBad`；M1 `hwEvaluate`（L637-657）拒绝 pabe/fba/ate/fge/dthe/colclamp/fbmsk/texPsm；`surveyW2`（L595-602）另检查 `texFbOvl/texZOvl/texCfgBad` 与帧缓冲 PSM（`fbpsm==0`、`zpsm∈{48,49}`）。
+- **修复方式**：在漏斗中补上述拒绝分支；`GsPrimSubmitInput` 补齐对应字段（见 FIX-18）。
+- **严重级别**：正确性风险。
+
+### FIX-9 — `texCacheKey` 未纳入 CLUT slot/失效序号（正确性风险）
+
+- **原文位置**：第 3 节 `SubmitPrimitive` 键构建（原文第 544 行）。
+- **问题描述**：`texCacheKey = tex0Reg & 0x3FFF...` 只编码 TEX0 地址/PSM/CLUT 地址位；CLUT 表内容在两次图元之间被刷新（项目 `clutChanged_` 路径，`ps2_dx11_gs_backend.cpp` L2288/L2299/L2334）后，键不变，已刷新 CLUT 的图元会与旧 CLUT 图元错误合批到同一 Draw。
+- **依据**：项目合批签名已把 `CLUTSLOT` 纳入（`ps2_dx11_gs_backend.cpp` L3233 `tmpl[CLUTSLOT]`）；`gs_frontend.cpp` L2845 按 `tbp0/tbw/psm/tw/th/cpsm/csa` 记录 CLUT 关联。
+- **修复方式**：键值混入 `clutSlot` 与 `clutVersion`（失效序号）；输入结构补两字段。
+- **严重级别**：正确性风险。
+
+### FIX-10 — RingBuffer 生命周期无 fence/Query 跟踪（正确性风险/性能隐患）
+
+- **原文位置**：第 2 节 `Dx11RingBuffer::ResetFrame`（原文第 221–223 行）、`AllocateAndCopy` 回绕分支（原文第 203–206 行）。
+- **问题描述**：`ResetFrame` 为空、注释称"跨帧继续利用环空间"；但 D3D11 `MAP_WRITE_DISCARD` 会重命名整段资源、`MAP_WRITE_NO_OVERWRITE` 要求该区间不被 GPU 占用。未做 fence/Query 跟踪时，回绕 DISCARD 可能让仍在排队的 Draw 引用旧数据，NO_OVERWRITE 覆盖仍在被读取的旧区间，构成数据破坏；项目现有 CB 路径使用 WRITE_DISCARD 重命名（L3493-3494 注释），与无 fence 环形复用不是一回事。
+- **依据**：D3D11 映射规则：`D3D11_MAP_WRITE_NO_OVERWRITE` 不得覆盖 GPU 正在使用的资源；`D3D11_MAP_WRITE_DISCARD` 丢弃整个资源内容，旧绑定需确保已完成。
+- **修复方式**：修复版 `ResetFrame` 改为 `m_offset=0` 并注明生命周期约束；在未实现 fence/Query 前，保守做法为每帧 DISCARD 重置，不跨帧复用环形空间；待实测确认 fence 方案后再开环复用。
+- **严重级别**：正确性风险 + 性能隐患。
+
+### FIX-11 — FIX 因子归一化核对（文档表述，核对无误）
+
+- **原文位置**：第 3 节 `mapFactor` FIX 分支（原文第 319–327 行）；BlendFactor 计算原文第 606 行。
+- **问题描述**：需确认 FIX 归一化口径与 PS2 `>>7`（/128）一致；`FIX>0x80` 回退、`FIX=0x80` 边界是否正确。
+- **依据**：PS2 混合公式 `(A-B)*C>>7`，C=FIX 时除以 128（`ps2tek`/项目 `gs_cpu_backend.cpp` L2105-2107 与 `ps2_dx11_gs_backend.cpp` L342 注释）；`0x80=128` 对应 1.0；D3D11 `BlendFactor` 仅支持 [0,1]。
+- **修复方式**：核对结论：`FIX/128.0f` 口径正确，`FIX>0x80` 回退 UAV 正确，`FIX=0x80→1.0` 边界正确；修复版仅补注释，不改逻辑。
+- **严重级别**：文档表述（核对无误项）。
+
+### FIX-12 — INV_SRC_ALPHA 与翻倍 alpha 共存的口径偏差（正确性风险，待实测确认）
+
+- **原文位置**：第 3 节 `mapFactor`（原文第 309–312 行）；第 4 节 `PS_HwRt_AlphaTest` 翻倍段（原文第 807–809 行）。
+- **问题描述**：`srcAlphaDoubled=1` 时 PS 输出 alpha 为 `2*a/255`；白名单 1/2 同时使用 `SRC_ALPHA` 与 `INV_SRC_ALPHA`，D3D11 的 `INV_SRC_ALPHA = 1 - 输出alpha`，即按翻倍后的值求逆，得到 `1 - 2a/255`，与 PS2 的 `1 - As/128` 存在偏差（非线性对应）。
+- **依据**：D3D11 blend factor 定义；PS2 As 以 /128 进入混合。该偏差在半透明叠加场景下表现为目标侧权重偏移。
+- **修复方式**：修复版在混合映射与 AlphaTest PS 两处加注释标注；列入 5.1 回归项，半透明叠加画面比对后决定是否需要双 alpha 口径（顶点侧保留未翻倍 alpha 供 INV 因子使用）。
+- **严重级别**：正确性风险 **[待实测确认]**。
+
+### FIX-13 — ZTST→D3D11 比较方向依赖反深度前提（正确性风险，待实测确认）
+
+- **原文位置**：第 3 节深度映射 switch（原文第 476–482 行）。
+- **问题描述**：PS2 Z 越大越近；文档假设"已映射到 DX11 0..1 反向深度"，将 ZTST 2 映射 `GREATER_EQUAL`、3 映射 `GREATER`。若后端实际未做反向深度，比较方向应反转为 `LESS/LEQUAL`，深度剔除方向错误。
+- **依据**：PS2 TEST.ZTST 定义（2=GEQUAL `Zs>=Zd`，3=GREATER `Zs>Zd`）；项目 M1 仅放行 `ZTST=ALWAYS(1)`（`ps2_dx11_gs_backend.cpp` L635/L3599/L4055），无既有硬件映射可对照。
+- **修复方式**：修复版补前提注释；列入待实测确认项，按后端实际深度约定核对比较函数。
+- **严重级别**：正确性风险 **[待实测确认]**。
+
+### FIX-14 — VS 丢弃 `invW(Q)`，透视校正未处理（正确性风险，待实测确认）
+
+- **原文位置**：第 4 节 `VS_HwRt`（原文第 739–745 行）；C++ 顶点注释 `pos[3]=invW(1/Q)`（原文第 158 行）。
+- **问题描述**：VS 输出 `o.pos = float4(input.pos.xyz, 1.0f)`，丢弃 `pos[3]`（Q/invW），未做齐次除法；若上游顶点携带透视 Q，透视校正插值与裁剪 w 不正确。
+- **依据**：D3D 光栅化要求 clip 位置 w 为透视 Q；项目顶点域由 VU/VIF 给出（`GSVertex.q`，`gs_types.h` L112）。
+- **修复方式**：修复版 VS 处加注释与候选改法（`pos.xyz / pos.w`）；列入待实测确认项，确认上游是否已是 NDC（w=1）。
+- **严重级别**：正确性风险 **[待实测确认]**。
+
+### FIX-15 — TEX1 线性过滤仅取 bit5，遗漏 mmin 位；字段名注释不准（正确性风险，待实测确认）
+
+- **原文位置**：第 3 节 `key.linearFilter`（原文第 545 行）。
+- **问题描述**：文档按 `(tex1>>5)&1` 取线性过滤；位号 5 与项目一致，但项目另综合 mmin（bits 6–8）：`mmag=bit5; mmin=bits6-8; linearFilter = mmag!=0 || mmin==1 || (mmin&4)!=0`（`gs_frontend.cpp` L7724-7726）。仅取 bit5 会漏掉 mmin 过滤组合；注释把 bit5 称为"LCM"，字段名不准确。
+- **依据**：`gs_frontend.cpp` L7724-7726；TEX1 位域见 GS Manual / ps2tek。
+- **修复方式**：修复版补注释说明 bit5 口径与 mmin 遗漏；列入待实测确认项，必要时按项目口径并入 mmin 判断。
+- **严重级别**：正确性风险 **[待实测确认]**。
+
+### FIX-16 — HIGHLIGHT/HIGHLIGHT2 叠加项归一化口径偏差（正确性风险，待实测确认）
+
+- **原文位置**：第 4 节 `ComputeGsColor` HIGHLIGHT/HIGHLIGHT2 分支（原文第 760–766 行）。
+- **问题描述**：项目在 8-bit 域计算 `((tex*vtx)>>7)+vtx.a`，即加的是未归一化的顶点 alpha；文档在 float 域加归一化 `c.a`（`c.rgb*2 + c.a`），高亮叠加亮度幅度口径不同。
+- **依据**：项目 HLSL 参考实现 `ps2_dx11_gs_backend.cpp` L1091-1097（`(tex.r*vtx.r)>>7 + vtx.a`，alpha 为 `tex.a+vtx.a`）。
+- **修复方式**：修复版加注释标注口径差异；列入待实测确认项，高亮叠加场景画面比对后统一归一化口径。
+- **严重级别**：正确性风险 **[待实测确认]**。
+
+### FIX-17 — Alpha 通道混合状态默认假设未注明（文档表述）
+
+- **原文位置**：第 3 节 `GetOrCreateBlendState`（原文第 643–645 行）。
+- **问题描述**：`SrcBlendAlpha=ONE / DestBlendAlpha=ZERO / BlendOpAlpha=ADD` 为固定默认值，但未说明 PS2 混合公式仅作用于 RGB、Alpha 通道按 FBMSK/TEXA/FBA 写入；目标 RT 为 CT24 时无 Alpha 通道。
+- **依据**：PS2 混合公式 `Cout=((A-B)*C)>>7+D` 作用于颜色分量；项目目标帧缓冲基准为 PSMCT32（`fbpsm==0`）。
+- **修复方式**：修复版补注释注明该默认假设；如需保留目标 Alpha，再按 FBMSK/TEXA 另行处理。
+- **严重级别**：文档表述。
+
+### FIX-18 — `GsPrimSubmitInput` 缺少漏斗判定字段（文档表述）
+
+- **原文位置**：第 2 节 `GsPrimSubmitInput`（原文第 237–251 行）。
+- **问题描述**：结构仅含 abe/tme/alpha/test/colclamp/zbuf/frame/tex0/tex1/bbox；FIX-8 所需 pabe/fba/fge/dthe/framePsm/clutSlot/clutVersion/texW/texH/texFbOverlap/texZOverlap/scissorBad 均无来源字段。
+- **依据**：项目 `SurveyFeat` 字段（`ps2_dx11_gs_backend.cpp` L330-337）与 `GSDrawState` 快照。
+- **修复方式**：修复版结构补齐上述字段；与 FIX-5/FIX-8/FIX-9 配套。
+- **严重级别**：文档表述（落地必备）。
+
+### FIX-19 — 寄存器位域解码方向核对（文档表述，核对无误项）
+
+- **原文位置**：第 2 节 `GsAlphaReg`/`GsTestReg`/`IsColClampEnabled`/FRAME/ZBUF/TEX0 解码（原文第 37–82 行、第 473/486/541/542/544/564/565 行）。
+- **问题描述**：逐条核对位域位置与方向，确认是否与项目及 GS Manual 一致。
+- **核对结论与依据**：
+  - ALPHA：A bits0-1、B bits2-3、C bits4-5、D bits6-7、FIX bits32-39 —— 与项目 `ps2_dx11_gs_backend.cpp` L387-390 一致。
+  - TEST：ATE bit0、ATST bits1-3、AREF bits4-11、AFAIL bits12-13、DATE bit14、DATM bit15、ZTE bit16、ZTST bits17-18 —— 与 `gs_frontend.cpp` L166-168、`ps2_dx11_gs_backend.cpp` L356-362/L375 一致。
+  - TEX0：TCC bit34、TFX bits35-36 —— 与 `gs_frontend.cpp` L7048-7049 一致。
+  - COLCLAMP：bit0，1=CLAMP（饱和）、0=MASK（mod 256）—— 与 GS Manual / ps2tek 及项目 L546 注释一致；文档原注释方向正确。
+  - FBMSK：bits32-63，位=1 屏蔽、位=0 允许写；文档代码 `mR==0x00 → RED 写使能` 方向正确 —— 与 `gs_cpu_backend.cpp` L2126 `pixel=(pixel&~fbmsk)|(fbrgba&fbmsk)` 一致。
+  - ZMSK：ZBUF bit32，1=不更新 Z —— 与 `ps2_dx11_gs_backend.cpp` L358、`gs_cpu_backend.cpp` L5533 一致。
+  - FBP/ZBP：bits0-8（0x1FF）—— 与 `gs_frontend.cpp` L1548/L3011 一致。
+- **修复方式**：无需改正；修复版仅补核对注释留痕。
+- **严重级别**：文档表述（核对无误项）。
+
+### FIX-20 — 合批键比较条件注释（文档表述）
+
+- **原文位置**：第 2 节 `HwRtPipelineKey::operator==`（原文第 140–150 行）。
+- **问题描述**：`atst/aref` 仅在 `HwRt_AlphaTest` 路径比较，`EarlyZ/UAV` 路径不参与；原代码正确但缺设计说明，易被误改为全路径比较。
+- **依据**：ATST/AREF 只影响 AlphaTest 路径的 PS 内 clip 判定；EarlyZ 无 discard，UAV 走软路径。
+- **修复方式**：补行内注释说明条件比较意图；代码不变。
+- **严重级别**：文档表述。
+
+---
+
+## 附：核对无误、无需改动的要点
+
+1. 混合白名单 1–7 的公式与 D3D11 `BlendOp` 映射逐一复核通过：
+   - 白名单 1 `(Cs-Cd)*As+Cd` → `SRC_ALPHA/INV_SRC_ALPHA/ADD`；
+   - 白名单 2 `(Cd-Cs)*As+Cs` → `INV_SRC_ALPHA/SRC_ALPHA/ADD`；
+   - 白名单 3 `Cs*As+Cd` → `SRC_ALPHA/ONE/ADD`；
+   - 白名单 4 `Cd-Cs*As` → `SRC_ALPHA/ONE/REV_SUBTRACT`；
+   - 白名单 5 `Cs*As-Cd*As` → `SRC_ALPHA/SRC_ALPHA/SUBTRACT`；
+   - 白名单 6 `Cs*As` → `SRC_ALPHA/ZERO/ADD`；
+   - 白名单 7 `A==B` 退化输出 D，D=0/1/2 分别映射直通/保留/清零。
+2. HLSL cbuffer 与 C++ `GsHwDrawCB` 字段顺序/尺寸一致：4+4+4+4+4+4+8=32B，满足 16B 对齐；`float2 g_invTexSize` 偏移 24，packing 正确。
+3. ATST 七种比较（LESS/LEQUAL/EQUAL/GEQUAL/GREATER/NOTEQUAL/NEVER/ALWAYS）与 PS2 顺序一致；AREF 按 /255 归一化、测试在翻倍之前进行，口径正确（偏差见 FIX-12）。
+4. `[earlydepthstencil]` 仅用于无 discard 的 EarlyZ PS；AlphaTest PS 不加该属性，用法正确。
+5. `EvaluateHwRtPath` 中 `ATE=1 且 ATST=ALWAYS(1)` 不论 AFAIL 直通的规则，与项目 `surveyAtstRule`（`ps2_dx11_gs_backend.cpp` L552-563）G1.5 裁决一致。
+
+## 待实测确认项汇总（不可在静态审查中闭环）
+
+FIX-12（INV_SRC_ALPHA 翻倍偏差）、FIX-13（深度比较方向）、FIX-14（VS 齐次除法）、FIX-15（mmin 过滤遗漏）、FIX-16（HIGHLIGHT 归一化口径）。另：FIX-10 的 fence 方案选型、FIX-8 中帧缓冲/Z 缓冲 PSM 白名单的完整取值（项目基准 `fbpsm==0`、`zpsm∈{48,49}`）需接入时按设备支持度再核对。
+
+===== END FILE =====
+===== FILE: 亚洲版适配与构建技术文档.md | Size=20464 | Hash=6813A2B79F26 =====
+# 《捉猴3》(Ape Escape 3) PS2 静态重编译 · 亚洲版适配与构建技术文档
+
+> 项目：https://github.com/Yuukii-i/ApeEscape3_Recomp
+> 适配目标：亚洲版镜像 `Zhuo Hou La 3 (Asia).iso`（ELF：`SCAJ_201.44`，6,157,436 字节，sha1 `fcb0ba53947eddf35ffeb2d17cce41360da7d4e7`，entry `0x00100134`）
+> 机器：Intel Core i3-4170（2C/4T）+ 12 GB RAM + Intel HD 4400，Windows 10，无管理员权限
+> 日期：2026-12-15 / 12-16（UTC-7）
+
+---
+
+## 0. 任务目标与完成状态
+
+| # | 目标 | 状态 |
+|---|------|------|
+| 1 | 下载并部署 ApeEscape3_Recomp（克隆、工具链、构建环境） | ✅ 完成 |
+| 2 | 修改代码支持亚洲版（SCAJ_201.44）| ✅ 代码完成（映射表 + 运行时门控），编译/实测见 §8/§9 |
+| 3 | 查看重新编译代码、加新代码优化项目速度 | ✅ PERF-GG1 两热点函数已映射为亚洲版加速；补丁流水线全量校验 |
+| 4 | 全套编译压缩到 2 小时内 | ✅ 实测见 §8 |
+
+---
+
+## 1. 仓库与工具链部署
+
+### 1.1 仓库
+- `git clone --recursive`（Git 2.52，走官方 GitHub 直连；**gh-proxy 代理会 429，勿用**）。
+- 子模块 `PS2Recomp` 指向 ran-j/PS2Recomp 的 fork，内含 `ps2xRecomp`（代码生成器）与 `ps2xRuntime`（运行时/解释器/GS 渲染）。
+- 产物链：`ps2_analyzer`（ELF 静态分析，产出 config TOML）→ `ps2_recomp`（按 config 把每个机器码函数翻译成 C++）→ `ps2EntryRunner`（链接 recomp_source + ps2xRuntime 的最终 exe）。
+
+### 1.2 构建工具链（全部免管理员）
+| 组件 | 版本/来源 | 说明 |
+|------|-----------|------|
+| Visual Studio 2022 BuildTools | 17.x，MSVC 14.44.35207 | 已装于系统，`vcvars64` 可用 |
+| Windows SDK | 10.0.22621.0 | 系统自带 |
+| CMake | 4.5.1（pip `cmake`） | |
+| Ninja | pip `ninja` | CMake 生成器 |
+| Python | 沙箱自带 base | 脚本驱动 |
+| Vulkan SDK | **源码自建最小版** `C:\Tools\vulkan-sdk` | 官方安装器无管理员权限必回滚；自建 = Headers 1.4.370 + Loader（vulkan-1.dll/lib）+ glslc（MSYS2 shaderc）。失败路径：中科大 MSYS2 镜像 403、repo.msys2.org 重定向死循环 |
+
+构建环境封装：`build_helpers\run_in_vs.bat`（vcvars64 + 手动补 INCLUDE/LIB/PATH + `VULKAN_SDK=C:\Tools\vulkan-sdk`）。**所有 MSVC/CMake 命令必须经它包裹**，否则 cl/link 找不到环境。
+
+### 1.3 首次构建产物（工具链验证阶段）
+- `ps2_recomp.exe`、`ps2_analyzer.exe`、`ps2_runtime.lib`（368 MB）、55 个 `.spv` 着色器、游戏 CMake Release 配置。
+
+---
+
+## 2. 亚洲版镜像分析
+
+### 2.1 ISO/ELF
+- ISO 2,207,350,784 字节；`SYSTEM.CNF`：`BOOT2 = cdrom0:\SCAJ_201.44;1`，`VER 1.02`，NTSC。
+- ELF 入口 `0x00100134` 与美版 SCUS_975.01 相同（同源构建，代码布局是**分段常量平移**）。
+- **磁盘上不存在美版 SCUS_975.01**（全盘搜索无果），仓库补丁全部以美版地址硬编码 → 适配核心 = 建立 US→ASIA 映射 + 版本门控。
+
+### 2.2 段布局对比（美版数据来自 NOTES.md 142-164 行）
+| 段 | 亚洲版 (SCAJ) | 美版 (SCUS) | 结论 |
+|----|---------------|-------------|------|
+| .text | 0x100000–0x61AF37 | 0x100000–0x628257（5,407,320B）| 分段平移 |
+| .vutext | 0x61AF40–0x62133F（25,600B）| — | 亚洲版有独立 VU 微码段 |
+| .data | 0x621680–0x6681DF（289,632B）| 0x62E980–0x6B7F8F（562,704B）| **美版大 273 KB** |
+| .rodata | 0x668200–0x6DB46F（471,664B）| 0x6B8000–0x72C03F | 非均匀 |
+| .sdata | 0x6DB480–0x6DB9CF | 0x72C080–0x72C5CF | |
+| .sbss | 0x6DBA00–0x6DCA3B | 0x72C600–0x72D663 | |
+| .bss | 0x6DCA80–0x72107F | 0x72D680–0x77290F（283,280B）| |
+
+**关键结论**：代码段可按分段 delta 映射；**数据段非均匀平移（美版 .data 多出 273 KB），数据地址只能逐条抽取验证，绝不可整体加偏移**。
+
+---
+
+## 3. US→ASIA 地址映射体系
+
+### 3.1 SDK stub 对齐（compare_configs.py）
+- 两版 config 各约 590 条命名 stub + ~4,520 条 bare `sub_` 条目。
+- stub **名字集合完全一致**（558 名，无一方独有，仅 `_InitSys` 数量 2 vs 3）→ 按名对齐 589 对。
+
+### 3.2 分段 delta profile（US − ASIA）
+| 代码区间 | Δ (US−ASIA) | 锚点数 |
+|----------|-------------|--------|
+| 0x168000 区 | 0xE260 | stub |
+| 0x200000 区 | 0x37C0 | stub |
+| 0x280000 区 | 0x4EA4 | stub |
+| 0x3B8–0x3C0000 | 0x73A8 | 47 |
+| 0x400–0x428000 | 0x76F0 | ~253 |
+| 0x430–0x440000 | 0x7700 | ~155（0x430000 段 0x76F0/0x7700 混合）|
+
+### 3.3 函数级全量对齐（align_functions.py）
+- difflib 按函数大小序列对齐：US 5,055 / ASIA 5,051 起点，**对齐 4,479 对（88.6%）**。
+- 589 个同名 stub 锚点交叉验证：agree 585 / disagree 2（`_InitSys` 多实例配对噪声）/ unmapped 2。
+- 产物：`build_helpers\us_to_asia_map.txt`（4,479 行）。
+
+### 3.4 关键 override 地址映射（ae3_map 已收录，全部经反汇编核对）
+| 美版 | 亚洲版 | 语义/验证 |
+|------|--------|-----------|
+| 0x3703D4 | 0x369248 | SoundGroup2 就绪检查（强制返回 0 补丁点）|
+| 0x3DF928 | 0x3D8238 | UTF-8 3 字节校验（0xEF/0xBF/0xE0/0xED 立即数比对一致）|
+| 0x3DFA08 | 0x3D8318 | UTF-8 4 字节校验（0xF0/0xF4 一致）|
+| 0x3DF4B8 | 0x3D7DC8 | 出口尾调用桩（sp+=16）|
+| 0x3DF6F8 | 0x3D8008 | return-0 桩（反汇编即 `jr ra; v0=0`）|
+| 0x3DF700 | 0x3D8010 | v0=-1 + 回调指针写入桩；**常量闭环验证**：该处写入的常量美版为 0x3DF6F8、亚洲版为 0x3D8008（自洽）|
+| 0x3AB9F0 | 0x3A4648 | PERF-GG1 16B 条件拷贝（a2<<4、a1+=a2 结构一致；浮点常量 0x720240→**0x6DF6C0**）|
+| 0x57F2A0 | 0x57387C | PERF-GG1 环形缓冲 push（索引 0x696E88→0x647348、基址 0x696D88→0x647248、t3 0x690000→0x640000、步长 8、容量 32，逐字段一致）|
+
+**无法映射**（enclosing 函数本身未对齐，相关美版补丁仅美版启用）：`0x49EAA8–0x49EAC4` 簇（0x4973A8 处反汇编为无关链表函数，猜测地址证伪）、`0x1E39D4`、`0x1DF85C`、`0x36EDAC`。
+
+备用映射（未启用）：0x3B45E8→0x3AD240、0x3B7798→0x3B03F0、0x508D94→0x4FE400、0x441F40→0x43A840、0x441F70→0x43A870、0x3A02D8→0x398F8C、0x3A05D0→0x399284、0x3A0670→0x399324、0x3AFDD8→0x3A8A30、0x3AFE58→0x3A8AB0、0x3B5890→0x3AE4E8、0x3BA7D8→0x3B3430、0x36E05C→0x366EBC。
+
+### 3.5 RPC 层数据结构映射（scan_addrs.py 扫 lui/addiu 重建绝对地址）
+- file3 实例1：美版基址 0x771B88 → 亚洲版 **0x720000**（槽位 +0x34=0x720034；槽计数 +0x30=0x720030）。RPC.cpp 内 8 处 `0x771BB8` 统一改走 `ae3MapData(0x771BB8)` → 0x720030。
+- IOP sreg 镜像块：0x76A6C0 → **0x6DB8C0**（暂定映射，依据 sg2 区域扫描；提供逃生口环境变量 `PS2X_SREG_MIRROR=0x...` 覆盖）。
+- RPC.cpp 的 `s_dbc*` 静态初值（0x784Dxx 等）运行时会被 `s_dbcWorkAddr = workAddr` 等赋值覆盖，美版初值无害。
+
+### 3.6 反汇编验证工具
+- `build_helpers\mips_check.py 0xADDR ...`：直接解 SCAJ_201.44 指令流（自研 MIPS 解码），全部关键映射逐条核对。
+- `build_helpers\scan_addrs.py <start>-<end>`：扫 lui/ori/addiu 重建绝对地址引用。
+- `build_helpers\align_functions.py` / `compare_configs.py`：映射生成与 stub 对齐。
+
+---
+
+## 4. 运行时版本适配代码（源码修改清单）
+
+### 4.1 新增 `PS2Recomp\ps2xRuntime\src\lib\ae3_version_map.h`
+- `g_ae3AsiaBuild` 全局开关（ELF 装载时写入）+ `ae3IsUs()`。
+- `ae3MapCode()` 8 条（§3.4 表）、`ae3MapData()` 6 条（§3.5）。
+- `ae3SregMirrorAddr()`：环境变量 `PS2X_SREG_MIRROR` 优先，否则取映射值。
+- **纯 ASCII**（见 §7.2 编码问题）。
+
+### 4.2 `ps2_runtime.cpp`（约 20 处）
+- ELF 装载路径识别亚洲版：文件名含 `SCAJ` **或** 文件大小 == 6,157,436 字节，打日志 `[AE3-ASIA] Asia build detected`。
+- PERF-GG1 两函数替换（0x3AB9F0/0x57F2A0）改走 `ae3MapCode()` + 映射后的数据常量（§3.4）→ **亚洲版同样享受热点加速**。
+- 六个行为补丁（0x3703D4/0x3DF928/0x3DFA08/0x3DF4B8/0x3DF6F8/0x3DF700）改走 `ae3MapCode()`；0x3DF6F8 常量嵌入处 4 处同步重映射。
+- **美版专属补丁全部 `ae3IsUs()` 门控（亚洲版不装）**：ee_gfx_decomp 安装（~49K 行手工反编译、美版地址硬编码）、FreeCam、SCN5 阴影跳过、UI5/UI4、DevConsole、0x408E90 电影结束检查（vtable 0x6adfa8）、0x49E 四连微函数、0x1E39D4 颜色解包、全部探针（Bt/Bu/Bv/Bz/Cb/Cc/Br + INSTALL_STATENESS_PROBE 十余处 + installBrProbe 25+ 处）。
+
+### 4.3 `RPC.cpp`
+- 8 处 0x771BB8 → `ae3MapData()`；sreg 镜像走 `ae3SregMirrorAddr()`；include `ae3_version_map.h`。
+
+---
+
+## 5. 代码生成与补丁流水线
+
+### 5.1 生成
+- `config.toml`：`input="SCAJ_201.44"`、`output="recomp_source"`，5,613 条 quoted 条目全保留（美版原件备份 `config_us.toml.bak`）。
+- `ps2_recomp.exe config.toml` → **23,243 个 .cpp**（文件名以亚洲版地址命名，最大 `sub_0061AF14` 与 .text 边界吻合；日志仅 JR/JALR 回退告警，正常）。
+
+### 5.2 补丁链实测结果（8 步）
+| 步骤 | 脚本 | 结果 | 说明 |
+|------|------|------|------|
+| 1 | fix_vu0_flags | ✅ 已打（多文件：sub_002358B8 3 ops、sub_002CFA1C 29 ops 等）| VU0 标志位 |
+| 2 | fix_sqrt_s | 0 站点 | **生成器已修复**：抽样 `ctx->f[1]=FPU_SQRT_S(ctx->f[1])`（fd=ft 正确形），f0 形为合法 `sqrt.s f0,f0` |
+| 3 | fix_vu0_q | 0 站点 | 旧字面量已不存在（生成器已走 helper）|
+| 4 | fix_vu0_r | 0 站点 | vrnext 站点已是 `ps2x_vu0_rnext(ctx)` + blendv 写回（正确形）|
+| 5 | fix_delay_slots | 首站点已打（sub_001000A0），其余 8 站点美版文件名崩溃 → 改用 `fix_delay_slots_asia.py`（正则锚点全库扫描、幂等）→ **done 0**：亚洲版函数边界不同，同 bug 站点不存在；抽样验证亚洲版 delay slot 已正确内联（`ctx->pc=...; WRITE128(...)`）|
+| 6 | fix_branch_s64 | **--apply 后 0 替换** | 生成器已用 GPR_S64（2,222 文件 `branch_taken_ = (GPR_S64...)`，S32 形 0 处）|
+| 7 | fix_hidden_entries | ✅ 348 文件、1,608 处隐藏入口注册 | ELF 数据引用自动检测（地址无关）|
+| 8 | fix_hidden_entries --addrs tools\hidden_entries_asia.txt --split-returns | ✅ 5 处注册 | 6 条重映射地址（0x5576AC→0x54BFD0、0x580190→0x57476C、0x582AE4→0x577024、0x599E4C→0x58E3B0、0x59A188→0x58E6EC、0x5AE620→0x5A2A60）|
+
+> 结论：当前 ps2_recomp 生成器已内置 C315/C317/C320/C329-部分/FIX-B64 修复；旧补丁脚本的 0 站点是**生成器已修复的证据**（逐一抽样比对过生成形态），非漏打。
+
+### 5.3 生成代码质量抽查
+- vrnext：`{ __m128 res = _mm_set1_ps(ps2x_vu0_rnext(ctx)); ... ctx->vu0_vf[n] = _mm_blendv_ps(...); }`（目标寄存器正确写回）。
+- delay slot：分支后紧跟 `ctx->pc=...; <delay op>`。
+- 64 位符号分支：`branch_taken_0x... = (GPR_S64(ctx, r) <op> 0)`。
+
+---
+
+## 6. 生成代码使用的 VU0 helper（新发现）
+
+生成代码共引用 7 个 `ps2x_vu0_*` helper：
+| 调用形态 | 出现次数 | 语义（定义于 ps2_runtime.cpp 7366-7632）|
+|----------|----------|------|
+| `ps2x_vu0_rsqrt(fs, ft)` | 761 | VU `vrsqrt`：Q = 1/sqrt(fs/ft) 硬件语义 |
+| `ps2x_vu0_flags(ctx, res, mask)` | 240 | VU0 标志位更新 |
+| `ps2x_vu0_rnext(ctx)` | 159 | `vrnext` 随机数 |
+| `ps2x_vu0_div(fs, ft)` | 14 | `vdiv` 硬件除零语义 |
+| `ps2x_vu0_rinit(ctx, fs)` | 3 | `vrinit` |
+| `ps2x_vu0_rget(ctx)` | 3 | `vrget` |
+| `ps2x_vu0_sqrt(ft)` | 2 | `vsqrt` |
+
+---
+
+## 7. 构建期问题与修复记录
+
+### 7.1 `ps2x_vu0_rsqrt` 找不到标识符（C3861）
+- 原因：生成代码直接调用 7 个 `extern "C"` helper，但 `ps2_runtime.h` 没有声明（`ee_gfx_decomp.cpp` 是自己重新声明的，recomp_source 没有）。
+- 修复：在 `PS2Recomp\ps2xRuntime\include\ps2_runtime.h` 末尾补 7 个 helper 的 `extern "C"` 声明块（签名与 ps2_runtime.cpp 定义一致）。
+
+### 7.2 CP936/UTF-8 编码（C4819 / C2447）
+- 现象：新写的中文注释文件在 MSVC 默认代码页 936 下报 C4819，`ae3_version_map.h` 更触发 C2447 解析错乱（`"{" 缺少函数标题`）。
+- 修复：`ae3_version_map.h` 重写为纯 ASCII；`ps2_runtime.cpp` / `RPC.cpp` 内所有 AE3-ASIA 中文注释经 `build_helpers\ascii_fix.py` 替换为英文，两文件非 ASCII 行清零。
+
+---
+
+## 8. 编译提速与 2 小时目标（实测记录）
+
+### 8.1 MSVC 管线的实测瓶颈（为什么裸 MSVC 不可能 2 小时）
+- 基准：Ninja + MSVC 14.44，Release `/O2 /arch:AVX2`，unity batch 32（726 条边）→ 776 条边。
+- 单个 unity 批（32 个生成文件）实测 3.3 s ~ 25.8 s（批间差异大，含巨型函数的批近 1 分钟）；平均约 37 s CPU/批 → 全量 ≈ **8 CPU 小时**。
+- 瓶颈定位（性能计数器实测）：CPU 100%（2.34 核有效）、磁盘队列 0、Defender 0 → 纯 CPU 受限。每文件编译成本约 1.2 s，且 **/O1 与 unity 批加大（32→256）都几乎不降低每文件成本**——热点是 VU/SSE 宏展开与 intrinsic 降级，头解析占比可忽略（PCH 无收益）。
+- 结论：i3-4170（2C/4T）上 MSVC 全量 ≈ 3.5 h，**2 小时目标在 MSVC 下不可达**。
+
+### 8.2 项目自带的 clang-cl 快速管线（PERF-IV，最终采用）
+项目源码内预留了 clang-cl 并行管线（`tools/build_clang_recomp.bat` + `tools/clang_recomp/CMakeLists.txt` + 根 CMake `RECOMP_CLANG_LIB`），作者原意即为解决 MSVC 编译慢：
+- `tools/clang_recomp` 独立把 `recomp_source` 编成静态库 `recomp_source_clang.lib`（自带 `clang_abi_fix.h` 强制包含、`-ffp-contract=off` 保证 guest FPU 逐操作舍入语义、`/MD` 与主树一致）。
+- 主树 `-DRECOMP_CLANG_LIB=<lib>` 后**完全跳过 recomp_source 的 MSVC 重编译**，只编运行时 + 链接。
+
+落地步骤（本机）：
+1. 下载 LLVM 19.1.7 官方 `clang+llvm-19.1.7-x86_64-pc-windows-msvc.tar.xz`（806 MB，GitHub 直连 40 KB/s 被限速，改走 ghfast.top 镜像 ≈ 1.8 MB/s，6 分钟）。
+2. 解压到 `C:\Tools\llvm19\`（**注意**：Windows 自带 tar 缺外部 xz 过滤器无法解 .tar.xz，改用 python `tarfile`+`lzma` 解包）。
+3. `clang-cl 19.1.7` 一条命令验证可用；`tools\clang_recomp` 用 Ninja + clang-cl 配置（unity 批 32→128）。
+4. clang-cl 编译 23,243 个生成文件：**0 错误**（生成代码与 MSVC STL/Windows SDK 完全兼容）。
+
+### 8.3 实测速度对比
+| 管线 | 吞吐 | 全量 recomp_source | 说明 |
+|------|------|--------------------|------|
+| MSVC unity32 /O2 | 0.42–0.75 批/min | ≈ 3.5 h | CPU 100%，2.34 有效核 |
+| MSVC unity256 /O1 | ≈ 0.42 批/min | ≈ 3.6 h | 每文件成本不降，无效 |
+| **clang-cl 19 unity128** | **4.4–10 批/min（平均 ~7.5）** | **≈ 25–45 min** | **比 MSVC 快 8–10 倍** |
+
+最终 2 小时目标：clang 编 recomp_source（~40 min）+ MSVC 编运行时/链接（~10 min）≈ **1 小时以内** ✓。
+
+### 8.4 一键脚本（已更新）
+- `1_生成代码并打补丁.bat`：亚洲版 ELF 检查 → ps2_recomp 生成 → 8 步补丁链（含 `fix_delay_slots_asia`、`fix_branch_s64 --apply`、`hidden_entries_asia`）。
+- `2_完整编译.bat`：①clang-cl 编 `build_clang\recomp_source_clang.lib`；②主树 `-DRECOMP_CLANG_LIB` 配置并链接 `ps2EntryRunner.exe`；③拷贝 vulkan-1.dll。
+- 备注：主树 MSVC 管线仍可用（`cmake --build build`，CMakeLists 中 recomp_source 已加 `/O1`），仅作后备。
+
+---
+
+## 9. 运行指南
+
+### 9.1 产物与启动
+- exe：`build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`（165 MB，clang 游戏码 + MSVC 运行时混合链接；`vulkan-1.dll` 已拷贝到 exe 旁）。
+- 在仓库根运行（游戏内 config 固定读相对路径 `config.toml`），**guest ELF 必须用 argv[1] 传入或设 `PS2X_DEFAULT_BOOT_ELF`**，否则报 "Unable to determine executable path"。
+- 一键：`启动游戏.bat`（已含全部环境变量）。
+
+### 9.2 环境变量
+```
+PS2X_FRONTEND=sdl  PS2X_SDL_RD=1  PS2X_GS_VULKAN=1
+PS2X_GS_ASYNC=1  PS2X_VIF1_ASYNC=1  PS2X_EEDC=1
+PS2X_ISO=C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso
+PS2X_DEFAULT_BOOT_ELF=<仓库根>\SCAJ_201.44
+VK_ICD_FILENAMES=C:\Tools\mesa\x64\lvp_icd.x86_64.json
+```
+逃生口（仅亚洲版 IOP 握手异常时用）：`PS2X_SREG_MIRROR=0x...`（默认 0x6DB8C0）。
+
+### 9.3 显卡/渲染：Intel HD 4400 没有 Vulkan（重要）
+- 实测报错：`[vk] instance creation failed` / `Installed Vulkan doesn't implement the VK_KHR_surface extension`——根因是 **Intel HD 4400（Haswell Gen7.5）官方从未提供 Vulkan 驱动**（Intel Vulkan ICD 从 Skylake Gen9 起步），不是驱动版本问题，升级驱动无解。
+- 解决方案：**软件 Vulkan（Mesa3D lavapipe/llvmpipe）**。已下载 `mesa3d-26.3.1-release-msvc.7z`（63 MB）解压到 `C:\Tools\mesa\`，设置 `VK_ICD_FILENAMES=C:\Tools\mesa\x64\lvp_icd.x86_64.json` 即可让 Vulkan loader 走软件光栅。
+- 实测启动日志：`[vk] GS backend ready on llvmpipe (LLVM 23.1.6, 256 bits)` ✓。
+- 性能预期：软件光栅在 i3-4170 上只有个位数 FPS（实测 3-4 FPS @1600x900）。想提升：ps2x.ini 里 `window = 640x448`、`msaa = 0`；终极方案是换任何一张支持 Vulkan 的显卡（GTX 750/RX 460 级别即可，走真 GPU）。
+
+### 9.4 实测运行记录（2026-12-16）
+- `[boot] tableBase=0x100000 tableEnd=0x61af28` —— 重编译函数表装载正确（亚洲版 .text 边界）。
+- `Loading segment: 0x100000 - 0x721080 (filesz: 0x5db9d0, memsz: 0x621080)` —— **亚洲版 ELF 装载成功**（.bss 端点 0x721080 与亚洲版段布局完全吻合）。
+- `[sdl] audio started`、`[rdvk] active`、`[fxc] classicFrames=199 rgbaOk=199` —— 音频、渲染管线持续出帧，无崩溃。
+- 美版专属补丁门控生效（若在亚洲版误装美版地址补丁会立刻写坏内存崩溃；长时间稳定运行即为门控正确的直接证据）。
+- 待用户实测项：手柄输入、存档读写、完整过场/关卡、随机数表现（敌人 AI/掉落）。
+
+### 9.5 已知风险
+- sreg 镜像 0x6DB8C0 为暂定映射；若亚洲版 IOP 握手异常用 `PS2X_SREG_MIRROR` 覆盖。
+- 4 个美版补丁点（0x49E 簇、0x1E39D4、0x1DF85C、0x36EDAC）无亚洲版映射：均为增强/探针类，缺失只慢不坏。
+- fix_delay_slots 的 8 个美版站点在亚洲版函数边界下不存在；若遇怪异跳转，先扩展 `fix_delay_slots_asia.py` 锚点再跑。
+- 日志里 `[AE3-ASIA]` 一行走 `ps2xSafeLog`（debug 面板 sink），不出现在 stdout；判定亚洲版生效看段装载地址即可。
+
+---
+
+## 10. 文件清单
+
+| 文件 | 说明 |
+|------|------|
+| `ApeEscape3_Recomp\config.toml` | 亚洲版定稿生成配置 |
+| `ApeEscape3_Recomp\config_us.toml.bak` | 美版原配置备份 |
+| `ApeEscape3_Recomp\asia_config_raw.toml` | ps2_analyzer 原始产出 |
+| `ApeEscape3_Recomp\recomp_source\` | 亚洲版生成代码 23,243 cpp（补丁已打）|
+| `PS2Recomp\ps2xRuntime\src\lib\ae3_version_map.h` | 版本映射表（新建）|
+| `PS2Recomp\ps2xRuntime\src\lib\ps2_runtime.cpp` | 版本检测 + 映射 + 门控（~20 处）|
+| `PS2Recomp\ps2xRuntime\src\lib\Kernel\Syscalls\RPC.cpp` | file3/sreg 映射 |
+| `PS2Recomp\ps2xRuntime\include\ps2_runtime.h` | 补 7 个 VU0 helper 声明 |
+| `tools\fix_delay_slots_asia.py` | 亚洲版 delay-slot 修复脚本 |
+| `tools\hidden_entries_asia.txt` | 6 条重映射隐藏入口 |
+| `build_helpers\us_to_asia_map.txt` | 4,479 行全量映射表 |
+| `build_helpers\*.py` | 对齐/反汇编/扫描/编码修复工具 |
+| `build_helpers\*.log` | 生成/补丁/构建日志 |
+| `1_生成代码并打补丁.bat` / `2_完整编译.bat` / `启动游戏.bat` | 一键脚本（已按亚洲版 + clang 管线更新）|
+| `ApeEscape3_Recomp\build_clang\recomp_source_clang.lib` | clang-cl 编译的游戏静态库（211 MB）|
+| `C:\Tools\llvm19\` | LLVM 19.1.7 clang-cl 工具链（806 MB tar 解包）|
+| `C:\Tools\mesa\` | Mesa3D 26.3.1（lavapipe 软件 Vulkan ICD）|
+| `C:\Tools\vulkan-sdk\` | 自建最小 Vulkan SDK（headers + loader + glslc）|
+
+---
+
+*全文完。编译计时、瓶颈分析与实测运行记录见 §8/§9。*
+
+===== END FILE =====

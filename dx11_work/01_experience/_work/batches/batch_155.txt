@@ -1,0 +1,483 @@
+﻿===== FILE: r9_g2_b4_report.md | Size=18078 | Hash=7D2B442FB014 =====
+# R9 G2 第一轮 · B4（EE/DMA/Stall/平台）报告
+
+- 日期：2026-12-17（JST）
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`
+- 本轮可写边界：`PS2Recomp\ps2xRuntime\src\lib\ps2_memory.cpp`、`PS2Recomp\ps2xRuntime\src\lib\ps2_runtime.cpp`
+- **本轮实际源码改动：0 行（未编辑任何 .cpp/.h）**；仅新增/写入 `_diag\r9_g2_b4_g2a_prompt.md`、`_diag\r9_g2_b4_g2a_reply.md` 与本报告。
+- 纪律：未启动游戏、未整树构建、未 git checkout/reset/clean；未编造运行结果。
+
+---
+
+## 0. 结论前置
+
+1. **静态复核 PASS**：`PS2X_STALL_DIAG_FIX` 默认关（`ps2_runtime.cpp:10927-10930`），FIX=1 且探针未武装时每个未武装片段仅打 1 条 `suppressed false same-scene`（`:10933-10942`），原 `cur=0` 重复误报在该片段内消失；探针武装后走原基线分支（`:10943-10950`）。开关只影响一条诊断日志与一次本就提前 return 的探针调用，无渲染/调度/客户机语义改动（证据见 §2）。
+2. **总指挥 G2a 裁定（回执 `_diag\r9_g2_b4_g2a_reply.md`，实际响应模型: 4 Neon）**：
+   - **Q1**：A 组 60s 冒烟**强制搭车 B1 G1.5 SURVEY**（不单独起进程）；B 组**否决 600s 独占长跑**，优先搭车 G3 玩法实跑，独立补跑压缩到 **180–240s** 且排在 B5 COMPARE 与 B1 G1.5 之后；C 组 600s 独立对照**否决**，复用 G3 的 FIX=0 基线。
+   - **Q2**：**选 (a)——本轮不改任何源码、保持默认关、不翻默认、无需单 TU 编译**；不选 (b)（无需为理论洁癖重构）；严禁 (c)（无玩法 active 分支证据不翻默认）。`PS2X_DMA_AUDIT` 继续只读不动。
+   - 判据：原 9 项计数全通过，增补 `[fps]` 稳态区间与 `summary.json` 退出码；若全程未触发 `SceneManager transition`，如实记“active 分支未触达”，不得宣称玩法通过。
+3. **当前状态**：B4 待命。待副总控官在 G1.5/G3 搭车回填日志后，B4 按 §4 判据产出验证结论，再报总指挥裁定是否翻默认。
+
+---
+
+## 1. agx 回执
+
+- 请示文件：`C:\Users\nb\Desktop\zhz3\_diag\r9_g2_b4_g2a_prompt.md`
+- 回执文件：`C:\Users\nb\Desktop\zhz3\_diag\r9_g2_b4_g2a_reply.md`
+- 发送：`agx_gate_send.ps1` 第 3 次尝试成功（attempt=3, exit=0, 3316 bytes；前两次 exit=1/273B 为通道重试，脚本自动重试）。
+- 回执模型行（原文）：`实际响应模型: 4 Neon`（`r9_g2_b4_g2a_reply.md:40`；生效配置 `模型=4 Neon (pro) [e6fa609c3fa255c0]`，`:1`）。
+- 会话坐标：`conversationId=c_c1382c99a12ea545 requestId=r_c34e831c0b450dde responseId=rc_959fc9a8277d778b`（`:41`）。
+
+### 1.1 裁定原句摘录
+
+Q1（`r9_g2_b4_g2a_reply.md:16-20`）：
+
+> - **A 组（60s 冒烟）【批准，强制搭车】**：**不单起进程**，直接搭车 B1 的 G1.5 60s SURVEY（由副总控官在 B1 的 `-ExtraEnvJson` 中追加 `"PS2X_STALL_DIAG_FIX":"1"`）。
+> - **B 组（玩法验证）【修正时长与排期】**：**否决 600s 独占长跑**（严禁 P2 日志清理阻塞 B1/B5 的 P0 实跑排期）。修正为：优先**搭车 G3 战斗/玩法实跑**；若需独立补跑，时长压缩至 **180–240s**（Tag：`r9g2_b4_stallfix_play`，ExtraEnvJson：`{"PS2X_STALL_DIAG_FIX":"1"}`），且排在 B5 `COMPARE` 与 B1 G1.5 SURVEY 之后。操作路径只需覆盖：**进入任意真实关卡（触发 `SceneManager transition` 使 `cur/vtable != 0`）→ 在同一场景停留 ≥15s（越过 10s 门）→ 切换 1 次场景**，无需复现 r6/r7 FPU 桩。
+> - **C 组（600s 独立默认对照）【否决】**：不单独跑 600s 对照，直接复用同轮 G3 基线（`FIX=0`）日志对比即可。
+
+Q2（`:24-27`）：
+
+> - **选 `(a)`：本轮不改任何源码，保持默认关，不翻默认。**
+>   - 不选 `(b)`：`probe_ae.cpp:4006-4010` 已静态证毕默认下直接提前 `return`、开启时幂等，无需为理论洁癖引入无谓改动与重编译。
+>   - 严禁 `(c)`：坚持“无玩法 active 分支实跑证据绝不翻默认”纪律。
+>   - `ps2_memory.cpp` 的 `PS2X_DMA_AUDIT` 继续保持只读不动。
+
+判据增补（`:31-33`）：
+
+> - **原有 9 项 PowerShell 计数判据【全票通过】**……
+> - **仅增补 1 项**：在 B 组回填时顺手附 1 条 `[fps]` 稳态区间与 `summary.json` 退出码（确认无异常退出），**不要求**为 B4 单独做 `[wait]`/`[gsq2]` 3× 性能配对。
+> - **维持诚实红线**：若 B 组全程仍未触发 `SceneManager transition`（`cur=0`），如实记为“仅验证未武装长窗，active 分支未触达”，不得宣称玩法通过或翻默认。
+
+下步指令（`:37`）：
+
+> **本轮代码零改动、无需单 TU 编译；保持待命，待副总控官在 G1.5 / G3 搭车回填日志后，由 B4 按 §2.4 脚本产出验证结论呈报本总指挥裁定是否翻默认。**
+
+---
+
+## 2. 静态复核证据（当前磁盘行号，已逐行核对）
+
+### 2.1 默认关
+
+`ps2_runtime.cpp:10927-10930`：
+
+```cpp
+static const bool s_stallDiagFix = []() {
+    const char *e = std::getenv("PS2X_STALL_DIAG_FIX");
+    return e && e[0] == '1';
+}();
+```
+
+未设置/空串/`0`/其它值均为 `false`；仅首字符精确为 `'1'` 时开启。全仓该变量仅 3 处引用：`ps2_runtime.cpp:10919`（注释）、`:10928`（getenv）、`:10938`（日志文本）。`_diag\capture_game.ps1` 全文无 `STALL_DIAG` 匹配（基线不注入）；`_diag\r8_obs_summary.json:58` 等为 r8 当次 `-ExtraEnvJson` 注入的历史记录，非默认值。
+
+### 2.2 误报根因链
+
+| 环节 | 位置 | 事实 |
+|---|---|---|
+| 时间戳初值=进程启动 | `ps2_runtime.cpp:1241` | `static auto g_lastSceneTransitionTime = std::chrono::steady_clock::now();` |
+| 场景钩子（唯一更新点） | `ps2_runtime.cpp:4074-4092` | `replaceFunction(0x0015A488u, ...)`；仅 cur/next 变化（`:4082`）才更新；transition 日志 `:4086-4087`；cur/vtable store `:4090-4091`；时间戳更新 `:4092` |
+| cur/vtable 初值与写入点 | `ps2_runtime.cpp:1196-1197`（初值 0）；全文件仅 `:4090-4091` 写入，无复位 | 钩子未武装则恒 0 |
+| 停留秒数 | `ps2_runtime.cpp:10909` | `timeInScene = now - g_lastSceneTransitionTime` |
+| 10s 门 | `ps2_runtime.cpp:10913-10916` | `timeInScene>=10 && timeInScene/10 != s_lastStallReported10s` |
+| cur/vtable 读取 | `ps2_runtime.cpp:10917-10918` | relaxed load |
+| 误报日志（基线分支） | `ps2_runtime.cpp:10946-10948` | `[stall:diag] Same scene for %llds: cur=0x%08x (vtable=0x%08x) ...` |
+
+### 2.3 FIX 分支与输出格式
+
+`ps2_runtime.cpp:10931-10950`：
+
+- `:10931` `stallProbeInactive = (stallCurScene==0u && stallCurVtable==0u)`（两者同时为 0 才判未武装）。
+- `:10932` `s_stallInactiveNoted` 片段级 latch；`:10935-10941` 仅在上升沿打 1 条：
+  `[stall:diag] suppressed false same-scene report: scene probe inactive cur=0x00000000 vtable=0x00000000 (AE3 SceneManager 0x15A488 never armed; PS2X_STALL_DIAG_FIX=1). FPS=%u. Last 5 distinct fns: ...`（`:10938-10940`）。
+- `:10943-10950` else（FIX 关，或探针已武装/半更新）：`:10945` 复位 latch，`:10946` 打原 `Same scene` 行，`:10949` 调 `probe_ae::onBlStallDiag(...)`。
+- 原始转储 `[stall:lib]` `:10961`、`[stall:timer]` `:10968`、`[stall:gs]` `:10972`、`[stall:intc]` `:10976` 在 if/else 之外（`:10951-10977`），两种模式均按 10s 节奏输出；`onBlStuckSec` `:10979-10988` 不受影响。
+- 判读注意：suppressed 行也带 `[stall:diag]` 前缀，`grep -c "\[stall:diag\]"` 不会归零；必须分别统计 `Same scene for` 与 `suppressed false same-scene`。
+
+### 2.4 “仅诊断、无运行时语义改动”证据
+
+1. 开关为函数内 static，唯一读取点 `:10933`；不参与时间计算（`:10909`）、10s 门（`:10914`）、钩子时间戳（`:4092`）、`onBlStuckSec`（`:10988`）及任何渲染/调度/内存路径。
+2. 抑制分支相对基线仅跳过一条日志（`:10946`）与一次 `onBlStallDiag` 调用（`:10949`）。
+3. `probe_ae.cpp:4006-4010`：bh 探针关或无 rdram 时 `:4007` 直接 return（默认配置零差异）；开启时 `:4008` `setScheduler`（`probe_ae.cpp:4133-4135` 仅在 `!s_bmScheduler` 时一次性 latch，幂等）、`:4009` rdram 仅空时缓存，随后 `:4010` 无条件 return（其后为死代码）。跳过调用只省略两个幂等一次性缓存写入。
+
+### 2.5 历史日志原行（非本轮新跑）
+
+- 误报基线：`_diag\r7_base_err.log:74` `[stall:diag] Same scene for 75s: cur=0x00000000 (vtable=0x00000000) FPS=4. ...`；连续每 10s 一条见 `_diag\r7_long240_err.log:90/419/668/784/894/977/1090/1208/1305/1400`。
+- FIX=1 抑制实证：`_diag\r8_obs_err.log:84`（该文件 `stall:diag` 仅 1 条）`[stall:diag] suppressed false same-scene report: scene probe inactive cur=0x00000000 vtable=0x00000000 ... FPS=4. ...`。
+- 玩法 active 分支（cur 非 0 时恢复 Same scene）**尚无实跑证据**，按裁定待 G1.5/G3 搭车回填。
+
+---
+
+## 3. 给副总控官的串行实跑请求（按 G2a 裁定修正版）
+
+> 同一时刻仅一个 `ps2EntryRunner.exe`；每次运行前清空/另存 `_diag` 日志。B4 不自行跑游戏。
+
+### 3.1 A 组：60s 冒烟 —— 强制搭车 B1 G1.5 SURVEY（不单起进程）
+
+- 在 B1 的 G1.5 60s SURVEY `capture_game.ps1 -ExtraEnvJson` 中**追加** `"PS2X_STALL_DIAG_FIX":"1"`，保留 B1 既有键（`PS2X_DX11_HW_RT_SURVEY=1`、`PS2X_DX11_RUNBATCH=1`、`PS2X_DX11_SKIP_EMPTY=4` 等）。
+- 建议 Tag：沿用 B1 G1.5  Tag（日志中可按 `stall:diag` 过滤）；若需独立日志名，可在 B1 Tag 后加 `_b4stall`。
+- 判据（菜单/标题，钩子预期不武装）：
+  1. 无 `[scene] SceneManager transition`（或 cur/vtable 仍为 0）时，首个 ≥10s 门仅 **1 条** `suppressed false same-scene`；同一未武装片段内不得重复 `Same scene for ... cur=0x00000000 (vtable=0x00000000)`。
+  2. `[stall:lib]`/`[stall:timer]`/`[stall:gs]`/`[stall:intc]` 仍约每 10s 各一行。
+  3. 进程正常结束、`summary.json` 退出码 0/无异常；无新增崩溃。
+  4. 若 60s 内未到 10s 门，需延长至 ≥120s 或在标题停留。
+
+### 3.2 B 组：玩法验证 —— 优先搭车 G3；独立补跑 180–240s（排在 B5 COMPARE、B1 G1.5 之后）
+
+- 优先方案：在 G3 战斗/玩法实跑的 `-ExtraEnvJson` 中追加 `"PS2X_STALL_DIAG_FIX":"1"`（G3 基线为 FIX=0，天然构成 C 组对照，**无需另跑 600s**）。
+- 独立补跑模板（仅在 G3 无法覆盖时）：
+
+```powershell
+pwsh -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1 `
+  -Root C:\Users\nb\Desktop\zhz3 -Seconds 240 -Tag r9g2_b4_stallfix_play `
+  -NoRunPrefix -ExtraEnvJson '{"PS2X_STALL_DIAG_FIX":"1"}'
+```
+
+- 操作路径（裁定原文要求）：进入任意真实关卡（触发 `SceneManager transition` 使 `cur/vtable != 0`）→ 在同一场景停留 **≥15s**（越过 10s 门）→ 切换 1 次场景。无需复现 r6/r7 FPU 桩。
+- 判据：
+  1. 出现 `[scene] SceneManager transition: ... cur=0x........ (vtable=0x........)`（`ps2_runtime.cpp:4086`），且 cur/vtable 非 0。
+  2. 武装后真实停留 ≥10s 时恢复 `Same scene for Ns: cur=0x<非0> (vtable=0x<非0>)`（`:10946`）；active 期间不得出现 `suppressed false same-scene`（`:10931` 谓词不成立）。
+  3. 场景切换后时间戳由 `:4092` 刷新、`timeInScene` 归零；latch 在 active 10s 门复位（`:10945`）。
+  4. 四类原始 stall 转储节奏不变；附 **`[fps]` 稳态区间**与 **`summary.json` 退出码**（G2a 增补项）；不要求 B4 单独做 `[wait]`/`[gsq2]` 3× 配对。
+  5. **诚实红线**：若全程无 transition（cur/vtable 恒 0），只记“未武装长窗抑制成立，active 分支未触达”，不得宣称玩法验证通过或翻默认。
+
+### 3.3 C 组：不独立跑
+
+复用同轮 G3 的 FIX=0 基线日志对比 `Same scene for`/`suppressed` 计数、FPS 与退出码即可（G2a 裁定否决 600s 独立对照）。
+
+### 3.4 回填统计脚本（9 项计数 + 增补 fps/退出码）
+
+```powershell
+$f = '<本次 err 日志绝对路径>'
+$lines = Get-Content $f
+[pscustomobject]@{
+  transition   = ($lines | Select-String 'SceneManager transition').Count
+  sameScene    = ($lines | Select-String 'Same scene for').Count
+  suppressed   = ($lines | Select-String 'suppressed false same-scene').Count
+  curZeroSame  = ($lines | Select-String 'Same scene for.*cur=0x00000000').Count
+  curNonZero   = ($lines | Select-String 'Same scene for.*cur=0x[1-9a-fA-F]').Count
+  stallLib     = ($lines | Select-String '\[stall:lib\]').Count
+  stallTimer   = ($lines | Select-String '\[stall:timer\]').Count
+  stallGs      = ($lines | Select-String '\[stall:gs\]').Count
+  stallIntc    = ($lines | Select-String '\[stall:intc\]').Count
+}
+# 增补：fps 稳态区间（取日志中 [fps] 行的 min/max/末段均值，按实际格式）
+$lines | Select-String '\[fps\]' | Select-Object -Last 20
+# 退出码：同 Tag 的 summary.json 中 exit code / 进程退出字段
+```
+
+---
+
+## 4. 本轮改动与编译
+
+- **源码改动：无。** 未编辑 `ps2_runtime.cpp`、`ps2_memory.cpp` 或任何边界外文件（G2a 裁定 Q2=(a)）。
+- **单 TU 编译：未执行**（裁定“无需单 TU 编译”）。`ps2_runtime.cpp` 最近一次编译为 r8 遗留 exit=0；`ps2_memory.cpp` 的 `PS2X_DMA_AUDIT` 为 G1 产物，`_diag\r7_r9b4_v1.obj`（5,224,036 B）、`_diag\r7_r9b4_v1_compile.log`（16 B，无 error/warning），详见 `_diag\r9_b4_report.md` §6。
+- 若后续 G3 回填后总指挥要求翻默认或做 (b) 重构，B4 将仅改 `ps2_runtime.cpp` 边界内文件，执行：
+
+```powershell
+pwsh -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 `
+  -Src C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\ps2_runtime.cpp `
+  -Tag r9b4_g2
+```
+
+并回报 exit code 与 obj/log 路径。
+
+---
+
+## 5. 未决项 / 限制
+
+1. A/B 组实跑结果尚未产生（B4 禁止自行跑游戏）；玩法 active 分支（cur 非 0 时恢复 Same scene）仍为静态推断 + 历史未武装窗口实证，需 G1.5/G3 日志回填。
+2. 行号基于 2026-12-17 JST 磁盘状态；并行代理若继续编辑 `ps2_runtime.cpp`，以 `rg "PS2X_STALL_DIAG_FIX|suppressed false same-scene"` 字符串为准。
+3. `PS2X_DMA_AUDIT` 本轮按“其余只读”未改动，其运行时计数同样待总控串行实跑回填（见 `_diag\r9_b4_report.md` §3.3）。
+
+---
+
+## 6. G1.5 搭车实跑回填（第二轮，2026-12-17 JST）
+
+副总控官串行执行 240s 实跑 `r9_g2_g15`（ExtraEnvJson 已含 `PS2X_STALL_DIAG_FIX=1`，另含 RUNBATCH/SKIP_EMPTY/HW_RT_SURVEY/SURVEY_EVERY/UPD_DIAG/SPLITDIAG/SKIPDIAG/ZPKT_AUDIT）。证据 prompt：`_diag\r9_g2_b4_g15_prompt.md`；裁定回执：`_diag\r9_g2_b4_g15_reply.md`（**实际响应模型: 4 Neon**，`:22`/`:25`）。
+
+### 6.1 实测计数（`r9_g2_g15_err.log`，2948 行；PowerShell 统计）
+
+| 指标 | 计数 |
+|---|---:|
+| `SceneManager transition` | 0（宽口径 `[scene]` 亦为 0；`15A488` 仅 suppressed 行自身文本 1 次） |
+| `Same scene for`（全部） | 0 |
+| `suppressed false same-scene` | 1（err:78） |
+| `Same scene ... cur=0x00000000` | 0 |
+| `Same scene ... cur=非0` | 0 |
+| `[stall:lib]` / `[stall:timer]` / `[stall:gs]` / `[stall:intc]` | 各 18（首 err:79-82，末 lib err:2825） |
+
+- suppressed 原行（err:78）：`[stall:diag] suppressed false same-scene report: scene probe inactive cur=0x00000000 vtable=0x00000000 (AE3 SceneManager 0x15A488 never armed; PS2X_STALL_DIAG_FIX=1). FPS=4. ...`
+- FPS：180 样本 min=3 / max=21 / median=4 / avg=4.37；175/180 ≤6；仅 vsyncTick 363–510 有 4 条 ≥10 的加载抖动。末条 err:2947 `FPS: 3 ... vsyncTick=955`；末行 `[prof] ... prims=0 pixels=0`。
+- summary：`ActualSeconds=240`、`StoppedByScript=True`、`ExitCode=-1`（到点杀进程，非崩溃；crash/exception/assert/0xC0000005 扫描 0 匹配）、`PostRunResidual` 空；`FirstWindowAtSec=61`、`FirstNonBlankAtSec=84`，模拟约 180s（`[spu2rms] t=180.2`）。
+- 环境核实：`ExtraEnv`/`EffectiveEnv`/`NonDefaultEnv` 三处均含 `PS2X_STALL_DIAG_FIX=1`；`[probe] bh init enabled=0`（err:5）与 `enabled=0`（err:77）证实 bh 探针关，跳过 `onBlStallDiag` 零差异。
+- out.log 328 行无 stall/transition（诊断均在 stderr）。
+
+### 6.2 裁定原句（`r9_g2_b4_g15_reply.md`）
+
+- Q1（`:13`）：**A 组（未武装态）正式 PASS 闭环**；“B4 后续不再为未武装态补跑任何菜单/标题窗。”
+- Q2（`:14-16`）：**坚持搭车 G3 真实关卡/战斗实跑**（G3 `-ExtraEnvJson` 追加 `"PS2X_STALL_DIAG_FIX":"1"`，复用 G3 默认基线作 C 组对照）；**不批准无人操作的 240s 独立空跑**；仅当能人工确认进关操作（进关卡→停留 ≥15s→切 1 次场景）时才准排独立 180–240s，最小 JSON 即可，不必强绑渲染开关。
+- Q3（`:17`）：active 证据回填前继续默认关，零代码改动、不做 (b)、不翻默认。
+- Q4（`:18`）：维持 9 项计数 + `[fps]` 稳态 + summary 退出码；仍未进关则如实记“active 未触达”并等 G3，严禁反复跑菜单窗。
+- 下步（`:20`）：“A 组归档完成，B4 继续零改动待命，待 G3 真实关卡实跑回填日志后再做 active 分支终审。”
+
+### 6.3 待办（需副总控官串行执行）
+
+- **首选**：G3 真实关卡/战斗 run，ExtraEnvJson 追加 `PS2X_STALL_DIAG_FIX=1`；操作覆盖进关（出现 `SceneManager transition`、cur/vtable 非 0）→ 同场景停留 ≥15s → 切 1 次场景。
+- **备选（仅人工可操作进关时）**：180–240s 独立 run，Tag `r9g2_b4_stallfix_play`，`-ExtraEnvJson '{"PS2X_STALL_DIAG_FIX":"1"}'`；判据同 G2a §2.2/§3.4（非零 cur 的 Same scene 恢复、active 期无 suppressed、切换后时间戳归零、四类转储节奏、fps/退出码）。
+- G3 FIX=0 基线即 C 组对照，无需另跑。
+- 本轮 B4 仍**零源码改动、零编译**。
+
+===== END FILE =====
+===== FILE: r9_g2_b5_report.md | Size=23512 | Hash=7358ABA36C5F =====
+# R9 G2 · B5 报告（第一轮）：COMPARE 方案裁定 + 副总控官实跑请求
+
+- 轮次：第 9 轮 G2（B5 压测/脚本/解析）第一轮
+- 时间：2026-12-17（JST）
+- 执行者：B5
+- 本轮边界：只读源码/日志/脚本；写 `_diag\r9_g2_b5_g2a_prompt.md`、`_diag\r9_g2_b5_g2a_reply.md`（agx 回执）与本报告。**未运行游戏、未实跑 capture、未整树构建、未改 backend/capture/bat、未做 git 操作。**
+- agx 回执：`C:\Users\nb\Desktop\zhz3\_diag\r9_g2_b5_g2a_reply.md`（`实际响应模型: 4 Neon`，回执 L50；会话 `c_c1382c99a12ea545` / request `r_f4314b6d159fe136`）
+
+---
+
+## 1. 总指挥裁定原句摘录（r9_g2_b5_g2a_reply.md）
+
+- L11：**「源码核实判『PASS（发现 L2262 隐蔽回退，立大功）』」**
+- L17-20（问题 1，RUNBATCH 口径 + B1 架构指令）：
+  > 本次闭环选【方案 A】（严禁选方案 C 盲翻）：
+  > 1. 本次 `PS2X_GS_COMPARE=1` 专门闭环 **`SKIP_EMPTY=4` + legacy 路径**的逐字节等价性；
+  > 2. `RUNBATCH=1` 另用 **不带 `COMPARE` 的同场景 `RUNBATCH=1` vs `RUNBATCH=0` 截图 + `r9_pixdiff.py`** 闭环（1 组严格同场景截图即可，不必为它空跑 3× 性能矩阵）。
+  >
+  > **追加转交 B1 的关键架构指令（防坑）**：L2262 `needPerPrim = (ref_ != nullptr) || ...` 不只会绕开 `RUNBATCH`，**以后也会把 `HW_RT M2` 一并绕开，导致 M2 无法用 `COMPARE` 验收！** 要求 B1 在 G2 修改 `SubmitRun`：**将 `ref_->Submit()` 逐图元喂给 CPU 参考后端与 GPU 快路径解耦**（`ref_` 独立收图元，GPU 照走 `RUNBATCH` / `HW_RT` 快路径，Present 时照常 `compareFrames`）。
+- L24-27（问题 2，时长）：
+  > 先跑 §5.1 的 **60s `r9_g2_compare`**（加 CPU 参考后端后会更慢，先用 60s 快速探雷……）；若 60s 零差异但截图显示未进战斗，**必须补跑 1 次进战斗的 `r9_g2_compare_battle`（180–240s）**，方可作为战斗场景放行门禁。§5.3 的 5 条原行 grep 判定表**全票通过**（单 run 以原行 grep 为权威，解析器 JSON 作辅助）。
+- L31-35（问题 3，改动顺序）：
+  > 1. `r9_g2_compare`（+ 必要时的 battle 跑）零差异 + `RUNBATCH=1 vs 0` `pixdiff` 无回归 → 原行日志与 diff 报本总指挥放行；
+  > 2. 获放行后，**B5** 立即同步修改 `capture_game.ps1`（L138-149，同步更新 L137 注释）与 `启动游戏_DX11.bat`（L13-24），**严禁把 `PS2X_GS_COMPARE` 写进常驻基线**；
+  > 3. **B1** 独占修改 `ps2_dx11_gs_backend.cpp`（L1995/L2008/L4032/L4034 及注释）翻正代码默认，B5 不碰 backend。
+  > 4. 若 `SKIP_EMPTY=4` 先过而 `RUNBATCH` 截图未齐，允许先只翻 `SKIP_EMPTY=4`，绝不捆绑盲翻 `RUNBATCH`。
+- L39-43（问题 4，矩阵排期）：
+  > 批准不带 `-Compare` 跑 3× 性能矩阵，但修正排期，**禁止在 M2 落地前空跑 `hwrt` 档位**：
+  > 1. `r9_g2_compare`（60s，按需补 battle）+ `RUNBATCH` 截图 A/B；
+  > 2. B1 G1.5 60s SURVEY（**顺手在 ExtraEnvJson 搭车 B4 的 `"PS2X_STALL_DIAG_FIX":"1"`**）；
+  > 3. B1 R9-2 环形上传落地 → 跑 `base vs ring` 3× 配对；
+  > 4. B1 HW_RT M2 落地 → 跑 `base vs hwrt` 3× 配对 + 解耦后的 `COMPARE=1`。
+- L47（下步指令）：
+  > 将 §5.1 实跑命令交副总控官串行执行，拿到 `r9_g2_compare` 原行 grep 与截图结果后即刻回报本总指挥裁定。
+
+---
+
+## 2. 源码核实结论（B5 本轮只读，附行号）
+
+源码实际路径：`ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp`。
+
+1. **COMPARE 开关**：L1972-1975 读 `PS2X_GS_COMPARE=1`，创建 CPU 参考后端 `ref_`；L2118-2122 独立 `refVram_` 初始化；L2194-2195 在 `submitOneLocked()` 最前面 `ref_->Submit(batch)`，**先于** SKIP_EMPTY/回退判定，参考侧收到全部图元。
+2. **比较调用**：L2602-2607，GPU 帧非空时 `compareFrames(request, frame, rf)`；空 present 不比较（L2567-2584 仅记 empty 行）。
+3. **日志格式**（L2799-2823）：
+   - 首帧：`[dx11cmp] comparing WxH frames (gpuPrims=.. cpuPrims=..)`（L2805）；
+   - 尺寸不符：`[dx11cmp] frame size mismatch WxH vs WxH`（L2810），且不递增 `cmpFrames_`；
+   - 字节差异（仅 bad>0）：`[dx11cmp] N differing bytes of M`（L2818），无阈值、无帧号；
+   - 每 300 帧：`[dx11cmp] N frames compared (gpuPrims=.. cpuPrims=..)`（L2820）；
+   - **无退出码影响、无 abort、析构不打印最终计数**（L2103-2109；成员 L4027）。
+4. **RUNBATCH 被 COMPARE 强制回退（本轮关键发现，总指挥已确认）**：L2262-2263 `needPerPrim = (ref_ != nullptr) || !dxReady_ || RD接管`；L2275-2285 逐图元提交后 return，L2288 起的 run 快路径不执行。横幅仍打印 `runBatch=1`（L2097-2100），属“环境生效但快路径未跑”。
+5. **SKIP_EMPTY 不被 COMPARE 绕过**：逐图元跳过点 L2219-2223（reason=9 且 bit 命中→只计数不 `cpuDraw`）；run 路径跳过点 L2399-2403（COMPARE 下不可达）。掩码语义 L1996-2000：`4`=`0x4`=bit2（第 3 个 fill-fail 分支），**不是四分支全开**；全开传 `1`（特判 0xF）或 `15`。
+6. **默认值/漂移**：`skipEmptyMask_=0u`（L1995；成员 L4032）、`runBatch_=false`（L2008；成员 L4034）；`capture_game.ps1` 基线 L138-149 与 `启动游戏_DX11.bat` L13-24 均无 RUNBATCH/SKIP_EMPTY（bat L24 的 `cmp` 参数只设 COMPARE）。
+7. **obs3 有效但靠注入**：`r9_g1_obs3_summary.json` L64-72 ExtraEnv 含 `PS2X_DX11_SKIP_EMPTY="4"`（L65）、`PS2X_DX11_RUNBATCH="1"`（L68）；`r9_g1_obs3_out.log` L3 横幅 `skipEmptyMask=0x4 dynRing=0 runBatch=1`。
+8. **无存量 COMPARE 结果**：`_diag\*.log` 全量 grep 仅 `r8_critic_parser_check.log` L21 的自检 N/A 文本；`r8_acceptance_summary.md` L134、`r8_b5_report.md` L244 均记载 r8 未实跑。本次为首次真实 COMPARE 证据，无历史差异可豁免。
+9. **矩阵已内置基线**：`r9_ab_matrix.ps1` L127-130 `$baseEnv` 两项；`-Compare` 在 L257 给每 run 追加 COMPARE（性能矩阵不带 `-Compare`）。
+
+---
+
+## 3. 给副总控官的确切实跑请求（串行，B5 不代跑）
+
+### 3.1 第一跑：60s COMPARE 冒烟（总指挥批准，先探雷）
+
+前置：确认无 `ps2EntryRunner.exe` 残留（脚本 L253-258 会自动清理，清理失败会拒绝启动）；尽量在固定存档点/脚本化输入下进行，记录场景与输入。
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1 `
+  -Root C:\Users\nb\Desktop\zhz3 `
+  -Seconds 60 `
+  -Tag r9_g2_compare `
+  -NoRunPrefix `
+  -ExtraEnvJson '{"PS2X_GS_COMPARE":"1","PS2X_DX11_RUNBATCH":"1","PS2X_DX11_SKIP_EMPTY":"4"}'
+```
+
+产物（`C:\Users\nb\Desktop\zhz3\_diag\`）：`r9_g2_compare_err.log`、`r9_g2_compare_out.log`、`r9_g2_compare_summary.json`、`shot_r9_g2_compare_*s.png`。
+
+注意：
+
+- 脚本到时强杀进程，**退出码不是 COMPARE 判据**；COMPARE 差异不改变退出码。
+- 本跑有 CPU 参考后端 + 逐字节扫描开销，**FPS/presents 不得与 r9_g1_obs3 性能基线比较**，仅作正确性回归。
+- 跑完把四个产物路径（尤其 err/out/summary）交给 B5 解析。
+
+### 3.2 条件触发：战斗场景补跑 180–240s
+
+若 60s 零差异但截图显示仍在 loading/菜单、或 presents 增量过小（未进战斗），**必须**补跑（总指挥 L26 要求）：
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1 `
+  -Root C:\Users\nb\Desktop\zhz3 `
+  -Seconds 240 `
+  -Tag r9_g2_compare_battle `
+  -NoRunPrefix `
+  -ExtraEnvJson '{"PS2X_GS_COMPARE":"1","PS2X_DX11_RUNBATCH":"1","PS2X_DX11_SKIP_EMPTY":"4"}'
+```
+
+若 60s 已在战斗且差异为零，可不补；是否“已进战斗”以截图 + `FirstNonBlankAtSec`/场景内容为准，由副总控官与 B5 共同确认。
+
+### 3.3 第二门禁：RUNBATCH 快路径同场景截图 A/B（不带 COMPARE，总指挥方案 A）
+
+COMPARE 下 RUNBATCH 快路径被 L2262 回退，故另做一组严格同场景、同输入的截图对比（建议 240s 战斗场景；不必 3× 性能矩阵）。两跑仅 RUNBATCH 不同，SKIP_EMPTY 均保持 4：
+
+```powershell
+# A：RUNBATCH=0（逐图元 legacy，SKIP_EMPTY=4）
+pwsh -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1 `
+  -Root C:\Users\nb\Desktop\zhz3 -Seconds 240 -Tag r9_g2_rb0 -NoRunPrefix `
+  -ExtraEnvJson '{"PS2X_DX11_RUNBATCH":"0","PS2X_DX11_SKIP_EMPTY":"4"}'
+
+# B：RUNBATCH=1（run 快路径，SKIP_EMPTY=4）
+pwsh -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1 `
+  -Root C:\Users\nb\Desktop\zhz3 -Seconds 240 -Tag r9_g2_rb1 -NoRunPrefix `
+  -ExtraEnvJson '{"PS2X_DX11_RUNBATCH":"1","PS2X_DX11_SKIP_EMPTY":"4"}'
+```
+
+截图配对与 diff（同时间点/同场景截图，具体配对由 B5 按截图时间与画面内容选定）：
+
+```powershell
+py -3.12 C:\Users\nb\Desktop\zhz3\_diag\r9_pixdiff.py `
+  C:\Users\nb\Desktop\zhz3\_diag\shot_r9_g2_rb0_<sec>s.png `
+  C:\Users\nb\Desktop\zhz3\_diag\shot_r9_g2_rb1_<sec>s.png `
+  -o C:\Users\nb\Desktop\zhz3\_diag\r9_g2_rb_diff_<sec>.png `
+  --json C:\Users\nb\Desktop\zhz3\_diag\r9_g2_rb_diff_<sec>.json
+```
+
+已知局限（须在报告中声明）：`capture_game.ps1` 按墙钟每 5s 截图，3–5 FPS 下两跑同一墙钟时刻未必是同一 guest 帧，正常运动也会产生像素差异；因此截图 A/B 是粗粒度视觉回归，**结构性花屏/丢面/错槽**可判，逐像素等价的权威闭环是 B1 按总指挥 L20 完成 `ref_` 与 GPU 快路径解耦后的 COMPARE（届时 RUNBATCH/HW_RT 快路径才会被逐帧比对覆盖）。
+
+### 3.4 B5 拿到日志后的解析动作（副总控官无需操作）
+
+```powershell
+# 环境/横幅（stdout）
+Select-String -Path C:\Users\nb\Desktop\zhz3\_diag\r9_g2_compare_out.log -Pattern 'GS raster backend created'
+# COMPARE 原行（stderr）
+Select-String -Path C:\Users\nb\Desktop\zhz3\_diag\r9_g2_compare_err.log -Pattern '\[dx11cmp\]'
+# 硬判定：以下两条必须零命中
+Select-String -Path C:\Users\nb\Desktop\zhz3\_diag\r9_g2_compare_err.log -Pattern 'differing bytes of'
+Select-String -Path C:\Users\nb\Desktop\zhz3\_diag\r9_g2_compare_err.log -Pattern 'frame size mismatch'
+# 解析器辅助（N=1 时 compare_diff 降级 INSUFFICIENT 但保留 MedianStatus=PASS）
+pwsh -NoProfile -File C:\Users\nb\Desktop\zhz3\_diag\r9_parse_summary.ps1 -Tags r9_g2_compare -OutDir C:\Users\nb\Desktop\zhz3\_diag
+```
+
+判定表（总指挥 L27 全票通过）：
+
+| 检查项 | PASS | 不满足 |
+|---|---|---|
+| 配置生效 | out.log 横幅 `skipEmptyMask=0x4 runBatch=1`；summary ExtraEnv 三键齐全 | 配置漂移，重跑 |
+| 比较已发生 | err.log 有 `[dx11cmp] comparing WxH frames` | INSUFFICIENT（空帧/未进场景），补 battle 跑 |
+| 字节差异 | 无 `differing bytes of` | FAIL，保留全部原行与对应截图 |
+| 尺寸不符 | 无 `frame size mismatch` | FAIL，保留原行 |
+| 场景有效 | 截图为战斗/目标场景且 presents 增量合理 | 仅菜单证据，补 180–240s 战斗跑 |
+
+---
+
+## 4. 放行后的改动点（本轮不执行，待 COMPARE + RUNBATCH 截图双过且总指挥再放行）
+
+1. **B5 改 `capture_game.ps1`**：L138-149 `$baselineEnv` 增加 `PS2X_DX11_RUNBATCH='1'`、`PS2X_DX11_SKIP_EMPTY='4'`（建议置于 L143 后），同步更新 L137 注释；**不加入 `PS2X_GS_COMPARE`**（总指挥 L33）。
+2. **B5 改 `启动游戏_DX11.bat`**：L22 后增加 `set "PS2X_DX11_RUNBATCH=1"`、`set "PS2X_DX11_SKIP_EMPTY=4"`；L24 `cmp` 逻辑不变；L44 回显按需补充。
+3. **转 B1 改代码默认（B5 不碰 backend）**：`ps2_dx11_gs_backend.cpp` L1995 `skipEmptyMask_=0u`→`4u`、L2008 `runBatch_=false`→`true`，成员声明 L4032/L4034 同步，并更新 L1993-1994/L2007 注释；env 覆盖语义（L1996-2000、L2009-2010）不变。
+4. **条件放行（总指挥 L35）**：若 SKIP_EMPTY=4 先过而 RUNBATCH 截图未齐，只翻 SKIP_EMPTY 默认（L1995/L4032 + 脚本/bat 对应项），RUNBATCH 保持 false，禁止捆绑。
+5. **B1 架构指令（总指挥 L20，转 B1）**：G2 修改 `SubmitRun`，把 `ref_->Submit()` 与 GPU 快路径解耦——`ref_` 独立收图元，GPU 照走 RUNBATCH/HW_RT 快路径，Present 时仍 `compareFrames`；否则 HW_RT M2 也无法用 COMPARE 验收。
+6. **矩阵排期（总指挥 L39-43）**：M2 落地前不跑 `hwrt` 档；R9-2 环形上传落地后 `base vs ring` 3×；M2 落地后 `base vs hwrt` 3× + 解耦后 COMPARE。B1 G1.5 SURVEY 可搭车 `PS2X_STALL_DIAG_FIX=1`。
+
+---
+
+## 5. 本轮未完成/待外部输入
+
+- 游戏实跑由副总控官串行执行（B5 被禁止运行 `ps2EntryRunner.exe`）；等待 `r9_g2_compare`（及按需 `r9_g2_compare_battle`）日志与截图路径。
+- RUNBATCH 截图 A/B（§3.3）待副总控官排期；其结果与 COMPARE 原行证据一起由 B5 解析后，再次亲自调用 agx 报 `gate r9_g2_b5_compare` 请求放行，获「对」后才动脚本/bat 基线并把 B1 改动点转副总控官。
+- `r9_parse_summary.ps1` 本轮无需修改（COMPARE 解析与 N=1 降级已具备）；待 B1 新白名单/新字段落地后再评估扩展并跑 `-SelfTestR8`。
+
+---
+
+# G2b 追加（2026-12-17）：r9_g2_compare 实测与总指挥裁定
+
+## A. 实测结论（B5 逐行核对）
+
+- 实跑 240s，tag `r9_g2_compare`，ExtraEnv 三键齐全；`r9_g2_compare_out.log` L3：`skipEmptyMask=0x4 ... runBatch=1`。
+- `r9_g2_compare_err.log` 2778 行：`[dx11cmp]` 64 行 = 1 首帧 + **63 行 `differing bytes`**；`frame size mismatch` 0；无 300 帧周期行（被比较帧 <300，析构不打印最终计数）。
+- 首帧 L417 `comparing 512x448 frames (gpuPrims=112 cpuPrims=0)`；首差 L419 `41020 differing bytes of 1310720`；末差 L2762 `650314`。63 条统计 min=5766/median=598331/max=650314/sum=32,527,459（缓冲 640×512×4=1,310,720，显示 512×448）。
+- 最后周期行 L2624：`presents=70 empty=10 ... cpuPrims=0 skipEmpty=6865 fb9=6865 fb9degen=6865 fb9out=0 fb9empty=0 fb9bbox=0 runCalls=0 runPrims=0`。
+- 时间线：L419–L707 早期引导段差异 5.7k–41k；L790 presents=20 时 skip=0；L854/L887 285261（presents20→30 之间，skip 可能已激活，不能断言 skip=0）；L916 起 592308，L1128 presents=30 skip=1163；标题段维持约 44–50% 字节差异。
+- 场景：窗口 76s 出现、104s 首帧非黑；104–239s 截图均为标题/演示画面（黑三角空洞、中央竖缝、角色碎裂重影），239s 仍有“按开始按钮”，**未进战斗**。
+- `cpuPrims=0` 是 GPU 回退 `cpuDraw` 计数（L2795），非 ref 图元数；ref 在 L2194-2195 无条件收图元，但日志无 ref 计数/帧转储。
+- 旁证：`r9_g1_obs_90s.png`（skip=0/runBatch=0，日志 degen=1504）、`r9_g1_obs2_126s.png`（skip=0，degen=2211）、`r9_g1_obs3_240s.png`（skip=4/runBatch=1）均有同类标题破损；破损不依赖 SKIP/RUNBATCH。
+- 分析产物：`r9_g2_compare_analyze.ps1`（AST 通过，可复用于对照跑）、`r9_g2_compare_timeline.csv`。
+
+**判定：COMPARE 未通过（存在大量基线差异），不能证明 SKIP_EMPTY=4 零回归；RUNBATCH 快路径在 COMPARE 下 `runCalls=0` 仍未验证。** 但差异不能归因于 SKIP：首差早于 skip、skip 全部为 degen、skip=0 历史截图同型破损。候选根因：pullGpu 脏页标记（`critic_report.md` L226）或 DX 光栅/混合自身问题；比较口径含 640×512 全缓冲且无帧号/转储，无法逐帧定位。
+
+## B. 总指挥裁定（回执 `r9_g2_b5_compare_reply.md`，实际响应模型 4 Neon，L28/L31）
+
+- L8：**「COMPARE 未通过（63/63 帧存在 44–50% 基线差异）——冻结默认翻转，但暂缓 20 分钟旧路径对照，全力保 P0 性能主线」**；肯定 B5 查出 skip=0/runBatch=0 既有标题破损。
+- Q1（SKIP=0 对照）：**暂缓**；先等 B1 轻量方案 B 落地后做 60–120s 精准对比。
+- Q2（B1 升级 compareFrames）：**批准，搭车步骤 1（R9-2 环形上传 + COMPARE 解耦）同文件合入**：仅比有效显示区 `width*height*4`（或分列显示/填充区）；日志带帧序号与首帧 `refPrims`；仅对首个差异帧与首个 >10% 大差异帧落盘 DX/CPU 双帧原始图。
+- Q3（战斗 COMPARE）：维持为翻默认硬门禁，**延后至 G3**，不阻塞 R9-2/PERSIST_RUN/HW_RT M2 性能 A/B。
+- Q4（RUNBATCH 0/1 截图 A/B）：**暂缓**；RUNBATCH 默认继续 false；B1 解耦后用 COMPARE=1 一次同时验 RUNBATCH 与 HW_RT M2。
+- Q5（标题破损）：独立建档，与第 9 轮性能主线解耦；优先怀疑 pullGpu 脏页或 UAV 光栅，方案 B 双帧落盘后定位；HW_RT M2 上线后可能绕开 UAV 路径直接改善。
+- Q6（默认翻转冻结）：**批准**；capture/bat/backend 均不改，压测继续 ExtraEnvJson 显式注入。
+- 下步：归档分析与脚本；准备接应 B1 步骤 1（R9-2）与 B2（PERSIST_RUN + SKIP_SCISSOR）的 G3 性能配对矩阵。
+
+## C. B5 待办（等外部输入）
+
+1. B1 合入 compareFrames 升级并重建后，由副总控官跑 60–120s 短窗 COMPARE（SKIP=4 与 SKIP=0 各一），B5 用 `r9_g2_compare_analyze.ps1` + 双帧落盘解析。
+2. G3：B1 R9-2、B2 PERSIST_RUN/SKIP_SCISSOR 落地后扩展 `r9_ab_matrix.ps1`（新 env 白名单/档位）并自测，再跑 3× 配对；矩阵不带 `-Compare`（性能口径）。
+3. 战斗场景输入方案与时间记录待副总控官/总指挥确定；未获“对”前不改 capture_game.ps1/启动游戏_DX11.bat，不转 B1 翻默认。
+
+---
+
+## D. G2c：r9_g2_compare2（解耦+CMP_DETAIL+RING+SKIP_SCISSOR）分析、裁定与 Q5 脚本扩展
+
+### D.1 实测原行（副总控官 120s，tag r9_g2_compare2，新 build exit=0）
+
+- 启动行（`r9_g2_compare2_err.log`）：`[dx11] GS raster backend created (batch=on max=256 statEvery=10 skipEmptyMask=0x4 dynRing=0 runBatch=1 tscHz=3699988711) ring=1 ringBytes=33554240 cmpDecouple=1 cmpDetail=1`。
+- 首帧：`[dx11cmp] frame=11 first compare 512x448 displayRect=0,0,512,448 refPrims=31 gpuPrims=31 cpuPrims=0`（ref/gpu 图元数一致，解耦后 ref 恰好一份、顺序一致）。
+- 后续：`frame=12 displayDiff=94317/917504 (10.28%) fullDiff=130261/1310720 refPrims=305`；`frame=15 ... 5949/917504 (0.65%)`；`frame=22 26.97%`；`frame=39 55.80%`；`frame=57 fullDiff=661112/1310720=50.44%`；无 `frame size mismatch`。
+- 落盘：`ApeEscape3_Recomp\_diag\cmp_f12_firstdiff_{cpu,gpu}.rgba`、`cmp_f12_big10_{cpu,gpu}.rgba`（各 1310720B，`.meta` 116/120B）。
+
+### D.2 f12 双帧像素分析（`r9_g2_cmp_raw_analyze.py`，640 步长/512×448 显示区）
+
+- 130261 字节 / 43423 像素差异（18.93%），alpha 差 0；MAE R1.46/G1.49/B5.76；差异集中在画面下部加载条/扫描线。
+- CPU 帧全黑（ref 侧未收到加载条/CLUT/传输内容），GPU 帧有深蓝加载条。
+- 两大根因（源码审计，行号为 compare2 新 build，后续 B1 改动可能漂移，引用前重 Grep）：
+  1. **比较器 stride bug**：`compareFrames` 用 `a.width=512` 当行步长，实际缓冲步长 640（`gs_cpu_backend.cpp` L651/L5306，SDL 上传 stride=2560）。日志 displayDiff 偏小（f12 错位值 94317 vs 正确 130261）。
+  2. **ref 侧缺资源/传输转发**：`ref_` 全文件仅 5 处（Initialize/Reset/Submit/Present/预喂），未转发 `LoadClut`(L2581)/`BeginTransfer`(L2602)/`UploadImage`(L2612)/`Flush`(L2627)，这些只调 `cpu_`；传输/CLUT 驱动的启动/标题内容在 ref 缺失。
+- 解耦恰好一次：SubmitRun 预喂（L2380-2391），5 个回放点均 `feedRef=false`（L2413/2431/2467/2488/2572），非 run Submit 单次喂入（L2303-2307）。
+
+### D.3 总指挥裁定（回执 `_diag/r9_g2_b5_compare2_reply.md`，L27/L30「实际响应模型: 4 Neon」）
+
+- **判「PASS（查清 50% 差异真因）」**。
+- Q1 批准 B1 四项微补丁：① stride=640（或 PresentationFrame.stride）+ `.meta` 追加 stride；② `LoadClut/BeginTransfer/UploadImage/Flush` 同锁转发 `ref_`；③ per-frame gpuPrims/skip 增量；④ 首个 >40% 差异帧落盘封顶。
+- Q2：修复前不再排 SKIP=0/DECOUPLE=0 对照；默认翻转继续冻结。
+- Q3：B1 修复重建后先跑 120s `COMPARE=1 CMP_DECOUPLE=1 CMP_DETAIL=1` 复验，再定 G3 战斗/对照。
+- Q4：标题几何破损独立建档，不阻塞性能矩阵。
+- Q5：批准 B5 立即扩展 `r9_ab_matrix.ps1`/`r9_parse_summary.ps1` 支持 RING/PERSIST_RUN/SKIP_SCISSOR/CMP_DETAIL 并跑通自检。
+
+### D.4 Q5 落地（本轮已完成，仅 additive，未改 capture/bat/backend）
+
+`r9_parse_summary.ps1`：
+- run 对象新增字段 L731-753：`CompareDetailFrames/CompareDisplayDiffBytesMax/CompareDisplayDiffPctMax/CompareFullDiffBytesMax/CompareRefPrimsLast/CompareFirstFrame/CompareBig10Frames/CompareBig40Frames`、`RingRunsLast/RingAllocFailLast/RingMidFrameDiscardLast/RingLegacyDiscardLast/RingBytesUsedLast`、`ScissorWindows/ScissorSkippedSum/ScissorSkippedLast/ScissorWinLast`、`PersistLines/PersistLast`。
+- 解析：CMP_DETAIL 首帧头与逐帧 `displayDiff/fullDiff/refPrims` 正则（compare 块）；RING 取自 `[dx11:upd_diag]` 末窗 kv（`ringRuns/ringAllocFail/ringMidFrameDiscard/ringLegacyDiscard/ringBytesUsed`，仅 ringActive 时出现，backend L5652-5668）；SCISSOR 取 `[gs:scissorskip] win=N skipped=M`（gs_frontend.cpp L1186-1190，窗口累计后清零）；PERSIST 仅保留原始 `[gs:persist]` 行（schema 待 B2）。
+- 聚合键 `$AggMetricKeys` 追加上述数值字段；文本报告追加 `[compare-detail]`/`[scissorskip]`/`[ring]`/`[persist]` 行；CSV 经既有全属性展开自动带列。
+- 自检：新增 18 条 `synth.r92.*` 断言（L2317 起），`-SelfTestR8 -Tags r8_base,r8_hwrt2,r8_dynring` 全 PASS，末行 `R8 SELF-TEST PASSED`（exit 0），既有 r8 断言无 FAIL。
+
+`r9_ab_matrix.ps1`（默认配置表 L158-187）：
+- `ring`：`PS2X_DX11_RING=1`（backend L2059；ringActive 需 runBatch，L2088）。
+- `scissor`：`PS2X_GS_SKIP_SCISSOR=1`（gs_frontend.cpp L572）。
+- `cmpdetail`：`PS2X_GS_COMPARE=1 + PS2X_DX11_CMP_DECOUPLE=1 + PS2X_DX11_CMP_DETAIL=1`（诊断专用；COMPARE 强制逐图元、绕过 RUNBATCH 快路径，**不得用于性能口径**）。
+- `persist`：`PS2X_GS_PERSIST_RUN=1`，**GATED**——全树（含 `ApeEscape3_Recomp`）对 `PS2X_GS_PERSIST_RUN`/`[gs:persist]`/`persistRun` 0 命中；B2 审计 `_diag/r9_g2_b2_persist_audit.md` 明确“先审后码、本轮不编码”。当前 build 下该 env 被忽略，B2 编码+compile gate 通过且日志出现 `[gs:persist]` 前，禁止据此下性能结论。矩阵通用 `-ConfigEnvJson`/`-ConfigDefsJson` 亦可在 B2 落地后直接覆盖。
+- 说明：DryRun 验证时发现残留 `ps2EntryRunner.exe` PID 13888（非 B5 启动，DryRun 未杀进程，`killed=[]`）；未做任何 kill，待副总控官确认是否其串行任务在跑。
+
+### D.5 仍冻结 / 下一步
+
+- `capture_game.ps1` `$baselineEnv`、`启动游戏_DX11.bat`、backend 默认值（skipEmptyMask_/runBatch_）**均未改**；等 B1 修 stride+ref 转发并复验通过、总指挥放行后再由副总控官/B1 执行。
+- B1 修复重建 → 副总控官 120s 同环境 COMPARE 复验 → 解析 → 报总指挥；之后才谈 SKIP=0 短窗、战斗 G3 与 3× 配对矩阵（性能矩阵不带 `-Compare`）。
+
+===== END FILE =====

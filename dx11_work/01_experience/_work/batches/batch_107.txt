@@ -1,0 +1,329 @@
+﻿===== FILE: r11_b2_g1b_report.md | Size=39709 | Hash=6A506FC6719D =====
+# 第11轮 B2 G1.5 只读准备报告（G1b）：验收执行清单 · runCalls 证据复核 · #10 仲裁补丁草稿
+
+- 代理：#B2（战区：GS 前端 / GIF 仲裁）；本轮为**全新实例接管**旧实例落盘产物（旧会话已不可达）。
+- 阶段：第11轮 G1.5（只读准备）。**本轮未写任何业务源码、未编译、未运行 `ps2EntryRunner.exe`、未改 main.cpp/CMake/.gitignore、未执行 git checkout/reset/clean。**
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`；子模块 `PS2Recomp`（HEAD `4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`）。
+- 依据任务书：`第11轮蜂群优化任务书（G0定稿·待总指挥签字）.md` §5 B2 战区、§2 验收口径；门禁台账 `_diag/r11_gate_ledger.md`；旧 G1-P0 报告 `_diag/r11_b2_g1-p0_report.md`（45,233B，已获总指挥【对/通过】）。
+- 总指挥补全回执：`_diag/r11_g1a_resume4_reply_gemini.md`（conv=`c_da88dbd9a9a04c43` / requestId=`r_a275c34136ffa0c8` / responseId=`rc_79a67f4f585518ba`，实际响应模型 4 Neon，ROUTED -> STREAMING -> COMPLETED）。与 B2 相关要点：
+  1. B2 G1-P0 设计包【对/通过】；
+  2. PERSIST_RUN/SKIP_SCISSOR 必须在 `PS2X_GS_COMPARE=0` 下**独立进程**验收（本轮红线覆盖旧源码注释）；
+  3. 确认 runCalls 为后端计数器，战斗稳态约 1,180–1,260/present；
+  4. #10 仲裁器归 P1，不阻塞 P0；
+  5. **严格阻塞**：B5 门禁 `ctest --output-on-failure` 全绿并获总指挥裁决前，禁止合入任何运行时源码修改（含探针编码与 G2 优化）；B4R 负责 `t_onVif1Worker`/P5 与 B3 对齐，B2 继续只读材料。
+- 引用约定：`file:line` 均指当前工作区源码；标注“待验证”的条目是静态未闭合项，不写成已证；本轮所有数值结论均来自落盘日志静态复算，**无实跑结果，未写任何“通过/绿”结论**。
+
+## 0. 结论摘要
+
+1. **验收执行清单已落到可执行命令/环境变量/取证字段/对照判据**（§1）：C0/E1/E2/E3 四组（另 F* 故障注入构建），每组独立进程；`PS2X_GS_COMPARE` 显式未设置/0；开关为函数内 `static const` 一次性读取（`gs_frontend.cpp:577-590`），同进程内改 env 无效，故基线/实验/注入必须各自起进程。主判据为 `r9_pixdiff.py --threshold 0 --strict` 全帧 0 差；端点 VRAM 逐字节相等；寄存器快照字段相等；规范化提交流序列相等（SKIP 为基线剔除独立 oracle 集合后的子序列）。**当前洁净基线 exe 尚未冻结，清单未执行，无实测通过结论。**
+2. **runCalls 口径复核与旧报告一致，数字经日志逐条复算**（§2）：`runCalls` 是后端 `dRunCalls_`（`ps2_dx11_gs_backend.cpp:2492-2493`，仅 RUNBATCH 快路径上传成功后递增），前端无同名计数器；`234,752/270=869.45` 是全程累计均值（含 10 次空呈现、启动低活动段），非空呈现 902.9；去启动段后战斗稳态 **1,180.8–1,257.3 runCalls/present**（60 帧窗口 1,180.8；present 200→270 差分 1,188.3；260→270 差分 1,257.3）。前端 `g_gqDraws` 累加的是图元数不是批次数；`splitRunSubmit.runs`/`KPersist.runSubmits` 分别只在 SPLITDIAG/PERSIST_RUN 开关开启时才计数。
+3. **前端是否需新增计数器（仅设计，不改码）**：现有前端没有“非空 flushPendingDraws 调用次数”的常开观测计数器。若 G2 需要前端 SubmitRun 调用侧计数，建议在 `flushPendingDraws` 内 `SubmitRun` 调用点（`gs_frontend.cpp:8550`）旁新增常开观测原子量并经 `ps2_gs_front_stats`（`3046`）扩展导出；命名按总指挥裁决禁止复用 `runCalls`，建议 `frontRunSubmits`；**口径为“前端每次非空 flush”，与后端 `dRunCalls_`（仅快路径成功）不同源，不可混用**。是否落地待基线冻结 + 总指挥批准。
+4. **#10 仲裁器复核完成，最小补丁草稿落盘**（§3，`_diag/r11_b2_g1b_arbiter_patch_draft.diff`）：H1 纯可观测（容量解析校验/超大包与峰值计数，不改行为）；H2 行为修复（`PS2X_GS_ARBITER_FIX_WAKE=1` 门控的 cvIdle 谓词对齐 + 空队列入队通知，默认 OFF）。B5 落测试对接格式已规格化（§3.3）：现有测试全部走同步 `processGIFPacket`，异步队列路径无覆盖；G1–G8 用例、夹具、超时、状态 dump 字段均已列明。
+
+---
+
+## 1. PERSIST_RUN / SKIP_SCISSOR 验收执行清单（独立进程 · COMPARE=0）
+
+### 1.1 前置冻结项（非 B2 代做；未完成前验收不启动）
+
+| # | 冻结项 | 责任方 | 现状（截至本轮） |
+|---|---|---|---|
+| F-1 | 洁净基线 exe 整树重编完成，完整 SHA256、源码 commit/补丁 SHA、编译器/类型、驱动版本、分辨率、VSync、镜像标识、全部生效开关、存档、输入轨迹、探针开关状态入档 | 副总控官串行调度；B4R 配合 | 未完成（台账 §B5 G2-0：`build/` 旧 exe 早于变更；`build-test/ps2EntryRunner.exe` 16.9MB 不含 `recomp_source` 且缺 DLL，不可作基线）。红线：新 exe SHA256 入档前禁止一切跑分。 |
+| F-2 | 固定战斗存档 + 按帧序号驱动的输入轨迹；整机窗口 240s 集成确认；短确定性 GIF/输入 fixture 用于边界与注入 | B4R 接口/采集；B5 fixture；B2 规格 | 待验证（真机 240s 窗口基线自身逐帧 0 差尚未实测；先过 C0 双跑前置检查，否则以确定性 fixture 作主判据）。 |
+| F-3 | 帧对齐锚点与帧采集钩子：`g_hostPresentSeq`（`gs_frontend.cpp:4395`，`fetch_add(1, release)`，在 `m_hostPresentationFrame` 更新之后、`hasFrame` 分支内）；host presentation RGBA 无损保存（默认关闭测试钩子），避免桌面截屏的缩放/指针/时序噪声 | B4R 采集接口；B5 落测试 | 待验证；采集必须在正常 Present 边界，不在跨包序列中间额外 `snapshotVRAM`。 |
+| F-4 | 故障注入构建（F1–F8）隔离于交付构建，编译期/测试专用开关默认 OFF | B5 编码；C1 复核；B2 规格 | 未实现（旧报告 §1.6）。 |
+
+### 1.2 配置矩阵与环境变量（每组独立进程；COMPARE 隔离为硬红线）
+
+- **红线 A（COMPARE 隔离）**：`PS2X_GS_COMPARE=1` 下不得混开 `PS2X_GS_SKIP_SCISSOR` / `PS2X_GS_PERSIST_RUN`；本验收四组均显式保持 `PS2X_GS_COMPARE` 未设置（脚本基线 env 本就不含该变量，需在 summary `EffectiveEnv` 中核对缺席）。性能 A/B 与正确性验收分开执行。
+- **红线 B（旧注释失效）**：`gs_frontend.cpp:541-543` 旧注释“must pass PS2X_GS_COMPARE=1”与本轮红线冲突；**验收不以 COMPARE=1 为通过依据**。G2 如需改注释须单独纳入批准 diff。
+- **一次性读取**：`scissorSkipOn()`（577-581）、`persistOn()`（586-590）为函数内 `static const` 缓存；进程首次读取后不随 env 变化。因此 C0/E1/E2/E3/F* 各自起独立进程，禁止在同一进程内切 env 复用。
+- **RD 强制关闭**：`persistRunActive() = persistOn() && !ps2xRdActive()`（591-594）；T9 专项记录 RD 激活条件（`ps2xRdActive()` 具体开关/条件整机运行前记录，待验证）。
+
+| 组 | `PS2X_GS_PERSIST_RUN` | `PS2X_GS_SKIP_SCISSOR` | `PS2X_GS_COMPARE` | 用途 | 观测开关（不改行为，按需加） |
+|---|---|---|---|---|---|
+| C0-a | 未设置 | 未设置 | 未设置 | 经典逐包 flush + 不跳过（基线第 1 跑） | 可加 `PS2X_GS_SPLITDIAG=1`（仅计数） |
+| C0-b | 未设置 | 未设置 | 未设置 | 基线第 2 跑（确定性前置检查：与 C0-a 逐帧 0 差） | 同上 |
+| E1 | `1` | 未设置 | 未设置 | PERSIST_RUN 独立验收 | `PS2X_GS_PERSIST_RUN=1` 自带 `[gs:persist]` 计数 |
+| E2 | 未设置 | `1` | 未设置 | SKIP_SCISSOR 独立验收 | `[gs:scissorskip]` 计数 |
+| E3 | `1` | `1` | 未设置 | 组合交互验收（skip 早退是否绕过 serial flush；T8/T10） | 同上叠加 |
+| F* | 按注入设计 | 按注入设计 | 未设置 | 仅故障注入构建；绝不作为交付构建（§1.6） | 注入开关默认 OFF |
+
+> 观测开关说明：`splitRunSubmit` 的 `runs/runPrims` 仅在 `PS2X_GS_SPLITDIAG=1` 时递增（`gs_frontend.cpp:952-959`）；`KPersist.runSubmits/runPrims` 仅在 `persistOn()` 真时计数（1250-1253）；`s_scissorApplied` 仅在 `scissorSkipOn()` 真时递增（1204-1209）。这些计数只作观察/对账，**不作为批次数相等的验收条件**（PERSIST 的目的就是改变分批）。
+
+### 1.3 执行命令（PowerShell 模板；由 B5/副总控官在基线冻结后串行运行）
+
+参照既有采集脚本 `_diag/capture_game.ps1`（基线 env 见其 138-149；exe 路径 60）。下列为模板：`$BASELINE_EXE` 由 F-1 冻结后替换为实际路径（当前 `build/PS2Recomp/ps2xRuntime/ps2EntryRunner.exe`，重编后以台账 SHA256 为准）；`$DIAG = C:\Users\nb\Desktop\zhz3\_diag`。
+
+```powershell
+# 前置：确认无残留 ps2EntryRunner（脚本内部已做串行清理；禁并发）
+Get-Process -Name ps2EntryRunner -ErrorAction SilentlyContinue
+
+# 以 C0-a 为例：脚本会先清除全部 PS2X_* 再套基线 env；-ExtraEnv 为最高优先级。
+# 关键：不传任何 PS2X_GS_COMPARE；EffectiveEnv 复核其缺席。
+& "$DIAG\capture_game.ps1" -Seconds 240 -Tag b2_c0_a -ExtraEnv @{}
+& "$DIAG\capture_game.ps1" -Seconds 240 -Tag b2_c0_b -ExtraEnv @{}
+& "$DIAG\capture_game.ps1" -Seconds 240 -Tag b2_e1_persist -ExtraEnv @{ PS2X_GS_PERSIST_RUN = '1' }
+& "$DIAG\capture_game.ps1" -Seconds 240 -Tag b2_e2_skip -ExtraEnv @{ PS2X_GS_SKIP_SCISSOR = '1' }
+& "$DIAG\capture_game.ps1" -Seconds 240 -Tag b2_e3_both -ExtraEnv @{ PS2X_GS_PERSIST_RUN = '1'; PS2X_GS_SKIP_SCISSOR = '1' }
+```
+
+- 每跑完成后从 `<Tag>_summary.json` 提取并归档：`EffectiveEnv`（核对 COMPARE 缺席、目标开关值）、`Exe` 路径与 mtime、`Pid`、`ActualSeconds`、`ExitCode`、`StdoutLog/StderrLog`、截图列表。
+- 独立进程硬约束：上述 5 条命令不得合并 env；每个 tag 对应一个新启动的子进程。若需要在同一 shell 内串联，每条之间确认上一进程已退出（`HasExited`），且不通过当前进程 env 变量向下一条注入（脚本基线 env 已重置 PS2X_*）。
+- 微 fixture 用例（T1–T10 边界/注入）走测试构建，硬超时 30s；整机窗口硬超时 300s；**硬超时按失败**，不得当跳过。
+
+### 1.4 日志取证字段（逐组归档原始行；不裁剪）
+
+| 观察量 | 来源/行号 | 取证字段 | 用途 |
+|---|---|---|---|
+| PERSIST 窗口计数 | `gs_frontend.cpp:1259-1271`；打印节拍 `frameTick` 1291-1317 | `[gs:persist] win= packets= deferredEnds= rdForced= presentFlush= snapshotFlush= imageFlush= runSubmits= runPrims=` | 对账：deferredEnds>0 表示跨包保留；present/snapshot/image 屏障 flush 计数；runSubmits/runPrims 仅观察 |
+| SKIP 行为计数 | 1210-1218 | `[gs:scissorskip] win= skipped=` | 与独立 oracle 应跳集合对账（E2/E3） |
+| 拆分/合并直方图 | 1008-1052 | `[gs:splitdiag] win= runs= runPrims= meanPrims= serialFlush= capFlush= geomSplit= mergeableFlush= mergeablePrims= redundantBump= flushGroups{...} bumpGroups{...} runSizeB{...}` | 定位前端拆分来源（包尾/状态 serial/512 cap）；仅观察 |
+| 前端计时/图元 | `ps2_memory.cpp:1704-1709`；`gs_frontend.cpp:8549-8554` | `[gsq2] draws= build_ms= submit_ms=` | `draws`=图元数（非批次数/驱动绘制数）；`submit_ms` 的 TSC 区间含 `zpktFlush`/`splitRunSubmit` 两个诊断钩子（8551-8552），随诊断开关变化，不与纯驱动提交时间混比 |
+| 后端 runCalls/批次数 | `ps2_dx11_gs_backend.cpp:5834-5877` | `[dx11] presents= empty= gpuPrims= gpuDraws= avgBatch= ... runCalls= runPrims= ...` | 后端口径复核；`runCalls` 仅快路径成功；`gpuDraws`=实际 GPU 批次数（`gpuBatches_`，4173） |
+| 后端窗口 run 计数 | 5705-5708 | `[dx11:upd_diag] present= frames= runs= runPrims= bytes= ...` | 60 帧窗口 `runs`（`dRunCalls_` 差分），用于稳态分段复核 |
+| 帧对齐锚点 | 4395 | `g_hostPresentSeq`（present 序号） | 基线/实验帧一一对应；缺帧/多帧/重复帧直接失败，不重排对齐 |
+| 端点 VRAM 快照 | 3797（`snapshotVRAM`，自身为屏障，仅作端点读回） | 快照大小 + SHA256/逐字节 diff；首差异偏移与两侧字节 | 状态/别名/读回真值；全量 4 MiB 逻辑 VRAM（或后端 `SnapshotVram` 完整输出），不抽样部分页 |
+| 寄存器/状态快照 | `getDebugSnapshot()` 3828-3839（锁内读取，不 flush） | ctx0/ctx1、prim、texa、texclut、scanmsk、dimx 等字段 | 每帧字段相等；`stateDigest` 定义两配置间一致 |
+
+### 1.5 对照判据（写死；禁止事后放宽阈值）
+
+**A. 图像主判据（两开关均不改像素算术，本方案不申请容差）**
+- 工具：`_diag/r9_pixdiff.py`，`--threshold 0 --strict`；逐帧 RGBA 四通道。
+- 通过要求：`identical=true`，`diff_pixels=0`、`diff_bytes=0`、`max_channel_diff=0`、`mean_channel_diff=0`；strict 退出码 0。
+- 命令示例（每对帧）：
+  ```powershell
+  py -3.12 "$DIAG\r9_pixdiff.py" "<C0-frame.png>" "<E1-frame.png>" --threshold 0 --strict --json "<diff.json>"
+  ```
+- 若未来提出浮点舍入例外：须在实验设计批复中事先写明数值，且满足总指挥红线上限（`max_abs_diff ≤ 1/255`、差异像素占比 ≤0.01%），事后不得修改阈值/抽样帧。
+
+**B. VRAM 状态判据**：端点快照大小相等、逐字节 `memcmp` 为 0；记录首个差异偏移与两侧字节值。
+
+**C. 寄存器/状态判据**：每帧 `getDebugSnapshot` 字段逐字段相等；规范化 `stateDigest` 两配置一致。
+
+**D. 提交流判据（提交后比较/定位机制）**：
+- PERSIST（E1/E3）：规范化图元序列逐项相等（与批次边界无关）；`SubmitRun` 次数/批次数只记录、不要求相等。
+- SKIP（E2/E3）：规范化流 = C0 剔除独立 oracle 判定集合后的子序列；`skipped` 增量 == oracle 数；非应跳图元一个不能少。
+- 任何多/少/改序/改状态均失败。流比较作为定位机制，须先由 F2/F3/F7 注入证明能抓错；终判仍是帧 RGBA 0 差 + 端点 VRAM/寄存器状态相等。
+
+**E. 完整性**：两端帧数、`hasFrame`/成功呈现数一致；无硬超时。C0 双跑前置检查：C0-a 与 C0-b 逐帧 0 差；若 C0 自身不一致，不得把差异归因于开关，先定位/改用确定性 fixture。
+
+**F. 通过门槛**：C0 两次基线 0 差；E1/E2/E3（及 T10 交叉）在所有适用用例全部 0 差且注入负对照全部被检出。未完成故障注入验证前，“检测器正确”不予认定。
+
+### 1.6 用例矩阵与故障注入（规格沿用旧报告 §1.4/§1.6，本轮补充落点）
+
+- **T1 包边界 / T2 状态变化 / T3 读回 / T4 别名 / T5 SKIP 几何与边界 / T6 退化与 NaN-Inf / T7 重置拆除 / T8 SKIP+PERSIST 交互 / T9 RD 强制经典 / T10 SKIP 单独与组合对照**：判据与最小构造见旧报告 §1.4 表；源码落点（屏障点）已在旧报告 §1.2 表逐条复核仍成立：
+  - 包尾 RAII 延迟：`5963-5982`（`deferred=active; rdForced=!active; if (!deferred) flushPendingDraws();`）
+  - 早退生效点：`8485-8492`；状态 serial 拆 run：`8494-8502`；512 图上上限：`8503-8523`
+  - 图像上传屏障：`7552-7559`；VRAM 快照屏障：`3785-3799`；Present 锁存屏障：`4138-4163`
+  - Reset 屏障：`3709-3712`；后端切换屏障：`7581-7608`；CLUT/BeginTransfer/TextureFlush/Flush/Clear/ReadVram/WriteVram 等屏障点见旧报告 §1.2
+  - 主机写寄存器 RAII：`6853-6858`
+- **故障注入 F1–F8**（旧报告 §1.6）：F1 丢包尾/资源屏障；F2 强制跨状态合并；F3 改写顶点/图元；F4 SKIP 过跳边界；F5 SKIP 漏跳/错上下文；F6 重置/别名缺 flush；F7 丢/重复/改序图元；F8 无故障空注入。每条注入只加在实验侧（或独立注入构建），先证明无注入 0 差，再证明注入后差异被指定检测点抓到；注入未造成可观察差异则该用例无效（判测试设计失败，不算检测通过）。F8 保证检测器不是“永远失败”。F1–F7 任一未被检出，验收方案不算闭环。
+
+### 1.7 本轮状态声明
+
+- 本节清单为**设计稿**：F-1～F-4 未完成，未跑任何 C0/E1/E2/E3，未跑 F1–F8；日志字段与判据已冻结待执行。本轮不引用任何“通过/绿/0 差”实测结论。
+
+---
+
+## 2. runCalls 前端侧证据现状复核
+
+### 2.1 复核方法与快照完整性
+
+- 对旧报告引用的前端/后端计数器行号逐一在当前源码定位核对；文件哈希与行数复核：
+
+| 文件 | 行数 | SHA256（本轮实测） | 旧报告记录 | 一致性 |
+|---|---:|---|---|---|
+| `gs_frontend.cpp` | 8,692 | `24424678C84C82D257ACD8E5DFF340C4EACFD8F428743520F7343D814A0BD4EC` | `24424678…` | 一致，未被改动 |
+| `ps2_gif_arbiter.cpp` | 633 | `1A4626FA63815973E5940CE05C64AC902F0EF1E5B4165CE96C71B53E81916EAC` | `1A4626FA…` | 一致 |
+| `ps2_dx11_gs_backend.cpp` | 5,916 | `4E68912DA082EA6CFDF2364FA93645875D678DE2477F849316C7EBD0855D667C` | 纳管哈希 `4e68912d…` | 一致 |
+
+### 2.2 前端计数器落点（行号已复核）
+
+| 名称 | file:line | 复核事实 |
+|---|---|---|
+| `g_gqBuild/g_gqSubmit/g_gqDraws` 定义 | `gs_frontend.cpp:23` | `std::atomic<uint64_t> g_gqBuild{0}, g_gqSubmit{0}, g_gqDraws{0}; // PROBE-GQ2` |
+| 导出（读时清零） | `3046` | `ps2_gs_front_stats(uint64_t *out)`：`out[0]=g_gqBuild.exchange(0); out[1]=g_gqSubmit.exchange(0); out[2]=g_gqDraws.exchange(0);` |
+| `g_gqBuild` 累加 | `7436-7452` | lean 开启时 `gqT0=0` 且不 `fetch_add`（`build_ms=0` 不等于无构建耗时）；单位 TSC ticks |
+| `g_gqSubmit`/`g_gqDraws` 累加 | `8553-8554` | `g_gqSubmit.fetch_add(__rdtsc()-gqS0, …)`；`g_gqDraws.fetch_add(m_runPrims.size(), …)` |
+| SubmitRun 调用点 | `8550` | `m_backend->SubmitRun(m_runState, m_runPrims.data(), m_runPrims.size());`；前后诊断钩子 `zpktFlush`(8551)/`splitRunSubmit`(8552) |
+| Split 统计结构 | `940-949` | `SWin{frames, runs, runPrims, serialFlush, capFlush, geomSplit, mergeableFlush, mergeablePrims, redundantBump, flushGroups, bumpGroups, runBuckets}` |
+| `splitRunSubmit` | `952-959` | `if (!splitOn()) return; ++s_w.runs; s_w.runPrims += n; ++s_w.runBuckets[sizeBucket(n)];` |
+| Split 触发辅助 | `961-986` | `splitCapFlush()`/`splitSerialFlush(...)` 统计 `capFlush/geomSplit/serialFlush/flushGroups/mergeable…` |
+| Split 打印 | `1008-1052` | `[gs:splitdiag] win= runs= runPrims= meanPrims= …` |
+| SKIP 行为计数 | `1204-1219` | `s_scissorApplied`；`scissorSkipApplied(){ if(scissorSkipOn()) ++s_scissorApplied; }`；`[gs:scissorskip] win= skipped=` |
+| PERSIST 计数 | `1223-1273` | `KPersist{packets, deferredEnds, rdForced, presentFlush, snapshotFlush, imageFlush, runSubmits, runPrims}`；`++s_persist.runSubmits; s_persist.runPrims += prims;`（1252-1253） |
+| 诊断帧节拍 | `1291-1317` | `frameTick()` 每 `everyFrames()`（默认 60，600-611）打印；`scissorSkipOn()/persistOn()` 各自打印/清零 |
+
+**关键复核结论**：
+- `gs_frontend.cpp` 中**没有 `runCalls` 标识符/计数器**（grep `runCall|RunCall` 仅命中 `splitRunSubmit`/`KPersist.runSubmits`）。
+- `splitRunSubmit.runs` 只在 `PS2X_GS_SPLITDIAG=1` 时递增；`KPersist.runSubmits` 只在 `PS2X_GS_PERSIST_RUN=1` 时递增；两者统计“非空 flushPendingDraws 调用”，位于 SubmitRun 之后，不是后端驱动绘制数。
+- `g_gqDraws` 累加 `m_runPrims.size()` 图元数，**不是批次数或驱动绘制数**；`ps2_memory.cpp:1708` 把 `f[2]` 输出为 `[gsq2] draws=`。
+- SKIP 早退在 `m_runPrims.emplace_back()` 之前（8486-8492 对比 8511），被跳过图元不占 run 名额，也不计入 `g_gqDraws`。
+
+### 2.3 后端 runCalls 来源与日志复算（`_diag/r9_g1_obs3_err.log`）
+
+**源码落点（只读核对，B1R 战区）**：
+- 入口 guard：`ps2_dx11_gs_backend.cpp:2350-2358`：`if (!runBatch_ || count==0 || count>kRunMaxPrims || slotCbBroken_) { GSRasterBackend::SubmitRun(...); return; }`；`kRunMaxPrims=512`（169）。
+- 递增点：`2492-2493`：`++dRunCalls_; dRunPrims_ += static_cast<uint64_t>(count);`，位于 `uploadRunSlots(uploadBytes)` 成功返回之后（2475-2491）；`runBaseSlot<0` 回退逐图元路径不计入。声明 `4516`：`mutable uint64_t dRunCalls_=0, dRunPrims_=0;`。
+- 打印：`5842, 5870-5871`，实参 `dRunCalls_/dRunPrims_`；同条 `presents/gpuDraws/avgBatch` 见 5844-5846。
+- `presents=270` 来源：`Present()` 内 `static uint32_t s_calls=0; const uint32_t callNo=++s_calls;`（2666-2673）；每 `statEvery_`（默认 10，4480）周期 `dumpStats`。`presents` 是进程启动以来 Present 调用总数，含 `empty=10`。
+- `avgBatch = gpuPrims_/gpuBatches_`（5823）；`gpuBatches_` 在 4173 每次 GPU 刷批递增；`gpuPrims_` 在 4245/4426 对进入 GPU 路径的图元递增。
+- upd_diag 窗口：`5705-5708`：`runs = dRunCalls_ - updLastRunCalls_`（60 帧窗口差分）。
+
+**日志逐行复核（本轮从 `r9_g1_obs3_err.log` 重新提取，行号与旧报告一致）**：
+
+| 日志行 | presents | runCalls | runPrims | gpuPrims | gpuDraws | avgBatch | 备注 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| L2235 | 200 | 151,571 | 6,038,934 | 6,022,103 | 5,765,969 | 1.044 | 累计值 |
+| L2705 | 240 | 198,698 | 7,866,268 | 7,843,563 | 7,510,838 | 1.044 | 累计值 |
+| L2926 | 260 | 222,179 | 8,792,491 | 8,766,675 | 8,396,780 | 1.044 | 累计值 |
+| L3039 | 270 | 234,752 | 9,288,486 | 9,260,834 | 8,871,643 | 1.044 | 旧报告主引用行；`empty=10`，`ovl=8,615,977`，`cycMs{push=3270.6 upd=19649.4 bind=286.5 draw=70947.6}` |
+| L2704（upd_diag） | 240（frames=60） | runs=70,849 | 2,715,400 | — | — | — | 60 帧窗口 |
+| L1299（upd_diag） | 120（frames=60） | runs=52,959 | 2,197,088 | — | — | — | 60 帧窗口 |
+| L2023（upd_diag） | 180（frames=60） | runs=73,718 | 2,952,082 | — | — | — | 60 帧窗口 |
+| L554（upd_diag） | 60（frames=60） | runs=1,172 | 1,698 | — | — | — | 启动段窗口 |
+
+**复算（本轮计算器实算）**：
+
+| 口径 | 公式 | 结果 |
+|---|---|---:|
+| 全程累计 runCalls/present | 234,752 / 270 | **869.45**（≈870，含 10 次空呈现与启动低活动段） |
+| 剔空呈现 | 234,752 / 260 | 902.9 |
+| 稳态差分 present 200→270 | (234,752−151,571)/70 | 1,188.30 /present |
+| 稳态差分 present 260→270 | (234,752−222,179)/10 | 1,257.30 /present |
+| upd_diag 窗口 180→240 | 70,849/60 | 1,180.82 /present |
+| upd_diag 窗口 120→180 | 73,718/60 | 1,228.63 /present |
+| upd_diag 窗口 60→120 | 52,959/60 | 882.65 /present（仍含场景切换段） |
+| 平均 run 大小 | 9,288,486 / 234,752 | 39.57 图元/run |
+| runPrims/present | 9,288,486 / 270 | 34,401.8 图元/呈现（全程累计口径） |
+| gpuDraws/runCalls | 8,871,643 / 234,752 | 37.79（每个前端 run 平均被后端拆成 ~37.8 次 GPU 绘制） |
+| gpuPrims/gpuDraws | 9,260,834 / 8,871,643 | 1.0439（与 `avgBatch=1.044` 一致） |
+| runPrims − gpuPrims | 9,288,486 − 9,260,834 | 27,652（约 0.30%） |
+
+**口径说明（不可混用）**：
+- `dRunPrims_` 在进入 run 循环前一次性加 `count`（2493），包含后续 fill-fail/skip-empty/回退路径的图元；`gpuPrims_` 是实际进入 GPU 路径的图元计数。两者差 27,652 是口径差，不能用 `runPrims` 代替 `gpuPrims`；逐项归因未完全拆清（待验证）。
+- 引用“870/present”必须同时注明“全程累计均值”，不可写成稳态值；战斗稳态约 **1,180–1,260 runCalls/present**。
+- 前端 run 平均已有 ~39.6 图元，距 512 上限很远，obs3 前端拆分主要来自包尾 flush/状态 serial 而非 512 cap；后端 `gpuDraws/runCalls≈37.8` 说明**主要碎裂发生在后端批内合并失效**。减少前端 runCalls 只改善每 run 槽位上传/提交开销，不能单独把 `gpuDraws` 从 3.3 万降到目标；拆批（P0-1，B1R）与前端 run 合并（P0-2，B2）须分开量化。
+
+**obs3 生效 env 复核**（`r9_g1_obs3_summary.json` `EffectiveEnv`）：`PS2X_DX11_RUNBATCH=1`、`PS2X_DX11_SKIP_EMPTY=4`、`PS2X_GS_ZPKT_AUDIT=1`、`PS2X_DX11_UPD_DIAG=1`、`PS2X_GS_ASYNC=1`、`PS2X_VIF1_ASYNC=1` 等；**未启用** `PS2X_GS_PERSIST_RUN`/`PS2X_GS_SPLITDIAG`，因此日志中无前端 `runSubmits`/`runs` 计数可比。
+
+### 2.4 前端是否需新增计数器（设计建议，本轮不改码）
+
+- **现状缺口**：前端没有“非空 flushPendingDraws → SubmitRun 调用次数”的常开观测计数器；`splitRunSubmit.runs`/`KPersist.runSubmits` 都受诊断/行为开关门控，开关关闭时不可用。
+- **候选设计（待批准）**：在 `flushPendingDraws` 内 `SubmitRun`（8550）旁新增常开观测原子量，与 `g_gqBuild/Submit/Draws` 同组，经 `ps2_gs_front_stats` 扩展 `out[3]` 导出；`ps2_memory.cpp:1708` 对应输出字段。**命名按总指挥裁决：禁止复用 `runCalls`，建议 `frontRunSubmits`**（见 §7 回执第 2 条）。
+- **口径边界（必须写进实现注释）**：该前端计数器统计“前端每次非空 flush”；后端 `dRunCalls_` 仅统计 RUNBATCH 快路径上传成功的 run。两者不同源、不可互换；与 `runPrims/gpuPrims` 类似保留双口径。另注：`g_gqSubmit` 的 `submit_ms` 区间含 `8551-8552` 两个诊断钩子耗时，引用时不得当纯驱动提交时间。
+- **落地条件**：洁净基线 exe SHA256 入档、B5 门禁全绿并获总指挥裁决后，随 G2 前端合并优化一并编码；本轮仅记录设计。
+
+---
+
+## 3. #10 GIF 仲裁器复核与候选补丁草稿（P1，不阻塞 P0）
+
+### 3.1 风险点行号复核（当前源码）
+
+| 风险点 | file:line | 复核事实 |
+|---|---|---|
+| 软上限解析无范围/溢出校验 | `ps2_gif_arbiter.cpp:47-51` | `strtoul` 仅 0 回退；无 `ERANGE`/上限校验；默认 8 MB |
+| 入队背压只看已有字节 | `276-290`（`drain()` 路径 604-610） | 谓词 `st.queuedBytes < kGsAsyncMaxBytes`（282/604）；`st.queuedBytes += d.size(); ... q.push_back(...)`（287-290/608-610） |
+| 单包可超软上限 | `282-290, 604-610` | 谓词只检查入队前 `queuedBytes<cap`；空队列时 `queuedBytes=0`，任意 `d.size()≥cap` 也能通过，水位直接加到 >cap；无单包上限/拆分/拒绝分支 |
+| 生产者通知条件 | `292-293, 613-614` | 两处路径均仅在 `workerWaiting` 真时 `cvWork.notify_one()`；`drain()` 为 `if (pushed && st.workerWaiting)` |
+| 消费者等待/标志 | `319-325, 360-372` | `workerWaiting=true` → `cvWork.wait(!q.empty())` → `workerWaiting=false`；同一 `st.m` 锁下（非批量路径 321/324/327；批量路径 362/369/372） |
+| `cvIdle` 收窄通知 | `342-345, 412-417` | `if (idleWaiters && (ticketWaiters || q.empty() || queuedBytes <= 3/4 cap)) cvIdle.notify_all();` |
+| 批量出队字节扣减 | `374-381, 412-417` | 最多取 64 包，`batchBytes` 累计；整批处理完才 `queuedBytes -= batchBytes; busy=false`；处理期间生产者按扣减前水位阻塞 |
+| 栅栏/票据等待 | `424-438, 470-482` | fence 谓词 `q.empty() && !busy`；ticket 谓词 `processedPkts >= ticket`；两者递增 `idleWaiters`（ticket 另加 `ticketWaiters`）并等 `cvIdle` |
+
+**静态判断（不夸大，沿用旧报告 §3.1）**：
+1. 单包超限是确定的静态事实：入队前仅校验已有字节，无 `d.size()` 上限。
+2. `cvIdle` 收窄通知是确定的条件窗口：生产者谓词 `queuedBytes<cap`，但水位处于 `(3/4 cap, cap)` 且队非空、无 ticket waiter 时不通知；生产者即使谓词已真也可能继续睡眠，直到 ≤3/4 cap 或队空。首先表现为唤醒延迟/背压指标失真；是否永久死锁取决于消费者能否继续前进，**静态未证明“必死锁”**。
+3. `cvWork` 正常路径未发现丢唤醒：`workerWaiting` 设置与 `cvWork.wait` 同锁；生产者 `notify_one` 同锁。若消费者已睡，首次入队会通知；若消费者尚未进入等待，锁内检查 `!q.empty()` 直接通过。边界风险：worker 尚未 started 时 `gsFlushPending`/`drain()` 无 `if (!st.started)` 守护（274-296）；当前正常启动路径由 submit/drain 的 `s_gsAsyncStarted` 门控（506-507/523-524/565/587-593），该窗口是否真实存在**待 G3/G7 用例覆盖**。
+4. 未在已读路径发现无条件双向等待/嵌套相反等待；不能据此写“全局无死锁”。老审查所述“消费者休眠时双向等待”在现行源码静态上**未复现**，保留为待测试风险而非已证缺陷。
+
+### 3.2 候选修复补丁草稿（落盘，未落源码）
+
+- 文件：`_diag/r11_b2_g1b_arbiter_patch_draft.diff`
+- 分级：
+  - **H1 纯可观测（不改行为，建议最先落地）**：H1-a 容量解析补 `ERANGE`/无效值校验与 1..256 MiB 钳制；H1-b 新增 `oversizePkts`/`maxPktBytes` 计数（`ps2_gs_async_stats` 追加 `out[5]/out[6]`，加性扩展）。先量化实况是否真有超 cap 包。
+  - **H2 行为修复（env 门控，默认 OFF）**：H2-a `PS2X_GS_ARBITER_FIX_WAKE=1` 时 cvIdle 通知谓词与等待谓词对齐（`queuedBytes<cap`）；关闭时保留现行 3/4 收窄逐字不变。H2-b 空队列首次入队 `wasEmpty` 即通知消费者（跟随 H2-a）。
+- **未纳入草稿**：超大包按 GIF tag 边界有序拆分、同步回退调用线程、水位硬上限/拒绝策略——须 G2 经批准并证明顺序/原子性/语义不受影响后再议；禁止静默丢弃/截断（红线）。
+- 阻塞约束：在 B5 门禁全绿并获总指挥裁决前，草稿中的 H1/H2 一律不得合入运行时源码。
+
+### 3.3 B5 落测试对接格式
+
+**现状覆盖盘点**：`ps2xTest/src/ps2_gs_tests.cpp` 现有用例全部直接调 `gs.processGIFPacket(...)` 同步路径；异步队列（`PS2X_GS_ASYNC=1`）路径无测试覆盖；`ps2xTest/CMakeLists.txt` 现有注册：`ps2x_tests` 一个 CTest 用例（LABELS `ps2xTest;unit`，TIMEOUT 120），`gs_cache` 子目录在 `BUILD_TESTING` 下单独注册。
+
+**建议落点（B5 决定，B2 规格）**：
+1. 新测试文件：`ps2xTest/src/ps2_gif_arbiter_tests.cpp`，加入 `ps2_test_lib` 源清单（`ps2xTest/CMakeLists.txt:23-41`）；若链接 `ps2_runtime` 后出现符号冲突，按总指挥对 B5 门禁的裁决（方案 a：链接 `ps2_runtime` 及传递依赖；不造桩）处理。
+2. 夹具：构造 `GifArbiter`，`ProcessPacketFn` 为 mock，按 FIFO 记录收到的 `(pathId, payload bytes)`；开启 `PS2X_GS_ASYNC=1`；经 `submit(GifPathId, data, size, path2DirectHl)`/`drain()` 驱动；观测读 `ps2_gs_async_stats`（`out[0..4]`；H1-b 落地后 `out[5]/out[6]`）。
+3. 用例（沿用旧报告 §3.2 G1–G8，每条覆盖 `BATCHPOP=ON` 默认与 `PS2X_GS_BATCHPOP=0` 两路径）：
+
+| 用例 | 构造 | 观察/通过判据 |
+|---|---|---|
+| G1 小容量基线 | `PS2X_GS_QUEUE_MB=1`；空队列连续入队 16 KiB×N（N≥64）小包，消费者正常处理 | 最终 `processedPkts==enqueuedPkts`；FIFO 顺序与提交一致；水位回 0；无超时/丢包/重复 |
+| G2 多包/批量取 | ON/OFF 各跑；生产者一批追加多包（含 65+ 包跨 64 包批上限）；动态读水位 | 批边界不改 FIFO；`g_gsqPkts`/计数与注入包数一致；无批内序反转/遗漏 |
+| G3 消费者初始休眠 | 确认 worker 已进入等待（hook 记录 `workerWaiting`，或首包前等一个调度窗口）后提交首包；另测队空→批循环间隙状态；ON/OFF 各跑 | 首包在硬超时（1 s）内被处理；不依赖第二批触发；记录唤醒延迟；超时未处理判 FAIL（不得当跳过） |
+| G4 超大包 | `QUEUE_MB=1`；空队列入队单个 ≥cap 包（cap、cap+1、2 MiB、8 MiB+1），mock `processGIFPacket` 产生真实大小 vector；另测多小包混合 | 现状记录：峰值 >cap、超大包被接纳；后续小包不无限阻塞。修复后按批准策略：有明确告警/计数，总峰值不超批准上界；不丢绘制/不乱序；硬超时 FAIL |
+| G5 cvIdle 收窄窗口 | process 回调在第一包内阻塞于测试 latch；生产者填到 `(3/4 cap, cap)` 且队非空，再入下一包（阻塞于 `queuedBytes<cap`）；释放 latch，让消费者只处理恰好一包后停在仍 >3/4 cap 且队非空 | 现状预期：生产者继续阻塞到 ≤3/4 cap 或队空（记录窗口）；修复后：谓词成立即通知并入队；断言最终进度完成、无永久阻塞；记录 `g_waitTicks[3]`/`g_gsqBlocked` |
+| G6 超大包+混合窗口 | 先入超大包，其后入小包；消费者水位从 >cap 跌到 (3/4,cap)、再到 <cap | 谓词成立后生产者最终被唤醒；队列字节不负值/不长不一致；峰值/阻塞次数记录 |
+| G7 栅栏/票据 waiter | 并发调 `ps2_gs_async_fence`、`ps2_gs_async_wait_ticket`（ticket>0）与生产者批次填满/清空 | fence/ticket 在正确队列状态返回；不误唤醒丢等待；若修唤醒逻辑，独立条件变量/通知策略须同时回归本项 |
+| G8 非法容量/边界 env | `QUEUE_MB` 设 `0`、`-1`、空串、非数字、巨大值（如 1000000） | `0`/无效当前回退（0→8 MB）；记录实际容量；巨大值不溢出成极小值；修复后按批准范围钳制并打日志 |
+
+4. **超时/状态 dump**：每用例硬超时（G1/G2 5s，G3–G7 1s/阶段）；超时处 dump `queuedBytes/q.size()/workerWaiting/idleWaiters/ticketWaiters/busy`，按 FAIL 报告，不以“未崩溃”算通过。
+5. **对接记录格式**（B5 提交 CTest 证据时逐条附）：用例 ID · 目的 · 构造方式 · env 矩阵（含 BATCHPOP/QUEUE_MB）· 观测计数器/字段 · 通过判据 · 超时值 · 源码指针（本节 §3.1 行号）· 链接符号清单。
+
+---
+
+## 4. 待验证与阻塞项（不写成已证）
+
+1. **PERSIST_RUN 析构/拆除**：`gs_frontend.h:103 ~GS()=default`，`.cpp` 未见析构 flush；退出时 retained run 是否总已由 Present/Reset/换后端提交，未运行核实（待验证；T7/T9 覆盖）。
+2. **非 RD 接管/后端生命周期**：除 `ps2xRdActive()` 外的接管路径、其他 backend swap/teardown 是否都覆盖 flush，未逐一验证。
+3. **整机确定性**：固定输入在真机 240s 窗口基线自身是否逐帧 0 差未实测；先过 C0 双跑前置检查，否则以确定性 fixture 作主判据。
+4. **故障注入实现**：F1–F8 尚未落测试代码；每种注入的可观察差异、检测断言与硬超时需 B5 实现并 C1 复核。
+5. **#10 实际挂起/死锁**：静态未证明永久双向等待；G3–G7 是否超时、超大包峰值与修复策略需 B5 复现后定案。
+6. **后端驱动绘制数**：前端不可见，`gpuDraws/runCalls` 仅来自 `[dx11]` 日志口径；`runPrims` 与 `gpuPrims` 差 27,652 的逐项归因未完全拆清。
+7. **工作区并行写入**：本轮复核期间 `build/` 由 B4R/副总控官串行重配（`build.ninja` mtime 21:58:30）；B2 自身无源码写入；其他文件归属审计不在本战区。
+
+## 5. 通道送达状态
+
+- **本轮已送达并取得回执**：提问 `_diag/r11_b2_g1b_prompt_gemini.md`；回执 `_diag/r11_b2_g1b_reply_gemini.md`。
+- 回执判据全部满足：`实际响应模型: 4 Neon`；`执行阶段: ROUTED -> STREAMING -> COMPLETED`；模型输出非空；`conversationId=c_da88dbd9a9a04c43` / `requestId=r_6b175fa3fbd41d8e` / `responseId=rc_c89fbb3b975afe33`；出 837 tok。
+- 发送脚本：`_diag/r11_b2_g1b_send_gemini.ps1`（重试 ≤3、间隔 ≥20s；本次 attempt=1 即成功，exit=0，回执 3,789B）。
+- 通道历史状态：G1a 续问阶段曾连续 `code=1060 Precondition check failed` / `curl (35) Connection reset`（台账 §21:53–21:56）；补全条款回执 `r11_g1a_resume4_reply_gemini.md` 已通过同会话取得（COMPLETED，4 Neon）。
+
+## 6. 产物索引（本轮 B2 落盘，均在 `_diag/`）
+
+| 文件 | 内容 | 状态 |
+|---|---|---|
+| `r11_b2_g1b_report.md` | 本报告（G1.5 只读准备） | 本轮落盘 |
+| `r11_b2_g1b_arbiter_patch_draft.diff` | #10 仲裁 H1 可观测 / H2 行为修复候选补丁草稿（DRAFT，未落源码） | 本轮落盘 |
+| `r11_b2_g1b_prompt_gemini.md` | 呈报总指挥的标准格式提问 | 本轮落盘 |
+| `r11_b2_g1b_send_gemini.ps1` | 通道发送脚本（重试 ≤3、间隔 ≥20s） | 本轮落盘 |
+| `r11_b2_g1b_reply_gemini.md` | 总指挥回执（4 Neon，COMPLETED，见 §7） | 本轮落盘 |
+| `r11_b2_g1-p0_report.md` | 旧 G1-P0 报告（已获【对/通过】，只读复核基准） | 既有产物 |
+| `r11_g1a_resume4_reply_gemini.md` | 总指挥补全条款回执（4 Neon，COMPLETED） | 既有产物 |
+
+---
+
+## 7. 总指挥回执裁决与约束（2026-12-18，4 Neon COMPLETED）
+
+回执：`_diag/r11_b2_g1b_reply_gemini.md`（conv=`c_da88dbd9a9a04c43` / requestId=`r_6b175fa3fbd41d8e` / responseId=`rc_c89fbb3b975afe33`）。
+
+**总评：【对 / 通过（附 3 条技术风控与 1 条流程约束）】**——B2 本轮遵守只读边界，验收清单、runCalls 口径复核与 #10 补丁/测试规格方向正确、无红线冲突。
+
+### 7.1 逐项裁决
+- PERSIST_RUN/SKIP_SCISSOR 验收执行清单：【对/通过】。独立进程、COMPARE=0、C0 双跑前置确定性门禁、`r9_pixdiff.py --threshold 0 --strict` 0 差 + 端点 VRAM/寄存器/图元序列比对符合红线，无实测结论透支。
+- runCalls 前端侧证据复核：【对/通过】。前端无 `runCalls`、后端 `dRunCalls_` 仅 RUNBATCH 快路径递增；稳态 1,180–1,260/present、`runPrims/runCalls=39.57`、`gpuDraws/runCalls=37.79` 交叉印证“单 run 内 ~40 图元被 B1R ovl 拆成 ~38 次 Draw”的主瓶颈事实。候选前端原子计数方向认可，暂不编码。
+- #10 仲裁补丁草稿与 B5 测试规格（P1）：【对/通过（草稿级）】。未纳入丢包/截断/同步回退，守住红线；G1–G8 规格与硬超时状态 dump 合格。
+
+### 7.2 须落实的 3 项技术风控（G2 编码封堵；本轮仅记录到设计/草稿）
+1. **C0 双跑确定性**：若固定存档下 C0-a/C0-b 按 `g_hostPresentSeq` 对齐仍有帧边界漂移（异步音频/IOP/时钟抖动），**严禁放宽 `--threshold 0`**；先锁定输入/帧锚点确定性再跑 E1/E2/E3。
+2. **前端候选计数器命名与口径**：禁止复用 `runCalls` 命名，建议 `frontRunSubmits`；明示统计“前端非空 flush 次数”而非后端快路径成功数，与 `dRunCalls_` 永不混算；注明 `g_gqSubmit` 含 `8551-8552` 诊断钩子耗时。
+3. **#10 草稿 3 个实现隐患（供 G2 编码封堵）**：
+   - H1 钳制边界：仅拦截非法值（0/负数/溢出）并记录告警日志，**不得静默改写合法配置容量**；
+   - H2 空→非空边沿通知：队列判空与 `workerWaiting` 必须严格在同一把互斥锁内闭环，并与 `BATCHPOP ON/OFF` 全部路径对齐，避免漏唤醒竞争；
+   - H2 `cvIdle` 放宽至 `<cap`：不破坏 FIFO，但队列在 `cap` 边缘抖动时可能放大生产者/消费者乒乓唤醒开销；开启时须验证不引发额外锁竞争退化。
+
+### 7.3 流程约束（本轮起生效）
+- **源码边界【确认维持只读】**：B5 CTest 门禁全绿并获总指挥裁决前，B2 不得落地任何业务源码或测试文件改动。
+- **反限流**：准予继续以只读稿形式细化验收 fixture / oracle / 注入断言；**禁止 B2 再次单独向总指挥提交中途请示**，所有后续只读定稿统一交由副总控官并入第 2 批（或后续里程碑）合批呈报；#10 严格保持 P1，不得抢占 P0。
+
+===== END FILE =====

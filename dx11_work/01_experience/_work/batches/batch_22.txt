@@ -1,0 +1,574 @@
+﻿===== FILE: r10_b3_g1-s2_reply_gpt.md | Size=4376 | Hash=86D1D283EEE7 =====
+# GPT-6.1 Terra 回执
+
+- model/tier: GPT-6.1 Terra | 6.1 Terra 极高
+- conversationId: 6b24f5af-9cfc-83ee-bbde-6deb1246fcc3
+
+本次通道 B 裁决：【错／打回】；暂不放行进入 G1 Gate 汇总。 打回针对本次提交的测试规格和可核验证据，不以缺少“本步 GPT 回执”为理由。内联 Gemini 回执明确通过，但其通过意见不能替代对规格和原始证据的核查。
+
+我已收到并读到正文中的关键证据。以下是提交方报告的值，除明确说明外，本次未在原仓库独立实测：
+
+执行依据版本为「G0修订2版」；父仓 HEAD 为 cb0e586a498bfeb043decec257b64b5f9102ff4c，状态 17 行；子模块 HEAD 为 4a2cbbb98bcaba1cc3e288fb264cc1cf34965857，状态 27 行。
+报告称四主文件哈希与基线一致，exe SHA256 前缀为 F4844031E6BF；ctest -N 为 Total Tests: 0，仅表明该构建目录当次未注册 CTest 测试。
+报告称 ID15 的 VIF0 写门禁在 ps2_vif1_interpreter.cpp:807，源消耗在 :843；窄格式当前不进入该写块，4 字节 stride 是复用写块时的条件性风险。
+四线程为 Vif1Worker、Dma1Copier、GsWorker、GameThread。提交将 waitTicks 0/1/2 主归 EE，4/6 归 Vif1Worker；索引 3 和 producer_blocks 的生产者待核实。
+报告称 LAZY_UNDO 默认 OFF 且是骨架，emptyKick 无早退；游戏是否命中 VIF0 UNPACK 标记为未验证；V4-5 位布局待 oracle。
+
+Gemini 回执核验：正文内联回执记载 实际响应模型: 4 Neon、COMPLETED，坐标为 conversationId=c_ef2d5e8ff7ad3a34、requestId=r_45d2de257e08e906、responseId=rc_0f945eaab18afa78，裁决为【对／通过】并放行 Gate 汇总。字段形式完整、裁决明确；但当前环境没有看到所称本批附件，因此只能核对内联文本，无法独立比对附件或认证 wrapper 原始记录。我也不能将本回复冒称为指定型号的 GPT-6.1 Terra 回执。
+
+需要纠偏的事项：
+
+**修正 T10 的 CL＜WL 表述与预期。**正文写“cyclePos>=CL lane 保护”，容易被 B5 当作硬件预期。应明确区分：这是所引用仓库实现中的行为描述，还是已获参考支持的预期；在没有 oracle 前不得把“无源数据”直接定为“保留原目标”。PS2Tek 将 CYCLE 描述为控制跳写／填充，足以说明需要单独核对填充行为，但这本身还不足以确定每个 lane 的精确值。
+Documentation on PS2 internals
+
+请给 T10 至少提供一个跨两个周期的具体例子，列出输入向量数、每次目标地址、源是否前进、目标前后值和消费字节；仓库现状与参考预期分栏，未解决者标待验证。
+
+明确 S 格式和未列 lane 的预期。“T1 S-32 四 lane 直拷”措辞不够明确。PS2Tek 对 S-32 给出的输出是同一个标量复制到该目标向量的四个 lane；S-16 图示同样为扩展后的标量复制。请核对证据 §6.3 的实际输入与期望，明确 T1–T5 是每个标量如何生成四个 lane；不要把多标量连续拷贝误写成一个 S 向量的四个分量。V2/V3 未列 lane 则继续按参考的确定程度分别断言或标不定。
+PS2Tek
+
+**补齐 STMOD 覆盖与可执行的通过条件。**正文已指出 VIF0 写块未使用 mode，但列出的 T1–T14 未清楚给出模式变化及 ROW 状态的测试。请补充模式、初始 ROW、期望目标和执行后 ROW 的对照；尚无可靠 oracle 的情况标待验证。对 T8、T12、T13、截断输入等未决项，区分“现状观测”“已有 oracle 的断言”和“暂不能判通过”，不要统一写成已经可逐位验收。
+
+补交或重新挂载本批证据文件。当前可用工作区没有所述仓库、本版证据、基线快照、任务书或 Gemini 附件；因此我无法独立核对 §6.3 的完整命令字与期望、引用行号、四文件哈希、状态计数及只读纪律。请提供本批次文件，并使其能与内联 Gemini 坐标对应；无需拼接旧版回执，也无需预先提供本条 GPT 回执。
+
+线程归属的表述方向合理，尤其是没有把 gs_backpressure 和 producer_blocks 强行单归 EE；但由于未取得当前源码调用链，本次不能确认其准确性。三层分级总体有助于控制结论边界；上述规格歧义和证据缺口闭合前，不能认定 T1–T14 已可直接交 B5 按统一 oracle 落地。
+
+===== END FILE =====
+===== FILE: r10_b3_g2-0-hw_prompt.md | Size=29714 | Hash=7FC2AD43C673 =====
+# G2-0-HW 只读静态审计提交 · B3（VU0/VU1、VIF0/VIF1 硬件语义）
+
+## 1. 阶段与身份
+
+- 当前阶段/步骤：G2 · Step G2-0-HW（硬件语义静态审计，只读/方案阶段）；时间：2026-12-18（UTC+8）。
+- 提交代理：B3（战区 VU1/VIF）。前序：G1-S1、G1-S2 均已通过；G1 Gate 终裁【通过 / 附条件放行进入 G2】（回执 `_diag\r10_deputy_g1-gate_reply_gemini.md`）。
+- 裁决通道：按用户 17:25 直接指令，**Gemini 4 Neon 单通道**；GPT-6.1 Terra 停用，不以缺少 GPT 回执为阻塞；本步无 GPT 通道参与。
+- 纪律：本步未编译、未实跑 `ps2EntryRunner.exe`、未改源码/CMake/测试/配置/默认开关、未做 git 写操作；证据分层【源码实证】/【规范引用】/【待核验·未证明】。
+- 红线：#15（VIF0 解包）编码修改待裁决后另行调度；本步发现项只登记、不改源码；`generated/` 归 B5 分区，本步不深查。
+
+## 2. 基线锚点（本人当场只读命令实测）
+
+- 仓库根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`；父仓 HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；`git status --porcelain` **17 行（6 M + 11 ??）**。
+- 子模块 `PS2Recomp` HEAD `4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`；status **27 行（23 M + 4 ??）**。
+- exe：173,209,600 B，SHA256 `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`；`ctest -N` Total Tests: 0（仅 CTest 未注册）。
+- 本步核查文件哈希（现场重算，与 G1 基线一致）：
+
+| 文件（相对 `ps2xRuntime/src/lib/`） | bytes | SHA256 |
+|---|---:|---|
+| `ps2_vif1_interpreter.cpp` | 202147 | `243C3CD10EE2A96ED458B5DFE5183AC65077E10D785DDB4C2E24A12F81EBC520` |
+| `vu\vu1_func.inc` | 333774 | `51CB68BB1D4AC08F881D1EE60C220F45B7DEA29C06EFD46D876F4E0D866E7CDB` |
+| `vu\ps2_vu1_core.cpp` | 364186 | `18E290C5FBDBC6FABF7FDBF1D5BC602CA7313C0EE1F67E6BB9B43FC2C5C40788` |
+| `vu\ps2_vu1_upper.cpp` | 17893 | `809B254DCCDA00B82452FF9E03172EC6C2FEAD49FF8C4A12B95A7362AE211208` |
+| `vu\ps2_vu1_lower.cpp` | 28969 | `A5D5A71B7B7B744E35907DC561E442698B9A5308036F3CA30498E4F110BC5AC8` |
+| `vu\vu0_func.inc` | 57273 | `DC3AF9EC6BF194A5A74EE10D4C6D0F918B18E40C17B306C8C8570DF32BE5F8E5` |
+| `vu\vu0_fast.inc` | 85704 | `CC1BAF307B0F5905E2FDDEF77906520BA9AC0BE4FE5CDC2E088B026ACE52312B` |
+| `vu\vu1_hot_ops.h` | 24645 | `812906BC5E83918D19E821BCB0B0C839D7DAA5C60EC7BC9BF437A454C93F8D8A` |
+| `vu\vu1_native_hand.inc` | 109121 | `E5EEFEF0F2EC7138EFF0B71AFE1BB1454F8747F265B8C85A5D25CBC806242B02` |
+
+## 3. T1–T15 oracle 闭合状态（沿用 G1-S2 口径；本步未新增 oracle 来源）
+
+分级：【oracle 支持】=PS2Tek 图示/命令表已给确定语义；【现状观测】=仅记录仓库实现行为；【暂不能判通过】=需参考实现/真机 oracle 后才能验收。
+
+| 编号 | 格式/opcode | 闭合状态 | 判定要点 |
+|---|---|---|---|
+| T1 | S-32 `0x60` VN=0/VL=0 | 【oracle 支持】 | 标量广播 x/y/z/w 四 lane；非连续多标量四分量 |
+| T2 | S-16 `0x61` USN=1 零扩展 | 【oracle 支持】 | 16 位 LE `0xFF7F` 零扩展 `0x0000FF7F` 后广播四 lane |
+| T3 | S-16 `0x61` USN=0 符号扩展 | 【oracle 支持】 | `0xFF80` 符号扩展 `0xFFFFFF80` 后广播四 lane |
+| T4 | S-8 `0x62` USN=1 | 【暂不能判通过】 | PS2Tek S-8 正文为空；零扩展方向与未列 lane 待 oracle |
+| T5 | S-8 `0x62` USN=0 | 【暂不能判通过】 | `int8_t` 符号扩展待 oracle |
+| T6 | V4-8 `0x6E` 打包 8 位连续 | 【暂不能判通过】 | 连续打包解码；不得按 4 字节 stride 取数 |
+| T7 | V4-16 `0x6D` 打包 16 位连续 | 【oracle 支持】 | x/y/z/w 各取 16 位符号扩展；stride=2 字节/组件 |
+| T8 | **V4-5 `0x6F/0x7F`** VN=3/VL=3 | 【暂不能判通过】 | 位布局/各 lane 结果/USN 待 oracle；**禁止以仓库内部假设写成期望** |
+| T9 | maskEnable（CMD bit4=1）V4-16 | 【现状观测】 | spec=0 解码 / 1 row[f] / 2 col[c] / 3 保护；VIF0 写块未读 mask/row/col |
+| T10 | STCYCL 三分支 CL<WL/=WL/>WL | 【现状观测】+【暂不能判通过】 | 跨周期算例见 §3.1；两套算法并列；不可用槽位“保留旧值”待 oracle |
+| T11 | 窄格式边界（vl≠0 可达性） | 【现状观测】 | 记录写块是否进入/目标是否更新/源是否消耗 |
+| T12 | FLG/TOPS 偏移寻址 | 【暂不能判通过】 | PS2Tek 注明 TOPS 仅 VIF1 适用；VIF0 待 oracle |
+| T13 | 越界保护 | 【现状观测】+【暂不能判通过】 | 仓库 `destOff+16>PS2_VU0_DATA_SIZE` 跳过；硬件越界规则待 oracle |
+| T14 | num=0 / 截断输入 | 【现状观测】+【暂不能判通过】 | `writeVectorCount=256`；源不足跳过；截断参考行为待 oracle |
+| T15 | STMOD/STROW/STCOL 行列状态 | 【现状观测】+【暂不能判通过】 | 仓库写块不读 mode/row/col；参考语义待 oracle |
+
+**T10 跨周期算例（CL=1, WL=2, count=3, 起始 destVec=0；V4-16 载体；不叠 mask）**：
+
+| 向量 | cyclePos | 仓库 VIF0：可用源/目标地址 | 源指针 | 参考预期（待 oracle） |
+|---|---:|---|---|---|
+| i=0 | 0 | 可用；dest=0 | 前进，消耗 A | 目标 0 写 A 解码值；精确地址布局待 oracle |
+| i=1 | 1 | 不可用；dest=1，`continue` 不写 | **不前进**，B 未消耗 | 目标保持旧值（规则待 oracle）；落地址 1 还是回退 0，待 oracle |
+| i=2 | 0 | 可用；dest=2 | 前进，消耗 B | 目标 2 写 B；按 VIF1 算法应回退目标 0——两算法冲突，待 oracle |
+
+闭合结论：**4 条【oracle 支持】（T1/T2/T3/T7），11 条挂待 oracle 或现状观测**；T8（V4-5）位布局在 PS2Tek/PS2SDK/本地 `tools/unpack_simd_test.cpp` 中无定论，B5 落地前必须取得 PCSX2/真机 oracle。
+
+## 4. 分文件核查结论（关键证据内联；完整报告 `_diag\r10_b3_g2-0-hw_report.md`）
+
+### 4.1 VIF0 UNPACK（`ps2_vif1_interpreter.cpp` `660-852`）——沿用台账 ID15，本步复核无新增写块缺陷
+
+已证实实现事实（行号复核与 S2 一致）：
+- F1 写入门禁带 `vl==0u`：`807` `if (m_vu0Data && pos + totalBytes <= sizeBytes && vl == 0u)`。
+- F2 源字节写块外照常消耗：`843` `pos += totalBytes;`（门禁不满足也执行）。
+- F3 STMASK 读入 `vif0_regs.mask`，写块未读：`711-717` 读、`831-840` 写块。
+- F4 USN 位（`imm&0x4000u`）VIF0 路径未读取；vl=0 也是 32 位裸拷贝：`831-840`。
+- F5 TOPS/FLG 偏移已实现：`809-811`。
+- F6 逐向量边界截断存在；无 VIF1 式跨度/越界显式检查与 fast/sync 分流：`821-826`。
+- F7 STMOD `vif0_regs.mode` 写块未参与计算：`698` 写、`758-847` 未读。
+- F8 STROW/STCOL 捕获但写块未用：`723` row、`731` col；对照 VIF1 act 表 `3460-3478`。
+
+条件性风险（当前门禁下不触发）：R1 窄格式不写目标但消耗源；R2 沿用写块处理窄格式时 4 字节 stride 打包错位；R3 掩码语义缺失；R4 USN 扩展缺失；R5 V4-5 位宽为代码内部假设（`776`/`781`），不得作为测试 oracle。MPG 独立路径 `735-757` 写 VU0 指令内存，本步未发现同类 UNPACK 缺陷。
+
+### 4.2 VIF1 分派与 UNPACK（`2954-3204`、`3304-3707`）
+
+- 分派命令：NOP `2954`、STCYCL `2958`、OFFSET `2963`、BASE `2973`、ITOP `2980`、STMOD `2986`、MSKPATH3 `2992`、MARK `3009`、FLUSH 族 `3037`、MPG `3189`、STMASK `3156`、STROW `3167`、STCOL `3178`。
+- UNPACK 参数：`3310` vn、`3311` vl、`3312` maskEnable=`opcode&0x10`；位宽 `3315-3331`（vl=3 时 vn==3→4 位否则 16 位，内部假设待 oracle）；`3335` num==0→256；CL/WL 兜底 `3340-3348`；源折算 `3352-3360`；对齐 `3362-3363`；范围检查 `3369-3371`；fast 条件 `3372-3374`；`3408` zeroExtend=`imm&0x4000`。
+- act 表 `3457-3485`（VIF1 已接入 mask/row/col）：
+  ```cpp
+  uint32_t spec = maskEnable ? ((vif1_regs.mask >> (((c * 4u) + f) * 2u)) & 0x3u) : 0u;
+  if (spec == 3u || (spec == 0u && vn != 0u && f >= components)) { act[c][f] = ACT_PROTECT; }
+  else if (spec == 1u) { act[c][f] = ACT_CONST; constVal[c][f] = vif1_regs.row[f]; }
+  else if (spec == 2u) { act[c][f] = ACT_CONST; constVal[c][f] = vif1_regs.col[c]; }
+  else { act[c][f] = ACT_DECODED; }
+  ```
+- fast path：S-8 广播 `3497-3506`、V4-8 `3511-3523`、S-16 广播 `3531-3542`、V4-16 `3547-3557`、S-32 广播 `3565-3569`、V4-32 memcpy `3571`；V2/V3 落通用循环。
+- 通用循环 `3609-3707`：8/16 位按 zeroExtend 分流零/符号扩展；`3693` `c=min(cyclePos,3)`；`3696-3699` PROTECT 不写/DECODED 写 decoded/CONST 写 constVal；`3701` `srcPtr += bytesPerVector`；`3702-3707` cyclePos/destVec 推进与 `cl-wl` 回退；门禁 `3440`，循环内无 sourceAvailable 闸门。
+
+### 4.3 VU1 Upper（`ps2_vu1_upper.cpp` 全文 531 行）
+
+- 分派：`op=instr&0x3F`（`41`）；normal `0x00-0x2F`；special `0x3C-0x3F`（`262-265`）；保留 `0x30-0x33` 与 default 走 `reportReservedInstruction`（`517-519`、`527-529`）。
+- FMAC 族经 `applyFmacDest`/`applyDest`/`applyFmacDestAcc` 写目的；MAC/flag 由 core `updateFmacFlags`（`1172-1192`）处理。
+- 操作数归一化 `47-52`；Q/I 仅 `qUsed/iUsed` 族读取（`60-72`）；未用即跳归一化为纯位变换 fast 口径（注释 `11-14`）。
+- CLIP `410-441`：阈值位模式取 `vf[ft][3]`，`queueClip(flags)` `439`；极限值 `(wBits&0x7F800000)!=0 ? wBits&0x7FFFFFFF : 0x007FFFFF`（`414`）待 oracle 复核。
+- OPMULA `507-513`：`result[0]=vs[1]*vt[2]`、`result[1]=vs[2]*vt[0]`、`result[2]=vs[0]*vt[1]`、`result[3]=0.0f`。
+- 保留指令上报机制存在，未见静默丢弃未知 upper 指令。
+
+### 4.4 VU1 Lower（`ps2_vu1_lower.cpp` 全文 789 行）
+
+- 主操作码：LQ `84`、SQ `100`、ILW `116`、ISW `142`、IADDIU `158`、ISUBIU `167`；比较族 FCEQ/FCSET/FCAND/FCOR/FSEQ/FSSET/FSAND/FSOR/FMEQ/FMAND/FMOR/FCGET `176-256`；分支 B/BAL/JR/JALR/IBEQ…IBGEZ `263-384`；special IADD/ISUB/IADDI/IAND/IOR `398-419`；MOVE/MR32 `430/437`；LQI/SQI `443-469`、LQD/SQD `471-497`；DIV `499`、SQRT `523`、RSQRT `531`；WAITQ `554`；MTIR `556`、MFIR `567`；ILWR `578`、ISWR `600`；RNG RNEXT/RGET/RINIT/RXOR `613-641`；MFP/XTOP/XITOP/XGKICK `649-667`；ES 队列族 `670-774`。
+- 分支置 `branchPending/branchTarget/branchDelay=1`，目标 `pc+8+imm*8`（1 条延迟槽）；地址 `((vi[is]+imm)*16)` 掩码 `dataSize-1`，越界检查（LQ `90-92`、ILW `122-124`、ILWR `580-582`）。
+- ES 结果经 `queueQ`/`queueP` 入队；RNG LFSR 多项式待对照（观察项，未单列缺陷）；比较指令 `1!=0` 恒真为死代码残留，整洁项不计缺陷。
+
+### 4.5 VU1 Core（`ps2_vu1_core.cpp`）流水/延迟槽/标志队列
+
+- 归一化 `1084-1127`：次正规清尾数保留符号；NaN/Inf 归 `0x7F7FFFFF` 保留符号；laneFlags 位 0 零/1 符号/2 次正规/3 无穷。
+- 目的掩码 `1155-1165`：x=8/y=4/z=2/w=1；`microAddressMask` `1129-1132`：VU1 `0x3FFF`、VU0 `0x0FFF`；分支 VI 备份 `1134-1153`。
+- 队列：`applyFmacDest` `1576-1582`；`queueFsset` `1592-1631`；`queueClip` `1633-1661`；`queueFcset` `1663-1697`；`queueQ` `1699-1714`；`queueP` `1716-1738`；`queueStore` `1740-1764+`。fast mode 直接落地；否则按 `readyCycle=m_cycle+latency` 排队。
+- 主循环延迟槽消费 `6713-6758`：每周期 PC+=8；`branchPending` 时 `branchDelay==0` 跳 `branchTarget`，否则 `--branchDelay`；D/T bit 延迟槽后停 `6753-6757`；E-bit 下次循环停 `6751-6752`；VI 写延迟队列 `queueViWrite` `6699`，分支读备份 `6704-6705`；就绪检查 `2142-2166`。
+
+### 4.6 线程归属（沿用 S2 §4，本步无新代码证据）
+
+- Vif1Worker `ps2_memory.cpp:1059-1062`；Dma1Copier `1203-1206`（非 GS 线程）；GsWorker `ps2_gif_arbiter.cpp:298-300`（启动 `585-592`）；EE GameThread `ps2_runtime.cpp:9234-9236`。
+- `g_waitTicks[8]`：索引 0/1/2 主归 EE；4/6 属 Vif1Worker；**索引 3 `gs_backpressure` 与 `producer_blocks` 生产者混合、待核实**。跨线程时间不可相加；busy ≠ GPU 满载。
+
+## 5. 新增缺陷表（HW-B3-NN；本步未改源码，修复须经裁决后调度）
+
+### HW-B3-01 ｜ VIF0/VIF1 FLUSHE/FLUSH/FLUSHA 无等待/排空/同步语义
+
+- **文件:行号**：`ps2_vif1_interpreter.cpp` VIF0 段 `707-710`；VIF1 段 `3037-3041`。
+- **原文摘录**（两段同构）：
+  ```cpp
+  else if (opcode == VIF_FLUSHE || opcode == VIF_FLUSH || opcode == VIF_FLUSHA)
+  {
+      if (vu3dProbe) recordEpEvent("FLUSH op=0x%02X", opcode);
+      continue;
+  }
+  ```
+- **证据/推导**：PS2 硬件 FLUSH=停止 VU 并清空指令队列；FLUSHE=FLUSH 后等 VU 暂停；FLUSHA=排空全部 VU1 队列并等待。两处分派仅探针事件即 `continue`，未等待 VU/未排空命令流/未同步 producer。参考：PS2Tek《VIF Commands》。
+- **影响**：穿插 FLUSH 后立即写矩阵/顶点时，VIF 可能在 VU 队列未排空时继续打包，后续 GS 数据错位；游戏是否命中**未验证**。
+- **风险等级**：中（语义缺失；命中未验证）。
+- **建议修法**：对照 PCSX2/PS2Tek 实现 FLUSH 等待语义；worker 侧确保命令排空后再提交；不得简单加忙等。
+- **复现方式**：构造含 FLUSH 的 VIF 包对照 VU 数据/GS 结果；真机或参考实现快照。
+- **重复对照**：不重复 ID15（ID15=VIF0 UNPACK 写块门禁；本条=FLUSH 同步命令）。
+
+### HW-B3-02 ｜ VIF1 通用循环 PROTECT/CONST 槽仍推进源指针，与 cl<wl 源折算口径可能不一致
+
+- **文件:行号**：`ps2_vif1_interpreter.cpp` 源折算 `3352-3360`；通用循环 `3609-3707`；源推进 `3701`。
+- **原文摘录**：
+  ```cpp
+  uint32_t sourceVectorCount = writeVectorCount;
+  if (cl < wl) {
+      const uint32_t fullBlocks = writeVectorCount / wl;
+      uint32_t remainder = writeVectorCount % wl;
+      if (remainder > cl) remainder = cl;
+      sourceVectorCount = fullBlocks * cl + remainder;
+  }
+  ...
+  for (uint32_t i = 0; i < writeVectorCount; ++i) {
+      ...
+      srcPtr += bytesPerVector;   // 3701：每槽无条件推进
+  }
+  ```
+- **证据/推导**：循环按 writeVectorCount 遍历，每槽无条件推进源指针；源向量数 cl<wl 时已折算。按参考语义 PROTECT/CONST 槽不消耗源，当前前移可能造成后续向量错位解码；cl<wl 源消耗规则**待 oracle**。
+- **影响**：cl<wl + mask 保护/常量槽时后续向量解码错位；静态不能判命中。
+- **风险等级**：中（待 oracle）。
+- **建议修法**：oracle 闭合后按硬件规则决定 PROTECT/CONST 槽是否消耗源；必要时源指针仅 DECODED 槽推进。
+- **复现方式**：构造 cl<wl + mask spec=3/1/2 用例对照参考实现解码结果与流偏移。
+- **重复对照**：不重复 ID15（本条=VIF1 循环源消耗口径）。
+
+### HW-B3-03 ｜ ⚠ 本条定性已被文末 §11「19:02 修订」反转取代：VI 为 16 位硬件寄存器，16 位截断方向正确；以下旧文（32 位丢失假设）仅留档，以 §11 为准
+
+### HW-B3-03（旧档）｜ VU1 VI 寄存器多处 16 位截断/符号扩展，与 32 位整数参考语义可能不符
+
+- **文件:行号**：`vu\ps2_vu1_lower.cpp` ILW `138`；ISW `152`；IADDIU `164`；ISUBIU `173`；MTIR `564`；MFIR `570`；ILWR `580`/`596`；ISWR `602`。
+- **原文摘录**：
+  ```cpp
+  m_state.vi[it] = (int32_t)(int16_t)(v & 0xFFFF);              // 138 ILW
+  const uint32_t val = (uint32_t)(uint16_t)(m_state.vi[it] & 0xFFFF); // 152 ISW
+  m_state.vi[it] = (int16_t)(m_state.vi[is] + imm);             // 164 IADDIU
+  m_state.vi[it] = (int16_t)(m_state.vi[is] - imm);             // 173 ISUBIU
+  m_state.vi[viT] = (int32_t)(int16_t)(fval & 0xFFFF);         // 564 MTIR
+  int32_t val = (int32_t)(int16_t)(m_state.vi[viS] & 0xFFFF); // 570 MFIR
+  uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viS]) * 16u; // 580 ILWR
+  ```
+- **证据/推导**：PS2 VU VI 为 32 位整数；ILW/ISW 搬运 32 位字，IADDIU/ISUBIU 做 32 位加/减，MTIR/MFIR 在 32 位浮点位模式与整数间转换。当前多处取低 16 位符号扩展或 16 位无截断，高 16 位丢失。VI 位宽与截断口径**待 oracle** 终核；oracle 闭合前不把现状写成已符合硬件语义。
+- **影响**：游戏用 VI 做 >32767 的地址/计数/索引时，高 16 位丢失致内存访问错位或溢出回绕；静态未验证命中。
+- **风险等级**：中（待 oracle；若 32 位口径经 oracle 确认，升为高）。
+- **建议修法**：oracle 闭合后统一 VI 32 位口径；ILW/ISW 搬运全 32 位，IADDIU/ISUBIU 不截断 16 位，MTIR/MFIR 全 32 位位模式转换。
+- **复现方式**：构造 VI 大值（`0x80000000`、`0x7FFFFFFF`、`0x00010000`）过 ILW→ISW/IADDIU 链对照参考实现。
+- **重复对照**：不重复 28 条；ID01 为 EE BEQL 延迟槽（B5 分区），本条为 VU1 VI 位宽/截断。
+
+### HW-B3-04 ｜ VIF1 act 表 wl>3 时 lane 索引 4+ 复用 c=3 行（观察项，待 oracle）
+
+- **文件:行号**：`ps2_vif1_interpreter.cpp` act 表 `3457-3485`；lane 映射 `3693`。
+- **原文摘录**：
+  ```cpp
+  const uint32_t maxC = std::min<uint32_t>(wl, 4u);
+  for (uint32_t c = 0u; c < maxC; ++c) { ... }
+  for (uint32_t c = maxC; c < 4u; ++c) {
+      act[c][f] = act[3][f]; constVal[c][f] = constVal[3][f];
+  }
+  ...
+  const uint32_t c = (cyclePos > 3u) ? 3u : cyclePos;   // 3693
+  ```
+- **证据/推导**：mask 表仅 4 行（lane 0..3）；WL>3 时 cyclePos 4+ 映射到 c=3。硬件 WL>3 mask 选择行为待 oracle；现状是安全近似还是错位需对照。
+- **影响**：WL>3 少见；硬件若按 4 lane 复用则现状一致，否则保护/常量槽错位。
+- **风险等级**：低（WL>3 少见；待 oracle）。
+- **建议修法**：oracle 闭合；硬件同口径则记录现状一致。
+- **复现方式**：低优先，WL=5 + mask 全 0/全 3 对照。
+- **重复对照**：不重复。
+
+### HW-B3-05 ｜ WAITQ 空过；Q/EFU 等待由后续队列 readyCycle 阻塞（观察项，待时序核对）
+
+- **文件:行号**：`vu\ps2_vu1_lower.cpp` `554-555`；core `queueQ` `1699-1714`、`queueP` `1716-1738`、就绪检查 `2142-2166`。
+- **原文摘录**：
+  ```cpp
+  case 0x3B: // WAITQ
+      return;
+  ```
+- **证据/推导**：WAITQ 本身 return；Q/EFU 结果在后续读指令经 readyCycle 阻塞。PS2 WAITQ 等待除法/平方根就绪；当前靠队列就绪检查兜底，未显式建模 WAITQ 占用周期。时序口径**待 oracle**。
+- **影响**：流水时序精度可能偏差；串行模型下队列 readyCycle 已兜底读未就绪结果，画面错位风险低。
+- **风险等级**：低（队列兜底；时序精度待核）。
+- **建议修法**：oracle 核对 WAITQ 与 Q 延迟；必要时按 `m_fdiv.readyCycle` 阻塞。
+- **复现方式**：低优先，DIV/RSQRT 后紧跟读 Q 序列对照。
+- **重复对照**：不重复。
+
+### HW-B3-06 ｜ Upper 双层 switch 中 op=0x30 在 normal 组被当 NOP，外层 0x30-0x33 为死代码（结构观察项）
+
+- **文件:行号**：`vu\ps2_vu1_upper.cpp` 内层 `514-520`；外层 `523-529`。
+- **原文摘录**：
+  ```cpp
+  case 0x2F:
+  case 0x30: // NOP
+      return;
+  default:
+      reportReservedInstruction(true, instr);
+      return;
+  }
+  ...
+  case 0x30:
+  case 0x31:
+  case 0x32:
+  case 0x33:
+  default:
+      reportReservedInstruction(true, instr);
+      return;
+  }
+  ```
+- **证据/推导**：0x30 normal/special 归属待 oracle；当前 0x30 恒走内层 NOP，外层 0x30 不可达（死代码）。reserved 上报机制存在，未见静默丢弃未知指令。
+- **影响**：若 0x30 属某 special 指令，现状按 NOP 可能漏执行；待 oracle。
+- **风险等级**：低（结构观察；语义待 oracle）。
+- **建议修法**：oracle 确认 0x30..0x33 归属；清理死代码或补齐分派。
+- **复现方式**：低优先，对照 PCSX2 upper 指令表。
+- **重复对照**：不重复。
+
+## 6. 已核对无缺陷的语义点（避免误报）
+
+1. 分支延迟槽 1 条：core `6718-6730`；延迟槽内写 VI 备份 `1134-1153`；D/T bit 延迟槽后停 `6753-6757`。
+2. FMAC 标志/排队：`applyFmacDest`/`applyFmacDestAcc` 经 `normalizeFmacResult`+`updateFmacFlags`；flag/Q/P 队列同对抑制与延迟落地（`1576-1738`）。
+3. 归一化：次正规/NaN/Inf 位模式（`1084-1127`）；未用 Q/I 跳归一化为纯位变换 fast 口径（upper `11-14`、`47-52`）。
+4. VIF1 符号/零扩展接入：8/16 位按 zeroExtend 分流（`3612-3679`）；mask/row/col act 表接入（`3460-3478`）。
+5. MPG 独立路径：写指令内存，边界检查后 memcpy（`3189-3204`、`735-757`）。
+6. 保留指令上报：upper/lower 未知 opcode 走 `reportReservedInstruction`，未见静默丢弃。
+7. XGKICK 入口：core `2519+` 按 qwordAddress 入队；周期信用推进 `2297`。
+
+## 7. 未验证 / 后续阻塞项
+
+1. VIF0 游戏命中状态未验证：日志探针缺口存在，需 VIF0 注入测试/真机对照（沿用 S2 §3.3）。
+2. T8（V4-5 `0x6F/7F`）位布局无权威定论，测试规格挂起待 oracle；禁止以仓库内部假设填充期望。
+3. HW-B3-01/02/03 语义待 oracle：FLUSH 等待、cl<wl 源消耗、VI 32 位口径，须 PCSX2/真机闭合后再定级与修复。
+4. 索引 3 / `producer_blocks` 生产者构成待 G2 线程 ID/时间线核实；本步不归因单一线程。
+5. VU0 fast 路径（`vu0_fast.inc`/`vu0_func.inc`）未逐指令对照；`vu1_native_hand.inc` 与解释器/hot_ops 一致性未逐算子复核。
+6. ES 多项式系数精度（lower `13-66`）未对照真机/参考实现。
+7. #15 编码修改待裁决后另行调度；本步未改任何源码。
+
+## 8. 请裁决
+
+请先确认已读到关键锚点：父仓 HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；porcelain 17 行（6 M + 11 ??）；四主文件哈希与基线一致；T1–T15 闭合状态（4 条 oracle 支持、11 条待 oracle/现状观测）；6 条 HW-B3 缺陷（01 FLUSH 空同步、02 cl<wl 源指针、03 VI 16 位截断、04 wl>3 act 复用、05 WAITQ 空过、06 0x30 死代码）的文件:行号/原文摘录/风险等级/重复对照；已核无缺陷点与未深核范围声明。
+
+再判断：本步静态审计是否完备、行号可定位、未把未证项写成已证？6 条缺陷分级与口径是否妥当？有无走偏、遗漏的硬件语义点或新风险？是否放行进入 G2 分项修复（#15 及 HW-B3 各项按批准方案分别调度）？
+
+## 9. 附件清单（全文见报告与台账）
+
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b3_g2-0-hw_report.md`（本步完整审计报告：行号、原文摘录、T1–T15、未验证项索引）
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_b3_g1-s2_evidence_v2.md`（G1-S2 证据与 T1–T15 规格）
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_issue_ledger.md`（28 条台账；ID15=VIF0 解包）
+- `C:\Users\nb\Desktop\zhz3\_diag\r10_g1_baseline_snapshot.md`（基线快照）
+
+## 10. 裁决说明（致 Gemini 4 Neon，本步唯一裁决通道）
+
+本步由 Gemini 4 Neon 单通道评审，无 GPT 通道参与。请独立核对正文内联的源码行号/原文，对证据完备性、口径条件化、未验证项标注给出明确「对/错」与「放行/不放行」裁决；若有缺口需返工，请按原文逐条列出。
+
+---
+
+## 11. 19:02 追加修订（取代前文旧定性；与报告 §9–§12 同步）
+
+> 通道 19:04:45 仍 DOWN（1060），本段为不依赖通道的静态排查与补丁草案；未改业务源码。以下结论以本段为准，前文 HW-B3-03 旧档仅留档。
+
+### 11.1 HW-B3-03 定性反转（VI 16 位；降级【低·待核】）
+
+- **oracle 双来源**：
+  - PS2Tek《VU Registers》https://israpps.github.io/ps2tek/PS2/VU/registers.html ："Each VU contains 32 vector floating-point registers (vf00-vf31) and **16 16-bit integer registers (vi00-vi15)**."；vi00 hardwired 0。
+  - 官方 VU User's Manual："There are 16 16-bit integer registers."
+- **结论**：VI 硬件位宽 16 位；仓库 `int32_t` 存储 + 16 位截断/符号扩展写回，方向与硬件一致。首版"PS2 VU VI 为 32 位、高 16 位丢失"的前提**不成立，予以撤销**。
+- **现状逐条复核（已回源读码）**：ILW `138` `(int32_t)(int16_t)(v&0xFFFF)`；ISW `152` `(uint16_t)(vi[it]&0xFFFF)`；IADDIU `164`/ISUBIU `173` `(int16_t)(vi[is]±imm)`；MTIR `564` 取 vf 选中 comp 低 16 位符号扩展；MFIR `570` VI 16 位符号扩展 32 位按位模式写 vf 4 lane；ILWR `580`/ISWR `602` 地址 `(uint16_t)vi[viS]`×16。
+- **剩余待核疑点（低风险，未证）**：① ILW `148` 先 int32 符号扩展 vs ILWR `580` 无符号截取，负 VI 值地址口径一致性；② IADDIU 立即数 `162` 11 位拼接位宽/符号规则；③ MTIR 取低 16 位是否硬件实际搬运宽度；④ VU0 fast IADDIU 解码执行口径与解释器一致性。
+- **补丁方向**：暂不按 32 位改；仅负地址口径若 oracle 确认不一致，草案统一 ILWR 地址折算（`(uint32_t)(int32_t)vi[viS]`，对齐 ILW `148`）。
+- **风险等级**：低（16 位截断方向已 oracle 支持；剩余边界疑点待核）。
+
+### 11.2 HW-B3-07 新增（【低】VIF0 读未赋值 tops，TOPS 叠加死代码误用）
+
+- **文件:行号**：`ps2_vif1_interpreter.cpp` `809-811`；对照 VIF1 `3365-3367`。
+- **原文**：
+  ```cpp
+  uint32_t vuAddr = static_cast<uint32_t>(imm & 0x3FFu);
+  if ((imm & 0x8000u) != 0u)
+      vuAddr = (vuAddr + (vif0_regs.tops & 0x3FFu)) & 0x3FFu;   // 811
+  ```
+- **oracle 条文**：PS2Tek《VIF Commands》："bit 15 of IMMEDIATE is set, TOPS is added to the starting address. **This is only applicable for VIF1.**"；《IO Regs》`VIF1_TOPS 10003CC0h` 仅 VIF1，VIF0 无 TOPS 寄存器。
+- **事实**：全文件 `vif0_regs.tops` 仅 `811` 读取、从未赋值，当前恒 0；现状不产生实际偏移错误。该叠加是 VIF1 口径误植 VIF0 的死代码；未来若给 tops 赋值才会触发偏移错误。
+- **修法草案**：删除 VIF0 `810-811` 的 TOPS 叠加（TOPS 仅 VIF1）。
+- **风险等级**：低（死代码；现状 tops=0）。
+
+### 11.3 T1–T15 闭合状态更新（5 条【oracle 支持】）
+
+- 已闭合【oracle 支持】：T1、T2、T3、T7、**T12（新增）**。
+- 待 oracle/现状观测：T4、T5、T6、T8、T9、T10、T11、T13、T14、T15。
+- T12 条文：TOPS 叠加仅 VIF1；VIF0 无 TOPS 寄存器（见 11.2）。
+- T4/T5（S-8 `62/72`）、T6（V4-8 `6E/7E`）、T8（V4-5 `6F/7F`）：PS2Tek 正文均为空，位布局/打包 stride/USN 适用无权威图，**禁止**以仓库 `776/781` 内部假设写成期望；须 PCSX2/真机 oracle。
+- T10（STCYCL）：PS2Tek 仅定性 "skipping/filling writes"，无逐槽地址/源消耗规则；VIF0 线性与 VIF1 负偏移回退两套算法冲突未裁决。
+- T15 部分闭合：PS2SDK STMOD="addition decompression mode"、STROW/STCOL="filling data"；填充来源/lane 选择细节仍待 oracle。
+
+### 11.4 19:02 深核要点（详见报告 §9）
+
+- **VU0 fast 闭环**：`vu0_fast.inc` upper/lower 分类器白名单，未支持指令 `return false`（`244/320/420/423`）；调用方 `ps2_runtime.cpp:6397-6475`（`6408 if(fastProg)`→executeFast，否则 `6416 m_vu0.execute`）回退通用解释器，无静默跳过。`vu0_func.inc` `run_000/088/cd0/0f0` 为固定微码段手写内联内核，逐算子一致性归 B5。
+- **native_hand 内核**：`lbLoop` `335-341` 入口守卫（xgkick/branch/ebit/stop/halt 时回退解释器）；`lbFmac` `227-292` 经 `vuhot::N4`/`fmacSlow`；`lbS16` `333` 16 位截断并入 HW-B3-03 关联点；Level B 顶点变换/裁剪写回口径未逐算子对照。
+- **ES 多项式**：`vuEatan/vuEsin/vuEexp` `13-66` 覆盖 EATAN/ESUM/ERSQRT/ESQRT/ESIN/ERCPR/EEXP；系数为 host 浮点近似，未对照真机 EFU；`vuEsin` 未见显式角度约化，大角度输入误差待核。
+- **VIF0 可达路径**：DMA `0x10008000` → pendingVif0Transfers（`3134`）→ 消费 `4372-4427` → `processVIF0Data`；FIFO `0x10004000` 直写 `2541-2545`；写入门禁 `807`（`vl==0u`）。代码内通道连通；**当前游戏是否经 VIF0 喂 UNPACK 包无日志采样证据，标未验证**。
+
+### 11.5 待裁决缺陷队列（7 条；本步未改源码）
+
+| 编号 | 文件:行号 | 严重度 | 一句话 | oracle 状态 |
+|---|---|---|---|---|
+| HW-B3-01 | VIF0 `707-710` / VIF1 `3037-3041` | 中 | FLUSHE/FLUSH/FLUSHA 无等待/排空/同步 | 条文双来源确认缺失；命中未验证 |
+| HW-B3-02 | `3352-3360` / `3609-3707` / `3701` | 中 | PROTECT/CONST 槽仍推进源指针 | 待 oracle |
+| HW-B3-03 | lower `138/152/164/173/564/570/580/596/602`；native_hand `333` 等 | 低 | 已反转：VI 16 位，截断方向正确；剩余边界疑点待核 | 16 位口径已 oracle；疑点待核 |
+| HW-B3-04 | `3457-3485` / `3693` | 低 | wl>3 时 lane 4+ 复用 c=3 | 待 oracle |
+| HW-B3-05 | lower `554-555`；core `1699-1738`/`2142-2166` | 低 | WAITQ 空过，readyCycle 兜底 | 待 oracle |
+| HW-B3-06 | upper `514-520`/`523-529` | 低 | 0x30 归 NOP，外层 0x30-0x33 死代码 | 待 oracle |
+| HW-B3-07 | `809-811` | 低 | VIF0 读未赋值 tops，TOPS 叠加死代码误用 | 条文已闭合（TOPS 仅 VIF1） |
+
+### 11.6 请裁决（修订版）
+
+请确认：① HW-B3-03 反转定性（VI 16 位、截断方向正确、降级低·待核）是否成立；② HW-B3-07 死代码误用判定是否妥当；③ 7 条缺陷分级与 oracle 条件化标注是否完备、有无未证项写成已证；④ 深核范围声明（VU0 fast/native_hand/ES/VIF0 可达路径）是否清晰、遗漏了哪些硬件语义点；⑤ 是否放行进入 G2 分项修复（#15 及 HW-B3 各项按批准方案分别调度，本步未改源码）。
+
+===== END FILE =====
+===== FILE: r10_b3_g2-0-hw_reply_gemini.md | Size=273 | Hash=1137E9B24FE0 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=mbP-bv...hDTQ)
+执行阶段: FAILED
+服务端错误:
+  - code=1060 message=Precondition check failed.
+
+===== END FILE =====
+===== FILE: r10_b4_g1-s1_baseline.md | Size=15061 | Hash=97201F589A1A =====
+# B4 G1-S1 基线证据（亲自实测，只读）
+
+- 采集时间：2026-12-18（UTC+8）
+- 执行者：子代理 #B4（战区：运行时/平台/脚本/IOP）
+- 工程 git 仓库：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（zhz3 根目录非 git 仓库）
+
+## 1. git HEAD（命令：`git -C ... log -1 --format='%H%n%ci%n%s'`）
+
+```
+cb0e586a498bfeb043decec257b64b5f9102ff4c
+2026-12-07 18:57:15 -0300
+Merge pull request #28 from Yuukii-i/recomp/scenery-shadows
+```
+
+## 2. git status --porcelain（命令：`git -C ... status --porcelain`，行数=17）
+
+```
+ M CMakeLists.txt
+ M PS2Recomp
+ M config.toml
+ M tools/clang_recomp/CMakeLists.txt
+ M tools/fix_hidden_entries.py
+ M tools/split_returns.txt
+?? SCAJ_201.44
+?? _diag/
+?? asia_config_raw.toml
+?? build-recomp/
+?? build_clang/
+?? config_us.toml.bak
+?? renderer_failure.txt
+?? tools/fix_delay_slots_asia.py
+?? tools/hidden_entries_asia.txt
+?? tools/opt_recomp_codegen.py
+?? vc140.pdb
+```
+
+与基线快照 `r10_g1_baseline_snapshot.md` 一致（17 行）。
+
+#### 2.2.1 子模块 PS2Recomp 状态核实（16:19 补录，只读）
+- `.gitmodules` 注册子模块 `PS2Recomp`（url=https://github.com/Yuukii-i/PS2Recomp.git）。
+- `git submodule status` 原始输出（前导字符为空格，表示检出提交与主仓索引记录一致）：
+  ```
+   4a2cbbb98bcaba1cc3e288fb264cc1cf34965857 PS2Recomp (safe-2026-11-02-240-g4a2cbbb)
+  ```
+- `git ls-tree HEAD PS2Recomp`（读取 HEAD 树中记录的子模块提交，非工作树索引）：`160000 commit 4a2cbbb98bcaba1cc3e288fb264cc1cf34965857 PS2Recomp`。
+- `git -C PS2Recomp rev-parse HEAD`（子模块检出提交）：`4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`；与 HEAD 树记录一致，`git submodule status` 前导空格作为检出提交与索引记录一致的报告证据。
+- 结论：子模块 HEAD 与主仓索引记录**一致（提交指针无差异）**；主仓 porcelain 中 ` M PS2Recomp` 表示子模块**工作树内部有改动**，不是指针漂移。
+- 子模块内部 `git status --porcelain` 共 **27 行**：23 个已跟踪修改（含 `ps2xIOP/src/emulator/core/iop_cpu.cpp`、`ps2xRuntime/src/lib/ps2_runtime.cpp`、`ps2_memory.cpp`、`Kernel/EeScheduler.cpp`、`diag/DiagSampler.h` 等 B4 登记文件，及 `ps2xIOP/tests/iop_emulator_tests.cpp` 等 B5 文件）+ 4 个未跟踪（`ps2xRuntime/src/lib/ae3_version_map.h`、`ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`、`ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp`、`vc140.pdb`）。
+- 未核实项：子模块内部改动与上游远程分支的对应关系、各内部文件改动归属，本步未展开核对（原因待核实）；本报告 §5 清单哈希取自当前脏工作树实测值。
+
+## 3. ps2EntryRunner.exe（命令：`Get-FileHash -Algorithm SHA256`）
+
+- 路径：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`
+- 字节：173,209,600
+- mtime：2026-12-18 00:04:58
+- SHA256：`F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（前缀 F4844031E6BF）
+
+## 4. ctest -N（工作目录：`...\ApeEscape3_Recomp\build`）
+
+```
+Test project C:/Users/nb/Desktop/zhz3/ApeEscape3_Recomp/build
+Total Tests: 0
+```
+退出码 0。
+
+## 5. B4 负责范围文件清单（69 个；含大小/mtime/SHA256）
+
+排除项说明：`PS2Recomp\ps2xIOP\tests\**` 5 个文件归 B5，不在 B4 写者范围：
+- `tests\iop_compat_test_support.h`（8613B）
+- `tests\iop_compatibility_tests.cpp`（15051B）
+- `tests\iop_emulator_tests.cpp`（57937B）
+- `tests\iop_import_tests.cpp`（14004B）
+- `tests\iop_import_version_tests.cpp`（7813B）
+
+### 5.1 运行时/诊断核心
+| 相对路径 | 字节 | mtime | SHA256 |
+|---|---:|---|---|
+| `ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\ps2_runtime.cpp` | 506777 | 2026-12-17 23:55:03 | F5389A24DB2BA8E64B741B7EBFDC7662DD9CCF25D0D13C50DF01BB605C16C191 |
+| `ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\ps2_memory.cpp` | 245068 | 2026-12-17 16:11:10 | 5DC747D8C50574BD1E3C227E80372AD4AF7F1CEE647065599B2C62197DC91D0B |
+| `ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\Kernel\EeScheduler.cpp` | 151693 | 2026-12-16 09:25:06 | C1653803888355848BD108222B1A02A22CB5CD09C3039DE78CE17F6D44FF2B1A |
+| `ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\diag\DiagSampler.h` | 23427 | 2026-12-16 09:25:06 | E8F2F9F09E43C7A14939D59E01DC12631DCFA685845F622158C1C7637D09893A |
+
+### 5.2 platform/**
+| 相对路径 | 字节 | mtime | SHA256 |
+|---|---:|---|---|
+| `...\platform\ps2_dx11_present.cpp` | 30637 | 2026-12-16 22:26:40 | B1B30BCEA03D56FE3AAD6D9B79FBBF3B7E14E3E55B0D1353F9CFCF0316D2AFA4 |
+| `...\platform\ps2_sdl_platform.cpp` | 157674 | 2026-12-17 09:21:39 | FA5F4EB2141AB7D60E58DEE3ACCD609DF831FDF6B9B68346708495B143A513D0 |
+| `...\platform\ps2x_discord.cpp` | 18491 | 2026-12-16 09:25:06 | DEC1584262FBE6D669E6A331E60655C27E9622CF8FFF9AE5D693611BEDCDFF6A |
+| `...\platform\ps2x_discord.h` | 262 | 2026-12-16 09:25:06 | 1690513F5E8FCB74483FBEB47CD8B3CE1B26AAEADB523F754EDAF9620FDA81C0 |
+
+### 5.3 ps2xIOP/**（不含 tests/**）
+| 相对路径 | 字节 | mtime | SHA256 |
+|---|---:|---|---|
+| `...\ps2xIOP\CMakeLists.txt` | 2770 | 2026-12-16 09:25:06 | ED2F8870A60E6FDE5F470216D14033EAB5BADD8F32799C3D12B949C8070AA31A |
+| `...\ps2xIOP\README.md` | 2473 | 2026-12-16 09:25:06 | 536538955174E16BDA7DDAA690FC62A6EC8147E3BC26570F535A6D339254CA01 |
+| `...\include\ps2x\iop\iop_host.h` | 4407 | 2026-12-16 09:25:06 | F10B6266C938F6277109DFF5A0C839F1143E52FC5A946C31B3691F3D9F031956 |
+| `...\include\ps2x\iop\iop_subsystem.h` | 2013 | 2026-12-16 09:25:06 | 6BC0D3AD81FCDF5580A0622F3AA335E23AABCD60003D8C17FC8A18200A66AC32 |
+| `...\include\ps2x\iop\iop_types.h` | 3581 | 2026-12-16 09:25:06 | 82347943F99C7243F294CFB33B4ECF15819C3BE2577DE4517F81BA7EE38E0BDD |
+| `...\include\ps2x\iop\ps2_path.h` | 837 | 2026-12-16 09:25:06 | E22AEE8D89EEA41BC5E279D461C8DE4707BFB06B459BE75CC6CDFCA8F11BF15F |
+| `...\src\iop_module_manager.cpp` | 5404 | 2026-12-16 09:25:06 | A3A7CF52223365D42C31F5462533C3795BD940DF60F4811BA622C6B9CE0CF151 |
+| `...\src\iop_module_manager.h` | 1473 | 2026-12-16 09:25:06 | 0B7B60A4F4BE81309AC523AB612DB156C77C710D2CECF2FCF449505BD3394E10 |
+| `...\src\iop_service.h` | 1295 | 2026-12-16 09:25:06 | 18E6F4D3C8D5DD132DBCD698E8BCA03DAB1BFE016268CDB4B5B71E823D0FF2AF |
+| `...\src\iop_subsystem.cpp` | 9300 | 2026-12-16 09:25:06 | 593B214D873C7FABC486C506FC483D0A371A8538C7D1456BD43289DAF119567C |
+| `...\src\module_factories.h` | 285 | 2026-12-16 09:25:06 | 4FF2FE27889F157D10CC9C9EDB3DB6CD197CEFDB718F505B924D257505D3C22F |
+| `...\src\ps2_path.cpp` | 4151 | 2026-12-16 09:25:06 | A08C10844509C92CF41B7058DF58B2C48C29D7D620AE87CE35D27FF1E8F8FF27 |
+| `...\src\rpc_reply.h` | 702 | 2026-12-16 09:25:06 | 653E21136D7EAD30F4FD9157D1F4BF268744BC9B0B6FC50DA14AF1F53AA56966 |
+| `...\src\emulator\iop_emulator_const.h` | 763 | 2026-12-16 09:25:06 | BCC15F306586DD807DD088758E0B89E1491421FB008DA0E12C26AB459AFC72EB |
+| `...\src\emulator\iop_emulator.cpp` | 50251 | 2026-12-16 09:25:06 | A4C40D502D7494FD12C0B03E2F53CAF35D1F03C242424B031F2D7FE25C75D44F |
+| `...\src\emulator\iop_emulator.h` | 1944 | 2026-12-16 09:25:06 | D45FBCAFFA742BD7D53E8C14C4E533389629EDCE4FD09802614ABB04F467C1E7 |
+| `...\src\emulator\core\iop_cpu.cpp` | 17764 | 2026-12-17 23:55:03 | 8A03BD41D16DC6CCF2B82B0B37FE974F2410EC0F96CBF54BA4FD14A5ECB3BF68 |
+| `...\src\emulator\core\iop_cpu.h` | 1235 | 2026-12-16 09:25:06 | 4B1B6A1DC99C4A0254367357069721C462948D5F0DCB347CD5501DEC1866BAC9 |
+| `...\src\emulator\core\iop_kernel.cpp` | 25711 | 2026-12-16 09:25:06 | 3682DF79F11C2A33FAA24B2B5CA7EC509704352AAB3DEE066D8F2174B71390BB |
+| `...\src\emulator\core\iop_kernel.h` | 3446 | 2026-12-16 09:25:06 | 4F5C49C301E7FF684BE69245F8FC12728E1A8A4AE31CEE3A6C354C0B39731D4D |
+| `...\src\emulator\core\iop_memory.cpp` | 13240 | 2026-12-16 09:25:06 | 0AB74B4572079E4B6A9AD062AF91729737E0E9F98468C82C61179EDB7AC5A055 |
+| `...\src\emulator\core\iop_memory.h` | 3833 | 2026-12-16 09:25:06 | 5546A2C3BF2F75E072CD34ABB4361A3FB497DBD178ADF89316CAA8EFA1AD3C95 |
+| `...\src\emulator\imports\iop_cdvd.cpp` | 28513 | 2026-12-16 09:25:06 | 30AFFEA58A957E954311DA9EA0D30E67A689198BA10C5FAF6C8DDB1B6F621876 |
+| `...\src\emulator\imports\iop_cdvd.h` | 919 | 2026-12-16 09:25:06 | AD99F69CDC695A9947C7704AE2F13BC5A5B5ACE7D4AB5F06A9A62951B5E29C58 |
+| `...\src\emulator\imports\iop_heaplib.cpp` | 1428 | 2026-12-16 09:25:06 | 263EC598EFC88F8774B54BD886B9568E21FE1851BCEC0312960DA95DCC0B0B35 |
+| `...\src\emulator\imports\iop_heaplib.h` | 358 | 2026-12-16 09:25:06 | 290C91E1F2E665F7F390326FEEAF465C4667FE69615888062BD2A14E311BBB68 |
+| `...\src\emulator\imports\iop_imports.cpp` | 6907 | 2026-12-16 09:25:06 | B249CB1141A9BF315686924590E932719736D8EA55AEA33C8FD7FCA63FFB9596 |
+| `...\src\emulator\imports\iop_imports.h` | 1556 | 2026-12-16 09:25:06 | F11D5F178974A3A7BA5230D60500CEEAA48B43B022020CBB9E577E1E6A1A42D7 |
+| `...\src\emulator\imports\iop_intrman.cpp` | 3659 | 2026-12-16 09:25:06 | F5B156FACE8973B7C1B425EEAC2A385A84C15252CC9C03E78F1AD2739C19F3C4 |
+| `...\src\emulator\imports\iop_intrman.h` | 782 | 2026-12-16 09:25:06 | 54B08EA657FA17FD70E3F960A1E871220CC480E7215BB3F0C1007E76CD487243 |
+| `...\src\emulator\imports\iop_ioman.cpp` | 2772 | 2026-12-16 09:25:06 | 9EDF6470865A6D1F306DD3C6B13175F5AD0932F9D6B1F536BA0C480E464383A5 |
+| `...\src\emulator\imports\iop_ioman.h` | 658 | 2026-12-16 09:25:06 | 78CFB6DFA8692A37198E449F3A8F7BC114B5A7D0DC96A05F9266268A2096ECD8 |
+| `...\src\emulator\imports\iop_libsd.cpp` | 21746 | 2026-12-16 09:25:06 | 8FDD96B368EC4C454665869E1904023F5A409F2772D6EF65A4DE7B446A516D3F |
+| `...\src\emulator\imports\iop_libsd.h` | 869 | 2026-12-16 09:25:06 | 9CF28E904D3F9DEADC9CB5C0B30E00D15BFA31AF94082C31418998BA735A78A4 |
+| `...\src\emulator\imports\iop_loadcore.cpp` | 1892 | 2026-12-16 09:25:06 | B9A6729827AADF9905BA3B36D5AB67D029C124DE7B62AB112581969343959208 |
+| `...\src\emulator\imports\iop_loadcore.h` | 448 | 2026-12-16 09:25:06 | 1C664E079CC9D30DA577269003C5807C972AF9B37B1FF75256EFC47519112E66 |
+| `...\src\emulator\imports\iop_stdio.cpp` | 1977 | 2026-12-16 09:25:06 | 21DCB0290E24EB639031351B97CEB574007B5ADFA7CFC549B05EA45ABCCE0F11 |
+| `...\src\emulator\imports\iop_stdio.h` | 435 | 2026-12-16 09:25:06 | 0976150D5E53B2DB65A9675A91923EF2575D5BB492080C38E8EB2B204A7D4D64 |
+| `...\src\emulator\imports\iop_sysclib.cpp` | 11847 | 2026-12-16 09:25:06 | 0C8C1679194CC0F3EF74CBDD7E65D64ADF94DFFD0294C7A3D0FFB974B612D3FB |
+| `...\src\emulator\imports\iop_sysclib.h` | 358 | 2026-12-16 09:25:06 | F302652FB24E756E6DB1AE4B844450BB21A93B883D11F6546713FE35DE59E8EF |
+| `...\src\emulator\imports\iop_sysmem.cpp` | 2206 | 2026-12-16 09:25:06 | 2AF338F863ED367A46C40CE93B98C48A3C92D12D236B5D09D852D81375DE8E53 |
+| `...\src\emulator\imports\iop_sysmem.h` | 437 | 2026-12-16 09:25:06 | FB0DA5CC58135E852CF7CA3F4C1AF737A1C22D326DFA496B4BFD99129577074A |
+| `...\src\emulator\imports\iop_timrman.cpp` | 17200 | 2026-12-16 09:25:06 | 4499AD213FA6661D967BE82F12AC1D84620BCA4A31621DD5E86776C3AA0D8928 |
+| `...\src\emulator\imports\iop_timrman.h` | 2256 | 2026-12-16 09:25:06 | 969B7F4456DAF03ED5255D74E08A577061B0BFFF5569F45876A3A4A1D0CC63A8 |
+| `...\src\emulator\imports\iop_vblank.cpp` | 5509 | 2026-12-16 09:25:06 | A37844A907A89AC239281667ED1C2BD89F69A73ADBCCCFAD36999A9204617504 |
+| `...\src\emulator\imports\iop_vblank.h` | 1415 | 2026-12-16 09:25:06 | C4FE4D96BD48FB9BEF33B1D3457CA49C087694E84A2155DF1975855ADC0FF374 |
+| `...\src\emulator\services\iop_module_loader.cpp` | 23875 | 2026-12-16 09:25:06 | 97D5D5ADE02D2B0D4B0A37BA52A79AA0D7092B3B8E7CBE85AFCAB98E7CA6299C |
+| `...\src\emulator\services\iop_module_loader.h` | 1235 | 2026-12-16 09:25:06 | DB93F0F64AB9206548317B3A651C035B5106BADAE3CC2C057E5893082FF1F0D9 |
+| `...\src\emulator\services\iop_rpc.cpp` | 14355 | 2026-12-16 09:25:06 | E55F6E5C9F111064F4C26E738E191041910C57BF923D5A38FDDB49E9018E6CF5 |
+| `...\src\emulator\services\iop_rpc.h` | 3293 | 2026-12-16 09:25:06 | ABE67AA87B9B699E94CC6B20335FEA22C11AF55BC767D18EF589C1FA278FAFB4 |
+| `...\src\modules\dbcman.cpp` | 5115 | 2026-12-16 09:25:06 | D71196DE1CA9EA4E60EBAD7DEEEE2A0E2290C4C5238B8160291F1FF9935369CC |
+| `...\src\modules\libsd.cpp` | 1879 | 2026-12-16 09:25:06 | 50AAB8745014292B9DD48EC99A3AA8B869154A9B655CC6D8B580BD5D6408A4F0 |
+| `...\src\modules\mcserv.cpp` | 16293 | 2026-12-16 09:25:06 | A19C4D789E526174B12A5324804FA9C3A67792C2AB89085E4E738428DAC02FA5 |
+| `...\src\spu2\spu2_mixer.cpp` | 33809 | 2026-12-16 22:45:46 | 03C61DCB154E70AF67C74CEB7088181A592990CCF4C08EB6A3FCAE0B9FC9D354 |
+| `...\src\spu2\spu2_mixer.h` | 2350 | 2026-12-16 09:25:06 | 47FE7E98FFEE1FF497B89EC0DBF27671D1B680A1A77B6BD477AFF8BF0FA79C73 |
+| `...\src\spu2\spu2_state.cpp` | 18488 | 2026-12-16 22:45:18 | F473197F2CDE7EB9E21A6457495CD5C9296F060DF85BF83F72046AF8464C389A |
+| `...\src\spu2\spu2_state.h` | 6456 | 2026-12-16 09:25:06 | D434783CE340F42E7D80C7014D75846B9C3618D5B93836F457C4656DE8988FE0 |
+
+### 5.4 脚本 / 根启动脚本（G1 只读登记）
+| 相对路径 | 字节 | mtime | SHA256 |
+|---|---:|---|---|
+| `ApeEscape3_Recomp\scripts\run.ps1` | 5704 | 2026-12-16 09:24:21 | 36019AE27A0F918134370D1E135D403FD5EBD66F5F49D6ABEEAA26A449A69845 |
+| `_diag\capture_game.ps1` | 33714 | 2026-12-17 12:08:35 | D2DA777CB6043E3F4F529A00E61F3962EF821F3833F0D2DF13DD89E17BD30040 |
+| `启动游戏.bat` | 1220 | 2026-12-16 14:51:14 | 158ED05E2E6E0228FDFE986DB41C3EAAB6DD04A3C194AE8631194B871A8DD222 |
+| `启动游戏_DX11.bat` | 1796 | 2026-12-16 16:53:53 | 04F62554A9AD922BEC54BC8BFCE7415331BF9F436BBCFDBB9DA7C33EA1FCCEE5 |
+
+## 6. 已构建的 IOP 测试 exe（G1 仅运行，不重新编译；Step 2 复跑记录 stdout/stderr/退出码）
+| 路径 | 字节 | mtime | SHA256 |
+|---|---:|---|---|
+| `C:\Users\nb\Desktop\zhz3\.workbuddy\iop-build\ps2_iop_emulator_tests.exe` | 286208 | 2026-12-18 00:13:00 | 63831F6C11F590044E4DDEA5AF044B3E0B8C6C4FA834DB56605A8FC7441CD2DB |
+| `C:\Users\nb\Desktop\zhz3\.workbuddy\jalr-tests\iop_emulator_tests.exe` | 825856 | 2026-12-17 23:46:34 | 655E0892EC770207D444CC6AB8FD56364495C31DF0CB65A8B9BFF56E3232CB59 |
+
+## 7. 本机 PowerShell 版本
+`PSVersion=7.6.4`（问题19 核对用；脚本是否兼容 PS5.1 留待 Step 2 静态核对）
+
+## 8. 本步负责台账 ID
+02（IOP JALR）、03（EeScheduler 生命周期）、04（DiagSampler 指标）、11（ps2_memory 等待标注）、12（ps2_runtime 帧计数）、13（ps2_runtime 长帧）、14（ps2_runtime 可观测性）、19（run.ps1 版本/异常）、27（启动游戏.bat 路径/镜像）、28（启动游戏_DX11.bat 配置污染）。
+
+## 9. 写入边界（G1 只读承诺）
+- 严禁修改 `ApeEscape3_Recomp` 下任何源码/CMake/脚本/测试/配置（含 `ps2xIOP/tests/**`，该目录属 B5）。
+- 严禁翻默认开关；严禁编译；严禁启动 `ps2EntryRunner.exe`；严禁 `git checkout/reset/clean/commit`。
+- 唯一可写：本阶段 `_diag\r10_b4_*` 提示词/报告/证据文件。
+- 禁止手改 `r10_ask_commanders.ps1`、`r10_agent_sessions.json`、`r10_comm_log.md`、`r10_locks/**`、`r10_gate_ledger.md`、他代理文件；不新建子代理。
+
+===== END FILE =====

@@ -1,0 +1,805 @@
+﻿===== FILE: r8_b1_report.md | Size=57954 | Hash=6F9AD5759393 =====
+# R8-B1 阶段 1 报告：DX11 GS 后端诊断开关与口径审计
+
+- 任务：第 8 轮蜂群优化任务书 §0.4 / §1 / §2 R8-1 / §3 B1 行 / §4
+- 唯一改动源码：`ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`
+- 编译：`r7_compile_tu.ps1 -Tag r8b1_v1`，**exit code = 0**，obj=1,844,609 字节，0 warning / 0 error
+- 编译日志：`C:\Users\nb\Desktop\zhz3\_diag\r8b1_v1_compile.log`（原始脚本日志 `r7_r8b1_v1_compile.log`）
+- 基线日志：`C:\Users\nb\Desktop\zhz3\_diag\run_r7b_run_err.log` 末尾 `[dx11] presents=270 ... gpuPrims=8326506 gpuDraws=7974279 avgBatch=1.044 skipEmpty=24917 fb9degen=24917 ovl=7744867 ... area=2091779745 runCalls=210971 runPrims=8350888`
+
+> 本阶段只做 R8-1 观测能力。**未做** R8-3（去 slotCb）与 R8-2（HW_RT），等总控实测后另行通知。
+> 所有新开关默认关闭；未设置任何新环境变量时，渲染路径、计数口径、`[dx11]` 主统计行均与基线一致（`coveredPx` 后缀仅在 `PS2X_DX11_COVERED_PX=1` 时追加，初始化行后缀仅在任一 R8-1 开关显式开启时追加）。
+
+---
+
+## 1. 结论摘要
+
+1. 新增 4 个环境变量（其中 `PS2X_DX11_NULL_PS` 是 `PERF_PROBE=1` 的别名），全部默认关：
+   - `PS2X_DX11_PERF_PROBE=0|1|2`（默认 0）；`PS2X_DX11_NULL_PS=1` 等价 `probe=1`（显式 `PERF_PROBE` 优先）。
+   - `PS2X_DX11_FRAME_DIAG=1`（默认 0）：每 present 增量统计、前 10 帧前 64 prim 哈希重复率、>500ms 尖刺快照。
+   - `PS2X_DX11_PRIM_DIAG=1`（默认 0）：每 60 present 的 prims / vfunc / Top-3 / 相邻帧顶点哈希重复率。
+   - `PS2X_DX11_COVERED_PX=1`（默认 0）：CPU top-left 几何覆盖像素估算。
+2. probe=1 在 VS/PS 入口经 b0 `g_probeMode` 分支早退（不采样纹理、不写 Interlocked UAV），CPU 提交/绑定/常量上传/Draw 全部保留；probe=2 保留解包/bbox/槽位/统计，跳过 `DrawInstanced/Draw` 实际调用。
+3. 口径审计（详见 §5）：
+   - `area` 确为**闭区间整数 bbox 面积** `(bx1-bx0+1)*(by1-by0+1)`，不是三角形真实面积；
+   - `skipEmptyMask=0x4` **只屏蔽 bit2（tri-degen）的 CPU 回退**，不屏蔽 `fb9out/fb9empty/fb9bbox` 三类计数（计数在 skip 判断之前无条件累加）；
+   - `ovl` 用**闭区间相交**判定，TRISTRIP 相邻共边三角形的 bbox 必然在共享边/列上相交，因此必然打断合批；
+   - `avgBatch = gpuPrims_ / gpuBatches_`（成功填充的 GPU prim 数 / flush 的 draw 批次数）；
+   - `fb9*` 是四类“填充失败回退原因 9”的计数，不是像素数。
+4. 单 TU 编译 exit 0。**未实跑游戏**（按禁令由总控串行执行），所有新日志字段仅完成编译期验证，运行期数值待总控实测。
+
+---
+
+## 2. 改动清单（文件:行号，均为改后最终行号）
+
+文件：`PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`
+
+### 2.1 头注释 / include / 外部符号
+- L57–73：R8-1 四个开关的用途、默认值、输出字段说明。
+- L93：`#include <deque>`；L97：`#include <unordered_map>`（哈希环 / Top-3 聚合）。
+- L128：`extern std::atomic<uint64_t> g_gsFrameKicks;`（定义于 `ps2_memory.cpp:131`，与 `[fps] kicks=` 同一计数器；用于 kicks/presents）。
+
+### 2.2 Shader（probe=1 早退）
+- L291：VS `cbuffer Cb : register(b0) { uint g_slotBase; uint g_probeMode; };`
+- L304–309：VS `main` 入口 `if (g_probeMode != 0u) { o.pos=...; return o; }`（保留 Draw 调用，不展开顶点）。
+- L333：PS（kPsSrcA）同名 cbuffer 增加 `g_probeMode`。
+- L982–985：PS `main`（kPsSrcC 末尾，唯一 PS 入口）入口 `if (g_probeMode != 0u) return;`，位于任何纹理采样 / `rmw` Interlocked UAV 写之前。
+- 说明：kPsSrcB/kPsSrcC 是拼接进同一 PS 的函数体，只有 kPsSrcA 声明 cbuffer、只有 L979 附近一个 `main`，故只需改这两处 cbuffer + 两个入口。
+
+### 2.3 初始化 / 环境变量
+- L1100：`initDx11Ctx(..., uint32_t probeMode)` 增加 probe 入参。
+- L1261–1263：slotCb 初始数据改为 16 字节 `{0, probeMode, 0, 0}`（原 4 字节 `&zero` 对 16 字节 buffer 存在越界读，本次顺手用合法 16B 初始化；**不改变 probe=0 时的 GPU 状态**，第二字为 0）。
+- L1345–1369：构造函数读取 `PS2X_DX11_PERF_PROBE`（clamp 0..2）、`PS2X_DX11_NULL_PS`（仅当 PERF_PROBE 未显式设置时生效）、`PS2X_DX11_FRAME_DIAG`、`PS2X_DX11_PRIM_DIAG`、`PS2X_DX11_COVERED_PX`；`probeTimingOn_ = 显式设置 || mode!=0`，`frameTimingOn_ = FRAME_DIAG || probeTimingOn_`。
+- L1372–1387：初始化 `[dx11] GS raster backend created ...` 行：**全部开关未设置时逐字保持原格式**；任一开启时追加 ` probe=%u(frameDiag=%d primDiag=%d covPx=%d)`。
+- L1412：`initDx11Ctx(initFailDetail_, dynamicRing_, probeMode_)`。
+
+### 2.4 每帧 prim 计数（Submit / SubmitRun）
+- L1445–1449：`Submit()` 入口 `++frameSubmitPrims_`（legacy / 基类 SubmitRun 路径）。
+- L1513：runBatch 快路径加锁后 `frameSubmitPrims_ += count`（该路径不经过 `Submit()`，避免重复计数；runBatch 关闭 / count 非法 / slotCb 损坏的早退分支走基类 SubmitRun，由 `Submit()` 计数）。
+
+### 2.5 填充期钩子与 coveredPx
+- L2109：`fillPrimFields` 开头（`failWhy=FILL_OK` 之后、任何早退之前）调用 `notePrimFrame(...)`，保证失败填充也进入哈希/Top-3。
+- L2145–2149：sprite 成功分支，`coverPx_` 开启时累加闭区间矩形面积（= 该 sprite 的几何覆盖）。
+- L2221–2225：triangle 成功分支，调用 `estimateTriCoveredPx(...)`（像素中心 + top-left 平局，scissor 已由 bbox clamp 限定）。
+- 覆盖口径见 §5.6。
+
+### 2.6 常量上传 / Draw 跳过
+- L2370–2376：`updateSlotBase` 改为写 8 字节 `{first, probeMode_}`（每次 flush 同步 probe 字；legacy 非 run 路径由初始化 16B 数据保持 probe=0）。
+- L2497–2505：`flushPending` 中 `if (!s_noDraw && probeMode_ != 2u)` 才发 `DrawInstanced/Draw`；mode=2 时 `++probeDrawsSkipped_`。`gpuBatches_` 仍按 flush 批次累加（draw 尝试数），实际跳过的 Draw 数由 `skippedDraws=` 单独输出。
+
+### 2.7 Present 帧计时与收尾
+- L1763–1797：`Present` 入口 QPC（`frameWallMs` = 相邻两次 Present 的墙钟差，仅在 `frameTimingOn_` 时计算）；`cpu_->Present` 前后 QPC 得 `presentMs`。
+- L1825：`lastCallNo_/lastEmpty_` 赋值后调用 `finalizeFrame(callNo, frameWallMs, presentMs)`。
+
+### 2.8 新增方法与成员
+- L2819 `notePrimFrame(...)`：前 64 prim 顺序哈希（FRAME_DIAG）、全 prim 顶点哈希向量 + `(type,fbp,zbp,tbp0)` Top-3 聚合（PRIM_DIAG）。
+- L2860 `estimateTriCoveredPx(...)`：CPU top-left 覆盖估算。
+- L2907 `finalizeFrame(...)`：帧增量、probe 均值、>500ms 尖刺、`[dx11:present]`、`[dx11:probe]`、每 60 present `[dx11:primdiag]`、哈希环/向量轮转与每帧计数清零。
+- L2758–2813：R8-1 全部成员（开关、累计 coveredPx、帧快照、窗口累加、QPC、`std::deque` 哈希环、`std::vector` 哈希、`std::unordered_map` Top-3）。
+- L3138 `dumpStats`；L3161 avgBatch（未改公式）；L3162–3171 构造 `coveredSuffix`；L3181 格式串末尾由 `why=%s\n` 改为 `why=%s%s\n`；L3215 追加 `coveredSuffix` 参数。**`COVERED_PX` 关闭时后缀为空，主行逐字不变**；开启时在行尾追加 ` coveredPx=<n> covOn=1`（不插入中间字段，避免破坏既有按名解析）。
+
+### 2.9 新增日志行（字段名固定）
+- `[dx11:probe] mode=%u frames=%llu avgFrameMs=%.3f maxFrameMs=%.3f winFrames=%llu winAvgFrameMs=%.3f skippedDraws=%llu`
+- `[dx11:present] present=%u winPresents=%llu avgPrims=%.1f avgDraws=%.1f avgCoveredPx=%.1f avgArea=%.1f kicksPerPresent=%.2f lastPrims=%llu lastDraws=%llu lastCoveredPx=%llu lastArea=%llu lastKicks=%llu hash10Repeat=%llu/%llu(%.1f%%) hash10=%016llx`
+- `[dx11:spike] present=%u frameMs=%.1f presentMs=%.1f submitPrims=%llu fillPrims=%llu prims=%llu draws=%llu area=%llu coveredPx=%llu updMs=%.1f drawMs=%.1f kicks=%llu`
+- `[dx11:primdiag] present=%u submitPrims=%llu fillPrims=%llu gpuDraws=%llu area=%llu coveredPx=%llu vfuncCalls=NA top3=[t=%u fbp=%u zbp=%u tbp=%u n=%llu; ...] vertHashMatch=%llu/%llu repeatPct=%.1f`
+
+---
+
+## 3. 新增开关、默认值与优先级
+
+| 环境变量 | 默认 | 取值 | 作用 |
+|---|---|---|---|
+| `PS2X_DX11_PERF_PROBE` | 未设置=0 | 0/1/2（clamp） | 0 正常；1 VS/PS 早退（保留全部 CPU 提交/Draw/上传）；2 跳过实际 Draw |
+| `PS2X_DX11_NULL_PS` | 未设置 | `1` 时等价 probe=1 | 别名；仅当 `PERF_PROBE` 未显式设置时生效（显式值优先） |
+| `PS2X_DX11_FRAME_DIAG` | 0 | 1 | 每 present 增量 + 前 10 帧前 64 prim 哈希重复率 + >500ms 尖刺快照 |
+| `PS2X_DX11_PRIM_DIAG` | 0 | 1 | 每 60 present 的 prims/vfunc/Top-3/相邻帧顶点哈希重复率 |
+| `PS2X_DX11_COVERED_PX` | 0 | 1 | CPU top-left 覆盖像素累加，并在 `[dx11]` 行尾输出 |
+
+- 读取风格与既有 `PS2X_DX11_RUNBATCH/SKIP_EMPTY/DYNAMIC_RING` 一致：构造函数 `getenv` 一次缓存为成员，运行时日志走 `ps2xSafeLog`。
+- 所有开关默认关；关闭时热路径仅多若干 `if (bool)` 分支（预测不命中），不做哈希/光栅化/QPC 之外的额外工作，且不新增日志行。
+- 说明：任务书只点名 PERF_PROBE 与 PRIM_DIAG；`FRAME_DIAG` 是为“每 present 统计 + 尖刺快照”新增的总开关（默认关，符合“全部默认关”），`COVERED_PX` 是为“可选累加 coveredPx”新增的开关。若总控希望这两项默认常开，可再调整，但当前严格遵守“默认=0 行为与基线一致”。
+
+---
+
+## 4. 单 TU 编译验证
+
+命令（任务指定）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 `
+  -Src "C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp" `
+  -Tag r8b1_v1
+```
+
+结果：
+
+```
+exit=0
+ps2_dx11_gs_backend.cpp
+obj=C:\Users\nb\Desktop\zhz3\_diag\r7_r8b1_v1.obj bytes=1844609 mtime=2026-12-17 11:02:12
+log=C:\Users\nb\Desktop\zhz3\_diag\r7_r8b1_v1_compile.log
+```
+
+- 编译器输出仅源文件名，**无 error / fatal / warning C**（已用 `Select-String` 核对）。
+- 按任务要求另存：`_diag\r8b1_v1_compile.log`（含 exit code、obj 大小、原始输出）与 `_diag\r8b1_v1.obj`（副本）。
+- 未执行全量 `cmake --build`，未启动游戏 / capture 脚本（遵守禁令）。
+
+---
+
+## 5. 口径审计（结论 + 文件:行号）
+
+> 以下行号均为本次改后文件；审计只读取代码，未改合批判定算法。
+
+### 5.1 `area` 是 bbox 面积，不是三角形真实面积
+
+- 三角形 bbox：`minX=floor(min(x))`、`maxX=ceil(max(x))`，再按 scissor clamp（L2195–2200）；sprite 直接用矩形两端并 clamp（L2134–2136）。
+- 累加式（legacy gpuDraw）：L2580
+  `dArea_ += (int64(bx1)-bx0+1) * (int64(by1)-by0+1);`
+- runBatch 累加式：L2664–2665，同一公式。
+- 即 **闭区间整数包围盒像素数**（含边界列/行），三角形内部空白、斜边外区域都计入；sprite 因本身是矩形，bbox 面积等于其几何面积。
+- 基线 `area=2091779745` 是累计 bbox 面积（270 presents），不能当真实覆盖像素。新增 `coveredPx`（§5.6）才是三角形像素中心覆盖估算，二者分字段输出，`area` 字段名/位置未改。
+
+### 5.2 `skipEmptyMask=0x4` 不屏蔽 fb9 计数；bit 语义与当前实现
+
+失败原因枚举（L145–150）：
+
+| 值 | 枚举 | bit（`1<<(why-1)`） | 含义 |
+|---|---|---|---|
+| 1 | `FILL_SPRITE_OUTSIDE` | bit0 (0x1) | sprite 整体在 scissor 外 |
+| 2 | `FILL_SPRITE_EMPTY` | bit1 (0x2) | sprite clamp 后 bbox 为空 |
+| 3 | `FILL_TRI_DEGEN` | bit2 (0x4) | 三角形分母≈0（退化） |
+| 4 | `FILL_TRI_BBOX_EMPTY` | bit3 (0x8) | 三角形 clamp 后 bbox 为空 |
+
+- mask 解析：默认 0（L1328）；环境值 `1` 特判为 `0xF`（全屏蔽），否则 `v & 0xF`（L1332）。
+- **计数无条件累加**：`noteFillFail()` L2594–2605 对四类分别 `++fb9Out_/fb9Empty_/fb9Degen_/fb9Bbox_`；该函数在 `gpuDraw` 填充失败时、以及 runBatch phase2 失败槽位上被调用，发生在 skip 判断之前。
+- skip 只决定“是否跳过 CPU 回退绘制”：
+  - legacy：L1481–1485，`if (skipEmptyMask_ & (1u << (lastFillWhy_-1u)))` 则跳过 `cpuDraw`；
+  - runBatch：L1650–1654，`if (skipEmptyMask_ & (1u << (info.fail-1u)))` 则跳过该槽位的 `cpuDraw`。
+- 因此 **`0x4` 只跳过 bit2（tri-degen）的 CPU 回退**；`fb9out/fb9empty/fb9bbox` 三类计数照常累加，且对应 prim 仍走 `cpuDraw`（除非 mask 另外置位）。基线 `skipEmpty=24917` 与 `fb9degen=24917` 相等，正是“degen 全部被跳过 CPU 回退、且计数保留”的表现；`fb9out=fb9empty=fb9bbox=0` 表示本次运行没有这三类失败，而非被 mask 屏蔽。
+- 注意：`skipEmpty` 统计的是“被跳过 CPU 回退的 prim 数”（legacy L1485、runBatch L1654 的 `++skipEmpty_`），与 `fb9*` 计数是两个独立量。
+
+### 5.3 `ovl` 闭区间相交 → TRISTRIP 共边三角形必然打断
+
+- 判定函数 `bboxOverlapsBatch` L2394–2405，核心 L2401：
+  `if (bx0 <= ox1 && ox0 <= bx1 && by0 <= oy1 && oy0 <= by1)`
+  即 **闭区间（含等号）AABB 相交**；只要 x 或 y 方向共享一条边界线/列就算 overlap。
+- 调用点：legacy 合批 L2560、runBatch 合批 L2649（`if (bboxOverlapsBatch(...))` 才允许并入当前批次，否则 flush）；`ovl` 计数在 flush 原因 `cause==0` 时累加（L2415 `++fOverlap_`）。
+- TRISTRIP 相邻三角形共享一条边，二者 bbox 在该边的 x/y 区间上必然有非空交集（闭区间等号成立），因此**相邻共边三角形几乎必然被判 overlap 而 flush**，合批退化为 ~1 prim/draw。基线 `ovl=7744867`（占 `gpuDraws=7974279` 的约 97.1%）与 `avgBatch=1.044` 互相印证。
+- 本次**未改该判定**（任务明确禁止在本阶段改合批算法）。R8-3 若做 EXACT_OVL/共享边豁免，应以此处为修改点。
+
+### 5.4 `avgBatch` 计算式
+
+- L3161：`avgBatch = gpuBatches_ ? gpuPrims_ / gpuBatches_ : 0.0`。
+- `gpuPrims_`：成功填充并进入 GPU 槽位的 prim 数（legacy L2584、runBatch L2669）；填充失败（fb9）与 CPU 回退不计入。
+- `gpuBatches_`：每次 `flushPending` 实际/逻辑发出的 draw 批次数（L2517，`++gpuBatches_`，在 Draw 调用之后）。
+- 基线：8,326,506 / 7,974,279 = **1.04418**（日志打印 1.044）。
+- 注意 probe=2 时 Draw 被跳过，但 `gpuBatches_` 仍按 flush 累加（语义=“提交批次”），真正跳过的驱动 Draw 数看 `skippedDraws=`；因此 probe=2 下 `avgBatch` 仍反映 CPU 合批率，不代表实际驱动 draw 数。
+
+### 5.5 `fb9*` 字段含义
+
+- “fb9” = fallback reason 9（GPU 填充失败、回退 CPU 路径），不是帧缓冲或像素计数。
+- `fb9out`：sprite 整体在 scissor 外（`FILL_SPRITE_OUTSIDE`，L146 / L2599）。
+- `fb9empty`：sprite 经 scissor clamp 后宽/高为 0（`FILL_SPRITE_EMPTY`，L147 / L2600）。
+- `fb9degen`：三角形重心/面积分母≈0 的退化三角形（`FILL_TRI_DEGEN`，L148 / L2601；分母计算 L2203–2206）。
+- `fb9bbox`：三角形经 scissor clamp 后 bbox 为空（`FILL_TRI_BBOX_EMPTY`，L149 / L2602；判定 L2215）。
+- 打印位置：`[dx11]` 行 L3175、参数 L3189–3192。
+
+### 5.6 `coveredPx` 口径（新增，默认关）
+
+- 仅当 `PS2X_DX11_COVERED_PX=1` 时累加；关闭时 `[dx11]` 行不追加该字段（避免把“未测量”显示成 0）。
+- sprite：clamp 后闭区间矩形面积（L2145–2149）。
+- triangle：`estimateTriCoveredPx`（L2860–2905）对 clamp 后整数 bbox 内的**像素中心** `(x+0.5,y+0.5)` 做三边测试，采用标准 top-left 平局规则（向上边或水平 L→R 边在边界计入，其余边边界不计），结果为几何覆盖像素数。
+- **明确不包含**：Z/深度测试、alpha/ATST、FBMSK、stencil、纹理过滤、alpha-to-coverage 等逐像素阶段；因此它是“进入 PS 前的几何覆盖上界”，不等于最终写入 VRAM 的像素数，也不与 PS UAV 计数逐像素相等（边界像素可能差 1 行/列）。
+- 作用范围：仅统计成功通过 `fillPrimFields` 的 tri/sprite；lines/points、非 tri/sprite（`runBegin` 直接回退）、CPU 回退 prim 不计入。
+- 已知重复计数：runBatch 正常路径 phase1 填充一次；若 phase1 后整 run 中止并改走 `submitOneLocked→gpuDraw`（上传失败/needPerPrim 等罕见回退），同一 prim 会被填充两次，`coveredPx_` 与 `frameFillPrims_` 会双计。`frameSubmitPrims_`（Submit/SubmitRun 入口）不受影响。该回退路径在基线日志中 `slotFail/dynMapFail` 极低，实测时可用 `slotFail/dynMapFail` 核对是否发生。
+
+### 5.7 kicks 与 vfunc 可得性
+
+- kicks：`g_gsFrameKicks`（`ps2_memory.cpp:131` 定义，本 TU L128 extern），与 `[fps] kicks=` 同源；`[dx11:present]` 的 `kicksPerPresent` 为相邻 present 间增量 / present 数。
+- vfunc：**本 TU 取不到，输出 `vfuncCalls=NA`**。`vu1func::s_taken` 是 `vu1_func.inc:2108` 附近的 `static`（内部链接）变量，且 `vu1_func.inc` 归 B3、本阶段只读；没有导出 getter。总量可在运行日志 `[vfunc] taken=...`（`ps2_vu1_core.cpp` 打印）查看。若总控需要每帧 vfunc，需 B3 增加导出访问器（属阶段 2 协调项）。
+
+---
+
+## 6. 给总控的实跑命令 / 建议环境变量
+
+> 游戏实跑由总控串行执行；以下仅为建议。所有变量可叠加，建议每次只改一个变量做 A/B，日志重定向到 `_diag\r8b1_<tag>.log`。
+
+基线（复刻 r7b，供 T0 对照）：
+
+```powershell
+$env:PS2X_DX11_RUNBATCH="1"
+$env:PS2X_DX11_SKIP_EMPTY="4"
+# 不设置任何 R8-1 变量
+```
+
+T1（剥离 PS/VS，保留 CPU 提交与 Draw）：
+
+```powershell
+$env:PS2X_DX11_PERF_PROBE="1"
+# 或等价：$env:PS2X_DX11_NULL_PS="1"
+```
+
+T2（跳过驱动 Draw）：
+
+```powershell
+$env:PS2X_DX11_PERF_PROBE="2"
+```
+
+每 present 统计 + 尖刺 + 覆盖像素（建议与 T1/T2 分开跑，避免 CPU 估算干扰时序）：
+
+```powershell
+$env:PS2X_DX11_FRAME_DIAG="1"
+$env:PS2X_DX11_COVERED_PX="1"   # 可选；会增加每 prim 的 CPU 扫描开销
+```
+
+PRIM_DIAG（每 60 present 的 Top-3 / 顶点哈希重复率）：
+
+```powershell
+$env:PS2X_DX11_PRIM_DIAG="1"
+```
+
+建议采集顺序（总控串行）：
+1. T0：`RUNBATCH=1 SKIP_EMPTY=4`（无 probe），确认 `[dx11]` 主行与 r7b 同量级（present 数、gpuPrims/gpuDraws/area/fb9/ovl）。
+2. T1：加 `PERF_PROBE=1`，读 `[dx11:probe] avgFrameMs/winAvgFrameMs` 与 `cycMs{...}`；画面会异常（PS 不写 VRAM），**不要**同时开 `PS2X_GS_COMPARE=1`（预期大量 mismatch）。
+3. T2：`PERF_PROBE=2`，对比 T1/T2 的 `avgFrameMs`、`cycMs.draw` 与 `skippedDraws`；T1−T2 主要反映驱动 Draw 提交/阻塞，T0−T1 反映 GPU 着色/光栅对 CPU 帧墙的反压（注意异步 GPU 下帧墙差可能很小，需结合 `cycMs.draw`）。
+4. 单独跑 `FRAME_DIAG=1`（可加 `COVERED_PX=1`）取 `[dx11:present]` / `[dx11:spike]`；`PRIM_DIAG=1` 取 `[dx11:primdiag]`。
+5. 若要把 `[dx11:probe]` 周期与 `[dx11]` 对齐，可设 `PS2X_DX11_STAT_EVERY=10`（既有变量）。
+
+字段解析提示：
+- `hash10Repeat=a/b(pct%)`：最近 10 帧（不足 10 帧按实际）前 64 prim 哈希中，相邻帧哈希相等的对数 / 相邻对数；`hash10=` 为当前帧哈希。
+- `vertHashMatch=m/n`：当前帧全部 prim 顶点哈希（x/y/z）与上一帧的多重集交集数 / 当前帧 prim 数；重复哈希按多重性计数。
+- `top3` 键为原始 GS 块索引 `(type, fbp, zbp, tbp0)`，未做 `<<5` 字节偏移；type 为 `GSPrimType` 枚举数值（sprite/triangle 等）。
+
+---
+
+## 7. 未验证项 / 已知限制（红队口径）
+
+1. **未实跑**：按禁令未启动 `ps2EntryRunner.exe` / `capture_game.ps1`；所有新日志行、QPC 计时、哈希/Top-3/覆盖估算仅通过编译，运行期数值、线程安全（均在 `m_` 锁内）与性能影响待总控实测。
+2. **probe=1 画面无效**：VS/PS 早退不写 VRAM，`pullGpu` 仍会回拷（陈旧/清零）VRAM，截图/比较必然异常；这是预期的性能探针，不是渲染修复。
+3. **帧墙口径**：`avgFrameMs` 是 Present→Present 的整帧墙钟（含 EE/VIF/前端），不是纯 GS 耗时；纯 GS CPU 耗时仍以 `cycMs{push,upd,bind,draw}` 的 TSC 换算为准。两者不可直接相减当“GPU 时间”。
+4. **coveredPx 是估算**：top-left 像素中心几何覆盖，忽略深度/alpha/ATST/FBMSK，且在 runBatch 整 run 中止回退的罕见路径可能双计（见 §5.6）；不能当作最终写入像素数。
+5. **顶点哈希仅含 x/y/z**：不含 UV/颜色/纹理/深度，也不含顶点顺序之外的状态；“重复率”是位置几何重复率，不代表 draw call 或纹理状态重复。
+6. **vfuncCalls=NA**：本 TU 无法访问内部链接的 `vu1func::s_taken`（§5.7）；需要 B3 导出访问器。
+7. **Top-3 粒度**：`(type,fbp,zbp,tbp0)` 用原始块号；若某帧组合数极大，`unordered_map` 内存随不同组合数增长（每 present 清空，不跨帧累积）。未按纹理尺寸/PSM 进一步细分（任务允许“最粗可行组合”）。
+8. **git 跟踪状态**：`ps2_dx11_gs_backend.cpp` 在 `PS2Recomp` 子模块中是**未跟踪新文件**（第 7 轮新增，`git ls-files` 为空、`git status` 为 `??`），因此 `git diff --name-only` 不包含它；改动以本报告 §2 行号与文件实际内容为准。子模块内其他 `M` 文件为 B2/B3/B4 等并行子代理的改动，本代理未触碰。
+9. 未做 R8-3（去 slotCb / EXACT_OVL）与 R8-2（HW_RT），按要求留待阶段 2。
+10. 未修改任何既有开关默认值；`PS2X_DX11_SKIP_EMPTY`、`RUNBATCH`、`DYNAMIC_RING`、`STAT_EVERY` 等行为保持原样。
+
+---
+
+## 8. 报告末尾：`git diff --name-only` 输出
+
+> 仓库根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（外层仓库，含 `PS2Recomp` 子模块指针）。
+> 注意：B1 目标文件在子模块内为未跟踪状态，不出现在 `git diff --name-only`；见下方 `git status`。
+
+### 8.1 外层仓库 `git diff --name-only`
+
+```
+CMakeLists.txt
+PS2Recomp
+config.toml
+tools/clang_recomp/CMakeLists.txt
+tools/fix_hidden_entries.py
+tools/split_returns.txt
+```
+
+### 8.2 子模块 `PS2Recomp` 内 `git diff --name-only`
+
+```
+ps2xIOP/src/spu2/spu2_mixer.cpp
+ps2xIOP/src/spu2/spu2_state.cpp
+ps2xRecomp/include/ps2recomp/code_generator.h
+ps2xRecomp/src/lib/code_generator.cpp
+ps2xRecomp/src/lib/function_emitter.cpp
+ps2xRecomp/src/lib/ps2_recompiler.cpp
+ps2xRuntime/CMakeLists.txt
+ps2xRuntime/include/ps2_runtime.h
+ps2xRuntime/include/runtime/ee_scheduler.h
+ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+ps2xRuntime/src/lib/gs/gs_frontend.cpp
+ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp
+ps2xRuntime/src/lib/probe_ae.cpp
+ps2xRuntime/src/lib/ps2_memory.cpp
+ps2xRuntime/src/lib/ps2_runtime.cpp
+ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+ps2xRuntime/src/lib/vu/vu1_func.inc
+ps2xRuntime/src/main.cpp
+```
+
+### 8.3 B1 目标文件跟踪状态（`git status --short -- ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`）
+
+```
+?? ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp
+```
+
+（本代理仅修改该文件；`_diag\r8b1_*` 产物在仓库外的 `C:\Users\nb\Desktop\zhz3\_diag\`。）
+
+---
+
+# 9. 阶段 2A（R8-3 去 slotCb 每子批 Map + Critic/R7 遗留修复）
+
+> 行号均为 **r8b1_v3 编译时磁盘版本**（阶段 2A 改后）。唯一改动源文件仍为
+> `PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`（untracked）。
+> 本阶段未做 R8-2 HW_RT、未做 R8-4 scissor 裁空新规则、未改合批判定算法。
+
+## 9.1 结论摘要
+
+- 新增 `PS2X_DX11_INST_SLOT=0|1`（**默认 0**，A/B 后由总控决定是否翻默认）。
+  开启且设备能力满足时，run 路径每个子批**不再 Map/Unmap slotCb**，改为静态
+  per-instance identity VB（`SLOTID`）+ `DrawInstanced(..., StartInstanceLocation=batchFirst_)`，
+  VS 经 `g_instMode` 分支直接用绝对槽号索引；能力不足时安全回退原 slotCb 路径并打一行日志。
+- 即使保留 slotCb 回退，也加了 `{first,probe,inst}` 不变即跳过 Map 的缓存；
+  默认（probe=0/inst=0/base=0）路径**零额外 Map**，行为与基线一致。
+- 修掉 Critic 4 项：① fill-fail 回退起点 `abortAt=i`→`runFailFirst_`；
+  ② legacy 分支每次 flush 复位 `g_slotBase=0`（INST_SLOT 模式下 VS 不读 base，免 Map）；
+  ③ frameWall 时间戳移到 `pullGpu()` 之后，并在 spike 行新增 `pullMs`；
+  ④ `hash10Repeat` 语义在代码注释/报告中明确为「前 64 聚合校验和相邻相等」，
+  另增真正逐 prim 的相邻帧多重集重叠 `first64PrimOverlap=hit/tot(pct)`。
+- R8-5 静态自查：`SKIP_EMPTY` 全掩码 0xF 已覆盖 4 个 fill-fail 类，**fb9 计数不受掩码抑制**；
+  scissor 裁空的三角形已归入 `fb9bbox`（bit3），无需新增裁空位；`DYNAMIC_RING`
+  两条上传路径均正确；`PS2X_DX11_SKIP_VK` 不在本 TU（属 B5 的 `ps2_sdl_platform.cpp`）。
+- 单 TU 编译 **exit=0，0 warning / 0 error**，obj=1,887,348 B（`_diag/r8b1_v3.obj`）。
+- **未实跑**：HD4400 实际 feature level/`D3D11_OPTIONS` 返回、`cycRate.upd` 降幅、
+  画面正确性（截图对比）均待总控串行 A/B。
+
+## 9.2 改动清单（文件:行号）
+
+### 9.2.1 头注释 / Shader
+
+| 位置 | 改动 |
+|---|---|
+| `ps2_dx11_gs_backend.cpp:74-84` | 新增 R8-3 / Critic 修复开关与口径说明头注释。 |
+| `:305` | VS cbuffer 由 2 uint 扩为 `{g_slotBase,g_probeMode,g_instMode}`（16B，CPU 侧本就写 16B）。 |
+| `:315` | VS `main` 增加 `uint slotIdx : SLOTID` 输入（系统值 `SV_VertexID/SV_InstanceID` 不进 input layout）。 |
+| `:329-332` | 槽位基址分支：`g_instMode!=0` 用 `slotIdx*STRIDE+BBOX`，否则维持 `(iid+g_slotBase)*STRIDE+BBOX`。 |
+| `:352` | PS cbuffer 仍只声明 2 uint；绑定同一 16B 缓冲合法，PS 不读高 8B，未改 PS。 |
+
+### 9.2.2 设备/资源初始化
+
+| 位置 | 改动 |
+|---|---|
+| `:1029-1030` | `Dx11Ctx` 新增 `slotInstBuf`（identity VB）、`slotInputLayout`。 |
+| `:1055-1056` | `releaseDx11Ctx()` 增加两个 COM 对象 Release。 |
+| `:1123-1124` | `initDx11Ctx(..., bool instSlotWanted, bool &instSlotSupported)` 增加能力出参。 |
+| `:1182-1200` | 设备就绪后 `CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS)` + `GetFeatureLevel()>=10_0`；`instSlotSupported` 仅在 wanted 且成功时为真；打印 `[dx11] INST_SLOT requested: featureLevel=... optionsHr=... constantBufferOffsetting=... -> enabled/UNSUPPORTED`。**注意**：本方案不依赖 `ConstantBufferOffsetting`（不用 `VSSetConstantBuffers1`），该字段仅作运行时信息打印。 |
+| `:1238-1258`（`CreateInputLayout` 失败日志在 `:1253`） | VS 编译后创建单元素 `SLOTID/R32_UINT/INPUT_PER_INSTANCE_DATA/stepRate=1` 的 input layout。 |
+| `:1338` | slotCb 初始 16B 第三字由 0 改为 `instSlotSupported?1:0`（`{0,probe,inst,0}`）。 |
+| `:1350-1367` | 仅在 supported 时创建 identity VB：`kRunMaxPrims` 个 `uint`，内容 `identity[i]=i`，`USAGE_DEFAULT/BIND_VERTEX_BUFFER`（2048B）。 |
+
+### 9.2.3 环境变量 / 成员 / 初始化接线
+
+| 位置 | 改动 |
+|---|---|
+| `:1448-1451` | 构造函数解析 `PS2X_DX11_INST_SLOT`（仅 `=1` 置位，默认 false）。 |
+| `:1472-1479` | 构造行后缀在 `instSlotWanted_` 时追加 `instSlot=1`（默认关时日志字节不变）。 |
+| `:1524-1525` | `Initialize` 调 `initDx11Ctx` 传入 wanted/supported。 |
+| `:1526` | `instSlotActive_ = dxReady_ && instSlotSupported`。 |
+| `:1531-1534` | 初始化成功后把 slotCb 缓存镜像为实际初值 `{0,probe,inst}`，保证默认路径首次 `updateSlotBase` 即命中、零 Map。 |
+| `:1535-1537` | wanted 但不支持时打一行明确回退日志。 |
+| `:2912-2913` | 成员 `instSlotWanted_` / `instSlotActive_`。 |
+| `:2939-2941` | slotCb 写缓存 `lastSlotBaseWritten_/lastProbeWritten_/lastInstWritten_`（初值 0）。 |
+| `:2972` | 帧窗口累加 `winF64PrimHit_/winF64PrimTot_`。 |
+| `:2989` | 逐 prim 哈希向量 `first64Cur_/first64Prev_`。 |
+
+### 9.2.4 热路径：slotCb 缓存、run/legacy 分支、Draw
+
+| 位置 | 改动 |
+|---|---|
+| `:2474-2485`（`IASetInputLayout` 在 `:2478`） | `bindGpuState()`：INST_SLOT 激活时绑定 SLOTID input layout + identity VB（stride=4/offset=0）；否则维持原 `IASetInputLayout(nullptr)`。 |
+| `:2498-2540` | `updateSlotBase(first)`：先比对 `{first,probeMode_,instWord}`，全等直接返回 true（**不 Map**）；Map 失败不推进缓存（下次重试）；成功写 16B `{first,probe,inst,0}` 并更新缓存。 |
+| `:2605-2617`（`startInstanceLocation` 赋值 `:2613`） | run 分支：`instSlotActive_` 时**跳过 updateSlotBase**，`startInstanceLocation=batchFirst_`；否则走原 `updateSlotBase(batchFirst_)`，失败仍置 `runSlotFail_/runFailFirst_` 并 return（语义不变）。 |
+| `:2633-2639`（调用在 `:2635`） | legacy 分支：非 INST_SLOT 时先 `updateSlotBase(0u)` 复位（Critic ④）；缓存命中时零 Map；Map 失败则清 batch 页集并 return（不画错槽）。INST_SLOT 模式 VS 不读 base，故不调用、不 Map。 |
+| `:2686` | `DrawInstanced(4,count,0,startInstanceLocation)`（原第 4 参恒为 0）；非 instanced 的 `Draw(4,count)` 分支不变。 |
+
+### 9.2.5 Critic 修复
+
+| 项 | 位置 | 说明 |
+|---|---|---|
+| ③ fill-fail 回退起点 | `:1763-1771` | `abortAt = static_cast<uint32_t>(i)` 改为 `abortAt = runFailFirst_`，并修正注释：`[runFailFirst_, i)` 已累积进失败批次但未绘制，从 `i` 重放会漏 prim。`runFailFirst_` 在 `flushPending` slot Map 失败时置为该批首槽（`:2621-2622`）。另两处 `abortAt=runFailFirst_`（累积失败 `:1794`、收尾 flush 失败 `:1802`）本就正确，未改。 |
+| ④ legacy base 归零 | `:2633-2639` | 见 9.2.4；run 结束后首个 legacy flush 会把 cbuffer base 复位 0（缓存命中则无 Map）。 |
+| ① frameWall 顺序 | `:1905-1924`（`pullMs` `:1905-1916`，时间戳 `:1917-1924`） | 先 `flushPending()`+`pullGpu()` 并测 `pullMs`，再打 QPC 计算 frameWall、更新 `lastPresentQpc_`。旧实现时间戳在 pullGpu 之前，读回阻塞被错记到下一帧间隔。 |
+| ① spike 增加 pullMs | `:3165-3168` | `[dx11:spike]` 行新增 `pullMs=%.1f`（位于 presentMs 之后）。 |
+| ② hash10 语义/逐 prim 重复率 | 采集 `:3053`；相邻多重集交集 `:3196-3213`；输出 `:3243-3260`；窗口清零 `:3266-3267`；帧末清理 `:3377` | 保留 `hash10Repeat=eq/adj(pct)` token（**语义=前 64 有序聚合 FNV 相邻帧相等对数**，非逐 prim 重复率，代码注释 `:3220-3223` 已写明）；新增 `first64PrimOverlap=hit/tot(pct)`：当前帧与上一帧前 64 个逐 prim 顶点哈希排序后多重集交集（order-insensitive），窗口内累加。 |
+
+### 9.2.6 成员/窗口计数
+
+- `winF64PrimHit_/winF64PrimTot_`（`:2972`）、`first64Cur_/first64Prev_`（`:2989`）、slot 写缓存（`:2939-2941`）、INST_SLOT 开关（`:2912-2913`）。
+
+## 9.3 新增开关与默认值
+
+| 开关 | 默认 | 取值 | 说明 |
+|---|---|---|---|
+| `PS2X_DX11_INST_SLOT` | **0** | `0/1` | 1=启用 identity VB + StartInstanceLocation 去每子批 slotCb Map；能力不足自动回退并日志。仅 `=1` 显式开启，其余值/未设均为 0。 |
+
+未改动任何既有开关默认值（`RUNBATCH/SKIP_EMPTY/DYNAMIC_RING/PERF_PROBE/FRAME_DIAG/PRIM_DIAG/COVERED_PX` 等维持阶段 1 状态）。默认全关时：VS 走原 `iid+g_slotBase` 分支、input layout 不绑定、identity VB 不创建、slotCb 缓存全命中（零额外 Map）、frameWall 仅在 `frameTimingOn_` 时计算（默认关），渲染与提交路径与基线一致。
+
+## 9.4 单 TU 编译
+
+命令：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 `
+  -Src "C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp" `
+  -Tag r8b1_v3
+```
+
+结果：**exit_code=0，warning=0，error=0**；obj=`C:\Users\nb\Desktop\zhz3\_diag\r8b1_v3.obj`，
+大小 **1,887,348 B**（脚本原始产物 `_diag\r7_r8b1_v3.obj` / `r7_r8b1_v3_compile.log`；
+包装日志 `_diag\r8b1_v3_compile.log`）。
+
+## 9.5 R8-5 静态自查（只核对，未新增裁空规则）
+
+1. **`SKIP_EMPTY` 全掩码与 fb9 计数**：
+   - 解析 `:1431-1433`：`"1"`→`0xF`，否则 `v&0xF`。
+   - 枚举 `FILL_SPRITE_OUTSIDE=1 / SPRITE_EMPTY=2 / TRI_DEGEN=3 / TRI_BBOX_EMPTY=4`（`:155-162`），
+     跳过判定统一为 `1u << (fail-1)`：bit0=out、bit1=empty、bit2=degen、bit3=bbox。
+   - 两个跳过点：单 prim 路径 `:1603-1606`（`reason==9` 且掩码命中则只 `++skipEmpty_`，否则 `cpuDraw`）；
+     run 路径 `:1774-1781`（先 `noteFillFail` 再按掩码决定 `cpuDraw` 或跳过）。
+   - **关键口径**：`noteFillFail()`（`:2780-2789`，`fb9Out_/fb9Empty_/fb9Degen_/fb9Bbox_`
+     分别在 `:2785-2788` 自增）在掩码判定**之前无条件调用**，因此 `SKIP_EMPTY`
+     **只抑制 cpuDraw 回退，不抑制任何 fb9 计数**。
+   - 故 `SKIP_EMPTY=4`（0x4=bit2）**只跳过退化三角形（fb9degen）**，
+     不会屏蔽 fb9out(bit0)/fb9empty(bit1)/fb9bbox(bit3)；要同时跳过这三类需
+     `0xB`（bit0+1+3）或 `0xF`。阶段 1 任务书「0x4 是否屏蔽 out/empty/bbox」的答案：**否**。
+2. **scissor 裁空归属**：sprite 在 clamp 前做完全在外判定（`FILL_SPRITE_OUTSIDE`，`:2264-2268`），clamp（`:2269-2272`）后为空才是 `FILL_SPRITE_EMPTY`（`:2273-2277`）；三角形先 clamp 到 scissor（`:2334-2337`），退化判定在 clamp 之后（`:2339-2343`），clamp 后 bbox 为空即 `FILL_TRI_BBOX_EMPTY`（`:2348-2352`）。
+   即 **scissor 裁空的三角形已计入 fb9bbox（bit3）**，本 TU 没有独立的「scissor reject」
+   计数器；GS_AUDIT 的 `offScissor 8.92%` 属前端/审计口径（B2），与本 TU 的 fill-fail
+   计数不是同一来源。**结论：无需 B1 新增 scissor 裁空位**；R8-4 若要做「按 scissor 提前裁空」
+   属于新规则，本阶段不做。
+3. **`DYNAMIC_RING`**：解析 `:1437-1439`；legacy flush 上传 `:2642-2668`（开则
+   `Map(WRITE_DISCARD)` `:2648`，否则 `UpdateSubresource`）；run 整段上传
+   `uploadRunSlots()` `:2796-2825`（开则 Map `:2803`，否则 UpdateSubresource `:2822-2823`）。
+   两条路径都以 `dynamicRing_` 为闸，且 `primsBuf` 仅在 `dynamicRing_=true` 时建为
+   DYNAMIC（`primUsage/primCpu` 三元与 `CreateBuffer` 在 `:1312-1316`），用法一致，无「DEFAULT 缓冲 Map」错配。
+4. **`PS2X_DX11_SKIP_VK`**：本 TU（`ps2_dx11_gs_backend.cpp`）**无此开关**（全文件 grep 0 命中）。
+   它属于 B5 的平台层 `ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp`
+   （`:123/:297/:1799-1801/:1840/:2623-2636`），B1 不越界修改；与 GS 后端的
+   `SKIP_EMPTY` 无关，不存在「全掩码漏 SKIP_VK」问题。
+
+## 9.6 给总控的 A/B 运行清单（建议）
+
+基线（与 r8_base 同口径，显式写出）：
+
+```powershell
+$env:PS2X_DX11_RUNBATCH="1"
+$env:PS2X_DX11_SKIP_EMPTY="4"
+# 其余 R8-1 诊断变量按需；A/B 截图对比时建议同时开 FRAME_DIAG/COVERED_PX
+```
+
+- **opt0（对照，INST_SLOT 显式关）**：上述 + `$env:PS2X_DX11_INST_SLOT="0"`。
+- **opt1（实验）**：上述 + `$env:PS2X_DX11_INST_SLOT="1"`。
+- **隔离 upd 成本（可选，复现 probe2 口径）**：再加 `$env:PS2X_DX11_PERF_PROBE="2"`，
+  对比 opt0/opt1 的 `cycRate.upd` 与 `[dx11:probe] skippedDraws`。
+- 启动后先确认日志出现：
+  - `[dx11] INST_SLOT requested: featureLevel=... optionsHr=0x0 ... -> enabled (identity VB + StartInstanceLocation)`；
+    若出现 `UNSUPPORTED ... falling back to slotCb Map path`，说明 HD4400/运行时不满足，
+    opt1 实际走回退（此时 upd 不会下降，属预期）。
+- 验收字段（`[dx11]` 周期行 / `[dx11:present]`）：
+  - `slotFail=0`、`dynMapFail=0`（若有失败会有一次性 `[dx11] slotCb Map ... failed` /
+    `primsBuf Map ... failed` 日志）；
+  - probe2 下 `cycRate.upd` 目标 **≤25 ms/s**（阶段 1 实测 probe2 upd=369.6 ms/s、
+    每 present 约 78ms；这是**预期目标而非已验证结果**，实际以总控实测为准）；
+  - `[dx11:present]` 新增 `first64PrimOverlap=hit/tot(pct)`；
+  - 画面不花屏：对比 opt0/opt1 截图（重点看 TRISTRIP 相邻三角形、sprite、CLUT/纹理、
+    scissor 裁剪区域），并建议 `PS2X_GS_COMPARE=1` 做 CPU 参考比对（若总控流程允许）。
+- 注意：INST_SLOT 的 ROI 主要在 `RUNBATCH=1` 的 run 子批路径；`RUNBATCH=0` 时
+  原本就没有每子批 slotCb Map（legacy 上传到偏移 0），INST_SLOT 仅让 legacy 批也走
+  identity 索引（startLoc=0），upd 不会有量级变化。
+
+## 9.7 未验证项 / 已知限制（红队口径）
+
+1. **未实跑、未截图**：HD4400 上 `featureLevel` 与 `CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS)`
+   的真实返回、`StartInstanceLocation` 在该驱动的实例偏移行为、画面正确性、`upd` 降幅均无实测证据；
+   本报告不声称已达成 ≤25ms/s。
+2. **frameWall 口径变更**：阶段 1 的 `avgFrameMs` 是 pullGpu **之前**打点（含读回阻塞错位），
+   本阶段改为 pullGpu 之后；新数值与 r8_nullps/r8_probe2 的历史 `avgFrameMs` **不可直接比较**，
+   需以同版本 A/B 为准。`[dx11:spike]` 新增 `pullMs` 字段，旧解析器若按固定列数解析需同步。
+3. **`hash10Repeat` 未改名**：为兼容既有 B5/总控解析保留该 token，但其语义是聚合校验和相等；
+   真正逐 prim 重复率看新字段 `first64PrimOverlap`。若总控要求彻底改名，可在下一阶段把
+   `hash10Repeat` 替换为 `first64CrcEq`（当前未删旧名，避免破坏解析）。
+4. **INST_SLOT 仅覆盖 DrawInstanced 路径**：`batchEnabled=0` 时的 `Draw(4,count)` 非实例化分支
+   不使用 StartInstanceLocation（该分支每批 count=1，本就无 run 子批）；VS 的 SLOTID
+   输入在非实例化 Draw 下取 0，但该模式下 `g_instMode` 仅在显式 INST_SLOT 时为 1，且 count=1，
+   索引 0 与原行为一致。
+5. identity VB 容量固定 `kRunMaxPrims=512`（`:1352`），与 run 上传上限一致；legacy 批
+   `count≤kMaxBatchPrims=256`，不会越界。
+6. 未做 R8-2 HW_RT、未做 R8-3 之外的 slotCb ring/VSSetConstantBuffers1（Critic §8.2 的备选方案）、
+   未做 R8-4 scissor 裁空新规则；按总控指令留待后续。
+7. 本文件为 untracked，`git diff` 不显示其改动（见 9.8）；行号以 r8b1_v3 磁盘版本为准，
+   若其他子代理/总控在并行修改同一文件（理论上不会，B1 独占），行号可能漂移。
+
+## 9.8 报告末尾：`git diff --name-only`（阶段 2A 完成后重跑）
+
+子模块 `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp` 内
+`git diff --name-only`（含其他子代理并行改动；**不含 B1 目标文件**，因其 untracked）：
+
+```
+ps2xIOP/src/spu2/spu2_mixer.cpp
+ps2xIOP/src/spu2/spu2_state.cpp
+ps2xRecomp/include/ps2recomp/code_generator.h
+ps2xRecomp/src/lib/code_generator.cpp
+ps2xRecomp/src/lib/function_emitter.cpp
+ps2xRecomp/src/lib/ps2_recompiler.cpp
+ps2xRuntime/CMakeLists.txt
+ps2xRuntime/include/ps2_runtime.h
+ps2xRuntime/include/runtime/ee_scheduler.h
+ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+ps2xRuntime/src/lib/gs/gs_frontend.cpp
+ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp
+ps2xRuntime/src/lib/probe_ae.cpp
+ps2xRuntime/src/lib/ps2_memory.cpp
+ps2xRuntime/src/lib/ps2_runtime.cpp
+ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+ps2xRuntime/src/lib/vu/vu1_func.inc
+ps2xRuntime/src/main.cpp
+```
+
+B1 目标文件跟踪状态：
+
+```
+?? ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp
+```
+
+即 `git diff --name-only` 不列出该文件（untracked），但本阶段全部改动均在该文件内；
+`_diag/r8b1_v3_*` 产物在仓库外的 `C:\Users\nb\Desktop\zhz3\_diag\`。
+
+---
+
+# 10. 阶段 2B（R8-2 HW_RT M1）+ C1 修复（Tag=r8b1_v7，编译 exit 0）
+
+> 唯一改动文件仍为
+> `PS2Recomp/ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`（untracked，
+> `git diff` 不显示，见 §9.8）。下列行号为 **r8b1_v7** 编译时行号（v5/v6 行号已被
+> 10.12 的热修小幅推移），后续若再编辑会漂移，以函数名/符号为准。
+
+## 10.1 C1 修复（INST_SLOT + BATCH=0 非实例化 Draw 忽略 StartInstanceLocation）
+
+- 位置：`flushPending()` draw 判定 **L3319-3324**。
+- 旧逻辑：`if (batchEnabled_) DrawInstanced(...) else Draw(4,count)`。run 模式 +
+  `PS2X_DX11_BATCH=0`（maxBatch_=1）+ INST_SLOT=1 时 `batchEnabled_=false`，
+  走 `c->Draw(4,count)`，SV_InstanceID 恒 0、StartInstanceLocation 被忽略，
+  第 2 个 prim 起 SLOTID 读错。
+- 新逻辑：
+  ```cpp
+  const bool useInstancedDraw =
+      batchEnabled_ || (instSlotActive_ && runMode_);
+  if (useInstancedDraw)
+      c->DrawInstanced(4, count, 0, startInstanceLocation);
+  else
+      c->Draw(4, count); // legacy path: batch size is forced to 1
+  ```
+- INST_SLOT=0 且非 batch 时条件与旧代码逐字节等价（`batchEnabled_` 为唯一决定项）。
+- 非阻断建议（SLOTID layout 门控）：现状已是“inst 激活才绑 `slotInputLayout`，
+  否则 `IASetInputLayout(nullptr)`”（`bindHwState` L3123 附近 / 常规绑定 L2713），
+  故默认路径不绑 layout；debug 层对“VS 声明 SLOTID 但无 layout”的签名告警可接受，
+  未再改动以避免默认路径行为变化。
+
+## 10.2 开关与默认值（默认 0，零新增对象/零行为变化）
+
+- 环境变量 `PS2X_DX11_HW_RT=0|1`，**默认 0**；解析在构造函数 **L1668-1670**。
+- 启动行后缀 `hwRt=%d`（L1702-1709），未设置时启动行与基线一致。
+- `initDx11Ctx(..., bool hwRtWanted, bool &hwRtReady)`（签名 L1145-1147，
+  函数首 `hwRtReady=false` L1153；Initialize 调用 L1741-1743）。
+- 仅当 `hwRtWanted && hwVs && hwPs` 才创建 RTV/DSV/staging/混合/深度/光栅状态
+  （L1497-1578）；任一失败只打印并保持 `hwRtReady=false`，**不拖垮 DX 初始化**，
+  后续全部走 UAV。关闭时这些 COM 指针全为 null，`releaseDx11Ctx` 仍统一 Release
+  （L1069-1078）。
+- 运行时热路径在 `hwRtWanted_=false` 时：`noteHwEligibility` 立即 return（L2912），
+  `hwCandidate` 为 false（L3272），不产生任何额外 Map/拷贝/状态切换。
+
+## 10.3 HW 着色器（运行时字符串手术，复用现有 shade/sampleTexture）
+
+- HW VS：由 `kVsSrc` 改出（L1304-1328）。`VSOut` 增加 `uint slot:TEXCOORD0`，
+  正常路径输出 `o.slot = (g_instMode!=0)?slotIdx:(iid+g_slotBase)`；
+  probe 早退路径置 0。仍用 `DrawInstanced(4,count,0,startInstanceLocation)`，
+  INST_SLOT 开/关都能拿到正确绝对槽位。
+- HW PS：由 `kPsSrcA+B+C` 改出（L1330-1383）。cbuffer 增加 `g_instMode`；
+  从 `void main(float4 pos:SV_Position, uint iid:SV_InstanceID)` 标记处截断，
+  追加 `main(float4 pos:SV_Position, uint slot:TEXCOORD0)`：
+  `b=slot*STRIDE` → `shade(b,pos,p)` → 不通过/`!writesFb` 则 discard →
+  直接 `return float4(r,g,b,a)/255`。**不写 SV_Depth**（保 Early-Z），
+  vram UAV 仅以只读方式绑定供 `sampleTexture/readPsm` 解码。
+- 注意：C++ 单 TU 编译不校验 HLSL；运行时 `D3DCompile` 失败会打印
+  `[dx11] HW_RT VS/PS compile failed` 并使 `hwRtReady=false`（安全回退）。
+  **HLSL 实际编译与画面待总控实跑确认。**
+
+## 10.4 白名单（`hwEvaluate` L2799-2906；逐 prim 累积 `noteHwEligibility` L2910-2980）
+
+M1 采用**比任务书更保守**的“颜色不透明 + 无深度写/测”子集，任一不满足即整批回退 UAV：
+
+| 原因码 | 名称 | 触发条件（现状字段） |
+|---|---|---|
+| 1 | notTri | 非 TRIANGLE/TRISTRIP/TRIFAN（Sprite 等） |
+| 2 | fbPsm | `frame.psm != 0`（M1 仅 PSMCT32；C24/C16 排队） |
+| 3 | zWrite | `!zbuf.zmask`（zmask=0=深度写使能）或 `(test>>17)&3 != 1`（非 ALWAYS）。即只接受“深度写屏蔽 + ZTST=ALWAYS”，HW 不写 DSV |
+| 4 | date | `(test>>14)&1`（DATE） |
+| 5 | abe | `prim.abe`（M1 仅不透明；简单 blend 映射排队） |
+| 6 | pabe | `st.pabe`（PABE/每像素 alpha blend） |
+| 7 | fba | `ctx.fba != 0` |
+| 8 | ate | `test&1`（ATE；AFAIL 半更新一并排除） |
+| 9 | fog | `prim.fge`（FOG） |
+| 10 | dthe | `st.dthe` |
+| 11 | colclamp | `st.colclamp` |
+| 12 | fbmsk | `frame.fbmsk != 0` |
+| 13 | texOverlap | 纹理页与本激活已写 `hwOwned_`、当前未刷批 `batchColor_/batchZ_` 相交（自反馈/采样-目标重叠，见 10.6） |
+| 14 | texPsm | `!isTexPsm(tex0.psm)`。注意 `isTexPsm` **放行**索引/CLUT 格式 19/20/27/36/44（P8/P4 等，由现有 `sampleTexture`+CLUT 解码），仅当 PSM 不在支持集（含 Z 类以外的未知格式）时才拒绝；并非“索引格式一律拒绝” |
+| 15 | scissor | 越界或 x0>x1/y0>y1 |
+| 16 | disabled | 开关关 / 资源或 shader 未就绪 |
+| 17 | target | RTV 激活失败（PSM/host 边界/资源） |
+| 18 | mixedState | 同一合并批内 FBP/FBW/PSM 或 scissor 不一致（HW 固定功能只有一个 RTV/裁剪矩形） |
+
+- 纹理真实字节区间：`pagesForRect(texPages, tex0.tbp0<<5, tex0.tbw, tex0.psm, 0,tw-1,0,th-1)`
+  按 tbp/bw/psm/w/h 算页集合（页级可能多算，属安全的过度拒绝）。
+- 批内一致性：`hwBatchHasTarget_/hwBatchFbp_/.../hwBatchScissor_[4]`
+  在每个新批起点复位（legacy L3401-3406、run L3496-3501），首个合格 prim 记录，
+  后续合格 prim 若 FBP/FBW/PSM/scissor 变化则记 `mixedState` 并整批回退。
+- 说明（与任务书的偏差，均为安全取舍）：
+  - **Sprite 暂不支持**（任务书提到 Sprite 用 4 顶点；M1 先只做三角族，Sprite 走 UAV）。
+  - **C24/C16 帧缓冲、Z24/Z16/Z32 深度、简单 alpha blend、真实 3/4 顶点 VS、
+    硬件深度比较/Early-Z 均未做**；Z32 精度截断与 FB 当纹理同址自反馈在 M1 直接回退。
+  - 因要求 zmask=1 + ZTST=ALWAYS，ZBP/ZPSM 不参与判定（深度完全旁路）。
+
+## 10.5 ownership、页表 swizzle 与 RTV 初始化/回写（关键正确性修正）
+
+- 页归属：`hwOwned_`（本激活已由 RTV 写出的 8KB 物理页）、`hwInitPages_`
+  （已从 host 解 swizzle 进 RTV 的页）、`hwDirty_`、`hwFbp_/hwFbw_/hwFpsm_`、
+  `hwBound*`（成员 L3620 附近）。
+- **不能用线性 `fbw*4` 行步长 memcpy**：PS2 C32 是页表 swizzle
+  （HLSL `pixelAddr` L438-448，页内偏移由 page table 重排）。已改为按
+  64×32 逻辑瓦片、经 CPU 后端 `cpu_->ReadVram/WriteVram`（公开方法，锁 CPU 自己的
+  mutex；与本类 `m_` 锁序为 DX→CPU，与既有 `WriteVram` 一致，无递归死锁）逐像素转换：
+  - `activateHwTarget()` L2978：仅记录目标、清 owned/init，不做整帧拷贝。
+  - `initHwPagesForBatch()` L3003：draw 前对 `batchColor_` 中尚未初始化的页，
+    反解 `lin=(pg-fbp)&511; rr=lin/fbw; cc=lin%fbw`（与 `pagesForRect`
+    L266-281 的 `basePage+rr*pagesPerRow+cc` 互逆），逐行
+    `ReadVram(0,fbp,fbw,x,y)` + `UpdateSubresource` 填入 RTV，保证瓦片内未被
+    三角形覆盖的像素保留 host 原值，回写时不会用 RTV 垃圾覆盖。
+  - `resolveHwRt()` L3036：`CopyResource` 到 staging → Map → 对 `hwOwned_` 每页
+    逐像素 `WriteVram` 回 host（`host_` 与 cpu VRAM 是同一指针，Initialize L1729-1731）。
+- **UAV 一致性**：resolve 后把 `hwOwned_` 置位 `hostNewer_`（L3083）；
+  flush 的 UAV 回退分支在 `bindGpuState()` 前补一次 `pushGpu()`（L3303），
+  把回写页上传到 vram UAV，随后 UAV RMW 才能基于 HW 结果做混合/写色。
+  （否则同 flush 内 HW 批之后的 UAV 批会读到旧 FB。）
+
+## 10.6 三类同步屏障（resolve 触发点）
+
+1. **下一图元回 UAV 且读写同一 FBP/ZBP**：flush 中 `hwCandidate` 失败 / 激活失败 /
+   已有 active RTV 而本批走 UAV 时，先 `resolveHwRt()` 再 `pushGpu()` 再 bind/draw
+   （L3272-3305）。
+2. **采样纹理与当前 FBP/ZBP 重叠**：白名单 `texOverlap` 直接整批回退
+   （`hwEvaluate` L2876-2899，比较 `hwOwned_|batchColor_|batchZ_`）。
+3. **Host 读回/TRX/切 FBP/帧末 Present**：
+   - `BeginTransfer` L2052（resolve 在 L2057）、`UploadImage` L2072（L2077）；
+   - `pushGpu` L2280（hostNewer 非空时 L2290）、`pullGpu` L2334（gpuColor 早退前 L2340）；
+   - `Present` L2114：`flushPending()`→`pullGpu()`（内含 resolve）→`cpu_->Present`，
+     因此 `PS2X_GS_COMPARE=1` 的 CPU 参考帧与 DX 帧都能看到 HW 回写结果；
+   - FBP 切换：`activateHwTarget` 发现目标变化先 resolve 旧目标（L2955-2957）。
+- 其余仅 flush 回 UAV（不额外 resolve），避免每批无谓拷贝。
+
+## 10.7 回退/重放与统计
+
+- 白名单中途失效：本批 `hwBatchOk_=false`，flush 时不激活 RTV；若此前已有 HW 批，
+  先 resolve 再走原 UAV 路径；`hwFlushUav_` 计数。
+- 资源/状态/shader 创建失败：`hwRtReady=false`，`noteHwEligibility` 记 `disabled`，
+  全部走 UAV；运行时激活失败记 `target`。
+- run 模式 slot 上传失败仍走既有 `runFailFirst_` 回放（Critic 修复，见 10.8）。
+- 周期行 `[dx11:hwrt] batches= prims= draws= resolve= flushUav= active= reject{...}`
+  （L4187；reason 名表共 19 项 = OK + 18 个拒绝码，L4173-4176）。仅 `hwRtWanted_=1` 时打印。
+- 计数口径：`hwBatches_/hwPrims_/hwDraws_` 在 HW draw 成功后累加（L3342-3344），
+  `hwResolve_` 每次成功 staging 回写 +1。
+
+## 10.8 顺带完成的 Critic/R7 遗留修复（阶段 2A 已编译，本 Tag 仍在）
+
+- fill-fail 分支 `abortAt = runFailFirst_`（L1991/L2014/L2022；原误用循环下标 `i`）。
+- legacy 非 run 路径每批 `updateSlotBase(0u)` 归零（L3225），避免上一 run 的
+  `batchFirst_` 残留；INST_SLOT 激活时跳过 Map（VS 用绝对 SLOTID）。
+- frameWall 时间戳移到 `flushPending()+pullGpu()` 之后（Present L2130-2149），
+  消除阻塞错位一帧。
+- `hash10Repeat` 语义/注释修正：明确它是“前 64 聚合 FNV 校验和相邻帧相等”的比例，
+  **不是**逐 prim 重复率（L84、L3697、L3761、L3904、L3929、输出 L3951）。
+
+## 10.9 编译与产物
+
+- v7（当前）命令：
+  `powershell -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 -Src "<cpp>" -Tag r8b1_v7`
+- 结果：**exit=0**；仅既有 C4819 代码页警告（无 error/warning 新增）。
+- 产物：`_diag/r7_r8b1_v7.obj`（1,957,967 B）、`_diag/r7_r8b1_v7_compile.log`；
+  另存 `_diag/r8b1_v7.obj`、`_diag/r8b1_v7_compile.log`。
+- 历史：v6（1,957,906 B，含 PS 签名/fbp 修复但未含 u1 解绑）、v5（1,956,689 B）。
+- HLSL 离线校验：`_diag/r8_extract_hw_hlsl.py` 从 cpp 抽取 kVsSrc/kPsSrcA+B+C 并
+  回放运行时字符串手术，产出 `r8b1_v5_hw_vs.hlsl`/`r8b1_v5_hw_ps.hlsl`，用
+  Windows SDK fxc（10.0.22621）`/T vs_5_0|ps_5_0 /E main` 编译：**VS/PS 均 exit 0**
+  （PS 仅有与原 UAV PS 同源的 X4000 “potentially uninitialized” 保守告警，非错误）。
+- 未做全量 build、未启动游戏（按禁令）；链接/实跑由总控串行执行。
+
+## 10.10 未验证项（需总控实跑回填）
+
+1. ~~HW VS/PS 运行时编译~~ 已用 fxc 离线验证通过（见 10.9）；但运行时
+   D3DCompile/CreateShader 仍以实跑启动行为准，失败会自动降级 UAV 并打印
+   `[dx11] HW_RT disabled: ...`（VS/PS 编译、PS 创建、marker 缺失均有显式行）。
+2. `PS2X_DX11_HW_RT=1` 画面是否正确（swizzle 回写、scissor、alpha、纹理），
+   需截图对比 r8_opt0/r8_opt1。
+3. `PS2X_GS_COMPARE=1` 在 HW_RT 开/关下是否都通过（HW 输出经 resolve 回 host 供比较）。
+4. 性能目标 avgBatch≥25、gpuDraws/帧≤1000、submit≤300ms/窗、战斗 FPS 18-30；
+   以及 `[dx11:hwrt]` 的 reject 分布（预计 `zWrite`/`abe`/`mixedState` 占大头）。
+5. 已知 M1 性能代价：每个被写页激活时 2048 次 `ReadVram`、resolve 时 2048 次
+   `WriteVram`（逐像素函数表调用 + 锁 CPU mutex），FBP 每帧切换会重复初始化；
+   若实测 resolve/init 开销大，M2 可改为整页 8KB 物理拷贝或批量锁。
+6. 未做 R8-5 的 DYNAMIC_RING/SKIP_VK/SKIP_EMPTY 掩码补 scissor 裁空规则
+   （本阶段仅核对代码，未新增裁空；按任务书留 R8-4）。
+
+## 10.11 给总控的 A/B 运行清单（建议串行，勿并行改文件）
+
+- 基线对照（默认 0，行为应与 r8_opt0 一致）：
+  `PS2X_DX11_HW_RT=0`（或不设）。
+- HW 开：`PS2X_DX11_HW_RT=1`；观察启动行 `HW_RT M1 enabled` 与周期 `[dx11:hwrt]`。
+- COMPARE 正确性：`PS2X_DX11_HW_RT=1 PS2X_GS_COMPARE=1`（与 `HW_RT=0 COMPARE=1` 对照）。
+- C1 回归：`PS2X_DX11_BATCH=0 PS2X_DX11_INST_SLOT=1`（HW_RT 分别 0/1），
+  确认第 2+ prim 槽位正确、无花屏。
+- 组合探针（可选）：`PS2X_DX11_HW_RT=1 PS2X_DX11_PERF_PROBE=2`（HW 自动不启用，
+  仅验证不崩、计数为 0）。
+- 建议同时保留 `PS2X_DX11_FRAME_DIAG=1 PS2X_DX11_PRIM_DIAG=1` 以对齐阶段 1 口径。
+
+## 10.12 r8b1_v6/v7 热修（总控首次 HW_RT=1 实跑 + C1 第三轮红队）
+
+首次实跑 HW_RT 未激活，PS 运行时编译失败回落 UAV（`r8_hwrt_out.log:5`）。
+本轮修复并经 fxc 离线复验（v7 为当前编译产物）：
+
+1. **PS main 返回签名（阻断，X3079）**：`void main(...)` 内 `return outc;` 非法。
+   改为
+   `float4 main(float4 pos:SV_Position, uint slot:TEXCOORD0) : SV_Target0`
+   （cpp L1359）。
+2. **UAV 寄存器命名空间冲突（阻断，X4509，fxc 离线抓到）**：PS 一旦写
+   SV_Target0，UAV 不能再占 u0（“UAV registers live in the same name space as
+   outputs”）。HW PS 内 `vram` 改为 `register(u1)`（L1341）；`bindHwState` 用
+   `uavs[2]={nullptr,vramUav}`、UAVStartSlot=0、NumUAVs=2 一次把 u0 置空、u1 绑
+   vram（L3148-3150），避免上一 UAV 批的 u0 残留。原 UAV PS 仍用 u0，不受影响
+   （两套 shader 字符串独立）。
+3. **fbp 单位缺失 `<<5`（阻断，红队 §11）**：CPU `PixelStorageTraits::PageId`
+   按 `base/BlocksPerPage()`（C32=32）取页，`frame.fbp` 是原始 9 位页号，既有调用
+   均传 `fbp<<5`。`initHwPagesForBatch` 的 `ReadVram`（L3046）与 `resolveHwRt`
+   的 `WriteVram`（L3095）改为 `hwFbp_ << 5u`。瓦片反解
+   `lin=(pg-hwFbp_)&511; rr=lin/fbw; cc=lin%fbw` 用的是**页号**，保持不变。
+4. **FBP 切换后 UAV 一致性（非阻断建议 1）**：`activateHwTarget` 切目标时
+   `resolveHwRt()` 后补一次 `pushGpu()`（L3002-3003），把旧 FBP 回写页上传到
+   vram UAV，避免新目标 HW draw 的纹理采样读到旧 UAV。
+5. **staging Map 失败不得标记 hostNewer（非阻断建议 2）**：`hostNewer_.orWith(hwOwned_)`
+   移入 Map 成功分支（L3107，Unmap 之后）；Map 失败时不声称 host 已更新。
+6. **报告措辞（非阻断建议 3）**：reason14 改为“`isTexPsm` 放行索引/CLUT 格式
+   19/20/27/36/44，仅不支持的 PSM 拒绝”；reason 计数明确为 OK + 18 个拒绝码
+   （枚举 COUNT=19）。
+7. **失败可观测性**：VS/PS 编译失败、PS 创建失败、PS main marker 缺失均额外打印
+   一行 `[dx11] HW_RT disabled: ... (UAV fallback)`（L1322/1328/1346/1383/1389）。
+   `[dx11:hwrt]` 周期行在未就绪时仍每 30s 打印（保持现状，便于确认开关状态）。
+8. **u1 解绑（自查新增，v7）**：`unbindGpuState` 原来只解绑 u0；HW 批后 u1 仍绑
+   vramUav，随后 `pushGpu` 的 `UpdateSubresource(vramBuf)` 会与残留 UAV 冲突。
+   改为一次解绑 u0+u1（`nullUav[2]`，L2799-2801）。默认 HW_RT=0 时 u1 从未绑定，
+   多传一个 null 为空操作，基线行为不变。
+
+### 10.12.1 仍存在的 HLSL/运行时风险（自查，待实跑）
+
+- fxc 仅有 X4000 “potentially uninitialized” 告警（`readPsm/samplePoint/sampleTexture/
+  col/fogv/shade/pin`），与原 UAV PS 同源，是 fxc 对 `out` 参数/分支的保守分析；
+  真实路径上 `shade` 返回 true 前已写全 `PixelIn`。未改共享 shader 逻辑以免影响
+  默认 UAV 路径。
+- HW PS 不写 SV_Depth、DSV 绑定但 DepthEnable=FALSE；白名单已限定 zmask=1 +
+  ZTST=ALWAYS，故深度旁路在 M1 自洽，但**跨批深度**（HW 批不写深度、后续 UAV 批
+  依赖深度）仍属已知限制：当前要求深度写屏蔽，正常 3D 战斗场景大概率因 `zWrite`
+  回退，实测 reject 分布可验证。
+- RTV(hwColorTex) 与 UAV(vramBuf) 是不同资源，u0/u1 绑定无同资源 RTV/UAV 冲突；
+  运行时 debug 层若仍报绑定/ hazard 需再查（尤其 HW→UAV 切换的那一帧）。
+- 逐像素 Read/WriteVram 的 CPU 开销与 FBP 每帧重复初始化仍在（见 10.10.5）。
+- 离线 fxc 用的是 Windows SDK 编译器，与游戏内 D3DCompile 同代（d3dcompiler_47
+  系），但最终以实跑启动行 `HW_RT M1 enabled` 且无 `disabled` 为准。
+
+
+
+
+===== END FILE =====

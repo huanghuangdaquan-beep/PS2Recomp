@@ -1,0 +1,509 @@
+﻿===== FILE: w1_doc.md | Size=41387 | Hash=458BC2B6714A =====
+# W1 文档对照审计报告：《战神原生PC移植-技术详解》× DX11 呈现层
+
+- 工人：W1（呈现管线组）
+- 时间：2026-12-16
+- 对照文档：`C:\Users\nb\Desktop\战神原生PC移植-技术详解.md`（137,255 字节，1764 行，已分段 Read 全文 1–1764，非扫标题）
+- 授权改动文件（仅这两个，本轮在第一轮基础上继续修改）：
+  - `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp`
+  - `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp`（仅 present/upload/frame/shutdown 段）
+- 纪律：未运行 `cmake --build`、未启动游戏；仅用 `cl /Zs` 做语法检查（见第 6 节）；其它文件只读，问题写进本报告交总控。
+
+> **工程差异前提（必须先说明）**：文档描述的是另一个工程 `gow-native-pc` 0.6.1（God of War，OpenGL 4.3 后端、147 个补丁、Qt 启动器）。本工程是 `ApeEscape3_Recomp`（Ape Escape 3，Vulkan/SDL3 + 新增 DX11 经典帧呈现 + DX11 GS 后端）。文档中的补丁号、函数名、环境变量（`GOW_*`）在本工程**不存在对应实现**；本报告只把文档当作**方法论与失败处理范式**对照，不声称文档里的补丁已在本工程落地。引用文档一律给“原文短句 + 行号”，引用本工程一律给“文件:行号 + 代码片段”。
+
+---
+
+## 0. 结论摘要
+
+1. **DX11 经典帧呈现层自身不可能合成整屏洋红/紫色**：清屏色为黑（`ps2_dx11_present.cpp:649-651`），上传格式 `R8G8B8A8_UNORM`（`:246`），后缓冲 `B8G8R8A8_UNORM`（`:129`），逐行 memcpy 不做通道交换（`:581-587`），片元着色器原样采样输出（`:98-101`），未绑 SRV 时采样为 0（`:688-689` 解绑）。全文件无 `255,0,255` 常量。
+2. **第一轮报告引用的“运行时洋红兜底”在当前源码里已被改为默认黑色 + 保留旧帧**（`ps2_runtime.cpp:1985-1996`、`:2015-2023`、`:2029-2055`，注释标记 FIX-W4），洋红现在仅在 `PS2X_NOFRAME_MAGENTA=1` 时恢复。**但注意时间戳：`ps2_runtime.cpp` 最后修改 18:04:06，而 `ps2EntryRunner.exe` 构建于 18:03:48——当前 exe 很可能不含该修复**，总控必须重新编译后再实跑。
+3. 本轮按文档 §8.11/§15.4/§8.12 修复了 DX11 层 6 个真实的失败路径缺陷：**一次性 `tried` 闩锁、初始化失败部分资源泄漏、shader/状态创建 HRESULT 未检查、设备丢失后不重建、无 shutdown 生命周期、平台侧静默回退 Vulkan**；并新增结构化错误串、限流回退日志、`PS2X_DX11_FAIL_TEST=init|shader` 强制失败钩子。
+4. **与文档 §8.11“renderer failure message”的最大差距仍在**：本工程全 `PS2Recomp` 目录 grep 不到任何 `MessageBox`/`SDL_ShowSimpleMessageBox`/`SDL_ShowMessageBox`（0 命中），也没有窗口内失败文案或启动器多语言机制。DX11 初始化失败时玩家在游戏窗口里看到的是**黑帧或 Vulkan 旧画面**，只有控制台 stderr 有原因。这属于“玩家可见错误上报”缺失，超出 W1 两个文件的可实现范围（需要 UI/启动器层），交总控决策。
+5. 文档 §15.4 的“**不要自动掉到软件后端，明确失败比隐式降级更有用**”在本工程的对应情况是：DX11 失败后**隐式回退到 Vulkan，而 Vulkan 经 `VK_ICD_FILENAMES=C:\Tools\mesa\x64\lvp_icd.x86_64.json` 实际是 lavapipe 软件实现**（`启动游戏_DX11.bat:28`）。这是既有架构（rdgfx/FSR 依赖 Vulkan），W1 不擅自改；但应让玩家/日志明确知道当前在软件 Vulkan 上，而不是以为 DX11 正常。
+6. 文档 §0.3 纪律一（guest fps ≠ host Hz）与 §8.12（present 不是帧率来源）适用于本次排查：`[dx11p] N presents` 只证明 host 呈现次数，**不能证明游戏在出帧**；17:09 旧日志 `prims=0 pixels=0` 时 present 仍可成功。
+
+---
+
+## 1. 文档通读范围（1764 行全部读完）
+
+| 章节 | 行号 | 与本任务相关的要点 |
+|---|---|---|
+| §0.3 三条纪律 | 46–50 | guest fps/host Hz；A/B 噪声带；默认路径必须玩家可用 |
+| §5.4⑧ 补丁 52（纹理包） | 485–486 | 注意：此处“补丁 52”是 PCSX2 纹理包；与 §8.11 的“patch 52-renderer-failure-message”是**同名不同物**（文档自身编号漂移，见 §14.4 行 1395-1403） |
+| §8.10 被证伪的七件事 | 840–856 | GL 状态缓存反而变慢；“3D alpha-blend 一刀切过滤”导致黑屏（行 854） |
+| §8.11 能力分层 / renderer failure message | 858–870 | 老显卡能力分层；**粉屏=驱动拒绝 shader/无 4.3 context 后遗留品红占位；窗口应用启动器语言解释原因；`GOW_GS_FAIL_TEST=context|shaders` 强制复现** |
+| §8.12 呈现：共享纹理与“只画新帧” | 872–879 | present 非帧率来源；host 快照生命周期变化时重置；非阻塞获取 |
+| §13.11 ROI 排序 | 1346–1363 | “呈现只画新帧+整数贴合”是半天工作量的纯收益项（行 1353） |
+| §14 已知限制与风险登记 | 1367–1415 | 诊断税 15–20%（行 1389-1393）；文档漂移（1395-1403） |
+| §15.4 失败降级链 | 1458–1470 | GL 4.6→4.3 逐个尝试；全失败→窗口说明原因；**没有自动软件后端降级；“明确的失败比隐式的降级更有用”** |
+| §15.1/§15.3 测试与黄金帧 | 1421–1456 | 失败路径应有可复现测试；像素级验收 |
+
+---
+
+## 2. 现状问题清单（代码证据 × 文档摘句）
+
+> 标注【已修】= 本轮在授权文件内修复；【只读】= 不在 W1 可改范围，交总控/其它工人；【待证】= 静态分析不能定论，需实跑。
+
+### P1【只读·重要】运行时洋红兜底：当前源码已改默认黑，但 18:03 的 exe 可能未含
+
+**代码证据（当前工作区源码）**：`ps2_runtime.cpp:1985-1996`
+
+```cpp
+// FIX-W4: a failed readback must NOT paint the whole window magenta and
+// must NOT destroy the last good frame. The 255,0,255 fill was a
+// bring-up marker; ...
+static bool s_magentaDiag = []() {
+    const char *e = std::getenv("PS2X_NOFRAME_MAGENTA");
+    return e && e[0] == '1';
+}();
+```
+
+`ps2_runtime.cpp:2015-2023`（已有真实帧时保留）：
+
+```cpp
+// We already have a real frame in the SDL/DX11 present buffer: keep it.
+if (s_hasUploadedFrame)
+{
+    outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
+    outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
+    return;
+}
+```
+
+`ps2_runtime.cpp:2029-2055`（首帧未产出时默认黑，洋红需显式开启）：
+
+```cpp
+if (!s_blackFrameUploaded || s_magentaDiag)
+{
+    ...
+    if (s_magentaDiag) { /* 255,0,255,255 填充 */ }
+    ps2xSdlUploadFrame(noFrameFill.data(), FB_WIDTH, FB_HEIGHT, FB_WIDTH * 4u);
+    ...
+}
+```
+
+**时间戳证据**：`ps2_runtime.cpp` = 2026-12-16 18:04:06；`build\...\ps2EntryRunner.exe` = 18:03:48（PowerShell `Get-Item` 实测）。即**源码比 exe 新 18 秒，FIX-W4 极可能未编入当前 exe**；任务书所述“1975-1997 整屏上传洋红”对应的是旧构建行为。
+
+**文档对照**：
+
+> “窗口用启动器的语言解释原因（没有 4.3 core context / 驱动拒绝 shader），而不是留一个品红色的占位画面（玩家报的‘粉屏冻结’）。”（文档行 870，§8.11）
+
+> “明确的失败比隐式的降级更有用。”（文档行 1470，§15.4）
+
+**因果判定**：若实跑的是 18:03 exe 且 `copyLatchedHostPresentationFrame` 持续失败（17:09 日志 `prims=0 pixels=0` 表明 GS 早期未产出），整屏洋红仍可由该兜底产生；重新编译后默认应为黑帧/保留旧帧。**这是“纯洋红 255,0,255”最可能的来源，但不在 W1 文件内，W1 不能改。**
+
+### P2【已修注释/日志】平台上传侧的洋红扫描仍在，但注释已过时
+
+第一轮在 `ps2_sdl_platform.cpp:2425-2467` 加的扫描把“运行时洋红兜底”写成必然行为。本轮更新为与 FIX-W4 一致：
+
+`ps2_sdl_platform.cpp:2427-2433`
+
+```cpp
+// Diagnostic: detect a uniform magenta frame vs real GS content. Since
+// FIX-W4 the runtime only fills 255,0,255,255 when PS2X_NOFRAME_MAGENTA=1
+// is set (ps2_runtime.cpp:2029-2044); the default no-frame fill is black
+// and later copy failures keep the last good frame (ps2_runtime.cpp:2015-
+// 2023). A uniform magenta upload can also come from the GS unknown-PSM
+// sentinel (gs/ps2_dx11_gs_backend.cpp:382).
+```
+
+命中标签同步改为（`:2471`）：
+
+```cpp
+? "  <== uniform magenta (PS2X_NOFRAME_MAGENTA=1 diagnostic or GS unknown-PSM sentinel)"
+```
+
+扫描本身（前 3 帧 + 每 300 帧、uniform 判定、首像素 RGBA 打印）保留，用于实跑时区分“洋红兜底/GS 哨兵/真实画面”。
+
+### P3【只读】GS 未知 PSM 的洋红哨兵（另一条纯紫来源）
+
+`gs/ps2_dx11_gs_backend.cpp:382`、`:480`、`:520`（PowerShell `Select-String` 实测三处）：
+
+```cpp
+return 0xFFFF00FFu;
+```
+
+这是 GS 读像素路径对未知 PSM 的返回值（R=255,G=0,B=255）。若游戏在早期使用了 DX11 GS 后端不认识的像素格式，读回的整帧可能呈洋红并经 `copyLatchedHostPresentationFrame` 上传。**该文件不在 W1 范围**；建议 W2/W3 确认这三处分别属于哪个读路径、是否应改为黑/透明并计数上报。
+
+**文档对照**：文档 §8.11 行 870 把“品红色占位画面”明确列为要消除的玩家可见症状；本工程 GS 层仍保留同类哨兵，属于同一类“用颜色表达未实现”的反模式。
+
+### P4【已修】初始化一次性闩锁 + 失败后部分资源泄漏（生命周期状态机缺失）
+
+**旧代码（第一轮时的 `ps2_dx11_present.cpp:104-108`）**：
+
+```cpp
+bool initDx11Present()
+{
+    if (g_p.tried)
+        return g_p.ok;
+    g_p.tried = true;
+```
+
+且 device/swapchain/RTV/shader 任一失败都直接 `return false`，已创建的 COM 对象不释放；`g_p.ok=false` 后 `tried=true` 永久不再尝试。后果：
+
+- 首帧时 HWND 尚未就绪（或设备瞬时丢失）→ 整个进程 DX11 永久禁用，只能走 Vulkan；
+- shader 编译失败时已建的 swapchain/device 仍挂在 HWND 上，与 Vulkan 已存在的 swapchain 共存（见 P13）。
+
+**文档对照**：
+
+> “host 线程的快照拥有当前 reading slot，正常 release 前不得回收，host 生命周期变化时重置。”（文档行 878，§8.12，讲共享呈现的生命周期重置）
+
+> “GL 4.6 → 4.5 → 4.4 → 4.3（patch 47，逐个尝试）……都失败 → 窗口用启动器的语言说明原因。”（文档行 1463-1467，§15.4）
+
+**修复（本轮）**：
+
+- 新增四态机 `InitState{Never, Ok, PermanentFail, TransientFail}`（`ps2_dx11_present.cpp:48-55`）与 `presentCalls/retryCount/nextRetryCall/lastError`（`:62`、`:80-87`）。
+- `releaseAll()` 逆序释放全部 COM 对象并清几何（`:109-128`）。
+- `failInit(stage,hr,detail,permanent)`：写结构化 `lastError`、打印、释放部分资源；永久失败（不支持的 FL/非法描述/shader 拒绝）立即停止，瞬时失败（无 HWND/设备移除）按 120 次 present 退避、最多 10 次后放弃（`:131-173`）。
+- `markDeviceLost()`：运行期设备移除/重置时拆链并安排重建（`:176-190`）。
+- `initDx11Present()` 重写为状态机入口（`:224-367`）；FL 链 11_1→11_0→10_1→10_0 与 E_INVALIDARG 重试保留（`:262-266`），并按 `DXGI_ERROR_UNSUPPORTED/E_NOINTERFACE/E_INVALIDARG` 区分永久/瞬时（`:271-276`）。
+
+### P5【已修】D3DCompile / shader 创建失败：旧代码只 stderr，且 VS/PS/sampler 创建 HR 未检查
+
+**旧代码**（第一轮 `:176-197`）：
+
+```cpp
+if (FAILED(D3DCompile(... "vs_5_0" ...))) { fprintf(...); return false; }
+...
+g_p.dev->CreateVertexShader(... &g_p.vs);   // 返回值未检查
+g_p.dev->CreatePixelShader(... &g_p.ps);    // 返回值未检查
+...
+g_p.dev->CreateSamplerState(&sm, &g_p.samp); // 返回值未检查
+```
+
+若 `CreateVertexShader` 失败，`g_p.vs=nullptr` 但 `g_p.ok=true`，后续 `VSSetShader(nullptr)` + `Draw(3,0)` 行为未定义（D3D11 运行时可能直接报错或产生空绘制）。
+
+**文档对照**：
+
+> “窗口用启动器的语言解释原因（没有 4.3 core context / 驱动拒绝 shader / 远程桌面 / 通用显示驱动）。”（文档行 1466-1467，§15.4）
+
+**修复**：
+
+- VS/PS 编译失败 → `failInit("VS compile"/"PS compile", E_FAIL, 编译错误文本, true)`（`ps2_dx11_present.cpp:296-310`），编译错误 blob 文本进入 `lastError`。
+- `CreateVertexShader/CreatePixelShader/CreateSamplerState/CreateRasterizerState/CreateBuffer` 全部检查 HR 并走 `failInit`（`:313-360`）；设备移除类 HR 归为瞬时，其余永久。
+- 新增强制失败钩子 `PS2X_DX11_FAIL_TEST=init|shader`（`:235-242`、`:311-312`），默认不设置、不影响正常路径；`shader` 模式在 device+swapchain+RTV 建成后失败，可验证“部分资源释放”路径。对应文档 `GOW_GS_FAIL_TEST=context|shaders`（行 870）的可测试思想，但**不是**同一环境变量、也不模拟 context 缺失（本工程 DX11 无 GL context 概念）。
+
+### P6【已修】Present / Resize / Map 失败：旧代码设备丢失后只置 `ok=false`，永不重建；resize 失败每帧刷日志
+
+**旧代码**（第一轮 `:481-495`）：
+
+```cpp
+if (presentHr == DXGI_ERROR_DEVICE_REMOVED || presentHr == DXGI_ERROR_DEVICE_RESET)
+    g_p.ok = false;
+return 0;
+```
+
+`ok=false` 但 `tried=true`，下一帧 `initDx11Present()` 直接返回 false，DX11 永久死亡；`resizeSwapchain` 在 `ResizeBuffers` 失败时先释放 RTV，之后每帧重试并每帧 fprintf。
+
+**修复**：
+
+- Present 失败：`isDeviceRemovedHr()` 判定（同时查 `GetDeviceRemovedReason()`），移除/重置走 `markDeviceLost("Present",...)` 拆链+退避重建；其它失败每 300 次限流打印（`ps2_dx11_present.cpp:691-707`）。
+- `ResizeBuffers/GetBuffer/CreateRenderTargetView` 失败：设备丢失走 `markDeviceLost`，其余 300 次限流（`:441-486`）。
+- 纹理 `CreateTexture2D/CreateShaderResourceView/Map` 失败同样区分设备丢失与限流（`:400-416`、`:574-590`）。
+- `ensureTexture` 释放旧 SRV 前先解绑，避免 context 悬挂绑定（`:374-380`）。
+
+### P7【已修】无 shutdown 生命周期：SDL 窗口销毁前不释放 DX11 swapchain
+
+**旧代码**：`ps2xSdlShutdown()` 销毁 Vulkan device/surface/window（`ps2_sdl_platform.cpp:2808-2878` 区段），但完全没有 DX11 清理；若同进程内 SDL 重新 init（`ps2xSdlInit` 在 `:1700` 调 `g_sdl.reset()` 后重建窗口），DX11 仍持有旧 HWND 的 swapchain，且 `tried=true` 不会重建。
+
+**修复**：
+
+- 新增导出 `ps2x_dx11_present_shutdown()`（`ps2_dx11_present.cpp:531-545`）：释放全部 COM 对象、状态机复位为 `Never`、清退避计数与 lastError。
+- 在 `ps2xSdlShutdown()` 销毁窗口前调用（`ps2_sdl_platform.cpp:2897-2901`）：
+
+```cpp
+// PERF-DX11P: release the DX11 swapchain/device before the HWND is
+// destroyed, and reset the one-shot init state so a later SDL re-init can
+// rebuild it (ps2_dx11_present.cpp).
+ps2x_dx11_present_shutdown();
+```
+
+### P8【已修】平台侧 DX11 失败静默回退 Vulkan；错误原因不可得
+
+**旧代码**：`ps2xSdlPresent()` 中 DX11 返回 0 后直接落入 Vulkan 分支（第一轮 `ps2_sdl_platform.cpp:2537-2538`），除 DX11 内部一次性 stderr 外，平台层没有“本帧为何回退”的汇总；永久失败时每帧静默走 Vulkan。
+
+**修复**：
+
+- 新增 `ps2x_dx11_present_last_error()` 导出（`ps2_dx11_present.cpp:523-528`）。
+- 平台声明（`ps2_sdl_platform.cpp:52-53`），回退分支限流打印前 3 次 + 每 300 次（`ps2_sdl_platform.cpp:2543-2559`）：
+
+```cpp
+static uint64_t s_dx11FallbackCount = 0;
+++s_dx11FallbackCount;
+if (s_dx11FallbackCount <= 3u || (s_dx11FallbackCount % 300u) == 0u) {
+    const char *dxErr = ps2x_dx11_present_last_error();
+    std::fprintf(stderr,
+                 "[sdl-present] DX11 unavailable this frame (#%llu); "
+                 "Vulkan fallback. last_error=%s\n", ...);
+}
+```
+
+**文档对照**：“明确的失败比隐式的降级更有用。”（文档行 1470）。注意这仍是**控制台级**明确，不是玩家窗口级文案（见 P9）。
+
+### P9【未实现·超出 W1 范围】没有玩家可见的 renderer failure message（§8.11 等价物缺失）
+
+**代码证据**：在整个 `PS2Recomp` 目录 grep `MessageBox|ShowSimpleMessageBox|SDL_ShowMessageBox|renderer failure|FAIL_TEST` 等模式，**0 命中**（本轮实测）。DX11 初始化失败时：
+
+- 游戏窗口：黑帧（DX11 清黑）或 Vulkan 旧画面；
+- 控制台：`[dx11p] ...` stderr（bat 最后 `pause`，`启动游戏_DX11.bat:45-46`，玩家能看到但不保证）；
+- 没有任何窗口内文字、没有启动器多语言解释、没有“驱动不支持/远程桌面/通用显示驱动”分类。
+
+**文档对照**：
+
+> “窗口用启动器的语言解释原因（没有 4.3 core context / 驱动拒绝 shader / 远程桌面 / 通用显示驱动），而不是留一个品红色的占位画面。”（文档行 870）
+
+> “GL 4.6 → 4.5 → 4.4 → 4.3（patch 47，逐个尝试）……都失败 → 窗口用启动器的语言说明原因。”（文档行 1462-1467）
+
+**建议（交总控/UI 工人）**：本工程无 Qt 启动器、无字体渲染器可直接在 DX11 交换链上画文字；可选方案：(a) 一次性 Win32 `MessageBoxW`（模态，会阻塞主循环与自动截图，需加环境开关，不建议默认开）；(b) 复用现有 ImGui 覆盖层（`PS2X_HAS_IMGUI=1`，`ps2_sdl_platform.cpp:126-127` 等）在 DX11 失败时画非模态错误面板；(c) 写 `dx11_present_error.txt` 到 exe 旁并在 bat 里 `type`。W1 未擅自实现，因为三者都涉及 W1 范围外的 UI/启动器决策。
+
+### P10【待总控决策】降级链：FL 阶梯有，但“不自动软解”策略与 lavapipe 现实冲突
+
+- DX11 侧 FL 尝试链存在：`11_1,11_0,10_1,10_0` + `E_INVALIDARG` 去掉 11_1 重试（`ps2_dx11_present.cpp:262-266`），对应文档 §15.4 的版本阶梯思想（行 1463），但**没有 DeviceCaps 上报**（文档行 860-866：GL 版本、扩展、最大纹理、驱动画像）。
+- 回退目标 Vulkan 经 `VK_ICD_FILENAMES=C:\Tools\mesa\x64\lvp_icd.x86_64.json`（`启动游戏_DX11.bat:28`）实际是 **lavapipe 软件 Vulkan**；文档明确反对“自动掉到软件后端”，理由是“让玩家以为游戏能跑但特别慢，而不是驱动不满足”（行 1470）。本工程 Vulkan 是既有平台层（rdgfx/FSR/ImGui 依赖），不能简单删除；但建议：DX11 永久失败且 Vulkan 也走 lavapipe 时，在 P9 的错误面板/日志中明确“当前为软件渲染，性能不可玩”，而不是静默继续。
+- GS 后端（只读）另有 WARP 软设备兜底：`gs/ps2_dx11_gs_backend.cpp:952-956`（硬件失败后 `D3D_DRIVER_TYPE_WARP`），同样是隐式软降级，且 `initDx11Ctx` 也是一次性 `tried`（`:939-941`）、shader 编译失败时已建 device/blob 未释放（`:966-984`）。建议 W2/W3 参照本轮 P4/P5/P6 同构修复。
+
+### P11【非紫屏·方法论】host present 次数 ≠ guest 帧率；“只画新帧”未实现
+
+- DX11 每 300 次成功 Present 打印 `[dx11p] N presents`（`ps2_dx11_present.cpp:737-738`），这是 host 呈现计数。文档纪律一：“窗口跑 60 Hz 只说明‘画了 60 次’，其中可能是重复帧；真正的游戏帧率是 guest 帧函数的进入频率”（行 48）；§8.12：“present 不是 guest 帧率的来源”（行 874）。**不能用 present 日志证明游戏在出帧**；17:09 旧日志 `prims=0 pixels=0` 时 present 仍可成功，正是此理。
+- 每次 `ps2xSdlPresent` 只要有 cpuFrame 就重新 `Map`+整帧 memcpy 上传（`ps2_dx11_present.cpp:564-589`），即使该帧自上次上传后未变化（runtime 只在 `ps2xSdlUploadFrame` 时更新 cpuFrame）。文档 §8.12 标题即“共享纹理与‘只画新帧’”（行 872），§13.11 把“呈现只画新帧”列为半天工作量、纯收益（行 1353）。**这是性能项，不是紫屏根因**；W1 未在本轮做帧版本号跳过，避免在紫屏排查期引入时序变量。建议后续加 `cpuFrameVersion`（UploadFrame 自增），DX11 仅在版本变化时 Map/拷贝，但仍每帧 Present 以维持节奏。
+
+### P12【已核对·无问题】调用链时序：SetPresentRegion 在 Present 前
+
+`ps2_runtime.cpp:10517-10518`（当前源码）：
+
+```cpp
+ps2xSdlSetPresentRegion(presentWidth, presentHeight); // FIX-R5
+ps2xSdlPresent();
+```
+
+`ps2xSdlSetPresentRegion` 写 `g_sdl.validW/validH`（`ps2_sdl_platform.cpp:2485-2489`），DX11 分支把它们作为 crop 传入（`:2516-2517`），DX11 内按 `min(valid,w)` 裁剪 UV（`ps2_dx11_present.cpp:593-600`、`:641-643`）。时序与任务书要点 5 一致。`presentWidth/Height` 默认 640/448（`ps2_runtime.cpp:9519-9520` 一带，第一轮已核），源帧 640×512（`ps2_runtime.cpp:1465-1466`），即底部 64 行被裁，属预期。
+
+### P13【待证·架构风险】SDL_WINDOW_VULKAN 窗口上同时存在 Vulkan swapchain 与 DXGI swapchain
+
+**代码证据**：
+
+- 窗口以 Vulkan 标志创建：`ps2_sdl_platform.cpp:1710`
+
+```cpp
+g_sdl.window = SDL_CreateWindow(title ? title : "PS2Recomp", w, h,
+                                SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+```
+
+- Vulkan surface/device/swapchain 均在 DX11 首次 present 前 eager 建立：`SDL_Vulkan_CreateSurface` `:1371`、`vkCreateDevice` `:1494`、`InitVulkan` 末尾 `return CreateSwapchain(err);` `:1542`（`CreateSwapchain` 定义于 `:594`）。
+- DX11 随后在同一 HWND 上 `D3D11CreateDeviceAndSwapChain`（`ps2_dx11_present.cpp:262-268`）。
+
+**文档对照**：文档未涉及 DXGI/Vulkan 同窗口共存（其后端是纯 GL），故无直接摘句；但 §15.4“明确失败”原则适用——若 DXGI 因窗口已有 Vulkan 呈现器而创建失败，日志必须能区分。
+
+**静态判断**：DXGI 与 Vulkan swapchain 共用同一 HWND 在 Windows 上并非绝对禁止（Vulkan 走 WSI、DXGI 走 flip model，二者可共存但行为依赖驱动），Intel HD 4400 + 旧驱动上可能出现 `DXGI_ERROR_INVALID_CALL`/`DXGI_ERROR_DEVICE_REMOVED` 或呈现异常。**它更可能导致“DX11 初始化失败→回退 Vulkan”或黑屏/卡顿，而不是均匀紫屏**（紫屏需要上游像素）。本轮已让该失败有明确日志与重试（P4/P8）。若实跑确认 `[dx11p] device+swapchain failed`，建议的结构性修法（超出本轮最小改动）：DX11 激活时在首次初始化前销毁 Vulkan swapchain（保留 device/surface 供 FSR/rdgfx），DX11 永久失败后再 `RecreateSwapchain`；`ps2_sdl_platform.cpp:2562-2566` 已有“extent 为 0 时重建”的入口可复用。
+
+### P14【已核对·排除】通道顺序 / alpha / 混合 / 全屏三角形 / viewport
+
+- 上传：`R8G8B8A8_UNORM` 动态纹理（`ps2_dx11_present.cpp:246`），逐行 memcpy 不交换（`:581-587`）；后缓冲 `B8G8R8A8_UNORM`（`:129`），DXGI 自动完成 RGBA→BGRA 写入，片元着色器 `return src.Sample(samp, uv);`（`:98-101`）。**若源帧本身是 BGR 布局，会表现为红蓝互换（肤色偏紫/蓝），但那是上游 `copyLatchedHostPresentationFrame`/GS 输出格式问题，不是本层交换错误**；建议实跑用 `[sdl-frame] upload #1 ... rgba=(r,g,b,a)`（`ps2_sdl_platform.cpp:2459-2466`）与 `frames/` dump 对照。
+- alpha：混合状态未创建/未绑定（D3D11 默认 blend disabled），不做预乘；清屏 alpha=1（`:649`），输出不透明。不存在“alpha=0 透出紫底”的路径（清屏是黑）。
+- 几何：全屏三角形 `vid` 生成 `(-1,-1)-(3,-1)-(-1,3)`（`:85-92`），UV 经 cbuffer 裁剪（`:74-93`、`:659-670`）；viewport 为 letterbox 目标矩形（`:646-647`），宽高比几何与 Vulkan 路径逐项对齐（`:602-644` vs `ps2_sdl_platform.cpp:2667-2701`）。
+- 状态：IA 输入布局 null、拓扑 TRIANGLELIST（`:654-655`），rasterizer CULL_NONE（`:199-208`），采样器 POINT/CLAMP（`:192-197`），每帧结束解绑 SRV（`:688-689`）。无深度缓冲（OMSetRenderTargets 第二参 null，`:650`），全屏 blit 不需要深度。
+- 文档 §8.10 行 854 记录的“3D alpha-blend 一刀切过滤导致黑屏”是 GS 绘制批次过滤问题；本层是**呈现 blit**，未做任何 alpha 过滤，不适用该被证伪方案。
+
+### P15【已核对】无帧/resize/消息循环
+
+- `hasFrame=false` 时平台传 `nullptr`（`ps2_sdl_platform.cpp:2519-2524`），DX11 清黑并 Present（`ps2_dx11_present.cpp:649-651`、`:672-679` 仅 uploaded 才 Draw），不会采样旧纹理；与 Vulkan 无帧清黑分支（`ps2_sdl_platform.cpp:2585-2611`）一致。
+- resize：`GetClientRect` 轮询 + `ResizeBuffers`（`ps2_dx11_present.cpp:427-491`），窗口消息由 SDL 事件循环处理，`ps2xSdlForcePoll()` 在 Present 后调用（`ps2_runtime.cpp:10525`）；DX11 Present 本身不泵消息，但主循环每帧 poll，无卡死证据。
+- 初值：`frameW/frameH/validW/validH=0`、`hasFrame=false`（`ps2_sdl_platform.cpp:161-165`），reset 时清零（`:238-243`），本轮确认 reset 含 validW/H（第一轮加）。
+
+### P16【已核对】诊断日志有界，符合文档“诊断不能吃内存/默认关”的精神
+
+文档 §10.6：“‘有界’这个词……诊断功能的第一设计约束是不能吃内存”（行 1077）；§14.3：诊断在船上风暴段约 15–20% 开销，默认关闭（行 1391-1393）。本层日志均为前 N 次 + 每 300 次限流（`ps2_dx11_present.cpp:518-524`、`:725-735`；`ps2_sdl_platform.cpp:2432`、`:2550`），无每帧字符串分配（`lastError` 仅失败时写）。`[probe] ps2xSdlPresent call #%u` 每 100 次一行（`ps2_sdl_platform.cpp:2503-2506`）是既有探针，W1 未改。
+
+---
+
+## 3. 与当前紫屏/粉屏的因果关系总判定
+
+| 候选原因 | 能否解释“整屏紫/粉” | 证据/理由 |
+|---|---|---|
+| 运行时洋红兜底（旧 exe） | **能（纯洋红 255,0,255）** | 旧源码 `ps2_runtime.cpp:1985` 一带；当前源码已改黑默认（`:2029-2055`），但 exe 18:03 早于源码 18:04，需重编 |
+| GS 未知 PSM 哨兵 `0xFFFF00FF` | **能（纯洋红）** | `gs/ps2_dx11_gs_backend.cpp:382/480/520`；GS 早期 `prims=0 pixels=0` 时可能走读像素兜底 |
+| 源帧 BGR/RB 顺序错误 | 能解释“偏紫/偏粉”的色偏（非纯洋红） | DX11 上传/输出通道正确（P14）；若 `copyLatchedHostPresentationFrame` 产出的是 BGR，问题在上游，需用 `[sdl-frame]` 首像素与 dump 对照 |
+| DX11 清屏色/alpha/混合错误 | **不能** | 清黑、blend off、alpha=1、无洋红常量（P14） |
+| DX11 初始化失败/设备丢失 | 通常表现为**黑屏、旧帧、回退 Vulkan**，不是紫屏 | 本轮已补明确日志与重建（P4/P6/P8） |
+| DXGI/Vulkan 同 HWND 冲突 | 可能导致创建失败/黑屏/卡顿，**不直接产生洋红** | P13，待实跑日志确认 |
+| 无帧时采样旧纹理 | 可能显示**上一帧**（残留画面），不是均匀紫粉 | 第一轮已修为 null 帧只清黑（`ps2_dx11_present.cpp:672-679`） |
+| guest 未出帧但 host 一直 Present | 解释“画面不动/黑屏”，不解释紫色 | 文档 §0.3 行 48、§8.12 行 874；17:09 日志旁证 |
+
+**结论**：DX11 呈现层（含本轮修复后）不是紫/粉屏的合成来源；最可能的上游是“旧 exe 的洋红兜底”与“GS 未知 PSM 哨兵/源格式”。必须在总控重新编译（含 FIX-W4）后，用 `[sdl-frame] upload #1 ... rgba=...` 与 `[dx11p] first frame ...` 两组日志区分：若上传首像素就是 `(255,0,255)`，问题在 runtime/GS 供给侧；若上传像素正常但屏幕发紫，再查 DX11 输出与显示器/驱动。
+
+---
+
+## 4. 对照 §8.11/§15.4 的“已实现 / 未实现 / 做错”清单
+
+| 文档要求（行号） | 本工程现状 | 归属 | 本轮处理 |
+|---|---|---|---|
+| 失败时窗口解释原因，不留品红占位（870） | 无窗口内文案、无启动器 i18n；仅 stderr；旧 exe 仍可能洋红兜底 | runtime/UI（只读） | 平台侧限流日志 + lastError；洋红扫描注释更新（P1/P2/P9） |
+| `GOW_GS_FAIL_TEST=context\|shaders` 强制失败测试（870） | 无等价环境变量 | DX11 层 | 新增 `PS2X_DX11_FAIL_TEST=init\|shader`（P5） |
+| GL 4.6→4.3 能力分层（860-868、1463） | DX11 FL 11_1→10_0 链 + E_INVALIDARG 重试；无 DeviceCaps/驱动画像 | DX11 层 | 保留并按错误类型区分永久/瞬时（P4） |
+| 全失败后明确告知，不自动软解（1466-1470） | DX11 失败隐式回退 Vulkan(lavapipe)；GS 失败隐式 WARP | 平台/GS（只读） | DX11 侧已显式化日志；软解策略交总控（P8/P10） |
+| host 生命周期变化时重置（878） | DX11 无 shutdown、init 一次性闩锁 | DX11/平台 | 已修（P4/P7） |
+| 设备丢失/Present 失败可恢复 | 旧代码置 ok=false 后永不重试 | DX11 | 已修：拆链+退避重建+限流（P6） |
+| shader 编译失败不静默、不留半成品 | 旧代码 stderr 后 return，部分资源泄漏；VS/PS 创建 HR 未查 | DX11 | 已修（P5） |
+| 只画新帧（872、1353） | 每帧重复上传未变 cpuFrame | DX11 | 未做（性能项，避免紫屏期改时序），已给方案（P11） |
+| guest fps 与 host Hz 区分（48、1215-1219） | 仅有 host present 计数 | 日志口径 | 报告中明确，未改计数语义（P11） |
+| 诊断有界、默认关闭（1077、1391-1393） | 前 N + 每 300 限流，无每帧分配 | DX11/平台 | 符合，保持（P16） |
+
+---
+
+## 5. 本轮改动清单（最终行号）
+
+### 5.1 `PS2Recomp/ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp`
+
+| 位置 | 改动 |
+|---|---|
+| `:48-55` | 新增 `InitState` 四态枚举（Never/Ok/PermanentFail/TransientFail） |
+| `:57-87` | `Dx11Present` 增加 `retryCount/nextRetryCall/presentCalls/lastError` 与三类限流时间戳 |
+| `:91-103` | 新增 `isDeviceRemovedHr()`（含 `GetDeviceRemovedReason`） |
+| `:109-128` | 新增 `releaseAll()`：逆序释放全部 COM 对象、清几何 |
+| `:131-173` | 新增 `failInit()`：结构化错误 + 打印 + 释放 + 永久/退避重试决策 |
+| `:176-190` | 新增 `markDeviceLost()`：运行期设备丢失拆链与重建调度 |
+| `:224-367` | 重写 `initDx11Present()`：状态机入口、HWND 瞬时失败、FL 永久/瞬时分类、`PS2X_DX11_FAIL_TEST`、VS/PS/sampler/rast/CB 全 HR 检查、成功清错 |
+| `:369-424` | `ensureTexture()`：释放前解绑旧 SRV；创建失败区分设备丢失/限流 |
+| `:427-491` | `resizeSwapchain()`：Resize/GetBuffer/RTV 失败区分设备丢失与 300 次限流 |
+| `:523-528` | 新增导出 `ps2x_dx11_present_last_error()` |
+| `:531-545` | 新增导出 `ps2x_dx11_present_shutdown()`（复位状态机） |
+| `:552` | present 入口 `++g_p.presentCalls`（退避时钟） |
+| `:568-590` | 纹理 ensure/Map 失败：设备丢失拆链，其余限流；去掉重复 fprintf |
+| `:691-707` | Present 失败：设备丢失重建，其余 300 次限流 |
+
+未改动：清屏黑色（`:649-651`）、全屏三角形/UV cbuffer（`:74-93`、`:659-670`）、letterbox 几何（`:602-644`）、无帧只清黑（`:672-679`）、SRV 解绑（`:688-689`）、首帧/无帧/周期日志（`:714-738`）。
+
+### 5.2 `PS2Recomp/ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp`
+
+| 位置 | 改动 |
+|---|---|
+| `:52-53` | 声明 `ps2x_dx11_present_last_error()` / `ps2x_dx11_present_shutdown()` |
+| `:2427-2433` | 更新洋红扫描注释：FIX-W4 后默认黑、`PS2X_NOFRAME_MAGENTA` 才洋红；补充 GS 哨兵来源 |
+| `:2471` | 洋红命中日志文案改为“env 诊断或 GS unknown-PSM 哨兵” |
+| `:2543-2559` | DX11 回退 Vulkan 时前 3 次/每 300 次打印 `last_error`，不再静默 |
+| `:2897-2901` | `ps2xSdlShutdown()` 销毁窗口前调用 `ps2x_dx11_present_shutdown()` |
+
+第一轮已改且本轮保留：cpuFrame 先于 Vulkan staging 写入（`:2373-2393`）、staging 失败 best-effort 不阻断 DX11（`:2395-2423`）、reset 清 validW/H（`:240-241`）、DX11 成功后同步 FEAT-PICK 鼠标矩形（`:2526-2541`）。
+
+---
+
+## 6. 语法检查（未编译、未链接、未启动游戏）
+
+方法：从 `build/compile_commands.json` 取两个 TU 的完整 cl 命令，经 `vcvars64.bat` 提供 INCLUDE/LIB，把 `/c` 替换为 `/Zs`、去掉 `/Fo` `/Fd` 后执行：
+
+```
+cl /Zs ... ps2_dx11_present.cpp
+cl /Zs ... ps2_sdl_platform.cpp
+```
+
+结果（PowerShell 实测 `W1_EXITCODE`）：
+
+- `ps2_dx11_present.cpp`：**退出码 0**，无警告（清理中文注释后 C4819 也消失）。
+- `ps2_sdl_platform.cpp`：**退出码 0**；仅既有 C4819（该文件 `:2127` 原有中文注释，非本轮新增）。
+
+未运行 `cmake --build`（按纪律由总控统一编译）。
+
+---
+
+## 7. 未证实的假设（需总控实跑验证）
+
+1. **18:03 exe 是否含 FIX-W4**：源码 18:04 新于 exe 18:03。重编后确认 `ps2_runtime.cpp:2029-2055` 的黑默认行为进入二进制；若不重编，洋红兜底仍可能复现。
+2. **紫屏时上传帧的实际像素**：看 `[sdl-frame] upload #1 ... rgba=(r,g,b,a) uniform=yes/no`。若 `(255,0,255)` 且 uniform=yes → 上游兜底/哨兵；若 `uniform=no` 但屏幕偏紫 → 查源格式（BGR）或 DXGI 输出；若上传正常且屏幕黑 → 查 present/窗口。
+3. **DXGI/Vulkan 同 HWND 共存**（P13）：若 `[dx11p] device+swapchain failed hr=0x887A0001/0x887A0002`，按 P13 方案在 DX11 初始化前销毁 Vulkan swapchain 验证。
+4. **设备丢失重建路径**：正常实跑难以触发；可用 `PS2X_DX11_FAIL_TEST=init`（永久失败→Vulkan 回退+限流日志）与 `=shader`（部分资源释放后失败）验证状态机与日志；设备移除/重置的运行期重建仅做了代码审查，未实机模拟。
+5. **guest 是否真的出帧**：`[dx11p] first frame` 与 `[sdl-frame] upload` 出现不等于 GS 绘制成功；需结合 GS 侧 `prims/pixels` 与 `frames/` dump（`ps2_runtime.cpp:2074-2113`）判断。
+6. **Intel HD 4400 Win10 上 swapchain 参数合法性**：`B8G8R8A8_UNORM`、`BufferCount=2`、`DXGI_SWAP_EFFECT_DISCARD`、`RefreshRate=0/1` 在窗口化下均为合法组合（RefreshRate 对窗口化被忽略）；本轮未改这些参数，实跑若报 `DXGI_ERROR_INVALID_CALL` 再按 P13/驱动问题处理。
+
+## 8. 建议总控的实跑验证点（按顺序）
+
+1. 重新编译（含 18:04 的 runtime FIX-W4 与本轮两个平台文件）。
+2. 正常启动 `启动游戏_DX11.bat`，收集 stderr：
+   - 应出现 `[dx11p] active check: PS2X_DX11=1`、`[dx11p] present ready (fl ...)`、`[dx11p] first frame: ...`；
+   - `[sdl-frame] upload #1 ...` 首像素应为非洋红；若为洋红，日志会带 `<== uniform magenta ...`。
+3. 不设 `PS2X_NOFRAME_MAGENTA`：早期无帧时窗口应为黑/保留旧帧，**不应整屏洋红**；设 `PS2X_NOFRAME_MAGENTA=1` 可主动复现旧洋红行为做对照。
+4. `set PS2X_DX11_FAIL_TEST=init` 后启动：应看到 `[dx11p] init failed at forced-init ... permanent`、`[sdl-present] DX11 unavailable ... Vulkan fallback`，且不崩溃、不洋红。
+5. `set PS2X_DX11_FAIL_TEST=shader`：验证 device/swapchain/RTV 已建时失败仍能干净回退（无泄漏/无后续异常）。
+6. 若画面色偏（紫/蓝）而非纯洋红：导出 `frames/frame_tick70.png` 与 `[sdl-frame]` 像素对照，交 W2/W3 查 GS→latch 的像素格式。
+7. 关闭 DX11（不设 `PS2X_DX11`）跑同一存档点做 A/B（文档 §0.3 纪律二，行 49；§13.5 行 1268-1278），区分“DX11 呈现问题”与“GS/上游问题”。
+
+---
+
+## 9. 其它文件发现（只读，交总控/W2/W3/W4）
+
+- `ps2_runtime.cpp:1985-2055`：FIX-W4 黑默认/保留旧帧已在源码，但晚于当前 exe；确认重编。
+- `gs/gs_frontend.cpp:4462-4473`（无 latch 帧）、`:4494-4507`（行边界拷贝失败）：`copyLatchedHostPresentationFrame` 失败的两个入口，是洋红/黑帧的上游触发条件。
+- `gs/ps2_dx11_gs_backend.cpp:382/480/520`：未知 PSM 洋红哨兵；`:939-941` 一次性 `tried`、`:952-956` WARP 隐式软降级、`:966-984` shader 失败资源未释放——建议同构修复。
+- `ps2_sdl_platform.cpp:1371/1494/1542/1710`：Vulkan surface/device/eager swapchain/SDL_WINDOW_VULKAN 窗口，与 DX11 同 HWND 共存（P13）。
+- 全工程无玩家可见 renderer 失败 UI（P9），建议总控决定 ImGui 面板/MessageBox/sidecar 日志方案。
+
+---
+
+## 10. 第三轮实现：玩家可见 renderer failure message（§8.11 等价物落地）
+
+> 本轮把 P9/P10 缺口在 W1 两个授权文件内落地：DX11 永久失败/设备丢失时，玩家可通过**窗口标题栏 + 进程目录 `renderer_failure.txt`** 看到原因；可选模态框默认关闭。未改任何只读文件，未编译链接（仅 `/Zs`），未启动游戏。
+
+### 10.1 新函数签名与行为
+
+`ps2_sdl_platform.cpp:2864`
+
+```cpp
+extern "C" void ps2xRendererFailureNotice(const char *stage, const char *detail);
+```
+
+行为要点（逐条对应任务要求）：
+
+1. **线程安全**：文件级 `std::mutex g_rendererNoticeMutex`（`:2833`）保护去重集合 `g_notifiedRendererStages`（`:2834`）与 `g_sdl.rendererFailureStage/Detail`（`:178-180`）；标题锁存标志为 `std::atomic<bool>`（`:178`）。
+2. **SDL 未初始化/窗口为空也安全**：窗口指针为空时跳过 `SDL_SetWindowTitle`（`:2907-2913`），stderr 与文件写入不依赖 SDL；`SDL_ShowSimpleMessageBox` 仅在 env 开启时调用，传 `g_sdl.window`（可为 null，SDL3 允许）。
+3. **按 stage 去重**：同一 stage 仅首次写文件/改标题/弹框；**stderr 日志每次都写**（`:2869-2870`），格式 `[renderer-failure] stage=%s detail=%s`。不同 stage 各通知一次，后到的 stage 覆盖标题与文件行。
+4. **标题栏**：`ApeEscape3 [RENDERER FAILURE: <stage>] <detail 前 120 字符>`（`:2838-2843`、`:2908-2912`），不依赖控制台。
+5. **文件**：进程当前工作目录追加 `renderer_failure.txt`，每行 `YYYY-MM-DD HH:MM:SS stage=... detail=...`（`:2889-2905`，Windows 用 `localtime_s`）。
+6. **可选模态框**：仅当 `PS2X_RENDERER_FAIL_MSGBOX=1` 时 `SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "ApeEscape3 renderer failure", body, window)`（`:2916-2930`）；默认关，避免阻塞自动截图/测试。
+7. **标题不被周期 FPS 刷新覆盖**：`ps2xSdlSetTitle()` 在锁存时直接 return（`:2933-2947`）：
+
+```cpp
+void ps2xSdlSetTitle(const char *t)
+{
+    if (!g_sdl.window || !t) return;
+    if (g_sdl.rendererFailureLatched.load(std::memory_order_acquire))
+        return; // keep the failure title
+    SDL_SetWindowTitle(g_sdl.window, t);
+}
+```
+
+   运行时周期刷新点为 `ps2_runtime.cpp:10748-10751`（每 FPS 统计周期调 `ps2xSdlSetTitle`），现已被锁存抑制。
+8. **SDL 重新 init 后标题保持**：`g_sdl.reset()` 不清锁存（与既有 `presentDstX` 等原子量一致，reset 列表不含它们）；新窗口创建后立即 `applyLatchedRendererTitle(g_sdl.window)`（`:1732`，helper 定义 `:2846-2861`）。
+
+### 10.2 DX11 接入点（只通知永久失败与设备丢失，软回退不通知）
+
+`ps2_dx11_present.cpp:38` 新增 extern "C" 声明。
+
+- **永久初始化失败**：`failInit()` 在状态机判定为 `PermanentFail`（不支持的 FL/非法描述、驱动拒绝 shader、重试耗尽）后调用（`:178-182`）：
+
+```cpp
+if (g_p.state == InitState::PermanentFail)
+    ps2xRendererFailureNotice("dx11-present", g_p.lastError.c_str());
+```
+
+- **设备丢失/重置锁存**：`markDeviceLost()` 末尾调用（`:202`）：
+
+```cpp
+ps2xRendererFailureNotice("dx11-present-device", g_p.lastError.c_str());
+```
+
+- **不通知的软路径**：可重试的 `Map`/`ResizeBuffers`/`GetBuffer` 非设备丢失失败（限流日志后回退 Vulkan）、首帧前无 HWND 的瞬时失败（退避重试，成功后不产生失败通知）。
+- 强制失败钩子 `PS2X_DX11_FAIL_TEST=init|shader` 走永久失败路径，可用于实跑验证标题/文件/弹框。
+
+### 10.3 语法检查
+
+`cl /Zs`（compile_commands.json 原参数 + vcvars64，未编译链接）：
+
+- `ps2_dx11_present.cpp`：**退出码 0，无 warning/error**。
+- `ps2_sdl_platform.cpp`：**退出码 0，无 warning/error**（此前的 C4819 本轮全量输出中也未再出现）。
+
+### 10.4 仍未覆盖（交总控）
+
+- GS DX11 后端（只读文件）的 shader 编译失败/WARP 隐式降级/一次性 `tried`（`gs/ps2_dx11_gs_backend.cpp:939-984`）尚未接入本通知；若总控授权 W2/W3 改该文件，可直接调用同一个 `ps2xRendererFailureNotice("dx11-gs", ...)`（C 链接，无需改平台头文件）。
+- 通知是“标题栏 + 文本文件 + 可选模态框”，不是文档 §8.11 描述的启动器内多语言错误页；若要 ImGui 面板/启动器文案，仍需 UI 层工作。
+- `renderer_failure.txt` 写在进程 CWD（bat 启动时为工程根目录，`启动游戏_DX11.bat` 未 `cd` 到别处）；若总控希望固定到 exe 旁或 `%LOCALAPPDATA%`，需改路径策略。
+
+===== END FILE =====

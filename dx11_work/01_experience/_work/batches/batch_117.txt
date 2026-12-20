@@ -1,0 +1,626 @@
+﻿===== FILE: r15_builder_c_batch2_audit.md | Size=19152 | Hash=2BF175AE9332 =====
+# R15 Builder-C Batch2 残余 Bug 审计报告（只读核验，未改产品文件）
+
+- 角色：Builder-C（内核 / VU / 平台 / GS 后端）
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`；源码根 `PS2Recomp\`
+- 审计基线备份：`C:\Users\nb\Desktop\zhz3\_diag\r15_backup\`
+- 纪律：本轮**仅定位核验**，未修改任何产品文件、头文件、备份与 MD；未执行 cmake/cl/msbuild/ctest/实机程序。所有结论基于当前最新源码（含第一轮已落盘的 EeScheduler.cpp / ps2_vk_backend.cpp / ps2_sdl_platform.cpp）。
+- 新纳入核验文件：`ps2_vk_gs_backend.cpp`、`rd_gfx_vk.cpp`、`rd_fsr_vk.cpp`、`probe_ae.cpp`、`probe_prof.cpp`。
+
+## 0. 基线核对（当前 vs 备份，Compare-Object 对齐行计数）
+
+| 文件 | diffLines |
+|------|----------:|
+| `gs/ps2_vk_gs_backend.cpp` | 0 |
+| `render/rd_gfx_vk.cpp` | 0 |
+| `render/rd_fsr_vk.cpp` | 0 |
+| `probe_ae.cpp` | 0 |
+| `probe_prof.cpp` | 0 |
+
+五个新文件与备份一致，本轮未被改动。
+
+## 1. 核验项 1：Vulkan 设备丢失 / OOM 漏判
+
+### 1.1 `platform/ps2_sdl_platform.cpp` 第二处 `vkWaitForFences`（RD 路径）— **属实**
+
+- 位置：`ps2xSdlVkBeginRdFrame()`，3563 行。
+- 现状代码：
+  ```cpp
+  {
+      SdlLateScope lateFenceScope(s_sdlLateTicks.fenceWait, sdlPaceLogEnabled()); // PROBE-T91
+      vkWaitForFences(g_sdl.device, 1, &g_sdl.inFlightFences[curFrame], VK_TRUE, UINT64_MAX);
+  }
+  ```
+- 判定：返回值**完全丢弃**，未判 `VK_ERROR_DEVICE_LOST` / `VK_ERROR_OUT_OF_DEVICE_MEMORY`（也未判 `VK_ERROR_SURFACE_LOST_KHR`）。同函数 3571 行 `AcquireSwapImage` 的失败分支只显式处理 `VK_ERROR_OUT_OF_DATE_KHR`，其余非成功在 3578 行 `return false`，但**不置 `framebufferResized`、不上报设备丢失**；3670 行 `PresentSwapImage` 同样只认 OUT_OF_DATE/SUBOPTIMAL，致命错误不触发重建。
+- 对比：legacy 路径 2694 行围栏、2711 行取帧、2926 行呈现已在第一轮补上 DEVICE_LOST/OOM/SURFACE_LOST 分支并置 `framebufferResized`；RD 路径三处仍是缺口。
+- 最小修法：与 legacy 路径对称——
+  1. 3563 行接收 `const VkResult fenceRes = vkWaitForFences(...)`，命中 DEVICE_LOST/OOM 时限流日志并置 `g_sdl.framebufferResized = true; return false;`；
+  2. 3578 行前增加 DEVICE_LOST/OOM/SURFACE_LOST 专门分支，置 `framebufferResized` 后返回；
+  3. 3672 行 present 分支按 2927 行模式补致命错误判定。
+- 风险：低；属既有 `RecreateSwapchain` 流程内的分支补齐，不改变线程模型。注意 RD 路径围栏等待若因设备丢失永久阻塞，join/等待点仍需上层取消（同第一轮遗留）。
+
+### 1.2 `gs/ps2_vk_gs_backend.cpp` 七处提交/等待点 — **属实（通用失败有兜底，致命错误未专门识别、未接全局锁存）**
+
+逐站定位（均在该 TU 的后端类方法内）：
+
+| 站点 | 行号 | 调用 | 现状判定 |
+|------|-----:|------|---------|
+| oneShotCopy | 412 | `vkQueueSubmit(...) == VK_SUCCESS && vkQueueWaitIdle(...) == VK_SUCCESS` | 仅判 `== VK_SUCCESS`，失败返回 `false`；未区分 DEVICE_LOST/OOM。 |
+| completeAsync | 1215 | `r = vkWaitForFences(g_vk.dev, 1, &alt_.fence, VK_TRUE, ~0ull);` | 1221 行 `if (r != VK_SUCCESS) { vkReady_=false; vkFailed_=true; return false; }`，通用兜底，无致命分类。 |
+| startAsync | 1303 | `if (vkQueueSubmit(g_vk.queue, 1, &si, fence_) == VK_SUCCESS)` | 成功置 `asyncPending_`；否则 1317–1322 行 `vkFailed_=true`，通用兜底。 |
+| 同步渲染 submit | 2261 | `r = vkQueueSubmit(g_vk.queue, 1, &si, fence_);` | 2268 行 `if (r == VK_SUCCESS) r = vkWaitForFences(...);`；2280 行 `r != VK_SUCCESS` → 打印 fallback 并 `vkFailed_=true`，通用兜底。 |
+| 同步渲染 fence wait | 2269 | `r = vkWaitForFences(g_vk.dev, 1, &fence_, VK_TRUE, ~0ull);` | 同上 2280 行通用失败分支。 |
+| completeRtAsync | 3117 | `VkResult r = wait ? vkWaitForFences(...) : vkGetFenceStatus(...);` | 3119 行 `VK_NOT_READY` 返回 false；3123 行 `r != VK_SUCCESS` → `vkFailed_=true`，通用兜底。 |
+| startRtAsync | 3190 | `if (vkQueueSubmit(g_vk.queue, 1, &si, fence_) == VK_SUCCESS)` | 成功置 `rtAsyncPending_`；否则走失败清理，通用兜底。 |
+
+- 判定：本 TU **没有任何** `VK_ERROR_DEVICE_LOST` / `VK_ERROR_OUT_OF_DEVICE_MEMORY` / `VK_ERROR_SURFACE_LOST_KHR` 的专门判定（grep 0 命中）。失败只落到实例自有的 `vkReady_/vkFailed_` 标志，**未馈入全局设备丢失锁存**，平台层无法据此判定“设备已丢失、需重建/恢复”。
+- 最小修法（统一接锁存，二选一）：
+  - 方案 A（推荐，不动头文件）：复用第一轮在 `ps2_vk_backend.cpp` 导出的 `extern "C" bool ps2x_vk_device_lost()` / `ps2x_vk_clear_device_lost()`；在上述站点把 `VK_ERROR_DEVICE_LOST`、`VK_ERROR_OUT_OF_DEVICE_MEMORY`（可取含 `VK_ERROR_SURFACE_LOST_KHR`）显式判别后调用一个公共锁存 helper（或在每个站点 `ps2x_vk_device_lost` 语义等价地置位），并保留现有 `vkFailed_` 兜底。
+  - 方案 B：在本 TU 匿名命名空间内增加与 `ps2_vk_backend.cpp` 同构的 `std::atomic<bool> g_vkDeviceLost` 及查询/清除函数；缺点是跨 TU 状态不共享，需平台层分别查询。
+- 风险：中。`vkFailed_` 置位后现有路径已退化为 CPU/不可用渲染；补致命分类主要服务于**平台层重建决策与诊断上报**，不应在失败路径上二次触碰失效设备。注意 `ps2_vk_backend.cpp` 当前为 stage V0 自检后端，与本 TU 的真实 GS 后端是不同 VkInstance/Device，锁存语义需明确按“设备实例”隔离。
+
+### 1.3 `render/rd_gfx_vk.cpp` 三处 `vkQueueSubmit` — **属实（返回值整体丢弃，无任何失败/丢失判定）**
+
+| 站点 | 行号 | 调用 | 现状 |
+|------|-----:|------|------|
+| endOneTimeCmd | 1019 | `vkQueueSubmit(s_vk.queue, 1, &si, VK_NULL_HANDLE);` | 返回值丢弃；1021 行 `vkQueueWaitIdle(s_vk.queue);` 返回值同样丢弃。 |
+| endOneTimeCmdAsync | 1040 | `vkQueueSubmit(s_vk.queue, 1, &si, VK_NULL_HANDLE);` | 返回值丢弃，命令缓冲入 `garbageCmds` 待回收。 |
+| 主帧批量上传提交 | 3424 | `vkQueueSubmit(s_vk.queue, 1, &si, VK_NULL_HANDLE);` | 返回值丢弃。 |
+
+- 判定：本 TU 无 `vkFailed_/vkReady_/deviceLost` 类标志（grep 0 命中），既不识别 DEVICE_LOST/OOM，也无本地失败兜底；提交失败后命令缓冲仍按正常路径回收，属于静默失败。
+- 最小修法：先在 1019/1040/3424 接收 `VkResult`；命中 DEVICE_LOST/OOM 时经 §1.2 同一公共锁存入口置位并记录诊断；非成功失败至少按现有上传错误路径中止该批命令，避免向失效队列继续提交。
+- 风险：中。RD 渲染路径与 GS 后端共用同一 Vulkan 设备；补锁存时须避免在失败回调里重复 `vkQueueSubmit`/等待已丢失设备。
+
+### 1.4 统一接锁存的核对结论
+
+- 现有全局原子 `g_vkDeviceLost` 定义在 `ps2_vk_backend.cpp` 匿名命名空间（14 行），**内部链接**，其他 TU 无法直接引用；对外仅暴露 `ps2x_vk_device_lost()` / `ps2x_vk_clear_device_lost()` 两个 C 入口（42–50 行）。
+- 全仓检索 `ps2x_vk_device_lost/ps2x_vk_clear_device_lost`：当前**无既有调用方**。
+- 建议：后续修复以 C 入口为统一锁存通道，`ps2_vk_gs_backend.cpp` 与 `rd_gfx_vk.cpp` 在致命结果处调用；是否需要按设备实例分别锁存，留 Critic/总控定夺。
+
+## 2. 核验项 2：`.detach()` 三处（附遗留排查）
+
+### 2.1 `render/rd_fsr_vk.cpp:171` FSR 看门狗线程 — **属实，UAF 风险低，具备安全停机点**
+
+- 位置：`fsrStartWatchdog()`，151–171 行：
+  ```cpp
+  std::thread([] {
+      int64_t lastReport = 0;
+      while (s_watch.load()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(500));
+          ...
+      }
+  }).detach();
+  ```
+- 线程仅读取原子 `s_step / s_stepStartMs / s_lastPresentMs`（127–129 行）与 `s_watch`，不持有 `s_fsr`/设备等可变引用；lambda 无本地引用捕获。
+- 停机点存在：`ps2xFsrVkShutdown()`（584–596 行）587 行 `s_watch.store(false);`。线程最长 500ms 内自行退出；但 detach 后 shutdown **不 join**，退出前存在短暂并发窗口。
+- 判定：**可安全改造**为 joinable + stop + 排空：把线程存到静态/成员 `std::thread`，shutdown 置 `stop=false` 语义标志后 `join()`。低风险，无需架构级重构。
+- 注意：看门狗仅在 `PS2X_FSR_DIAG=1` 时启动（149 行 `fsrDiagOn()`），生产默认关闭。
+
+### 2.2 `probe_ae.cpp:4251` BM 采样器线程 — **属实，中风险，当前无安全停机点，需架构级补停机/排空**
+
+- 位置：`bmStartSamplerThread()`，4160–4251 行：
+  ```cpp
+  std::thread([]() {
+      while (true) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          const uint8_t *rdram = s_cachedRdram;
+          if (!rdram) continue;
+          ... // 周期读 RDRAM 并打诊断日志
+      }
+  }).detach();
+  ```
+- 问题：
+  1. 循环 `while (true)` **无停止标志**；`s_bmSamplerStarted`（4155 行）只做“只启动一次”的 CAS，不参与停机。
+  2. 每轮读取全局 `s_cachedRdram`（86 行，普通 `const uint8_t*`，非原子）；该指针在多处回调被赋值（91/313/1085/1165/… 行），**从未置空**。运行时 reset/销毁后若缓冲释放，线程仍按旧指针解引用 → UAF。
+  3. 全文件检索未见 shutdown/stop 入口对接该线程；detach 后无 join 点。
+- 判定：**需架构级重构**——不能在本轮硬改。最小补法方向：
+  - 增加 `std::atomic<bool> s_bmSamplerStop{false}` 与可 join 的静态 `std::thread`；
+  - 在线程退出路径（运行时销毁/reset/探针关闭）置 stop 并 `join()`；
+  - `s_cachedRdram` 改原子指针或在停机后先置空再排空；
+  - 需先定位运行时销毁钩子（其他 TU 协调），属跨文件停机点建设。
+- 风险：中。探针默认是否启用取决于环境开关；但 detached 无限循环线程在进程退出前一直存活，且直接读 guest RDRAM 指针。
+
+### 2.3 `probe_prof.cpp:997` EE/CG 性能采样器线程 — **属实，低-中风险，当前无安全停机点，需架构级补停机/排空**
+
+- 位置：`cgStartSamplerIfEnabled()`，996–997 行：
+  ```cpp
+  std::thread samplerThread(eeEnabled ? eeSamplerWorker : cgSamplerWorker);
+  samplerThread.detach();
+  ```
+- 两个 worker：
+  - `eeSamplerWorker()` 763 行起，主循环 `while (true)`（859 行），靠高分辨率等待定时器 1ms 节拍采样本进程线程/回溯；
+  - `cgSamplerWorker()` 177 行起，主循环 `while (true)`（350 行），同类进程内采样。
+- 问题：均无停止标志；`s_cgSamplerStarted`（33 行）仅 CAS 去重启动；detach 后无 join/排空入口。worker 采样对象是本进程线程与符号表，**不直接持有 guest RDRAM 指针**，UAF 面小于 2.2；但运行时不退出进程而关闭探针时，线程仍持续采样到进程结束。
+- 判定：**需架构级补停机点**（同 2.2）：静态可 join 线程 + atomic stop + 关闭/销毁钩子 join；本轮不硬改。
+- 风险：低-中。仅在 `PS2X_PROF_EE=1` 或 `PS2X_PROF_SAMPLE=1` 时启动（987–991 行）。
+
+### 2.4 遗留 `.detach()` 排查（本轮归属文件内）
+
+- `ps2_sdl_platform.cpp`：grep `detach` **0 命中**，无遗留。
+- `ps2_vk_backend.cpp`：grep `detach` **0 命中**，无遗留。
+- 附记（**其他 Builder 范围，本轮不动**）：仓内其余 detach 位于 `dev/dev_console.cpp:351`、`ps2_memory.cpp:1182/1308`、`gs/ps2_gif_arbiter.cpp:607`、`Kernel/Syscalls/RPC.cpp:2779`、`ps2_vif1_interpreter.cpp:1527/1564`、`ps2_runtime.cpp:1427/11438`，不在本轮五个文件内，仅登记供总控分派。
+
+## 3. 核验项 3：`EeScheduler.cpp` 中断无匹配 handler 静默丢弃
+
+### 3.1 定位 — **属实**
+
+- 函数：`EeScheduler::dispatchIrq(bool dmac, uint32_t cause)`，2025–2080 行。
+- 早退分支 2029–2032：cause 未使能时直接 `return`，无日志、无计数、无 pending 锁存：
+  ```cpp
+  if (cause < 32u && (mask & (1u << cause)) == 0u)
+  {
+      return;
+  }
+  ```
+- 匹配收集 2033–2044：遍历 `m_intcHandlers / m_dmacHandlers`，仅把 `enabled && cause==cause && handler!=0 && m_runtime.hasFunction(...)` 的处理者放入 `matching`；命中才累加 `s_diagIntcFireCounts / s_diagDmacFireCounts`（2041–2042 行）。
+- 当 `matching` 为空：2068 行的 for 循环不执行任何 `queueInvocation`，函数静默返回；**未把该 cause 锁存为 pending**，后续若 handler 晚注册，不会补发本次中断。
+- 现有 pending 机制仅 `m_pendingEeTimerInterrupts`（490/967/977/2569–2570 行），只覆盖 EE 定时器中断，无通用中断原因位域。
+
+### 3.2 最小修法（需 Critic 确认后再落盘）
+
+- 诊断优先（行为不变，低风险）：`matching` 为空时累加一个“未匹配 cause”诊断计数（可复用 `s_diagIntcFireCounts` 思路按 cause 记录），在 stats/探针日志暴露；不改变调度与补发语义。
+- 补发方向（行为变更，需评估兼容性）：在 `.cpp` 内增加静态/成员 atomic 位域锁存未决 cause；`registerIrqHandler`（`addIrqHandler`，约 1940–1965 行）成功注册后回放未决 cause。注意头文件禁止改动，不能新增类成员；只能用 TU 内静态状态或既有成员承载。
+- 风险：PS2 真机语义上，handler 注册前触发的中断本就丢失；补发属于模拟器兼容性补强，可能改变时序行为，须由总控确认是否需要。
+
+## 4. 核验项 4：无边界 `strcpy / strcat`
+
+### 4.1 逐行清单与判定
+
+| 文件:行号 | 调用 | 目标缓冲 | 拷贝内容 | 判定 |
+|-----------|------|---------|---------|------|
+| `probe_prof.cpp:90` | `strcpy(exeDir, ".");` | `char exeDir[MAX_PATH]`（84 行） | 字面量 `"."`（2 字节含 NUL） | **安全**：固定短字面量写入 260 字节缓冲，无溢出面。建议换 `memcpy/strncpy` 仅为消除告警。 |
+| `probe_prof.cpp:100` | `strcpy(dot, ".pdb");` | `char pdbPath[MAX_PATH]`（96 行），`dot=strrchr(pdbPath,'.')` | `".pdb"`（5 字节含 NUL） | **存在理论/边界越界**：原扩展名若短于 4 字符（如 3 字符 `.exe`），`dot` 之后可用字节不足 5，写 `.pdb\0` 可造成 1 字节级栈溢出；当前 PE 程序名多为 `.exe`，实际触发概率低，但属无界拷贝。建议 `strncpy(pdbPath + (dot-pdbPath), ".pdb", sizeof(pdbPath)-(dot-pdbPath)-1)` 或 `snprintf` 重组路径。 |
+| `probe_ae.cpp:5793` | `std::strcat(hex48, b);` | `char hex48[512]`（5789 行） | 16 轮，每轮 `b[32]` 内 `" 0x%08X"` ≤ 11 字符 | **当前常量下安全**：16×11=176 字节 + NUL < 512；无界调用但数值不越界。建议改受限追加。 |
+| `probe_ae.cpp:5801` | `std::strcat(hex4c, b);` | `char hex4c[512]`（5797 行） | 同上，16 轮 ≤ 11 字符/轮 | **当前常量下安全**，同上。 |
+| `probe_ae.cpp:5810` | `std::strcat(buf, b);` | `char buf[512]`（5806 行，row 0） | 16 轮 ≤ 11 字符/轮 | **当前常量下安全**，同上。 |
+| `probe_ae.cpp:5819` | `std::strcat(buf, b);` | `char buf[512]`（5815 行，row 1） | 16 轮 ≤ 11 字符/轮 | **当前常量下安全**，同上。 |
+
+### 4.2 调用链核对
+
+- `probe_prof.cpp`：仅 90、100 两处 `strcpy`（grep 全文件），均在 `cgInitSymbols(HANDLE, const char*, bool)`（80 行）内；调用方为 `eeSamplerWorker`/`cgSamplerWorker` 的符号初始化阶段。
+- `probe_ae.cpp`：四处 `strcat` 集中在 `dumpDmState(...)` 的 pump/stall 分支（5778–5822 行），由 `onBuPumpExit`（5827 行起）等诊断回调进入。
+- 结论：**未发现现行可触发的栈溢出**；唯一需关注的是 `probe_prof.cpp:100` 的边界假设（扩展名 ≥4 字符）。六处均为无界字符串调用，建议在后续统一改为受限拷贝，但不构成本轮必须修复的内存破坏。
+
+## 5. 核验项 5：`ps2_sdl_platform.cpp` 呈现链返回值完整性清单
+
+| 行号 | API | 返回值处理 | 完整性 |
+|------|-----|------------|--------|
+| 1611 | `vkAcquireNextImageKHR`（`AcquireSwapImage` 包装） | 原样返回 `VkResult`，由调用方判 | 包装本身完整；依赖调用方分支。 |
+| 1618 | `vkQueuePresentKHR`（`PresentSwapImage` 包装） | 原样返回 `VkResult`，由调用方判 | 同上。 |
+| 2694 | `vkWaitForFences`（legacy 路径） | 接收 `fenceRes`，DEVICE_LOST/OOM 专门分支置 `framebufferResized`（第一轮已补） | 完整。 |
+| 2711 | `AcquireSwapImage`（legacy） | 判 OUT_OF_DATE；DEVICE_LOST/OOM/SURFACE_LOST 专门分支（第一轮已补） | 完整。 |
+| 2913 | `vkQueueSubmit2`（legacy） | `!= VK_SUCCESS` 即返回 | 成功/失败判定有；未细分 DEVICE_LOST/OOM（与本轮 §1.2 同类，可后续接统一锁存）。 |
+| 2926 | `PresentSwapImage`（legacy） | DEVICE_LOST/OOM/SURFACE_LOST 专门分支；其余 OUT_OF_DATE/SUBOPTIMAL 置重建（第一轮已补） | 完整。 |
+| 3563 | `vkWaitForFences`（RD 路径） | **返回值丢弃** | **缺口**，见 §1.1。 |
+| 3571 | `AcquireSwapImage`（RD） | OUT_OF_DATE 置重建；其余非成功 `return false`，致命错误不置重建/不上报 | **部分缺口**，见 §1.1。 |
+| 3652 | `vkQueueSubmit2`（RD） | `== VK_SUCCESS` 记入 `subOk`，失败 `return` | 成功/失败判定有；未细分致命错误。 |
+| 3670 | `PresentSwapImage`（RD） | 仅 OUT_OF_DATE/SUBOPTIMAL/`rdSuboptimal` 置重建；致命错误无分支 | **缺口**，见 §1.1。 |
+
+补充：本 TU 内未检索到 `vkQueueWaitIdle` 直接调用；`vkDeviceWaitIdle` 不在本轮清单内。
+
+## 6. 遗留风险与假设
+
+1. 本轮全部为静态阅读结论，**未编译、未运行**；线程时序、Vulkan 驱动实际返回码需总控串行编译/实机采集后复核。
+2. §1.2/§1.3 的统一锁存通道建议复用 `ps2x_vk_backend.cpp` 既有 C 入口；若 Critic 判定 `ps2_vk_gs_backend` 与 `ps2_vk_backend` 属不同设备实例，锁存隔离策略需另行设计。
+3. §2.2/§2.3 的 detached 线程当前无停机点；转 join+stop 必须先找到运行时销毁/探针关闭钩子，属跨文件架构改动，本轮未动。
+4. §3.1 的“晚注册补发”是否需要，属兼容性决策；最小低风险修法先做诊断计数，不改调度语义。
+5. §4 六处无界字符串调用在当前固定循环/字面量下不越界；`probe_prof.cpp:100` 的边界假设是唯一潜在溢出点，建议优先改受限拷贝。
+6. 行号以当前落盘源码为准；其他 Builder 后续插入代码会导致行号偏移，定位以函数名 + 符号锚点为准。
+
+## 7. 本轮未执行事项
+
+- 未修改任何产品文件、头文件、备份、MD；未执行 git commit/reset/删除用户文件。
+- 未执行 cmake、cl、msbuild、ctest、ps2EntryRunner 及任何 GUI 操作。
+- 其他 Builder 负责文件（含附记的其余 detach 站点）未触碰。
+
+===== END FILE =====
+===== FILE: r15_builder_c_batch2_report.md | Size=14431 | Hash=8960D6BA39E7 =====
+# R15 Builder-C Batch2 修复报告（Critic 放行后执行）
+
+- 角色：Builder-C（内核 / VU / 平台 / GS 后端 / 探针）
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`；源码根 `PS2Recomp\`
+- 备份目录：`C:\Users\nb\Desktop\zhz3\_diag\r15_backup\`（只读，未改动）
+- 裁决依据：`_diag\r15_critic_report.md` §14–16（5.4 ALLOW_FIX、5.5 FSR 看门狗/dev_console ALLOW_FIX、5.6d ALLOW_DIAG_ONLY、5.6e NOT_A_BUG）
+- 纪律：仅源码修改与静态检查；未执行 cmake/cl/msbuild/ctest/ps2EntryRunner/GUI。
+
+## 1. 改动文件清单（相对 PS2Recomp）
+
+| # | 文件 | 裁决 | 内容 |
+|---|------|------|------|
+| 1 | `ps2xRuntime/src/lib/gs/ps2_vk_backend.cpp` | ALLOW_FIX | 新增 C 锁存入口 `ps2x_vk_report_device_lost(int)`；atomic 唯一保留在本 TU |
+| 2 | `ps2xRuntime/src/lib/gs/ps2_vk_gs_backend.cpp` | ALLOW_FIX | 7 个 fence/submit 站点识别 DEVICE_LOST/OOM，经 C 入口锁存 + 限流日志，保留 `vkFailed_` 兜底 |
+| 3 | `ps2xRuntime/src/lib/render/rd_gfx_vk.cpp` | ALLOW_FIX | 3 个 `vkQueueSubmit`/`vkQueueWaitIdle` 站点同上接线 |
+| 4 | `ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp` | ALLOW_FIX | legacy 三处 + RD 三处补致命分支；LOST/OOM 锁存，SURFACE_LOST 仅重建不永久锁死 |
+| 5 | `ps2xRuntime/src/lib/render/rd_fsr_vk.cpp` | ALLOW_FIX | FSR 看门狗改可 join 线程；shutdown 置停后 join，可重复 shutdown 不重复 join |
+| 6 | `ps2xRuntime/src/lib/dev/dev_console.cpp` | ALLOW_FIX | 命令线程已为 joinable + stop 标志（核验既成实现，无硬改） |
+| 7 | `ps2xRuntime/src/lib/Kernel/EeScheduler.cpp` | ALLOW_DIAG_ONLY | 未匹配 cause 原子计数 + 限流日志；**未**锁存 pending、**未**晚注册补发 |
+
+未改动：所有头文件、`ps2_vu1_lower.cpp`、`probe_ae.cpp`、`probe_prof.cpp`、VIF/arbiter/memory 等其他 Builder 范围。
+
+## 2. 逐项修改与定位
+
+### 2.1 统一锁存 C 入口（ps2_vk_backend.cpp）
+
+- 54–59 行：
+  ```cpp
+  extern "C" void ps2x_vk_report_device_lost(int vkResult)
+  {
+      if (vkResult == VK_ERROR_DEVICE_LOST || vkResult == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+          g_vkDeviceLost.store(true, std::memory_order_release);
+  }
+  ```
+- 既有 `ps2x_vk_device_lost()`（42 行）/ `ps2x_vk_clear_device_lost()`（47 行）保持不变；`g_vkDeviceLost` 仍是本 TU 内部链接，**未在其他 TU 复制 atomic**。
+- 分类口径：调用方先按 VkResult 判别；本入口只在 DEVICE_LOST/OOM 时置位。SURFACE_LOST 不进入本入口（swapchain 级，见 2.4）。
+
+### 2.2 ps2_vk_gs_backend.cpp 七站点
+
+本地声明 75 行；限流助手 78–88 行：
+```cpp
+extern "C" void ps2x_vk_report_device_lost(int vkResult);
+namespace
+{
+    std::atomic<uint32_t> g_vkLostReports{0u};
+    void noteVkFatalResult(VkResult r, const char *site) { ... }
+}
+```
+
+| 站点 | 行号 | 改动 |
+|------|-----:|------|
+| oneShotCopy submit/waitIdle | 432–436 | 分别接收 `oneShotSubmit/oneShotWait`，各调用 `noteVkFatalResult`；`ok` 仍按双成功判定 |
+| completeAsync fence | 1244 | 等待结果 `r` 先 `noteVkFatalResult`；失败保留 `vkReady_=false/vkFailed_=true`；`vkResetFences` 移到成功路径，避免二次触碰失效设备 |
+| startAsync submit | 1329 | 接收 `startAsyncSubmit`，致命结果经助手锁存；既有失败兜底不变 |
+| syncRender submit/wait | 2306 | 结果 `r` 先 `noteVkFatalResult`；失败回退 CPU 渲染不变；`vkResetFences` 移到成功路径 |
+| completeRtAsync fence | 3150 | 同 completeAsync；成功后才 reset fence，失败清 `rtAsync*` 集合不变 |
+| startRtAsync submit | 3220 | 接收 `rtStartSubmit`，致命结果经助手锁存；既有失败路径不变 |
+
+- 失败路径不二次提交/等待失效设备；既有 `vkFailed_` 兜底与 CPU 回退全部保留。
+
+### 2.3 rd_gfx_vk.cpp 三站点
+
+本地声明 54 行；助手 57–66 行（同 2.2 结构，`g_vkLostReports` 限流前 4 条）。
+
+| 站点 | 行号 | 改动 |
+|------|-----:|------|
+| endOneTimeCmd submit/waitIdle | 1039–1042 | 接收 `otSubmit/otWait`，各 `noteVkFatalResult`；既有探针计时/回收不变 |
+| endOneTimeCmdAsync submit | 1062–1063 | 接收 `otAsyncSubmit`，致命结果经助手锁存；命令缓冲入 `garbageCmds` 不变 |
+| frameUpload submit | 3447–3448 | 接收 `batchUploadSubmit`，致命结果经助手锁存；既有回收不变 |
+
+### 2.4 ps2_sdl_platform.cpp 六站点（legacy 3 + RD 3）
+
+- 本地声明 58–59 行；匿名命名空间内助手 123–127 行：
+  ```cpp
+  void noteVkFatalResult(VkResult r, const char *site)
+  {
+      if (r == VK_ERROR_DEVICE_LOST || r == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+          ps2x_vk_report_device_lost(static_cast<int>(r));
+  }
+  ```
+- **SURFACE_LOST 分级处理**：`VK_ERROR_SURFACE_LOST_KHR` 只置 `framebufferResized = true` 触发重建，**不**调用锁存入口、不永久标记设备丢失；DEVICE_LOST/OOM 才进入 `noteVkFatalResult`。
+
+| 路径 | 站点 | 行号 | 改动 |
+|------|------|-----:|------|
+| legacy | fence wait | 2710 | `fenceRes` 判 LOST/OOM → `noteVkFatalResult` + 限流日志 + 置重建返回 |
+| legacy | acquire | 2732 | 拆分 LOST/OOM（锁存）与 SURFACE_LOST（仅重建）两支 |
+| legacy | present queue | 2949 | 同 acquire 分级；OUT_OF_DATE/SUBOPTIMAL 既有分支不变 |
+| RD | fence wait | 3588–3590 | 接收 `rdFenceRes`；LOST/OOM 限流日志 + 置重建 `return false` |
+| RD | acquire | 3617–3619 | LOST/OOM 锁存重建；SURFACE_LOST 仅重建；其余非成功既有 `return false` 不变 |
+| RD | present queue | 3729–3731 | LOST/OOM 锁存重建；SURFACE_LOST 仅重建；OUT_OF_DATE/SUBOPTIMAL/`rdSuboptimal` 不变 |
+
+### 2.5 rd_fsr_vk.cpp 看门狗 joinable
+
+- 131 行：`std::thread s_watchdog;`（模块级静态句柄）。
+- 152–172 行：`fsrStartWatchdog()` 由 `.detach()` 改为 `s_watchdog = std::thread([] { ... });`；循环谓词仍为 `while (s_watch.load())`，不捕获 `s_fsr`/设备引用。
+- 587–593 行 shutdown：
+  ```cpp
+  s_watch.store(false);
+  if (s_watchdog.joinable())
+  {
+      std::thread joinedWatchdog = std::move(s_watchdog);
+      joinedWatchdog.join();
+  }
+  ```
+- 可重复 shutdown：首次 join 后 `s_watchdog` 不可 join，第二次不重复 join；线程最长 500ms 节拍内退出，watchdog 不回调 shutdown，无死锁。
+- 仅 `PS2X_FSR_DIAG=1` 启动（`fsrDiagOn()`），生产默认关闭。
+
+### 2.6 dev_console.cpp 命令线程（核验既成实现）
+
+- 43–44 行：`s_devConsoleStop` atomic + `s_devConsoleThread` joinable 句柄。
+- 190 行循环谓词：`!rt->isStopRequested() && !s_devConsoleStop`（复用既有运行时停机谓词，另加模块 stop 标志）。
+- 354 行：`s_devConsoleThread = std::thread(commandThreadLoop, &rt);`（不再 detach）。
+- 357–362 行 `ps2xDevConsoleShutdown()`：先 `s_devConsoleStop.store(true)`，再 `joinable()` 守卫 join，防重复 join。
+- 接线核对：`ps2_runtime.cpp:2605` 在 `~PS2Runtime()` 内、`requestStop()` 之后、子系统 reset 之前调用 `ps2xDevConsoleShutdown()`；命令线程只做文件读取与 guest 命令派发，不回调析构路径，未发现死锁。
+- 说明：该 joinable 转换在本轮开始前已存在于 live 树（备份仍为 detach）；本轮仅核验其满足裁决，未再改写。
+
+### 2.7 EeScheduler.cpp 未匹配中断诊断（ALLOW_DIAG_ONLY）
+
+- 389–391 行：诊断计数
+  ```cpp
+  static std::atomic<uint32_t> s_unmatchedIntcCauses[32]{};
+  static std::atomic<uint32_t> s_unmatchedDmacCauses[32]{};
+  ```
+- 2053–2077 行 `dispatchIrq`：`matching.empty()` 时**先判 `cause < 32u` 守卫**；守卫内按 cause 原子自增并限流前 4 条日志；`cause >= 32u` 越界通道只走通用限流日志，不访问数组：
+  ```cpp
+  if (matching.empty())
+  {
+      if (cause < 32u)
+      {
+          std::atomic<uint32_t> &unmatchedSlot = dmac ? s_unmatchedDmacCauses[cause] : s_unmatchedIntcCauses[cause];
+          const uint32_t unmatchedSeq = unmatchedSlot.fetch_add(1u, std::memory_order_relaxed);
+          if (unmatchedSeq < 4u)
+              ps2xSafeLog("[ee:irq] %s cause=%u delivered with no registered handler (unmatched=%u)\n", ...);
+      }
+      else
+      {
+          static std::atomic<uint32_t> s_unmatchedHighCauseLogs{0u};
+          if (s_unmatchedHighCauseLogs.fetch_add(1u, std::memory_order_relaxed) < 4u)
+              ps2xSafeLog("[ee:irq] %s cause=%u out of range; no registered handler\n", ...);
+      }
+      return;
+  }
+  ```
+- 477–478 行 `reset()`：清空两组未匹配计数（与既有 `s_diag*FireCounts` 复位一致）。
+- **未做**（ARCH_DEFER）：未锁存 pending 位图、未在 handler 注册/启用后回放、未改变调度与时序语义。
+
+#### 返工记录 REJECT-C1（Critic 打回后闭环）
+
+- 证据：首轮实现在 2056 行直接以 `cause` 索引 `[32]` 数组，缺 `cause < 32u` 守卫；`cause ≥ 32` 时越界读写 atomic。
+- 闭环：索引前补 `cause < 32u` 守卫（2056 行）；越界分支仅通用限流日志（2066–2075 行），不访问数组；未引入 pending 锁存/晚注册回放，ARCH_DEFER 边界不变。
+- 自检：花括号/圆括号配平差值 0；改动仅局限于 `EeScheduler.cpp`，未修改其他文件。
+
+## 3. 符号接线检查（无悬空链接）
+
+| 符号 | 定义位置 | 调用/声明位置 | 结论 |
+|------|---------|--------------|------|
+| `ps2x_vk_report_device_lost(int)` | `ps2_vk_backend.cpp:54` | `ps2_vk_gs_backend.cpp:75`、`rd_gfx_vk.cpp:54`、`ps2_sdl_platform.cpp:59` 局部 `extern "C"` 声明 | 有定义、有声明，无悬空 |
+| `ps2x_vk_device_lost()` | `ps2_vk_backend.cpp:42` | `ps2_sdl_platform.cpp:58` 声明（本轮未在本 TU 轮询调用，保留供后续平台层查询） | 有定义；未被复制 atomic |
+| `ps2x_vk_clear_device_lost()` | `ps2_vk_backend.cpp:47` | 本轮无调用方 | 既有入口保留 |
+| `noteVkFatalResult` | vk_gs_backend:79 / rd_gfx_vk:58 / sdl:123（各 TU 匿名命名空间，本地助手） | 同 TU 站点 | 本地符号，无跨 TU 链接 |
+| `s_devConsoleThread / s_devConsoleStop` | dev_console.cpp:44/43 | 同 TU install/shutdown/loop | 本地静态，闭合 |
+
+- **无重复 atomic 证据**：全仓检索 `g_vkDeviceLost` 仅 5 处，全部位于 `ps2_vk_backend.cpp`（1 定义 + 4 读写）；其余 TU 无 `std::atomic<bool>` 设备丢失标志复制。
+- 未新增/修改任何头文件；跨 TU 符号均以 TU 内 `extern "C"` 局部声明对接。
+
+## 4. 静态检查输出（本机实际结果）
+
+### 4.1 花括号 / 圆括号配平（当前 vs 备份；差值 0 为配平）
+
+```
+ps2xRuntime/src/lib/gs/ps2_vk_backend.cpp:      braces=0 parens=0
+ps2xRuntime/src/lib/gs/ps2_vk_gs_backend.cpp:  braces=0 parens=-1   (备份基线 parens=-1，非本轮引入)
+ps2xRuntime/src/lib/render/rd_gfx_vk.cpp:       braces=0 parens=0
+ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp: braces=0 parens=0
+ps2xRuntime/src/lib/render/rd_fsr_vk.cpp:        braces=0 parens=0
+ps2xRuntime/src/lib/dev/dev_console.cpp:        braces=0 parens=0
+ps2xRuntime/src/lib/Kernel/EeScheduler.cpp:     braces=0 parens=0
+```
+
+### 4.2 diff 统计（当前 vs 备份，Compare-Object 对齐行）
+
+| 文件 | + 新增 | − 删除 |
+|------|-------:|-------:|
+| `ps2_vk_backend.cpp` | 26 | 1 |
+| `ps2_vk_gs_backend.cpp` | 34 | 3 |
+| `rd_gfx_vk.cpp` | 28 | 4 |
+| `ps2_sdl_platform.cpp` | 111 | 4 |
+| `rd_fsr_vk.cpp` | 8 | 2 |
+| `dev_console.cpp` | 12 | 2 |
+| `EeScheduler.cpp` | 108 | 21 |
+
+注：`EeScheduler.cpp` 与 `ps2_sdl_platform.cpp`、`ps2_vk_backend.cpp` 的 diff 含第一轮已落盘改动；第二轮增量为第 2.1/2.4/2.5/2.7 节所列站点。
+
+### 4.3 未触碰基线确认
+
+```
+ps2xRuntime/src/lib/probe_ae.cpp:     diffLines=0
+ps2xRuntime/src/lib/probe_prof.cpp:    diffLines=0
+```
+
+### 4.4 禁用标记扫描
+
+- 六处改动文件 `TODO/FIXME/占位/placeholder/略去/dummy` 命中均为**既有误匹配**：`todo` 为 vk_gs_backend 2345–2355 的局部 `PageSet` 变量；`ps2xTodOnStageChanged` 命中 rd_gfx_vk:5762 的 `Tod` 子串。本轮新增代码无占位/绕过/静默降级。
+
+## 5. 明确不改项（记录理由）
+
+| 项 | 裁决 | 理由 |
+|----|------|------|
+| `probe_ae.cpp:4251` BM 采样线程 detach | ARCH_DEFER | 无停止标志、无 join 点；`s_cachedRdram` 非原子且从不置空；需跨文件定位销毁/探针关闭钩子后再补 stop+join，本轮不硬改 |
+| `probe_prof.cpp:997` EE/CG 采样线程 detach | ARCH_DEFER | 双 worker `while(true)` 无停机谓词；不直接持有 guest RDRAM 指针，UAF 面较低；纳入统一停机方案 |
+| `probe_prof.cpp:90/100`、`probe_ae.cpp:5793/5801/5810/5819` 字符串 | NOT_A_BUG（低危） | 固定字面量 / 16×11≈176B 写入 512B 缓冲，当前常量下不越界；Critic 判低危，本轮不强改 |
+| VIF1 / GIF arbiter / ps2_memory / RPC / ps2_runtime 其余 detach | ARCH_DEFER | 属其他 Builder 范围；阻塞在工作队列 cv 上，直接 join 有死锁风险，待统一停机握手方案 |
+| EE 中断 pending 锁存 + 晚注册回放 | ARCH_DEFER | 行为变更（可能改时序）；头文件禁改不能加成员；重入/死循环风险未评估，本轮仅诊断计数 |
+
+## 6. 遗留风险与假设
+
+1. **未编译/未运行**：以上为静态接线结论；模板/链接/驱动实际返回码需总控串行编译、ctest、实机采集后复核。
+2. **设备实例隔离**：`ps2_vk_backend.cpp` 为 stage V0 自检后端，与真实 GS 后端（`ps2_vk_gs_backend.cpp`）属不同 VkDevice；共用一个全局 lost 标志的语义（按实例隔离 vs 全局）仍待总控裁定（critic §16.1）。
+3. **阻塞等待超时**：设备丢失后 fence 等待可能长时间不返回；本轮沿用既有 `~0ull/UINT64_MAX` 超时，未加看门狗取消；join 阻塞风险同第一轮遗留项。
+4. **FSR 看门狗 join 窗口**：shutdown 置停后线程最多一个 500ms 节拍退出；若该节拍内阻塞在文件 IO，join 会顺延，当前命令线程无长 IO 阻塞点。
+5. **行号以当前落盘源码为准**；后续其他 Builder 插入代码会偏移，定位以函数名 + 符号锚点为准。
+
+## 7. 本轮未执行事项
+
+- 未执行 cmake、cl、msbuild、ctest、ps2EntryRunner 及任何 GUI 操作。
+- 未修改备份、MD、头文件；未做 git commit/reset/用户文件删除。
+
+===== END FILE =====
+===== FILE: r15_builder_c_report.md | Size=13751 | Hash=D0D394CFE6E9 =====
+# R15 Builder-C 报告（内核 / VU / 平台 / GS 后端）
+
+- 角色：Builder-C（EeScheduler、DiagSampler、VU1 upper、Vulkan GS 后端、SDL 平台层）
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`
+- 源码根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp`
+- 备份目录：`C:\Users\nb\Desktop\zhz3\_diag\r15_backup\`（只读，未改动）
+- MD（只读）：`C:\Users\nb\Downloads\zhz3_dx11.md`；提取段 `C:\Users\nb\Desktop\zhz3\_diag\r15_md_extract\sec_4.*.txt`
+- 纪律：本轮仅做源码修改与静态检查；未执行 `cmake --build` / `cmake -S/-B` / `cl` / `msbuild` / `ctest` / `ps2EntryRunner` / GUI 操作。串行编译、ctest、实机采集由总控统一执行。
+
+## 1. 改动文件清单（相对 PS2Recomp）
+
+| # | 文件 | 对应 MD 段 | 改动性质 |
+|---|------|-----------|---------|
+| 1 | `ps2xRuntime/src/lib/Kernel/EeScheduler.cpp` | §4.4 | PresentLatchWorker 生命周期重构 |
+| 2 | `ps2xRuntime/src/lib/diag/DiagSampler.h` | §4.8 | 帧转储计数改为原子类型并同步条件 |
+| 3 | `ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp` | §4.10 | special2 移除错误 `case 0x30`，仅留 `0x2F` NOP |
+| 4 | `ps2xRuntime/src/lib/gs/ps2_vk_backend.cpp` | §4.11 | 全局原子设备丢失/OOM 锁存与查询 API |
+| 5 | `ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp` | §4.12 | 等待围栏 / 取帧 / 呈现三处致命错误捕获并触发重建 |
+
+未改动：所有头文件（`include/runtime/...`）、`ps2_vu1_lower.cpp`、§4.13–4.17 头文件、§4.18/4.19 范围；备份、MD、其他 Builder 文件。
+
+## 2. 逐项缺陷定位与修复
+
+### §4.4 — EeScheduler.cpp：PresentLatchWorker 裸指针 / detach 悬空
+
+**原缺陷（改动前真实源码定位）**
+- `postPresentLatch(GS &gs)`（原 2796–2841 行）内使用 `static PresentLatchWorker *w = new PresentLatchWorker();`，注释自述 “leaked on purpose: detached worker outlives static destruction”。
+- 工作线程以 `std::thread([w = w](){ ... }).detach()` 脱离（原 2816–2836 行），线程内通过 `GS *g = w->gs` 解引用；析构/reset 时无 join、无排空，线程可能在 GS 已销毁后回调 `g->latchHostPresentationFrame()`，形成悬空指针解引用。
+- 旧代码无停止标志、无可 join 句柄，析构与 `reset()` 均不会等待该线程。
+
+**修复（改动后定位）**
+- 443 行：匿名命名空间前向声明 `namespace { void stopPresentLatchWorker(); }`，供析构/reset 调用。
+- 445–450 行 `EeScheduler::~EeScheduler()`：`requestStop();` 之后调用 `stopPresentLatchWorker();`（注释：drain & join before GS destruction）。
+- 452–455 行 `EeScheduler::reset(...)`：函数首行调用 `stopPresentLatchWorker();`（跨 reset/restart 排空 join）。
+- 2786–2824 行 `struct PresentLatchWorker`：
+  - 成员改为可 join 托管线程 `std::thread worker;`，新增 `bool stop = false;`；保留 `mutex/cv/pending/dirty/started/ticket/gs`。
+  - 新增 `void stopAndDrain()`：持锁置 `stop=true`、`pending=false`、`dirty=false`、`gs=nullptr`，把可 join 的 `worker` 移到局部 `std::thread toJoin`；锁外 `cv.notify_all()` 后 `toJoin.join()`；最后重置 `stop=false`，使后续重启可再次派生线程。
+  - 析构函数 `~PresentLatchWorker()` 调用 `stopAndDrain()`。
+- 2826–2830 行 `presentLatchWorker()`：返回函数内静态实例 `static PresentLatchWorker s_worker;` 的引用（替换原 `new` 裸指针）。
+- 2832–2835 行 `stopPresentLatchWorker()`：转发到 `presentLatchWorker().stopAndDrain()`。
+- 2843–2897 行 `postPresentLatch(GS &gs)`：
+  - 取 `PresentLatchWorker &w = presentLatchWorker();`；持锁先判 `if (w.stop) return false;`。
+  - 派生线程改为 `w.worker = std::thread([&w](){ ... });`（引用捕获，不再裸指针）。
+  - 线程等待条件 `w.cv.wait(lk2, [&] { return w.pending || w.stop; });`；`w.stop` 时立即退出内层/外层循环。
+  - 执行回调前判空 `if (g) { ps2_gs_async_wait_ticket(t); g->latchHostPresentationFrame(); }`；内层循环退出条件加入 `w.stop`。
+
+**符号/调用点核对**
+- `<mutex>`(55)、`<thread>`(57)、`<condition_variable>`(58)、`<chrono>`(62) 已在本 TU 包含。
+- `ThreadNaming::SetCurrentThreadName` 经 `ThreadNaming.h`(56) 引入，原代码已使用。
+- 全仓检索确认旧写法 `new PresentLatchWorker`、`.detach()`、`w->m/w->cv/...` 已无残留（3515/3572 行的 `w->` 为其它局部等待结构体变量，与本 worker 无关）。
+
+### §4.8 — DiagSampler.h：帧转储计数非原子
+
+**原缺陷**
+- 185–189 行：`static uint32_t s_frameCounter = 0u; static uint32_t s_dumpsCompleted = 0u;`，裸 `uint32_t` 自增；判定条件 `s_dumpsCompleted < s_dumpMax && (s_frameCounter % s_dumpEvery == 0u)` 为普通非原子读。
+- 286 行：`s_dumpsCompleted++;`；日志直接传 `s_dumpsCompleted`。多线程/多轮次（reset 后）计数存在漂移与竞态。
+
+**修复（改动后定位）**
+- 185–191 行：
+  - `static std::atomic<uint32_t> s_frameCounter{0u};`
+  - `static std::atomic<uint32_t> s_dumpsCompleted{0u};`
+  - `const uint32_t curFrame = s_frameCounter.fetch_add(1u, std::memory_order_relaxed) + 1u;`
+  - 条件改为 `s_dumpsCompleted.load(std::memory_order_relaxed) < s_dumpMax && (curFrame % s_dumpEvery == 0u)`。
+- 288–290 行：计数 `s_dumpsCompleted.fetch_add(1u, std::memory_order_relaxed);`；日志参数改为 `s_dumpsCompleted.load(std::memory_order_relaxed)`。
+- `<atomic>` 已在头文件 8 行包含；未新增头文件依赖。
+
+### §4.10 — ps2_vu1_upper.cpp：special2 错误 case 0x30
+
+**原缺陷**
+- special2 内层 switch（原 514–516 行）：
+  - `case 0x2F:` / `case 0x30: // NOP` 共用空语义返回。
+  - 真实 VU1 upper 编码中 special2 的 `0x2F` 才是 NOP；`0x30` 属误分类/不可达编码，把它并入 NOP 会吞掉应上报的保留指令。
+
+**修复（改动后定位）**
+- 514–515 行：`case 0x2F: // NOP (special2 0x2F) return;`，删除内层 `case 0x30:`。
+- 外层 0x30–0x33 保留为保留编码（522–528 行 `default: reportReservedInstruction(true, instr);`），未改动。
+- 未触碰 `ps2_vu1_lower.cpp`（§4.18 禁止改动范围）。
+
+### §4.11 — ps2_vk_backend.cpp：设备丢失 / OOM 未锁存
+
+**原缺陷**
+- 12–20 行 `vkOk(VkResult, const char*)`：非 `VK_SUCCESS` 仅打印 `[vk] FAIL %s -> %d` 返回 false，未区分 `VK_ERROR_DEVICE_LOST` / `VK_ERROR_OUT_OF_DEVICE_MEMORY`，后端无持久化“设备已丢失”状态可供平台层查询/恢复。
+
+**修复（改动后定位）**
+- 5 行：新增 `#include <atomic>`。
+- 13–14 行：匿名命名空间内 `std::atomic<bool> g_vkDeviceLost{false};`（HW-B4R-07，与 DX11 对称）。
+- 16–27 行 `vkOk`：
+  - `r == VK_ERROR_DEVICE_LOST || r == VK_ERROR_OUT_OF_DEVICE_MEMORY` 时 `g_vkDeviceLost.store(true, std::memory_order_release);`。
+  - 日志追加 `(DEVICE_LOST latched)` 标记（仅 DEVICE_LOST 标注）。
+- 42–45 行 `extern "C" bool ps2x_vk_device_lost()`：`return g_vkDeviceLost.load(std::memory_order_acquire);`。
+- 47–50 行 `extern "C" void ps2x_vk_clear_device_lost()`：`g_vkDeviceLost.store(false, std::memory_order_release);`。
+
+**调用点核对**
+- 全仓检索 `ps2x_vk_device_lost` / `ps2x_vk_clear_device_lost` / `vk_device_lost`：当前无既有调用方（stage V0 自检阶段），本次仅提供定义与查询/清除入口，未改头文件。
+
+### §4.12 — ps2_sdl_platform.cpp：呈现链致命错误未触发重建
+
+**原缺陷（legacy Vulkan 呈现路径）**
+- 围栏等待（原 2694 行）：`vkWaitForFences(...)` 返回值被丢弃，DEVICE_LOST/OOM 不上报、不重建。
+- 取帧（原 2698–2707 行）：仅处理 `VK_ERROR_OUT_OF_DATE_KHR`；`VK_ERROR_DEVICE_LOST` / `VK_ERROR_OUT_OF_DEVICE_MEMORY` / `VK_ERROR_SURFACE_LOST_KHR` 落入通用非成功分支静默返回。
+- 呈现（原 2926–2930 行）：`PresentSwapImage` 结果只判 OUT_OF_DATE / SUBOPTIMAL，致命设备丢失/OOM/表面丢失未标记重建。
+
+**修复（改动后定位，均在 legacy 路径；RD 路径 `ps2xSdlVkBeginRdFrame/EndRdFrame` 与 MD 一致，未额外改动）**
+- 围栏等待 2694–2708 行：
+  - `const VkResult fenceRes = vkWaitForFences(...);`
+  - `fenceRes == VK_ERROR_DEVICE_LOST || fenceRes == VK_ERROR_OUT_OF_DEVICE_MEMORY` 时，静态去重日志 `[vk:err] vkWaitForFences fatal VkResult=%d (DEVICE_LOST/OOM); requesting swapchain rebuild`，置 `g_sdl.framebufferResized = true;` 后 `return;`。
+- 取帧 2717–2728 行：
+  - 新增致命分支 `acqRes == VK_ERROR_DEVICE_LOST || VK_ERROR_OUT_OF_DEVICE_MEMORY || VK_ERROR_SURFACE_LOST_KHR`；限流日志（最多 4 条）`[vk:err] AcquireSwapImage fatal VkResult=%d; requesting swapchain rebuild`，置 `framebufferResized` 后返回。
+- 呈现 2927–2941 行：
+  - 先判 `presRes == VK_ERROR_DEVICE_LOST || VK_ERROR_OUT_OF_DEVICE_MEMORY || VK_ERROR_SURFACE_LOST_KHR`：限流日志（最多 4 条）`[vk:err] PresentSwapImage fatal VkResult=%d; requesting swapchain rebuild`，置 `framebufferResized`。
+  - 其余 OUT_OF_DATE / SUBOPTIMAL（含 `acqRes == VK_SUBOPTIMAL_KHR`）走 `else if` 置 `framebufferResized`。
+- `<cstdio>`(33)、`<atomic>`(28) 已在本 TU 包含；日志沿用文件内既有的 `std::fprintf(stderr, ...)` / `std::fflush(stderr)` 风格。
+
+## 3. Diff 统计（当前 vs `r15_backup` 备份，PowerShell Compare-Object 对齐行计数）
+
+| 文件 | 新增行 (+) | 删除行 (−) | 差异行数 |
+|------|-----------:|-----------:|--------:|
+| `Kernel/EeScheduler.cpp` | 77 | 21 | 98 |
+| `diag/DiagSampler.h` | 8 | 6 | 14 |
+| `vu/ps2_vu1_upper.cpp` | 1 | 2 | 3 |
+| `gs/ps2_vk_backend.cpp` | 18 | 1 | 19 |
+| `platform/ps2_sdl_platform.cpp` | 38 | 2 | 40 |
+
+说明：Compare-Object 按对齐行输出，括号/花括号仅有少量对齐性伪差异；逐文件 diff 复核，新增/删除内容均属本节第 2 节所列有意改动，未夹带无关修改。改动前五个文件与备份 `diffLines=0`（预编辑基线一致）。
+
+## 4. 静态验证证据（本机实际输出）
+
+### 4.1 改动前基线：当前仓库 vs 备份（diff 行数，应为 0）
+
+```
+ps2xRuntime\src\lib\Kernel\EeScheduler.cpp: diffLines=0
+ps2xRuntime\src\lib\diag\DiagSampler.h: diffLines=0
+ps2xRuntime\src\lib\vu\ps2_vu1_upper.cpp: diffLines=0
+ps2xRuntime\src\lib\gs\ps2_vk_backend.cpp: diffLines=0
+ps2xRuntime\src\lib\platform\ps2_sdl_platform.cpp: diffLines=0
+```
+
+### 4.2 花括号 / 圆括号配平（当前 vs 备份；差值均为 0）
+
+```
+ps2xRuntime\src\lib\Kernel\EeScheduler.cpp: cur braces=0 parens=0 | bak braces=0 parens=0
+ps2xRuntime\src\lib\diag\DiagSampler.h: cur braces=0 parens=0 | bak braces=0 parens=0
+ps2xRuntime\src\lib\vu\ps2_vu1_upper.cpp: cur braces=0 parens=0 | bak braces=0 parens=0
+ps2xRuntime\src\lib\gs\ps2_vk_backend.cpp: cur braces=0 parens=0 | bak braces=0 parens=0
+ps2xRuntime\src\lib\platform\ps2_sdl_platform.cpp: cur braces=0 parens=0 | bak braces=0 parens=0
+```
+
+### 4.3 禁用占位 / 绕过标记扫描（`TODO|FIXME|占位|placeholder|略去|dummy`，命中数应为 0）
+
+```
+ps2xRuntime\src\lib\Kernel\EeScheduler.cpp: forbiddenTokens=0
+ps2xRuntime\src\lib\diag\DiagSampler.h: forbiddenTokens=0
+ps2xRuntime\src\lib\vu\ps2_vu1_upper.cpp: forbiddenTokens=0
+ps2xRuntime\src\lib\gs\ps2_vk_backend.cpp: forbiddenTokens=0
+ps2xRuntime\src\lib\platform\ps2_sdl_platform.cpp: forbiddenTokens=0
+```
+
+### 4.4 符号 / 调用点核对
+
+- EeScheduler：旧 `new PresentLatchWorker`、`.detach()`、worker 裸指针 `w->` 写法已无残留；`std::thread worker`、`stopAndDrain()`、`presentLatchWorker()`、`stopPresentLatchWorker()` 定义与调用点一致。
+- VK 后端：`ps2x_vk_device_lost()` / `ps2x_vk_clear_device_lost()` 为本 TU 内 `extern "C"` 定义；全仓当前无其他调用方，不存在缺声明的隐式调用。
+- VU1 upper：special2 内层仅 `0x2F` 走 NOP；`0x30` 由外层保留分支上报。
+- SDL 平台：三处致命错误分支均置 `g_sdl.framebufferResized = true`，由既有 `RecreateSwapchain` 流程在后续帧触发重建。
+
+## 5. 遗留风险与假设
+
+1. **未编译验证**：按纪律本轮未跑构建；以上为静态复核。模板/链接层面的问题（如 `std::thread` 移动语义、`extern "C"` 符号在其他 TU 的引用）需总控串行编译后确认。
+2. **worker join 阻塞风险**：若 GPU  fence 因设备丢失永久不信号，`stopAndDrain()` 内的 `toJoin.join()` 可能阻塞等待；MD 设计即如此（先排空再析构）。当前未在 worker 内加入超时退出，属已知保留行为。
+3. **VK 查询 API 暂无调用方**：`ps2x_vk_device_lost/clear_device_lost` 已就位，但平台层尚未接入查询与恢复决策；后续 Builder 若在 SDL/前端轮询该标志，需另行对接（不在本轮五文件范围内）。
+4. **RD 路径未加设备丢失分支**：与 MD §4.12 一致，`ps2xSdlVkBeginRdFrame/EndRdFrame` 维持原状；若 RD 渲染路径出现 DEVICE_LOST/OOM，需后续段补充对称处理。
+5. **DiagSampler 计数仅原子化**：`s_dumpEvery/s_dumpMax` 仍为普通 `uint32_t`，仅在环境检查阶段写入；比较读取为单线程诊断路径，未进一步加锁，与 MD 目标一致。
+6. **行号以改动后文件为准**：报告行号基于当前落盘文件；后续若有其他 Builder 插入代码，行号会偏移，符号名与函数名可作为定位锚点。
+
+## 6. 未执行 / 未触碰
+
+- 未执行 cmake、cl、msbuild、ctest、ps2EntryRunner、任何 GUI 操作。
+- 未修改备份目录、MD 文件、任何头文件、`ps2_vu1_lower.cpp` 及其他 Builder 负责的文件。
+- 未进行 git commit / git reset / 用户文件删除。
+
+===== END FILE =====

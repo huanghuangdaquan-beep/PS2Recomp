@@ -1,0 +1,460 @@
+﻿===== FILE: agx_reply_round8_neon.md | Size=11859 | Hash=ADC8B2BB20A4 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=http | Agent=FEATURE_MODE_REMY
+[Agent 状态] 分析PS2重编译性能瓶颈及渲染提交优化方案
+[Agent 状态] 分析FPS低下的CPU提交墙与渲染负载
+[思考] 分析你在 Windows 项目中的本地日志
+模型输出:
+**一句话结论：** 当前稳态 **3–4 FPS 不是第 7 轮已修复的“重编译/隐藏入口 bug”**，而是 DX11 GS 后端的 **“逐图元提交 + UAV 原子像素着色”双墙**（每帧约 **2.3 万个图元**，`avgBatch=1.044`，**97.1%** 的图元因闭区间 bbox 重叠被迫退化为单图元 `DrawInstanced(4,1)`），把 VIF1 worker 堵到 **97% 忙**，进而让 EE **95% 时间卡死在 `vif1_fence` / `gs_backpressure`**；至于“这 2.3 万图元/帧究竟是游戏真实负载还是重编译/运行时的重复发射 bug”，现有日志**无法 100% 排除**，必须用下面第 1 项验证一次性判死。
+
+---
+
+### 一、诊断证据与算术核对
+
+#### 1. 算术完全闭合：当前时间 80%+ 消耗在 `gpuDraw` 上
+取最新日志稳态末 3–5 个窗口：
+- **EE 与 VIF1 worker 对账**：`window_ms ≈ 3265–3603ms` 中，`vif1_fence` 占 **94.8%–95.6%**（`n=11–12`，即约 **3.35 次 fence/秒、~298ms/次**），其中 `gs_backpressure` 占 `vif1_fence` 的 **98%+**；worker 忙 **96.6%–97.1%**（`idle` 仅 `106ms`）。EE 每帧真正醒来跑逻辑的时间只有 `(3603-3436)/12 ≈ 14ms`。
+- **`[gsq2]` 与 `[dx11]` 对账**：
+  - 稳态每个 `~3.6s` 窗口送 `~276k` prims，`n=12` 次 fence → **~23,000 prims/fence**（`253,922/11 = 23,084`）。
+  - `submit_ms / draws = 2816–3298ms / 254k–277k = 11.0–11.9 µs/prim`。
+  - `[dx11]` `cycMs` 拆解到每 prim：`draw=78009.3ms / 8.326M = 9.37 µs/prim`（**9.78 µs/draw**）、`upd=1.61 µs`、`push=0.31 µs`、`bind=0.01 µs`，合计 **11.30 µs/prim**，与 `[gsq2]` 误差 **<5%**。
+  - 合计 `cycRate = 23.9 + 119.0 + 0.7 + 659.0 = 802.6 ms/s`（另有锁/循环/提交外开销），对上 worker 单核 97% 忙。
+- **为什么 `RUNBATCH=1` 没救起来？** `runCalls=210,971`、`runPrims=8,350,888`，说明前端确实把同状态图元聚成了 **~39.6 prims/run**，且 `upd` 已降到只占 119ms/s；但 `ovl=7,744,867 / 7,974,279 = 97.1%`，几乎每个三角形都因为与前一图元的闭区间 bbox 重叠而打断合批，导致 `avgBatch=1.044`，GPU Draw 次数根本没降下来。
+- **必须警惕的隐藏变量（CPU 驱动墙 vs HD4400 GPU 原子墙）**：在 Haswell i3-4170 上，纯 D3D11 `DrawInstanced` 驱动开销通常在 1.5–4 µs，现在达到 **9.78 µs/draw**，叠加 `area=20.9亿 px / 270 presents ≈ 775万 px/present`（640×448 的 **~27× 过绘制**）。如果 `area` 是真实光栅像素而非 bbox 面积，那么 @3–4 fps 时 HD4400 正在跑 **~23–30M px/s × 2–4 次 `InterlockedAnd/Or` = 50–120M atomics/s**——极可能已经顶满 HD4400 的 L3/UAV 原子吞吐，导致 `DrawInstanced` 内部被驱动隐式阻塞。**不拆开这两者，单纯降 CPU 调用开销可能拿不到预期收益。**
+
+#### 2. “代码重编译问题”辨析
+- **已确认修好的部分**：B2 查出的 `0x0049711c/24/2c/38` 未注册函数指针落入 `guest-fallback-interp` 且 COP1 全 `UNIMPLEMENTED`，在新日志里已归零（`guest-fallback-interp=0`、`COP1 UNIMPLEMENTED=0`），**不再是当前 2–5 FPS 的原因**。
+- **`[stall:diag]` 是误报，不是停摆证明**：
+  - `cur=0x00000000 (vtable=0x00000000)` 只是场景指针探针地址对 SCAJ_201.44 不匹配（一直读到 0）。
+  - 实际上 `kicks=239→602`、`presents=270` 都在持续推进，且 loading 段（`0x42e780/0x1dbdcc`，`eePc=0x1db394`）和游戏段（`0x3b2c00/0x3b2ef8/0x3b2ce8/0x3ac9d8/0x3b14f0`，`eePc=0x4e6e2c`）的函数指纹完全不同。`0x4e6e2c` / `0x3b2c00` 被采到，更符合 EE 95% 时间停在同步等待/提交入口的正常现象。
+- **2.3 万图元/帧算不算异常？**
+  - 对 PS2 3D 格斗游戏而言，60fps 下 **2.3 万三角形/帧 ≈ 1.38M tris/s**，处于**偏高但仍合理**的边界（典型 3D 格斗游戏单帧多在 5k–20k tris，含描边/阴影/粒子/多 pass 时可到 20k–30k）。
+  - **真正的红旗是 27× 的 `area` 过绘制**：必须核实 `area` 统计口径到底是 bbox 面积（会虚高 ~2–4×）还是真实光栅化像素，以及有没有发生“同帧重复踢出 2–3 次”的重编译/VIF1 状态机 bug。当前日志 `presents=270` vs `kicks=602`（平均 **2.23 kicks/present**），需要结合单帧 prim hash 与 PCSX2 同场景 GS dump 对比才能最终排除。
+
+#### 3. 为什么出现唯一一次 `FPS: 2`？
+`kicks=489, vsyncTick=763` 处的 `FPS: 2`（`ee_ms=651.08ms`、`gs_ms=0.00`、`present_ms=2.63`）**大概率不是 `[fxc]` 兜底合成导致的**：
+- `[fxc] classicFrames=553 fxFlag=0 prevOk=0 rgbaOk=553 composited=0` 说明 `fxFlag=0`、`composited=0`，这个计数器是逐帧被动累加的，并没有在该帧触发合成。
+- `ee_ms=651ms` 恰好接近常规稳态 `~300ms` 的 **2 倍**，同时全局帧时间本来就有尖刺（`p99=536.1ms, max=672.8ms`）。更可能是某帧图元数翻倍（特效/镜头切换）或一次 Windows/HD4400 驱动调度卡顿，把原本 `300ms` 的帧拉到了 `651ms`。
+
+---
+
+### 二、第 8 轮任务书（按 ROI 排序，可直接粘贴）
+
+#### R8-1（最高优先级 / 30 分钟内必做）：一次跑清“重编译重复发射 vs 真实负载”与“CPU 驱动墙 vs GPU 原子墙”
+- **目标文件/函数**：`PS2Recomp\ps2xRuntime\...\ps2_dx11_gs_backend.cpp`（`SubmitRun` / `gpuDraw` / `stats` 打印处）；可选对比 `recomp_source\sub_004E6E10_0x4e6e10.cpp`、`sub_003B2C00_0x3b2c00.cpp`。
+- **改法要点**：
+  1. 新增诊断开关 `PS2X_DX11_NULL_PS=1`：在 PS 入口（做任何 UAV `readPsm/writePsm/Interlocked` 之前）直接 `return`（或绑定 1×1 scissor）。对比 `draw cycRate` 是否从 `659ms/s` 暴跌：暴跌 → HD4400 UAV 原子是真瓶颈；不变 → 纯 CPU `DrawInstanced` 驱动调用瓶颈。
+  2. 新增每 present 统计：打印 `primsPerPresent`、`drawsPerPresent`、`bboxArea` vs `triArea`（确认 27× 口径）、以及连续 10 帧前 64 个 prim 的 CRC/hash（判定帧间是否完全重复发射）。
+  3. 用 PCSX2（或同源软件 GS dump）抓 SCAJ_201.44 相同战斗开场 1 帧，对比三角形总数与屏幕过绘制倍数；若本地 `primsPerPresent` 显著大于 PCSX2（如 >1.5×），再顺着 `0x4e6e2c` / `0x3b2c00` 查双缓冲翻转与 kick 计数逻辑。
+- **验收指标**：拿到 3 个硬数字——(a) `NULL_PS=1` 下的 `draw cycRate`；(b) 同场景 `primsPerPresent` vs PCSX2；(c) 10 帧 prim hash 重复率。
+- **风险/回退开关**：纯观测开关（默认 `0`），零行为变更。
+
+#### R8-2（核心提速 / 目标把 2.3 万 Draw 压到数百–数千）：两条路线按 R8-1 结果选一
+- **路线 A（推荐中长期根本解）：常见三角形走 DX11 硬件光栅 fast-path（RT + DSV）**
+  - **目标文件/函数**：`ps2_dx11_gs_backend.cpp` 新增 `hwDrawRun()` fast-path（与现有 UAV GS-in-PS 并存）。
+  - **改法要点**：本游戏 **99.96%** 是三角形（`tr=8,323,344` vs `sp=3,162`）。HD4400 没有 ROV，继续在 PS 里用 UAV `InterlockedAnd/Or` 模拟光栅化相当于放弃了 GPU 全部固定功能管线（光栅器、Hi-Z、Blend、ROP）。可只把最常见的同状态三角形 run 改写成标准 `R8G8B8A8_UNORM` RenderTarget + `D32_FLOAT/D24_UNORM_S8_UINT` DepthStencilView，用 `DrawInstanced(4, N)` 或直接展开三角形 list **1 次 Draw 画完整个 ~39.6 图元 run**（23,000 draws/帧 → **~580 draws/帧**），仅在发生 VRAM 回读/纹理覆盖/CLUT 更新/特殊 alpha 格式时 sync 回 4MB VRAM 并回退旧 UAV 路径。
+  - **验收指标**：`gpuDraws/frame` 降到 `<1500`，稳态 FPS 目标 **15–30+**（受限于剩余 VU1/EE 成本）。
+  - **风险/回退开关**：开关 `PS2X_DX11_HW_RT=0/1`（默认 `0`），逐状态白名单放行；须保留 `PS2X_GS_COMPARE=1` 校验画面。
+- **路线 B（若 R8-1 显示先不动架构、只想最快验证安全提速）：像素级严格不相交合批**
+  - **目标文件/函数**：`ps2_dx11_gs_backend.cpp` 的 `SubmitRun` bbox 重叠判定逻辑。
+  - **改法要点**：把闭区间 bbox 重叠替换为“先 bbox 粗筛，重叠时再做 **半开 top-left 填充规则下的精确三角形/屏幕 16×16 tile 位图相交判定**”（与 PS 光栅规则一致）。相邻共边三角形像素交集为 0，可安全并入同一 `DrawInstanced(4, N)`，不破坏任何先后顺序语义。**禁止**在 HD4400 上写 PS 内部 UAV spinlock（极易 TDR 超时/死锁）。
+  - **验收指标**：`avgBatch` 从 `1.044` 显著提升（目标 `≥3–8`），`ovl` 占比大幅下降，`submit_ms/prim` 同步下降。
+  - **风险/回退开关**：`PS2X_DX11_EXACT_OVL=0/1`（默认 `0`）。局限：同 run 内若本来就是多层前后重叠模型，收益会被压低。
+
+#### R8-3（低风险收尾 / 补完第 7 轮未验证项）
+- **目标文件/函数**：`ps2_dx11_gs_backend.cpp` + 启动脚本。
+- **改法要点**：
+  1. 单独 A/B 验证已实现但被取消未跑完的 `PS2X_DX11_DYNAMIC_RING=1`（看能否把 `upd=119ms/s` 明显压低）和 `PS2X_DX11_SKIP_VK=1`（省 2C4T 上的 Vulkan 初始化/后台内存开销）。
+  2. 检查 `PS2X_DX11_SKIP_EMPTY` 的其余位（当前 `0x4` 只跳过退化三角形，仅 `0.30%`）：确认是否能安全跳过视口/scissor 完全裁空的图元。
+  3. 顺手修 Critic 记下的 2 个低风险缺陷：`fill-fail` 分支 `abortAt` → `runFailFirst_`；legacy 路径把 `g_slotBase` 归零。
+- **验收指标**：`DYNAMIC_RING=1` 对比 `upd cycRate` 下降且无画面回归、`dynMapFail=0`、`slotFail=0`。
+- **风险/回退开关**：各环境变量保持独立 A/B，禁止一次全开无对照。
+
+#### R8-4（延后项 — 本轮不做）
+- **VU1 / `vfunc` 热点（undo log / upper interp）**：按 `~6000 calls/frame × 2–5µs` 估，目前只占 **~12–30ms/frame**（当前 300ms 帧的 **4%–10%**）。等 GS 提交墙拆到 `<30–50ms/frame` 之后再动。
+- **D3D11 Deferred Contexts**：2 核 Haswell + Intel DX11 驱动下，deferred context 往往在主线程回放时仍串行并增加额外录制成本，ROI 远低于降 Draw 次数。
+
+---
+
+### 三、不确定项与验证步骤
+
+1. **最大不确定项**：`draw cycRate = 659ms/s` 中，CPU D3D11 驱动调用占比与 HD4400 UAV 原子背压占比各是多少？→ 靠 **R8-1 的 `PS2X_DX11_NULL_PS=1`** 一次跑出结果。
+2. **重编译是否仍在重复出图元？** 现有日志只能证明 B2 补完后 `guest-fallback-interp=0` 且场景在正常推进，不能排除游戏逻辑层或 VIF1 层存在 2–3× 重复发射。→ 靠 **R8-1 的 prim hash + `primsPerPresent` 对比 PCSX2 同场景 dump**。
+3. **27× `area` 过绘制是真实光栅像素还是 bbox 口径？** 若代码里累加的是 `(xmax-xmin)*(ymax-ymin)`，实际填充率会明显低于 775 万 px/present。→ 靠 **R8-1 拆开打印 `bboxArea` 与 `triArea`**。
+4. **单次 2 FPS 尖刺定位**：给 `[prof]` 增加 `ee_ms > 500ms` 触发的当帧快照（打印该帧 `prims`、`draws`、`push`、`binds`、`area`），即可一眼区分是“瞬间重帧”还是“驱动抖动”。
+HTTP 状态: 200
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Hydrogen
+会话坐标: conversationId=c_6a0c3bd8f5592299 requestId=r_806f59910d9f7c29 responseId=rc_4c6e7e99a7aa81cc
+生成遥测: 出 3.3K tok · 解码 214.9 t/s (峰值 277) · 端到端 72.1 t/s · 首字 27.3s · 总 46.0s
+
+===== END FILE =====
+===== FILE: agx_reply_round8b_neon.md | Size=6631 | Hash=A10D2A7FF706 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=http | Agent=FEATURE_MODE_REMY
+[Agent 状态] 调整 GPU 性能评估与渲染策略
+[Agent 状态] 设计区分驱动与原子吞吐的观测实验
+[思考] 分析DX11日志中的像素面积累加数据
+模型输出:
+### 1) 对“HD4400 UAV 原子墙”的修正与最小观测实验
+
+**判断修正**：`area = 2,091,779,745` 是 bbox 像素面积 `(bx1-bx0+1)*(by1-by0+1)`。按 `8,323,344 tri + 3,162 sprite`（约 832.65 万图元）计算，**平均每图元 bbox 约 251 px**；细长三角形、斜切面片和 UI 大三角的 bbox 通常比真实光栅覆盖高估 **2×–10×**。因此，“真实 UAV 原子写入达到 20.9 亿次”的旧结论不成立。瓶颈现在有两个同等嫌疑：
+- **GPU 端**：bbox 内边函数剔除造成的大量线程空转、纹理采样/像素着色开销，以及真实覆盖像素（可能为数亿量级）上的 UAV 原子竞争与 overdraw。
+- **CPU/驱动端**：832 万级图元带来的 `Draw`/`Dispatch` 提交、常量上传与 DX11 状态校验成本。
+
+**最小改动观测实验**（不改渲染结果，新增一个环境变量开关 `PS2X_DX11_PERF_PROBE=0|1|2`，配合 `D3D11_QUERY_TIMESTAMP` 测单帧耗时）：
+- `=0`（baseline）：正常渲染。
+- `=1`（剥离着色/原子）：保留全部 CPU 提交流程与状态绑定，在 `ps`/`cs` 顶部用 `cbuffer` 分支提前 `return`（跳过纹理采样与 `Interlocked*` UAV 写），仅可选累加过边函数的真实覆盖像素 `coveredPx`。
+- `=2`（剥离驱动提交）：保留前端图元解包、bbox 计算与常量准备，直接 skip `Draw`/`Dispatch` 调用。
+
+**读数判据**（固定场景、取稳定帧均值）：
+- `T(0) - T(1)` 占比最大（如 >60%）：主瓶颈在 **GPU 像素着色 / 采样 / UAV 原子**（优先推 R8-2）。
+- `T(1) - T(2)` 占比最大：主瓶颈在 **DX11 驱动提交与状态校验**（优先推合批）。
+- `T(2)` 本身占比最大：主瓶颈在 **CPU 前端 GS 解包与同步**。
+- 辅助看 `coveredPx / area`：若 `< 0.3`，说明 bbox 空转严重；若 `> 0.6` 且 `T(0) - T(1)` 高，才实锤真实像素/原子过载。
+
+### 2) R8-2 路线 A（硬件 RT+DSV）最小里程碑、同步边界与放行白名单
+
+本游戏 **99.96% 是带 UV 纹理的三角形**（8,323,344 vs 3,162 sprite），纯无纹理 fast-path 收益几乎为零；但首版直接全量接管所有 GS 特效风险极高。
+
+**第一步最小可交付里程碑（M1）**：
+在 `PS2X_DX11_HW_RT=0|1` 开关下，打通**“VRAM 纹理缓存 + 硬件 RTV/DSV 直绘 + 显式同步屏障”**闭环，**只接管白名单内、无反馈环的带 UV 纹理三角形**，其余图元自动 flush 后回退 UAV 路径，1–2 天内完成同场景 A/B 性能与截屏 diff。
+
+**PSM / swizzle / CLUT / VRAM 与 RT 的转换同步边界**：
+按 VRAM 页（或 `FBP`/`ZBP` 区间）维护单写者归属状态（`OWNER_VRAM` / `OWNER_HW_RT` + `dirty`）：
+- **上行（VRAM → SRV 纹理）**：以 `(TBP, TBW, PSM, CPSM, CBP, CSA)` 做键缓存解 swizzle / CLUT 后的标准 DX11 纹理；仅在对应 VRAM 页被 GS 写入或 `CBP` 哈希变化时失效重建。
+- **下行（HW RT → VRAM）**：硬件直绘期间**不逐图元回写**，仅将 `(FBP, ZBP)` 标为 `DIRTY_ON_GPU`；只在以下 **3 类同步屏障**触发 `RT → VRAM` 编码回写：
+  1. 下一图元 **fallback 回 UAV 路径**且读写该 `FBP`/`ZBP`；
+  2. **采样纹理区域与当前 `FBP` 重叠**（渲染到纹理 / 自反馈）；
+  3. **Host 读取 / `TRX` 传出 / 切换 `FBP`/`ZBP` / 帧末 `Present`**。
+
+**阶段拆分**：
+- **Phase 0（0.5 天）**：搭好 `RTV/DSV`、`PS2X_DX11_HW_RT` 开关与上述 3 类同步屏障框架（先验证切回与 `Present` 不崩）。
+- **Phase 1（1 天，即 M1）**：放开第一阶段白名单，复用纹理缓存（优先 `PSMCT32/16` 与 `PSMT8/4` CLUT）跑通 A/B 帧耗与 pixel diff。
+- **Phase 2（后续迭代）**：按命中率再逐项放开复杂 Alpha、特殊 `ATST/AFAIL`、雾效与自反馈拷贝。
+
+**第一阶段放行白名单**（必须全部满足，否则 flush 回 UAV）：
+1. 图元为三角形类（`TRIANGLE`/`TRISTRIP`/`TRIFAN`）且带常规 UV/ST。
+2. `FBP`/`ZBP` 为常规格式（如 `PSMCT32`/`24`/`16`），且**当前采样纹理不与 `FBP`/`ZBP` 重叠**。
+3. 混合可直映 `ID3D11BlendState`（`ABE=0` 或标准线性混合），排除 `FBA`、`PABE` 及特殊饱和/反相。
+4. `ALPHA TEST` 关闭或为简单 `discard` 比较（排除 `AFAIL` 只写 Z / 只写 RGB 的半更新）。
+5. 纹理 `PSM` 在已支持解码集内，无未处理的特殊 `CLUT` 映射。
+6. `SCISSOR` 可直映 `RSSetScissorRects`，且未开启首版未接管的像素后处理（如复杂 `DTHE`/`COLCLAMP`/`FOG`）。
+
+### 3) 除合批外的低风险“免画/削减”规则（不动架构）
+
+| 规则 | 触发条件（注意副作用） | 验证方式 |
+| --- | --- | --- |
+| **Scissor 剔除** | 图元 bbox（外扩 1px 安全余量）与 `SCISSOR` 无交集；或 `SCISSOR` 矩形无效（`x0 > x1` / `y0 > y1`） | 记录 `culled_scissor`，A/B 截屏 `max_abs_diff == 0` |
+| **退化/零面积剔除** | 屏幕空间定点（1/16px）后叉积 `area2 == 0` 或任意两顶点重合（非线/点） | 记录 `culled_degen` 与占比，固定场景截屏 diff 为 0 |
+| **`ATST=NEVER` 免画** | `ATE=1 && ATST=NEVER && AFAIL=KEEP`（不写颜色也不写深度） | 记录 `culled_atst_never`，截屏 diff 为 0 |
+| **全掩蔽免画** | `FBMSK` 全屏蔽（RGB/A 均不写）且 `ZMSK=1`（或 `ZTST=NEVER`） | 记录 `culled_masked`，A/B 截屏 bit-exact |
+| **纯透明 `Alpha=0` 免画** | `ABE=1` 且混合结果为纯 `Cd`（源系数依赖 `A=0`），**同时**确认不更新深度（`ZMSK=1` 或不改变 Z） | 记录 `culled_alpha0`，重点抽查阴影、遮罩与淡出转场帧 |
+| **冗余状态去重** | 与上条 `(TEX0, CLUT, ALPHA, TEST, SCISSOR, ZBUF, FRAME)` 全等时跳过查表、重绑与常量上传 | 统计 `skipped_state` 与 CPU 耗时，截屏 diff 为 0 |
+
+落地顺序建议先开 `PS2X_DX11_PERF_PROBE` 与前 5 条免画规则拿基线，再启动 R8-2 Phase 0/1 做 A/B。
+HTTP 状态: 200
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Hydrogen
+会话坐标: conversationId=c_56523c0ad76772c8 requestId=r_379d8b08db98f0a2 responseId=rc_6a6b1da8b7174f8e
+生成遥测: 出 1.7K tok · 解码 141.6 t/s (峰值 241) · 端到端 50.2 t/s · 首字 20.6s · 总 33.1s
+
+===== END FILE =====
+===== FILE: agx_reply_round9_code_cont.md | Size=6895 | Hash=3E3065D21E5B =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 继续输出疑似 Bug 排查表及任务规划
+[Agent 状态] 续写源码排查表与代理分工
+[思考] 规划您的后续研究步骤
+模型输出:
+*(接「三、疑似 Bug 与热点源码排查表」第 4 行)*
+
+| 文件 :: 函数 / 符号 | 现象 / 怀疑模式 | 验证方法 / 源码 grep 判据 | 优先级 |
+| :--- | :--- | :--- | :---: |
+| `src\lib\gs\gs_frontend.cpp` :: `SubmitRun` / `RunPrim` / `[gsq2]` | 不确定 2.3–3.1 万图元/帧是否含重复提交或未剔除废图元 | 入口加 `PS2X_GS_AUDIT=1` 统计单帧图元完全重复哈希率、屏幕外占比、零面积占比、正反绕序比 | **P0** |
+| `src\lib\vu\vu1_func.inc` :: `PS2X_VU1_FUNC` / `1ee0,2440,2900,00a8` / `XGKICK` / `ITOP` / `t_seq` | 5,940 次 VU1/帧、仅 5.19 prims/次；怀疑 AVX2 裁剪标志（`CLIP`/`MAC`）或 `XGKICK`/`ITOP` 双缓冲翻转异常 | 统计单帧 `(entryPc, itop, outPrims)` 分布，查 0 图元空转率与同址重复踢出；对照标量与 AVX2 裁剪输出 | **P1** |
+| `src\lib\ps2_memory.cpp` :: VIF1 DMA tag 解析 / `vif1_fence` / `[wait]` | 怀疑 DMA `CALL`/`RET`/`NEXT` 重复执行或无效同步 | 查单帧 VIF1 DMA chain 总字节与 tag 循环次数，确认无同一 packet 二次入队 | **P1** |
+| `recomp_source\sub_004E6E10_0x4e6e10.cpp`（`0x4e6e2c`）& `sub_003B2C00_0x3b2c00.cpp` | `[stall:diag]` 反复采到 `0x4e6e2c` 与 `0x3b2c00` 组；怀疑异常重试或视锥剔除分支损坏 | 查 `0x4e6e2c` 是否为正常 DMA/GS 同步等待；查 `0x3b2c00` 浮点比较/裁剪跳转是否正常 | **P2** |
+| `src\lib\ps2_runtime.cpp` & `[stall:diag]` 定义处 & `register_functions.cpp` | `[stall:diag] cur=0` 误报；确认无隐式未注册/COP1 静默跳过 | grep `Same scene for` 核对 `cur` 地址来源；grep `UNIMPLEMENTED`/`fallback` 确认无漏打日志分支 | **P2** |
+
+---
+
+### 四、6 个子代理分工（严格无写入冲突）
+
+- **B1（DX11 GS 核心）**｜只读：`gs_frontend.cpp`｜独占写：`src\lib\gs\ps2_dx11_gs_backend.cpp`（及 DX11 shader/头）
+  - 交付：① `PS2X_DX11_NULL_PS=1` + `area/fb9` 口径核对；② 删 `slotCb` 改 512 项静态实例 VB + `StartInstanceLocation` + 修 Critic 2 遗留缺陷；③ **`PS2X_DX11_HW_RT=1` 硬件 RTV+DSV 快路径**（保留 4MB VRAM SRV 采样）。
+  - 验收：`upd ≤ 25 ms/s`；`HW_RT=1` 下 `avgBatch ≥ 25`、`gpuDraws/帧 ≤ 1000`、`submit_ms ≤ 300 ms/窗`、`PS2X_GS_COMPARE=1` 通过。
+- **B2（GS 负载真伪审计）**｜只读：`ps2_dx11_gs_backend.cpp`、`vu1_func.inc`｜独占写：`src\lib\gs\gs_frontend.cpp`
+  - 交付：`PS2X_GS_AUDIT=1` 单帧指纹（重复哈希率、屏幕外/零面积/绕序比、Top-3 pass 分布）+ 负载真伪报告。
+  - 验收：量化判定：同帧重复率 <5% 则排除重复提交，否则定位具体 pass/prim。
+- **B3（VU1 引擎审计）**｜只读：`gs_frontend.cpp`、`ps2_memory.cpp`｜独占写：`src\lib\vu\vu1_func.inc`
+  - 交付：审计 `1ee0/2440/2900/00a8` AVX2 裁剪与 `XGKICK`/`ITOP`；输出 5,940 次/帧 `entryPc` 直方图；备好 `PS2X_VU1_LAZY_UNDO`。
+  - 验收：标量 vs AVX2 裁剪 0 差异；无同址重复 `XGKICK`；查清空转调用占比。
+- **B4（EE/DMA/Stall 审计）**｜只读：`recomp_source\sub_003B2C00*`、`sub_004E6E10*`、`register_functions.cpp`｜独占写：`src\lib\ps2_memory.cpp`、`src\lib\ps2_runtime.cpp`、`[stall:diag]` 所在文件
+  - 交付：查清 `0x4e6e2c`/`0x3b2c00` 与 VIF1 DMA tag 链；确认无静默 COP1 回退；修正 `[stall:diag] cur=0` 误报。
+  - 验收：战斗中 `stall:diag` 不再误报；出具 DMA 无重复消费证明（若真发现重编译 bug 再报总控改 `recomp_source`）。
+- **B5（无 PCSX2 压测与回归）**｜只读：全仓日志/开关｜独占写：`tools\`（`capture_game.ps1` 及解析脚本）
+  - 交付：同场景配对 A/B 自动化矩阵（基线 / `NULL_PS` / `GS_AUDIT` / `CPU光栅30s` / `R8-3` / `HW_RT=1` / `COMPARE`）。
+  - 验收：单表输出 FPS、`submit_ms`、`draw/upd cycRate`、`avgBatch`、`prims/frame`、`COMPARE` 误差。
+- **Critic（红队审查）**｜**全仓只读（零写入）**
+  - 交付：审核根因证据闭环；红队审计 B1 `HW_RT` 脏同步边界（FB/Tex 地址重叠、Z32 精度、DATE/Alpha 回退）与实例 VB 越界；审计 B5 A/B 严谨度，出具 PASS/FAIL 门禁。
+
+---
+
+### 五、第 8 轮任务书增补条目与无 PCSX2 最小验证路径
+
+- **阶段 1（30–45 分钟定性，B1–B5 并行）**：
+  1. **R8-1a（B1+B5）**：跑 30s `PS2X_DX11_NULL_PS=1`，直接拆出 `draw=659 ms/s` 中 CPU 驱动税 vs GPU UAV 原子阻塞比例。
+  2. **R8-1b（B2+B5，替代 PCSX2）**：跑 30s `PS2X_GS_AUDIT=1` + 30s `PS2X_GS_DX11=0`（CPU 光栅对照）：同帧重复率 >15% 或屏幕外/异常绕序 >30% 即坐实代码放大 bug，立即转 B3/B4 修 `vu1_func.inc`/`ps2_memory.cpp`/`sub_003B2C00`；并用 CPU 光栅 `[prof]` 的真实 `prims/pixels` 与 DX11 `gpuPrims/area` 对账。
+  3. **R8-1c（B3+B4）**：同步完成 `vfunc` 分布、`0x4e6e2c`/`0x3b2c00`、`[stall:diag]` 源码核查。
+- **阶段 2（性能破墙，B1 主攻 + B5 验收 + Critic 门禁）**：
+  - **R8-3（B1）**：去 `slotCb` + 修 2 缺陷 + 补完 `SKIP_EMPTY` 全掩码 / `DYNAMIC_RING=1` / `SKIP_VK=1` 配对 A/B。
+  - **R8-2（B1）**：落地 `PS2X_DX11_HW_RT=1` 硬件 RTV+DSV 快路径，目标战斗帧率 **18–30 FPS**（触及第 2 墙）。
+  - **R8-4（B3/B4，条件触发）**：清 `[stall:diag]` 误报；若有放大 bug 当轮修；否则待 R8-2 破墙后再由 B3 上 `PS2X_VU1_LAZY_UNDO`。
+
+---
+
+### 六、不确定项（子代理源码核对清单）
+
+1. **`ps2_dx11_gs_backend.cpp` :: `area` & `fb9*`**：核对 `area` 为 bbox 还是真实面积、`skipEmptyMask=0x4` 是否屏蔽其余 3 类计数。
+2. **`ps2_dx11_gs_backend.cpp` :: `slotCb`**：确认子批循环内每批 `Map(WRITE_DISCARD)` 及改 `StartInstanceLocation` 实例 VB 的可行性。
+3. **`vu1_func.inc` :: `1ee0/2440/2900/00a8`**：核对 AVX2 与标量 `CLIP`/`MAC` 位掩码一致、无同址重复 `XGKICK`。
+4. **`ps2_memory.cpp` & `sub_004E6E10`（`0x4e6e2c`）**：确认 `0x4e6e2c` 为正常等待且 VIF1 DMA `CALL/RET/NEXT` 无重复消费。
+5. **`[stall:diag]` :: `cur`**：确认是否沿用了《捉猴啦 3》硬编码场景偏移。
+WebChannel 会话已建立并关闭 (SID=go7EUo...iVlA)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_143b3adadaa3b5ee responseId=rc_d51b6e8972d4d098
+生成遥测: 出 2.0K tok · 解码 138.8 t/s (峰值 181) · 端到端 50.6 t/s · 首字 16.8s · 总 35.2s
+
+===== END FILE =====
+===== FILE: agx_reply_round9_code_final.md | Size=12229 | Hash=EAE77A106E5B =====
+# Gemini 4 Neon 源码级根因分析（webchannel，实际响应模型: 4 Neon，conversationId=c_c1382c99a12ea545）
+
+## 第一段（requestId=r_1fc78fda0866c77b）
+
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 梳理渲染性能瓶颈并规划修复代理分工
+[Agent 状态] 执行源码级根因诊断与任务分派
+[思考] 规划红蓝对抗智能体架构分析方案
+模型输出:
+### 一、结论
+
+**当前 2–5 FPS 的主因已确定在 DX11 GS 提交与光栅链路（`SubmitRun` 占帧时间 86–93%，~256–275 ms/帧），而非 EE 死循环；真正尚未闭环的只有两件事：**
+1. `cycRate.draw = 659 ms/s` 里，**CPU 驱动提交税**与 **HD4400 UAV 原子/屏障阻塞**各占几成；
+2. 每帧 **2.3–3.1 万图元 / ~5,940 次 VU1 调用 / 27× 面积**，究竟是游戏真实负载，还是 **DMA 链重复提交 / VU1 裁剪标志失效**把负载放大了 2–3×。
+
+在没有 PCSX2 的条件下，无需盲猜，用本机源码审计 + 4 个轻量化诊断开关即可在 1 小时内彻底钉死根因，并同步推进 R8-2 硬件光栅快路径。
+
+---
+
+### 二、源码级根因链（严格区分事实与假设）
+
+```text
+[EE 主线程 ~13-15ms/帧]  ──►  [VIF1/DMA 入队]  ──►  [VIF1 Worker ~285-305ms/帧]
+  recomp_source\                  ps2_memory.cpp          ├─ VU1 vfunc + 解包: ~25-31ms/帧 (vu1_func.inc)
+  sub_003B2C00 / 004E6E10         (DMA tag/fence)         └─ GS SubmitRun: ~256-275ms/帧
+  95%时间阻塞在 vif1_fence                                    ├─ gs_frontend.cpp::SubmitRun / RunPrim
+  (非死循环，等Worker腾队列)                                  └─ ps2_dx11_gs_backend.cpp
+                                                                  ├─ upd: 119ms/s (slotCb 797万次 Map/Unmap)
+                                                                  └─ draw: 659ms/s (797万次 DrawInstanced(4,1) + PS UAV原子)
+```
+
+- **已确定事实（日志闭环）**：
+  1. **逐图元 Draw 墙**：`ps2_dx11_gs_backend.cpp` 的 bbox 闭区间不相交合批在 `TRISTRIP`（相邻三角形共边）上必然失效，`ovl=7,744,867`（占 97%），`avgBatch=1.044`，21 万个 run 仍被打散成 **797 万次 `DrawInstanced(4,1)`**。
+  2. **`slotCb` 高频 Map 税**：`runBatch=1` 虽把 `primsBuf` 降为每 run 上传一次，但 `avgBatch=1.044` 使 `slotCb`（`b0 g_slotBase`）仍随每个子批 `Map(WRITE_DISCARD)/Unmap` ~797 万次，吃掉 `upd=119 ms/s`。
+  3. **B2 重编译漏注册已清零**：`register_functions.cpp` 与 `ps2_runtime.cpp` 修复后 `guest-fallback-interp=0`、`COP1 UNIMPLEMENTED=0`。
+  4. **第 2 堵墙位置明确**：`vif1_worker_busy - submit_ms ≈ 25–31 ms/帧`（`vu1_func.inc` + VIF1 解包），EE 自身仅 `~13–15 ms/帧`。
+- **待代码验证假设**：
+  1. `draw=659 ms/s`（9.78 µs/draw）中，HD4400 对同一 4MB `RWByteAddressBuffer` 做 ~2,500 万次 `InterlockedAnd/Or`/帧 + UAV 屏障造成的 GPU ring buffer 反压阻塞占比未知。
+  2. `vu1_func.inc`（`1ee0/2440/2900/00a8`）或 `ps2_memory.cpp`（VIF1 DMA tag）是否存在重复踢出 / 裁剪失效，放大了图元与 VU1 调用数。
+  3. `[stall:diag]` 的 `cur=0` 疑似沿用了《捉猴啦 3》的硬编码场景地址；`area=775 万 px/帧` 疑似按 bbox 面积累加而非真实像素面积。
+
+---
+
+### 三、疑似 Bug 与热点源码排查表
+
+*(注：行号需子代理在本地仓 `grep` 定位，下表给出精确文件与符号)*
+
+| 文件 :: 函数 / 符号 | 现象 / 怀疑模式 | 验证方法 / 源码 grep 判据 | 优先级 |
+| :--- | :--- | :--- | :---: |
+| `src\lib\gs\ps2_dx11_gs_backend.cpp` :: `SubmitRun` / `runBatch_` / `ovl` 判定 / `DrawInstanced` | 闭区间 bbox 重叠导致 `avgBatch=1.044`，每帧 2.5–3 万次 Draw + UAV 原子风暴 | 加 `PS2X_DX11_NULL_PS=1` 拆分 CPU 提交税 vs GPU UAV 阻塞；实现硬件 RTV+DSV 快路径 | **P0** |
+| `src\lib\gs\ps2_dx11_gs_backend.cpp` :: `slotCb` / `g_slotBase` / `Map(WRITE_DISCARD)` | 每子批更新 cbuffer 导致 `upd=119 ms/s`；且遗留 `runFailFirst_` 与 legacy 未归零缺陷 | grep `slotCb` 确认是否在子批循环内 `Map/Unmap`；改静态 512 项实例 VB + `StartInstanceLocation` | **P0** |
+| `src\lib\gs\ps2_dx11_gs_backend.cpp` :: `fillPrimFields` / `skipEmptyMask` / `area` / `fb9*` | `fb9out/empty/bbox` 全 0 且 `area` 达 27× 屏幕 | 检查 `area` 是 `(x1-x0)*(y1-y0)` 还是三角形面积；确认 `skipEmptyMask=0x4` 是否屏蔽了其他 3 类计数 | **P1** |
+| `src\lib\gs\gs_frontend.cpp` :: `SubmitRun` / `RunPrim` / `[gsq2]` | 不确定 2.3–3.1 万图元/帧是否含重复提交或未剔除废图元 | 入口加 `PS2X_GS_AUDIT=1` 统计单帧图元完全重复率、屏幕外占比、零面积占比、正反绕序比
+WebChannel 会话已建立并关闭 (SID=WeAW2c...oAVA)
+执行阶段: ROUTED -> STREAMING
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_1fc78fda0866c77b responseId=rc_3faf7f8e863e709c
+生成遥测: 出 1.2K tok · 解码 102.6 t/s (峰值 128) · 端到端 24.3 t/s · 首字 34.3s · 总 47.4s
+
+
+## 续段（requestId=r_143b3adadaa3b5ee）
+
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 继续输出疑似 Bug 排查表及任务规划
+[Agent 状态] 续写源码排查表与代理分工
+[思考] 规划您的后续研究步骤
+模型输出:
+*(接「三、疑似 Bug 与热点源码排查表」第 4 行)*
+
+| 文件 :: 函数 / 符号 | 现象 / 怀疑模式 | 验证方法 / 源码 grep 判据 | 优先级 |
+| :--- | :--- | :--- | :---: |
+| `src\lib\gs\gs_frontend.cpp` :: `SubmitRun` / `RunPrim` / `[gsq2]` | 不确定 2.3–3.1 万图元/帧是否含重复提交或未剔除废图元 | 入口加 `PS2X_GS_AUDIT=1` 统计单帧图元完全重复哈希率、屏幕外占比、零面积占比、正反绕序比 | **P0** |
+| `src\lib\vu\vu1_func.inc` :: `PS2X_VU1_FUNC` / `1ee0,2440,2900,00a8` / `XGKICK` / `ITOP` / `t_seq` | 5,940 次 VU1/帧、仅 5.19 prims/次；怀疑 AVX2 裁剪标志（`CLIP`/`MAC`）或 `XGKICK`/`ITOP` 双缓冲翻转异常 | 统计单帧 `(entryPc, itop, outPrims)` 分布，查 0 图元空转率与同址重复踢出；对照标量与 AVX2 裁剪输出 | **P1** |
+| `src\lib\ps2_memory.cpp` :: VIF1 DMA tag 解析 / `vif1_fence` / `[wait]` | 怀疑 DMA `CALL`/`RET`/`NEXT` 重复执行或无效同步 | 查单帧 VIF1 DMA chain 总字节与 tag 循环次数，确认无同一 packet 二次入队 | **P1** |
+| `recomp_source\sub_004E6E10_0x4e6e10.cpp`（`0x4e6e2c`）& `sub_003B2C00_0x3b2c00.cpp` | `[stall:diag]` 反复采到 `0x4e6e2c` 与 `0x3b2c00` 组；怀疑异常重试或视锥剔除分支损坏 | 查 `0x4e6e2c` 是否为正常 DMA/GS 同步等待；查 `0x3b2c00` 浮点比较/裁剪跳转是否正常 | **P2** |
+| `src\lib\ps2_runtime.cpp` & `[stall:diag]` 定义处 & `register_functions.cpp` | `[stall:diag] cur=0` 误报；确认无隐式未注册/COP1 静默跳过 | grep `Same scene for` 核对 `cur` 地址来源；grep `UNIMPLEMENTED`/`fallback` 确认无漏打日志分支 | **P2** |
+
+---
+
+### 四、6 个子代理分工（严格无写入冲突）
+
+- **B1（DX11 GS 核心）**｜只读：`gs_frontend.cpp`｜独占写：`src\lib\gs\ps2_dx11_gs_backend.cpp`（及 DX11 shader/头）
+  - 交付：① `PS2X_DX11_NULL_PS=1` + `area/fb9` 口径核对；② 删 `slotCb` 改 512 项静态实例 VB + `StartInstanceLocation` + 修 Critic 2 遗留缺陷；③ **`PS2X_DX11_HW_RT=1` 硬件 RTV+DSV 快路径**（保留 4MB VRAM SRV 采样）。
+  - 验收：`upd ≤ 25 ms/s`；`HW_RT=1` 下 `avgBatch ≥ 25`、`gpuDraws/帧 ≤ 1000`、`submit_ms ≤ 300 ms/窗`、`PS2X_GS_COMPARE=1` 通过。
+- **B2（GS 负载真伪审计）**｜只读：`ps2_dx11_gs_backend.cpp`、`vu1_func.inc`｜独占写：`src\lib\gs\gs_frontend.cpp`
+  - 交付：`PS2X_GS_AUDIT=1` 单帧指纹（重复哈希率、屏幕外/零面积/绕序比、Top-3 pass 分布）+ 负载真伪报告。
+  - 验收：量化判定：同帧重复率 <5% 则排除重复提交，否则定位具体 pass/prim。
+- **B3（VU1 引擎审计）**｜只读：`gs_frontend.cpp`、`ps2_memory.cpp`｜独占写：`src\lib\vu\vu1_func.inc`
+  - 交付：审计 `1ee0/2440/2900/00a8` AVX2 裁剪与 `XGKICK`/`ITOP`；输出 5,940 次/帧 `entryPc` 直方图；备好 `PS2X_VU1_LAZY_UNDO`。
+  - 验收：标量 vs AVX2 裁剪 0 差异；无同址重复 `XGKICK`；查清空转调用占比。
+- **B4（EE/DMA/Stall 审计）**｜只读：`recomp_source\sub_003B2C00*`、`sub_004E6E10*`、`register_functions.cpp`｜独占写：`src\lib\ps2_memory.cpp`、`src\lib\ps2_runtime.cpp`、`[stall:diag]` 所在文件
+  - 交付：查清 `0x4e6e2c`/`0x3b2c00` 与 VIF1 DMA tag 链；确认无静默 COP1 回退；修正 `[stall:diag] cur=0` 误报。
+  - 验收：战斗中 `stall:diag` 不再误报；出具 DMA 无重复消费证明（若真发现重编译 bug 再报总控改 `recomp_source`）。
+- **B5（无 PCSX2 压测与回归）**｜只读：全仓日志/开关｜独占写：`tools\`（`capture_game.ps1` 及解析脚本）
+  - 交付：同场景配对 A/B 自动化矩阵（基线 / `NULL_PS` / `GS_AUDIT` / `CPU光栅30s` / `R8-3` / `HW_RT=1` / `COMPARE`）。
+  - 验收：单表输出 FPS、`submit_ms`、`draw/upd cycRate`、`avgBatch`、`prims/frame`、`COMPARE` 误差。
+- **Critic（红队审查）**｜**全仓只读（零写入）**
+  - 交付：审核根因证据闭环；红队审计 B1 `HW_RT` 脏同步边界（FB/Tex 地址重叠、Z32 精度、DATE/Alpha 回退）与实例 VB 越界；审计 B5 A/B 严谨度，出具 PASS/FAIL 门禁。
+
+---
+
+### 五、第 8 轮任务书增补条目与无 PCSX2 最小验证路径
+
+- **阶段 1（30–45 分钟定性，B1–B5 并行）**：
+  1. **R8-1a（B1+B5）**：跑 30s `PS2X_DX11_NULL_PS=1`，直接拆出 `draw=659 ms/s` 中 CPU 驱动税 vs GPU UAV 原子阻塞比例。
+  2. **R8-1b（B2+B5，替代 PCSX2）**：跑 30s `PS2X_GS_AUDIT=1` + 30s `PS2X_GS_DX11=0`（CPU 光栅对照）：同帧重复率 >15% 或屏幕外/异常绕序 >30% 即坐实代码放大 bug，立即转 B3/B4 修 `vu1_func.inc`/`ps2_memory.cpp`/`sub_003B2C00`；并用 CPU 光栅 `[prof]` 的真实 `prims/pixels` 与 DX11 `gpuPrims/area` 对账。
+  3. **R8-1c（B3+B4）**：同步完成 `vfunc` 分布、`0x4e6e2c`/`0x3b2c00`、`[stall:diag]` 源码核查。
+- **阶段 2（性能破墙，B1 主攻 + B5 验收 + Critic 门禁）**：
+  - **R8-3（B1）**：去 `slotCb` + 修 2 缺陷 + 补完 `SKIP_EMPTY` 全掩码 / `DYNAMIC_RING=1` / `SKIP_VK=1` 配对 A/B。
+  - **R8-2（B1）**：落地 `PS2X_DX11_HW_RT=1` 硬件 RTV+DSV 快路径，目标战斗帧率 **18–30 FPS**（触及第 2 墙）。
+  - **R8-4（B3/B4，条件触发）**：清 `[stall:diag]` 误报；若有放大 bug 当轮修；否则待 R8-2 破墙后再由 B3 上 `PS2X_VU1_LAZY_UNDO`。
+
+---
+
+### 六、不确定项（子代理源码核对清单）
+
+1. **`ps2_dx11_gs_backend.cpp` :: `area` & `fb9*`**：核对 `area` 为 bbox 还是真实面积、`skipEmptyMask=0x4` 是否屏蔽其余 3 类计数。
+2. **`ps2_dx11_gs_backend.cpp` :: `slotCb`**：确认子批循环内每批 `Map(WRITE_DISCARD)` 及改 `StartInstanceLocation` 实例 VB 的可行性。
+3. **`vu1_func.inc` :: `1ee0/2440/2900/00a8`**：核对 AVX2 与标量 `CLIP`/`MAC` 位掩码一致、无同址重复 `XGKICK`。
+4. **`ps2_memory.cpp` & `sub_004E6E10`（`0x4e6e2c`）**：确认 `0x4e6e2c` 为正常等待且 VIF1 DMA `CALL/RET/NEXT` 无重复消费。
+5. **`[stall:diag]` :: `cur`**：确认是否沿用了《捉猴啦 3》硬编码场景偏移。
+WebChannel 会话已建立并关闭 (SID=go7EUo...iVlA)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_143b3adadaa3b5ee responseId=rc_d51b6e8972d4d098
+生成遥测: 出 2.0K tok · 解码 138.8 t/s (峰值 181) · 端到端 50.6 t/s · 首字 16.8s · 总 35.2s
+
+===== END FILE =====
+===== FILE: agx_reply_round9_code.md | Size=5119 | Hash=55D0AB8E7D57 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 梳理渲染性能瓶颈并规划修复代理分工
+[Agent 状态] 执行源码级根因诊断与任务分派
+[思考] 规划红蓝对抗智能体架构分析方案
+模型输出:
+### 一、结论
+
+**当前 2–5 FPS 的主因已确定在 DX11 GS 提交与光栅链路（`SubmitRun` 占帧时间 86–93%，~256–275 ms/帧），而非 EE 死循环；真正尚未闭环的只有两件事：**
+1. `cycRate.draw = 659 ms/s` 里，**CPU 驱动提交税**与 **HD4400 UAV 原子/屏障阻塞**各占几成；
+2. 每帧 **2.3–3.1 万图元 / ~5,940 次 VU1 调用 / 27× 面积**，究竟是游戏真实负载，还是 **DMA 链重复提交 / VU1 裁剪标志失效**把负载放大了 2–3×。
+
+在没有 PCSX2 的条件下，无需盲猜，用本机源码审计 + 4 个轻量化诊断开关即可在 1 小时内彻底钉死根因，并同步推进 R8-2 硬件光栅快路径。
+
+---
+
+### 二、源码级根因链（严格区分事实与假设）
+
+```text
+[EE 主线程 ~13-15ms/帧]  ──►  [VIF1/DMA 入队]  ──►  [VIF1 Worker ~285-305ms/帧]
+  recomp_source\                  ps2_memory.cpp          ├─ VU1 vfunc + 解包: ~25-31ms/帧 (vu1_func.inc)
+  sub_003B2C00 / 004E6E10         (DMA tag/fence)         └─ GS SubmitRun: ~256-275ms/帧
+  95%时间阻塞在 vif1_fence                                    ├─ gs_frontend.cpp::SubmitRun / RunPrim
+  (非死循环，等Worker腾队列)                                  └─ ps2_dx11_gs_backend.cpp
+                                                                  ├─ upd: 119ms/s (slotCb 797万次 Map/Unmap)
+                                                                  └─ draw: 659ms/s (797万次 DrawInstanced(4,1) + PS UAV原子)
+```
+
+- **已确定事实（日志闭环）**：
+  1. **逐图元 Draw 墙**：`ps2_dx11_gs_backend.cpp` 的 bbox 闭区间不相交合批在 `TRISTRIP`（相邻三角形共边）上必然失效，`ovl=7,744,867`（占 97%），`avgBatch=1.044`，21 万个 run 仍被打散成 **797 万次 `DrawInstanced(4,1)`**。
+  2. **`slotCb` 高频 Map 税**：`runBatch=1` 虽把 `primsBuf` 降为每 run 上传一次，但 `avgBatch=1.044` 使 `slotCb`（`b0 g_slotBase`）仍随每个子批 `Map(WRITE_DISCARD)/Unmap` ~797 万次，吃掉 `upd=119 ms/s`。
+  3. **B2 重编译漏注册已清零**：`register_functions.cpp` 与 `ps2_runtime.cpp` 修复后 `guest-fallback-interp=0`、`COP1 UNIMPLEMENTED=0`。
+  4. **第 2 堵墙位置明确**：`vif1_worker_busy - submit_ms ≈ 25–31 ms/帧`（`vu1_func.inc` + VIF1 解包），EE 自身仅 `~13–15 ms/帧`。
+- **待代码验证假设**：
+  1. `draw=659 ms/s`（9.78 µs/draw）中，HD4400 对同一 4MB `RWByteAddressBuffer` 做 ~2,500 万次 `InterlockedAnd/Or`/帧 + UAV 屏障造成的 GPU ring buffer 反压阻塞占比未知。
+  2. `vu1_func.inc`（`1ee0/2440/2900/00a8`）或 `ps2_memory.cpp`（VIF1 DMA tag）是否存在重复踢出 / 裁剪失效，放大了图元与 VU1 调用数。
+  3. `[stall:diag]` 的 `cur=0` 疑似沿用了《捉猴啦 3》的硬编码场景地址；`area=775 万 px/帧` 疑似按 bbox 面积累加而非真实像素面积。
+
+---
+
+### 三、疑似 Bug 与热点源码排查表
+
+*(注：行号需子代理在本地仓 `grep` 定位，下表给出精确文件与符号)*
+
+| 文件 :: 函数 / 符号 | 现象 / 怀疑模式 | 验证方法 / 源码 grep 判据 | 优先级 |
+| :--- | :--- | :--- | :---: |
+| `src\lib\gs\ps2_dx11_gs_backend.cpp` :: `SubmitRun` / `runBatch_` / `ovl` 判定 / `DrawInstanced` | 闭区间 bbox 重叠导致 `avgBatch=1.044`，每帧 2.5–3 万次 Draw + UAV 原子风暴 | 加 `PS2X_DX11_NULL_PS=1` 拆分 CPU 提交税 vs GPU UAV 阻塞；实现硬件 RTV+DSV 快路径 | **P0** |
+| `src\lib\gs\ps2_dx11_gs_backend.cpp` :: `slotCb` / `g_slotBase` / `Map(WRITE_DISCARD)` | 每子批更新 cbuffer 导致 `upd=119 ms/s`；且遗留 `runFailFirst_` 与 legacy 未归零缺陷 | grep `slotCb` 确认是否在子批循环内 `Map/Unmap`；改静态 512 项实例 VB + `StartInstanceLocation` | **P0** |
+| `src\lib\gs\ps2_dx11_gs_backend.cpp` :: `fillPrimFields` / `skipEmptyMask` / `area` / `fb9*` | `fb9out/empty/bbox` 全 0 且 `area` 达 27× 屏幕 | 检查 `area` 是 `(x1-x0)*(y1-y0)` 还是三角形面积；确认 `skipEmptyMask=0x4` 是否屏蔽了其他 3 类计数 | **P1** |
+| `src\lib\gs\gs_frontend.cpp` :: `SubmitRun` / `RunPrim` / `[gsq2]` | 不确定 2.3–3.1 万图元/帧是否含重复提交或未剔除废图元 | 入口加 `PS2X_GS_AUDIT=1` 统计单帧图元完全重复率、屏幕外占比、零面积占比、正反绕序比
+WebChannel 会话已建立并关闭 (SID=WeAW2c...oAVA)
+执行阶段: ROUTED -> STREAMING
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_1fc78fda0866c77b responseId=rc_3faf7f8e863e709c
+生成遥测: 出 1.2K tok · 解码 102.6 t/s (峰值 128) · 端到端 24.3 t/s · 首字 34.3s · 总 47.4s
+
+===== END FILE =====
+===== FILE: r10_b1_g1-s1_prompt.md | Size=9251 | Hash=F3E30F4E913D =====
+当前阶段/步骤：阶段3 - 子代理#B1 - 第1步（通道连通/身份自检 + 范围登记）· 第3次提交（按双通道前两次回执纠偏）
+
+【致 GPT-6.1 Terra 通道（总指挥·通道 B）】本次调用即为本步 GPT 通道裁决请求本身；本步 GPT 回执就是你这条回复，不可能也不需要预先附上“本步 GPT 回执”。同批次 Gemini 4 Neon 通道（通道 A）回执已由封装脚本先序生成，原文作为附件 `C:\Users\nb\Desktop\zhz3\_diag\r10_b1_g1-s1_reply_gemini.md` 附上（应含 4 Neon / COMPLETED / conversationId / 裁决原句）。请核验其身份字段与裁决后，仅就你本通道给出明确结论：本步【对/通过】还是【错/打回】？是否放行进入 Step 2？如打回请逐条列纠偏项。不得以“未提供本步双通道回执”为由拒绝裁决。
+
+本步目标：完成双通道（Gemini 4 Neon via agx；GPT-6.1 Terra via chatgpt-web-mcp）连通与身份自检，登记 G1 只读范围、当前 git/构建基线与本人负责台账项，供 Step 2 只读分析使用。本步不修改任何业务源码、CMake、脚本、测试或配置；不翻默认开关；不编译；不启动 ps2EntryRunner.exe；不申请「默认关纯观测代码」例外。
+
+改动/分析内容（以下为 B1 本人在本机 `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp` 当场亲自跑命令实测；命令、退出码、原始输出摘录如下；未实测事项标「待核验」）：
+
+1. 执行依据任务书：`C:\Users\nb\Desktop\zhz3\第10轮蜂群优化任务书（G0修订2版）.md`，版本号「G0修订2版」（§1–§8 及 §8 对账表已通读；B1 战区见 §6 B1 行；SOP 见 §7；红线见 §5.3）。
+2. git 基线（命令 `git log -1 --format="%H %ci %s"`、`git status --porcelain`，退出码 0）：
+   - HEAD：`cb0e586a498bfeb043decec257b64b5f9102ff4c 2026-12-07 18:57:15 -0300 Merge pull request #28 from Yuukii-i/recomp/scenery-shadows`
+   - `git status --porcelain` 实测 **17 行**（6 个 `M` + 11 个 `??`；17 是 porcelain 输出行数，不等于 17 个实际脏文件：`PS2Recomp` 可能反映子模块状态，`_diag/` 等目录项可能含多个文件）。
+     - 6 个 `M`：`CMakeLists.txt`、`PS2Recomp`、`config.toml`、`tools/clang_recomp/CMakeLists.txt`、`tools/fix_hidden_entries.py`、`tools/split_returns.txt`
+     - 11 个 `??`：`SCAJ_201.44`、`_diag/`、`asia_config_raw.toml`、`build-recomp/`、`build_clang/`、`config_us.toml.bak`、`renderer_failure.txt`、`tools/fix_delay_slots_asia.py`、`tools/hidden_entries_asia.txt`、`tools/opt_recomp_codegen.py`、`vc140.pdb`
+   - 本人未执行任何 git checkout/reset/clean/commit。
+3. 可执行文件 `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`（Get-Item + Get-FileHash -Algorithm SHA256 实测）：大小 **173,209,600 B**；修改时间 **2026-12-18 00:04:58**；SHA256 `F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（前缀 **F4844031E6BF**）。
+4. 测试注册：在 `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build` 目录运行 `ctest -N`，末行 **`Total Tests: 0`**（当前 CTest 零注册；G1 不改 CMake/测试源，注册方案属 B5）。
+5. 源码范围与写权分级（完整路径，本机实测大小/mtime/SHA256；证据明细见附件 `C:\Users\nb\Desktop\zhz3\_diag\r10_b1_g1-s1_scope.md`）：
+
+| 绝对路径 | 字节 | 修改时间 | SHA256 | 写权分级 |
+|---|---:|---|---|---|
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp` | 272023 | 2026-12-17 23:46:11 | `4E68912DA082EA6CFDF2364FA93645875D678DE2477F849316C7EBD0855D667C` | B1 主实现文件（G1 只读；G2 获批后写） |
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\include\runtime\gs\gs_backend.h` | 1963 | 2026-12-16 09:25:06 | `B38E6153D48116A11558C239DF5F440C0DE26C26844DD211ED58C63DF17FA088` | 后端头，任务书 §6 归 B1；G1 只读，改前须标注跨区影响 |
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\include\runtime\gs\gs_cpu_backend.h` | 3770 | 2026-12-16 09:25:06 | `F39226EC713B14277F7BAD8D63A50A72A371EA988E65009DA1EA16CBC054DCEC` | 只读；写权归属待确认，跨区修改须呈报双通道由所有者实施 |
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\include\runtime\gs\gs_types.h` | 6203 | 2026-12-16 09:25:06 | `9F1C87FE3A5EE7B756EE3E18ADB733324D90D57F8D4196E870BCE9A5B03043AD` | 只读；写权归属待确认，跨区修改须呈报双通道由所有者实施 |
+| `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\include\runtime\gs\ps2_gs_common.h` | 1178 | 2026-12-16 09:25:06 | `6C214BBAE93C3931CDE3572044C9BA804EBA99810E2CE7DBD63D7116A155004A` | 只读；写权归属待确认，跨区修改须呈报双通道由所有者实施 |
+
+   不属本人战区（仅登记，不越界）：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp`（B2）、`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\ps2_gif_arbiter.cpp`（B2）、`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\ps2_vif1_interpreter.cpp`（B3）、`ps2_gs_memory.cpp`/`gs_cpu_backend.cpp`/`ps2_vk_backend.cpp`/`ps2_vk_gs_backend.cpp`（其他后端）。
+6. 台账项登记（`C:\Users\nb\Desktop\zhz3\_diag\r10_issue_ledger.md`；旧行号仅参考，G1 以当前源码核对）。**本步仅登记任务归属，未做源码语义判定**；下列当前状态均为「待核验」，留待 Step 2 以当前源码+原始证据核对：
+   - **06**：bbox 相交即拆批；avgBatch≈1.044（历史日志口径，待核验源码定义与 ovl 分母）。
+   - **07**：默认未启的退化跳过/整段提交；回退脏页复制/同步映射成本待核验。
+   - **08**：非批处理无实例路径 `Draw(4,count)` 第二参语义；报告记录已修 `Draw(4,0)`（待核验当前源码；测试规格交 B5）。
+   - **09**：legacy 路径逐图元比较/复制状态模板仅用于差异计数；待定位当前源码。
+   - **RING**：`PS2X_DX11_RING` 默认关、需同时 `RUNBATCH=1`；32MiB / 16–64MiB / `kPrimBytes=320B` 为任务书编写时抽查值（待核验）；历史 A/B `C:\Users\nb\Desktop\zhz3\_diag\r9_g2_ring_analyze.out.txt` 归历史复核类，不作已验证结论。
+   - **M2 rev2**：HW_RT 设计尚未编码、默认关；红线见任务书 §3.3，待严格快核。
+7. 证据分层：第 2/3/4/5 条为 B1 本机命令实测类；`r9_g2_ring_analyze.out.txt` 等历史日志归历史复核类；06/07/08/09/RING/M2 的正确性与性能结论归待核验类。G0 放行回执（附件 `C:\Users\nb\Desktop\zhz3\_diag\r10_g0_rev2_reply_gemini.md`、`C:\Users\nb\Desktop\zhz3\_diag\r10_g0_rev2_followup_gpt61.md`）仅作上一 Gate 背景依据，不代替本步双通道回执。
+8. 本步身份自检回执（由本次封装脚本当场生成；判定标准按任务书 §7.3）：
+   - Gemini：原始调用须 `$LASTEXITCODE=0`；回执须含 `实际响应模型: 4 Neon`、`执行阶段: ... -> COMPLETED`、`模型输出:` 后正文非空、`conversationId=c_...`；任一缺失/空载荷/截断按无效。
+   - GPT：原始 JSON 可解析，`model` 含 `GPT-6.1 Terra`、`answerTier` 含 `6.1 Terra 极高`、`response` 非空（>100 字符）。
+   - 回执落盘：`C:\Users\nb\Desktop\zhz3\_diag\r10_b1_g1-s1_reply_gemini.md`、`C:\Users\nb\Desktop\zhz3\_diag\r10_b1_g1-s1_reply_gpt.json`、`C:\Users\nb\Desktop\zhz3\_diag\r10_b1_g1-s1_reply_gpt.md`。脚本退出码 0 仅代表两份回执已收到，不代表通过；须逐字 Read 两份回执并按 §7.4 判定。
+9. 重提历史：第 1 次提交（14:43）Gemini 通过、GPT 暂不放行；第 2 次提交（15:42）Gemini 通道 TLS 握手失败身份无效、GPT 暂不放行；两份旧回执已备份为 `r10_b1_g1-s1_reply_attempt1_*`、`r10_b1_g1-s1_reply_attempt2_*`，不与本次回执拼接为同一次提交。
+10. 写入边界与纪律：本阶段唯一可写文件为本人名下 `C:\Users\nb\Desktop\zhz3\_diag\r10_b1_*`；禁止手改 `r10_ask_commanders.ps1`、`r10_agent_sessions.json`、`r10_comm_log.md`、`r10_locks/**`、`r10_gate_ledger.md` 及他代理文件；不新建子代理。G1 严格只读：不改码、不翻默认、不编译、不实跑 ps2EntryRunner.exe。未实测事项一律标「待核验/未验证」，不沿用旧行号/旧结论，不把「报告记录已修」写成「已验证」。
+
+请总指挥裁决：请先确认你已收到并读到以上关键证据【复述：任务书版本「G0修订2版」；git HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；porcelain 17 行（6 M + 11 ??）；exe SHA 前缀 `F4844031E6BF`；ctest -N `Total Tests: 0`；主后端 cpp SHA 前缀 `4E68912DA082`】，再判断：本次返工纠偏是否落实（计数措辞、共享头写权分级、§7.3 含退出码校验、完整路径不缩写、待核验标注）？范围登记是否准确？战区与写者边界有无走偏或越界？G1 只读纪律是否记录到位？是否放行进入 Step 2（只读 G1 分析与设计）？如有附加条件或纠偏项，请逐条列出。
+
+===== END FILE =====

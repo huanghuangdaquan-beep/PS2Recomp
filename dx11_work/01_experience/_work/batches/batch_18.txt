@@ -1,0 +1,572 @@
+﻿===== FILE: r10_b2_g1-s2_prompt.md | Size=8605 | Hash=2D952B463739 =====
+当前阶段/步骤：阶段3 - 子代理#B2 - 第2步（只读 G1 分析与设计；不翻默认、不改业务语义、不编译、不启动 runner）
+
+本步目标：基于当前源码完成问题 05/10 的定位与口径核对、PERSIST_RUN 静态核对复述、开启配置正确性验收方案设计、前端计时口径与线程归属核对；产出供 G2 批准的候选方向（G1 不锁死实现），测试规格交 B5 实现，B2 不写测试源/CMake。
+
+改动/分析内容（G1 只读；证据全文见附件 `C:\Users\nb\Desktop\zhz3\_diag\r10_b2_g1-s2_evidence.md`，下列为关键当前文件:行号与原始数字）：
+
+基线复核（本机实测，未照抄快照）：HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；`git status --porcelain` 17 行（6 M + 11 ??，行数≠实际改动文件数）；exe 173,209,600 B，SHA256 前缀 F4844031E6BF；`ctest -N` Total Tests: 0。B2 文件：gs_frontend.cpp 8692 行/24424678…；ps2_gif_arbiter.cpp 633 行/1A4626FA…；ps2_gif_arbiter.h 46 行/9D6C88D0…；gs_frontend.h 260 行/4A74DED8…。
+
+一、问题 05（gs_frontend.cpp）——SubmitRun 计时与 draws 口径
+1. 计数器声明 `gs_frontend.cpp:23`：`g_gqBuild/g_gqSubmit/g_gqDraws`。
+2. 提交路径 `flushPendingDraws()` 8535-8590：8549 `gqS0=__rdtsc()`；8550 `SubmitRun(...)`；8551 `zpktFlush(...)`；8552 `splitRunSubmit(...)`；8553 `g_gqSubmit += __rdtsc()-gqS0`；8554 `g_gqDraws += m_runPrims.size()`。
+3. 核对结论：submit 停表区间确实包含两次诊断钩子（8551/8552）；draws 累加图元数（`m_runPrims.size()`），不是驱动绘制调用数；一次非空 flushPendingDraws 对应一次 SubmitRun（一批），但 draws 不统计批次。build 计时 7437/7452 在 lean 开启时跳过，build_ms=0 不代表构建无耗时。
+4. 指标拆分设计（G2 方向）：图元数（沿用 draws 语义）/ 批次数（新增，每非空 SubmitRun 计 1）/ 驱动绘制数（后端侧 B1，前端不可见）。停表修正：submit_run_ms 只包 SubmitRun，两诊断钩子另计 diag_ms；`[gsq2]` 报告行 `ps2_memory.cpp:1708`（draws=f[2]、build_ms=f[0]、submit_ms=f[1]）需同步改字段，旧消费方口径对齐。
+5. 现有日志字段影响：submit_ms 语义变为纯 SubmitRun；新增 batches/diag_ms；draws 建议标注为 prims，避免误读为驱动绘制数；G2 提案写明字段变更与回归对照。
+
+二、问题 10（ps2_gif_arbiter.cpp，633 行）——容量边界与唤醒风险
+1. 软上限 47-51：`kGsAsyncMaxBytes`，env `PS2X_GS_QUEUE_MB`，默认 8 MB。
+2. 生产者背压 276-293：282 谓词 `queuedBytes < kGsAsyncMaxBytes`；287 `queuedBytes += d.size()`；290 入队；292-293 若 `workerWaiting` 通知 `cvWork`。
+3. 消费者 `gsAsyncWorker` 298-420：cvWork 等待 324/369；出队处理；339/413 扣减 `queuedBytes`；cvIdle 通知条件 344/416：`idleWaiters && (ticketWaiters || q.empty() || queuedBytes <= 3/4 cap)`。票据等待 479 `processedPkts >= ticket`；栅栏等待 435 `q.empty() && !busy`。
+4. 核对结论：① 容量只看已有字节，不拦截单包超软上限——queuedBytes=0 时超 8MB 单包也能通过等待并入队，无单包上限/拆分/拒绝路径；② cvWork 未发现丢唤醒（标志位与等待同临界区）；③ cvIdle 存在收窄的丢唤醒/通知饥饿窗口：出队后队列非空、无票据等待、字节仍 >3/4 cap 时不通知，生产者谓词已成立却可能继续挂起；④ 未发现双向等待/嵌套相反等待。
+5. 测试规格（交 B5，B2 不写测试源）：小容量队列；多包连续入队计数一致；初始休眠消费者唤醒不丢包；超大包基线对照；背压唤醒窗口观测；栅栏/票据返回条件。
+6. 候选修复方向（仅分析，G2 双通道批准后落码）：放宽 cvIdle 通知到 `queuedBytes < cap` 即通知；超大包策略（允许高水位告警 / 按标签拆分 / 超限拒绝回退同步）三选一或组合，与测试基线对照取舍。
+
+三、PERSIST_RUN 静态核对（复述 R9 并比对当前源码）
+1. `persistOn()` 586-590：`PS2X_GS_PERSIST_RUN` 默认关；`persistRunActive()` 591-594：`persistOn() && !ps2xRdActive()`，RD 接管强制经典逐包 flush。
+2. 四屏障当前位置：包结束 RAII `RunFlush` 5963-5981（5972 active、5973 deferred、5977 非 deferred 才 flushPendingDraws）；图像上传 7556-7558；VRAM 快照 3794-3799；Present 锁存 4159-4163。计数/打印 1225-1273（`[gs:persist] packets deferredEnds rdForced presentFlush snapshotFlush imageFlush runSubmits runPrims`）。
+3. 比对结论：`r9_g2_b2_report.md`、`r9_g2_c1_persist_check.md` 结论与当前源码一致；旧行号已偏移，本次以当前文件:行号为准。
+4. 未覆盖风险（静态快核无法排除）：跨包状态/serial 合并错挂；读回窗口残留图元；tbp0/fbp 别名转换；除 RD 外其他接管路径未逐一核对（未验证）；reset/teardown retained run 清空路径未读（未验证）。
+5. 静态快核 PASS ≠ 整树实跑闭环：未做固定输入、帧对齐的图像/状态比对；`COMPARE=1` 隔离只是诊断约束，不能替代开启配置正确性验收。
+
+四、开启配置正确性验收方案（可交 B5/副总控官 G2 落地）
+1. 固定输入 GIF 流（普通几何/Sprite/图像上传/scissor/纹理 RT 往返/跨包状态切换），帧号包序固定；基线 persist 关 vs 实验 persist 开，在 vsync 锁存点（4165/4166 同一边界）与关键包边界采样 VRAM 快照字节、图元数/批次数、寄存器状态、zpkt/split 计数。
+2. 比对覆盖：包边界、状态变化、读回、别名、重置。
+3. 故障注入证明检测有效：丢弃屏障 / 强制跨状态切换 / 改写图元顶点或 PRIM / 快照前不 flush；检测器须在对应帧/包边界报出不一致；注入后仍判等则灵敏度不足需返工。
+4. 代理指标：SubmitRun 图元哈希/图元数/批次数基线-实验对齐（recordAppended 哈希 259-262）；最终验收以帧对齐 VRAM 快照 + 关键寄存器状态逐帧 diff 全绿为准。框架跑通前不得终验、不得默认化相关开关。
+
+五、前端计时口径与线程归属核对
+1. `[wait]` 行 `ps2_memory.cpp:1612`，下标：vif1_fence=[0]、vif1_enqueue=[1]、gs_fence=[2]（arbiter fence 437）、gs_backpressure=[3]（arbiter 背压 286）、vif1_worker_busy=[4]、vif1_worker_idle=[6]；[5] 为计数对应 n=。
+2. 线程归属：vif1_* 属 VIF1/EE worker 等待点；gs_fence/gs_backpressure 是生产者在 GS 异步队列前的阻塞；不得统称 GS worker 等待。GsWorker（arbiter 300 线程命名）busy/idle 由 g_gsqBusy/g_gsqIdle 统计（`[gsq]` 行 `ps2_memory.cpp:1701`）。
+3. zpkt 子集关系：zpktEnd 727-730；732 `appended==0u`；734 `++zero`；736 `++image`（nloop0 735、vreg 737 同分支）。image ⊆ zero（非反之）。obs3 `image=26546 zero=33363` ≈ 79.6%，与子集口径一致。
+
+请总指挥双通道裁决：请先确认已读到以上关键证据【复述：HEAD cb0e586a…；porcelain 17 行；exe 前缀 F4844031E6BF；ctest 0；四文件行数 8692/633/46/260；submit 停表含 8551/8552 两诊断钩子；draws=图元数；arbiter 谓词 282 不拦截单包超 cap；cvIdle 通知条件 344/416；persist 四屏障 5963-5981/7556-7558/3794-3799/4159-4163；image ⊆ zero】，再判断：本步只读分析与范围是否正确？问题 05/10 的定位与口径结论是否成立？验收方案覆盖是否充分、有无越界到 B1/B4/B5/B3 战区？候选方向是否可在 G2 提交批准？是否放行 B2 进入下一阶段（G2 实施，待新一轮双通道门禁）？
+
+【以下仅致 GPT-6.1 Terra 通道（通道 B）；通道 A Gemini 4 Neon 请忽略本节】本次调用即为本步 GPT 通道裁决请求本身；本步 GPT 回执就是你这条回复，不可能也不需要预先附上“本步 GPT 回执”。同批次 Gemini 4 Neon 通道（通道 A）回执已由封装脚本先序生成，原文作为附件 `C:\Users\nb\Desktop\zhz3\_diag\r10_b2_g1-s2_reply_gemini.md` 附上（有效回执应含 `实际响应模型: 4 Neon`、`执行阶段: ... COMPLETED`、`conversationId=c_...`、裁决原句）。请核验该附件身份字段与裁决后，仅就你本通道给出明确结论：本步【对/通过】还是【错/打回】？是否放行进入下一阶段？如打回请逐条列纠偏项。不得以“未提供本步双通道回执”为由拒绝裁决；若附件为通道错误体（无身份字段/无裁决），请在回执中明确标注 Gemini 未通过，不要替它放行。
+
+===== END FILE =====
+===== FILE: r10_b2_g1-s2_reply_gemini.md | Size=5264 | Hash=7C52697D68B9 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=akHGBM...q-jA)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_7fce6fcbb02a0ced requestId=r_b9aceb71a87349ab responseId=rc_1fec483654e1e726
+Agent 状态更新:
+  - 分析 SubmitRun 计时逻辑及队列同步机制
+  - 核对 SubmitRun 计时与队列容量边界
+  - 校验 PERSIST_RUN 屏障与前端指标归属
+  - 设计配置正确性验收与候选修复方案
+  - Gemini completed the read-only G1 analysis and design.
+模型输出:
+（通道 A · Gemini 裁决；已忽略末节通道 B 专用说明。注：本轮未附带 `r10_b2_g1-s2_evidence.md` 原文件，以下裁决基于你本条消息提交的完整关键证据与源码行号摘录。）
+
+### 一、关键证据复述确认
+
+已收到并读到以下关键证据：
+- **基线与四文件**：HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`（`cb0e586a…`）；`git status --porcelain` `17` 行（`6 M + 11 ??`）；`ps2EntryRunner.exe` size `173,209,600` B、SHA256 前缀 `F4844031E6BF`；`ctest -N` `Total Tests: 0`；B2 四文件行数 `gs_frontend.cpp`=`8692`、`ps2_gif_arbiter.cpp`=`633`、`ps2_gif_arbiter.h`=`46`、`gs_frontend.h`=`260`。
+- **问题 05**：`flushPendingDraws()` 中 `submit` 停表区间（8549–8553）包含 `zpktFlush(...)`（8551）与 `splitRunSubmit(...)`（8552）两次诊断钩子；`draws`（8554）累加 `m_runPrims.size()`（图元数，非驱动绘制调用数）。
+- **问题 10**：`ps2_gif_arbiter.cpp` 生产者背压谓词（282 `queuedBytes < kGsAsyncMaxBytes`）不拦截单包超软上限；消费者 `cvIdle` 通知条件（344/416）为 `idleWaiters && (ticketWaiters || q.empty() || queuedBytes <= 3/4 cap)`。
+- **PERSIST_RUN 四屏障**：包结束 RAII `RunFlush`（5963–5981）、图像上传（7556–7558）、VRAM 快照（3794–3799）、Present 锁存（4159–4163）。
+- **zpkt 子集关系**：`zpktEnd`（727–737）在 `appended==0u` 分支内先 `++zero` 再按类型 `++image`，确认 `image ⊆ zero`（与 obs3 `26546/33363 ≈ 79.6%` 一致）。
+
+---
+
+### 二、逐项裁决
+
+1. **只读分析与范围边界**：**正确，无越界。** 全程严格维持 G1 只读，未触碰 B1（后端驱动绘制数）、B3（VU1/VIF）、B4（`ps2_memory.cpp` 日志打印与调度脚本）、B5（测试源与 CMake 注册）写者边界，跨代理项均以接口契约或测试规格形式移交。
+2. **问题 05 / 10 定位与口径结论**：**成立。**
+   - 问题 05 精准锚定了停表夹带诊断钩子与 `draws` 实为图元数的问题，并额外抓出了 `build` 计时（7437/7452）在 lean 模式跳过导致 `build_ms=0` 的语义陷阱。
+   - 问题 10 对单包超 cap 放行路径与 `cvIdle` 3/4 阈值通知饥饿窗口的分析逻辑严密，未过度推测 `cvWork` 丢唤醒或双向死锁，测试规格与候选修复方向合理且未提前锁死实现。
+3. **PERSIST_RUN 核对与验收方案覆盖**：**核心覆盖充分，边界诚实。** 四屏障定位清晰，对未核对项（非 RD 接管路径、`reset/teardown` 清空路径）坦诚标注“未验证”而非臆断；验收方案包含固定输入、帧对齐 VRAM/寄存器比对以及故障注入自证，明确未跑通前不得终验/默认化，符合任务书 §3.4。
+4. **前端计时与线程归属核对**：**准确。** 明确区分 `[wait]`（生产者/VIF1 侧阻塞）与 `[gsq]`（`GsWorker` 自身 busy/idle），杜绝混称；`image ⊆ zero` 代码与 obs3 实测闭环。
+
+---
+
+### 三、进入 G2 提案前需携带的补充项（不构成打回，供 G2 门禁完善）
+
+1. **跨写者联动显式拆单（问题 05）**：修改 `[gsq2]` 输出字段涉及 `ps2_memory.cpp:1708`（归属 B4），G2 提案需明确 B2 只改 `gs_frontend.cpp/h` 统计与导出接口，B4 同步更新日志格式化与解析脚本。
+2. **唤醒语义细化（问题 10）**：G2 放宽 `cvIdle` 通知至 `queuedBytes < cap` 时，需明确区分生产者背压等待者与栅栏/票据等待者（避免 `notify_one` 误唤醒栅栏等待者导致生产者继续挂起，同时评估 `notify_all` 在小包高频下的锁竞争）；超大包策略选型前需确认实测 GIF 包尺寸分布，防止错误拆分破坏原子性。
+3. **补齐两处小缺口（验收与 PERSIST_RUN）**：G2 提案或交接给 B5/B1 时，补充 `SKIP_SCISSOR` 的具体源码位置及专属故障注入用例（如 scissor 边界变化/越界裁剪回归），并在涉及 PERSIST_RUN 改动前补核 `reset/teardown` 清空路径与非 RD 接管路径。
+
+---
+
+### 最终裁定（通道 A · Gemini）
+
+**本步裁定：通过。**
+**放行结论：同意子代理 #B2 完成 G1（Step 2）只读分析与设计，放行进入 G2 提案与新一轮双通道门禁准备阶段**（须待通道 B GPT-6.1 Terra 同步通过本步；在 G2 双通道正式批准前，继续保持只读，不修改源码、不编译、不运行 runner）。
+生成遥测: 出 1.2K tok · 解码 122.2 t/s (峰值 151) · 端到端 33.0 t/s · 首字 23.9s · 总 37.7s
+
+===== END FILE =====
+===== FILE: r10_b2_g1-s2_reply_gpt.md | Size=4984 | Hash=BFD6B556DD85 =====
+# GPT-6.1 Terra 回执
+
+- model/tier: GPT-6.1 Terra | 6.1 Terra 极高
+- conversationId: 6b24ecdf-f154-83e8-aec2-feb1b00eaabd
+
+本通道裁决：本步【对／通过】。同意 B2 完成 G1 Step 2，进入 G2 提案准备；不授权立即实施。 G2 编码仍须先通过全体 G1 Gate，并就具体工作项取得新一轮双通道批准。
+
+已读到附件中的任务书 G0 修订2版、B2 证据及 Gemini 本步回执。关键证据复述如下：
+
+报告基线：HEAD cb0e586a498bfeb043decec257b64b5f9102ff4c；git status --porcelain 17 行；exe 173,209,600 B、SHA256 前缀 F4844031E6BF；ctest -N 为 0。B2 四文件行数依次为 8692／633／46／260。
+问题 05：submit 停表区间包含 8551、8552 两个诊断钩子；draws 累加的是图元数。
+问题 10：282 行 queuedBytes < cap 谓词不拦截单包超 cap；cvIdle 通知条件位于 344／416。
+PERSIST_RUN 四处边界：包结束 5963–5981、图像上传 7556–7558、VRAM 快照 3794–3799、Present 锁存 4159–4163；image ⊆ zero。
+
+这些是附件所报告的源码摘录和本机测量结果。当前提供的工作区没有项目源码或 Windows 构建产物，我无法独立复测 HEAD、工作区状态、源码行号和测试输出；以下判断以所提交摘录准确为前提，也不能独立证明本步未修改文件。
+
+逐项判断：
+
+只读范围正确。 报告所述工作属于 B2 的定位、静态核对和设计；B1 后端、B4 日志、B5 测试仅提出协作事项，未报告跨区写入。B3 的线程信息也只是口径核对。
+问题 05 的结论成立。 根据所摘录的顺序，现有 submit 计时包括两处诊断调用；draws 是图元数，不是批次数或驱动绘制调用数。lean 下未计 build 时间，不能将零值解释为构建无耗时。字段更名或语义变化需与 B4 及日志消费方协调。
+问题 10 的风险分析成立，但尚未证明实测故障或死锁。 生产者可能在 queuedBytes 已低于 cap、仍高于 3/4 cap 且队列非空时继续等待，直到后续通知或虚假唤醒；单包及已有字节加新包都可能使入队后超过软上限。cvWork 和反向嵌套等待仅能表述为在所检查路径中“未发现”，不能当作全局无风险证明。
+PERSIST_RUN 静态核对可作为设计依据，不能作为开启配置正确性通过。 除 RD 外的接管路径、reset／teardown 和跨包状态、读回及别名风险仍须验证。image ⊆ zero 与所报数字一致；[wait] 中生产者阻塞和 VIF1 worker busy／idle 应分别命名，不能统称 GS worker 等待。
+
+验收方案的覆盖方向符合任务书，可进入 G2 细化，但当前不能原样作为通过标准。 固定输入、帧对齐 VRAM／寄存器比较和故障注入是合理框架；在提交实施审批前必须补正：
+
+不要要求两组逐次 SubmitRun 哈希或批次数相等。 PERSIST_RUN 的目的之一就是改变批次划分。应比较与批次划分无关、保序的规范化图元及其有效状态，并把批次数作为观察指标；只有对明确应保持不变的计数才断言相等。
+明确采样不改变待测行为。 包边界快照可能触发 flush，掩盖跨包问题；需区分非侵入的包事件记录与会触发屏障的检查点，并保留不在每包强制 flush 的跨包用例。
+补充 SKIP_SCISSOR 专项：确认源码位置，设计开关独立及必要组合的对照、裁剪边界变化和已知错误注入；PERSIST_RUN 不得代替其验收。
+明确注入与检测对应关系。 每种注入应选择能造成可观察差异的输入，并规定检测位置、超时及失败报告；仅计数相等或某次注入未产生可观察后果，不能证明检测器有效。
+
+G2 候选方向可以提交批准。 放宽背压通知前，要保留栅栏及票据等待者的正确通知，避免共用条件变量时错误使用 notify_one；测试应受控地构造从 ≥ cap 降到 (3/4 cap, cap) 的窗口，覆盖批处理和非批处理，并验证最终进度。超大包的告警、拆分或同步回退均是候选，不是已批准方案；拆分和回退必须先证明 GIF 顺序、原子性及线程语义。测试源和注册由 B5 落地；B4 负责其日志范围，B1 负责后端计数，跨区改动分别报批。
+
+**Gemini 回执核验：**附件正文含 实际响应模型: 4 Neon、ROUTED -> STREAMING -> COMPLETED、conversationId=c_7fce6fcbb02a0ced 和明确的“本步裁定：通过”，并同意进入 G2 提案准备；其自述依据是 prompt 内联证据，未收到 evidence 原文件。附件未展示进程退出码，因此文本字段和裁决可核验，$LASTEXITCODE=0 仍应由封装脚本原始记录确认。
+
+本回复就是本次请求的 B 通道裁决内容；模型身份及 answerTier 应由调用方保存的原始响应元数据核验，不能由正文自证。副总控官完成回执归档及全体 G1 Gate 后，B2 方可按新一轮门禁推进具体 G2 工作。
+
+===== END FILE =====
+===== FILE: r10_b2_g2-0_evidence.md | Size=11307 | Hash=B3643D53D05E =====
+# B2 G2-0 证据（C1 携带项清零：SKIP_SCISSOR 定位 + N1/N2 口径对齐）
+
+- 时间：2026-12-18（UTC+8）；只读，未改源码/未编译/未启动 runner。
+- 基线：仓库 `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`；HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；`git status --porcelain` 17 行（6 M + 11 ??）。
+- 源文件：`PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp`（8,692 行）；`ps2_gif_arbiter.cpp`（633 行）。
+- 日志：`_diag\r9_g1_obs3_err.log`（3,040 行；wait=33 / gsq=33 / gsq2=33 / zpkt=4）。
+
+## A. SKIP_SCISSOR 源码门禁静态定位（复核 `gs_frontend.cpp:597` 附近）
+
+### A.1 开关读取（默认关；仅取值 `'1'` 开启）
+
+`gs_frontend.cpp:577-581`（命名空间 `gs_r9diag`）：
+
+```cpp
+// R9-G2: actual early-skip behaviour for provably scissor-disjoint prims.
+// Default off; independent of PS2X_GS_SKIPDIAG (which is count-only).
+static inline bool scissorSkipOn()
+{
+    static const bool s_on = []() { const char *e = std::getenv("PS2X_GS_SKIP_SCISSOR"); return e && e[0] == '1'; }();
+    return s_on;
+}
+```
+
+- 环境变量：`PS2X_GS_SKIP_SCISSOR`；`static const` 缓存，进程首次读取后不再随 env 变化。
+- 注释行 `gs_frontend.cpp:541-543`：「PS2X_GS_SKIP_SCISSOR is a separate DEFAULT-OFF behaviour switch (approved by commander gate r9_g2_b2_split): it early-returns only for a provably disjoint non-degenerate scissor and must pass PS2X_GS_COMPARE=1.」
+- 注释行 `gs_frontend.cpp:548`：`PS2X_GS_SKIP_SCISSOR=1-> [gs:scissorskip] actual disjoint-scissor early skips`。
+
+### A.2 聚合门禁（`anyOn()`，即原 597 行所在函数）
+
+`gs_frontend.cpp:595-598`：
+
+```cpp
+static inline bool anyOn()
+{
+    return zpktOn() || splitOn() || skipOn() || scissorSkipOn() || persistOn();
+}
+```
+
+`anyOn()` 仅用于诊断帧节拍早退：`gs_frontend.cpp:1292-1295`（`frameTick()`：`if (!anyOn()) return;`）；不参与绘制提交路径的正确性判定。
+
+### A.3 生效路径（实际早退分支）
+
+`gs_frontend.cpp:8485-8493`（`noteDraw` 内，提交给 `m_runPrims` 之前）：
+
+```cpp
+const bool scissorSafeEmpty = gs_r9diag::skipNote(batch, m_vtxQueue);
+if (gs_r9diag::scissorSkipOn() && scissorSafeEmpty)
+{
+    s_gsSkipCount.fetch_add(1u, std::memory_order_relaxed);
+    gs_audit::skipGs();
+    gs_r9diag::zpktSkip();
+    gs_r9diag::scissorSkipApplied();
+    return;
+}
+```
+
+- 前置条件：`scissorSkipOn()` 为真 **且** `skipNote(...)` 返回 `scDisjoint=true`；早退前走 `skipGs()`/`zpktSkip()` 记账，与既有 `s_gsSkipActive` 分支簿记一致（注释 `8482-8484`）。
+
+### A.4 `skipNote()` 判定条件（`gs_frontend.cpp:1097-1199`）
+
+| 行号 | 条件/动作 |
+|---|---|
+| 1101-1102 | `if (!diag && !act) return false;`（diag=SKIPDIAG 计数，act=SKIP_SCISSOR 行为） |
+| 1104-1105 | `vc == 0u || !v` → 不跳过 |
+| 1115-1130 | 取 `nVerts` 顶点 bbox；任一顶点非有限（NaN/Inf）→ `return false`（1124-1125，防倒置 bbox 误判） |
+| 1134-1138 | 外扩 1px 保守余量 `kScissorMarginPx = 1.0f` |
+| 1141 | `scDegenerate = (sc.x1 < sc.x0 || sc.y1 < sc.y0)` |
+| 1143-1150 | 非退化时按半开区间 `[x0, x1+1)` / `[y0, y1+1)` 判 disjoint；**退化 scissor 不计 disjoint** |
+| 1151-1153 | `scEmpty = scDegenerate || scDisjoint`；仅 diag 计数 `scissorEmpty` |
+| 1156-1157 | 行为模式（无 diag）直接 `return scDisjoint`，不做 ATST/alpha 分析 |
+| 1167-1197 | diag 模式额外统计 ATST=NEVER、全 FBMSK 无深度写、alpha=0 安全候选（计数-only，不影响行为） |
+
+### A.5 计数器与打印
+
+- `gs_frontend.cpp:1204-1209`：`s_scissorApplied`；`scissorSkipApplied()` 仅在 `scissorSkipOn()` 时自增。
+- `gs_frontend.cpp:1210-1218`：`scissorPrintReset(frames)`，标签 `[gs:scissorskip] win=%llu skipped=%llu`；关闭时早退不打印。
+- 打印挂接：`gs_frontend.cpp:1314-1315`（`frameTick()` 内 `if (scissorSkipOn()) scissorPrintReset(s_frames);`）。
+
+### A.6 scissor 寄存器写入路径（供对照，非开关本身）
+
+- 复位初值：`gs_frontend.cpp:3775`：`m_ctx[i].scissor = {0, 639, 0, 447};`
+- 寄存器写入：`gs_frontend.cpp:7121-7129`（`GS_REG_SCISSOR_1/2`，x0/x1/y0/y1 各取 0x7FF）。
+- 上下文拷贝：`gs_frontend.cpp:3922`：`entry.scissor = m_ctx[ci].scissor;`
+
+### A.7 静态核对结论（本步可下的结论）
+
+1. 开关读取、聚合门禁、早退分支、计数器/打印四段路径均已在当前源码定位到文件:行号；默认关；除 `'1'` 外不开启。
+2. 早退仅限「非退化 + 保守余量外扩后仍 disjoint + 顶点有限」的图元；退化 scissor、NaN/Inf 顶点不跳过。
+3. **未覆盖（未验证）**：该早退在真实游戏帧上与 COMPARE=1 基线的逐帧 VRAM/寄存器 diff 闭合；退化 scissor 的硬件语义；与 PERSIST_RUN/SKIPDIAG 组合时的交互。属 G2 受控实跑验收项，本步不写成已证。
+
+## B. N1 zpkt 口径对齐（obs3，4 个累计快照行）
+
+### B.1 源计数器语义（`gs_frontend.cpp:727-741`）
+
+```cpp
+static void zpktEnd()
+{
+    if (!zpktOn() || !t_zpkt.active) return;
+    ++s_z.pkts;
+    if (t_zpkt.appended == 0u)
+    {
+        ++s_z.zero;
+        if (t_zpkt.nloop0) ++s_z.nloop0;
+        if (t_zpkt.imgTags) ++s_z.image;
+        if (t_zpkt.vregTags) ++s_z.vreg;
+        ...
+    }
+}
+```
+
+- `zero`：本包未追加任何图元（`appended==0`）的包计数；`image`：其中含 IMAGE tag 的包计数。**静态子集关系：`image ⊆ zero`**（`image` 自增只在 `appended==0u` 分支内，732-737）。
+- `s_z.*` 为进程内单调累计计数器；日志在 60/120/180/240 帧节拍各打印一次快照，**不是逐窗独立计数**。
+
+### B.2 原始日志行（`r9_g1_obs3_err.log`）
+
+| 日志行 | win | pkts（累计快照） | zero（累计快照） | image（累计快照） | 区间增量 zero | 区间增量 image |
+|---:|---:|---:|---:|---:|---:|---:|
+| L538 | 60 | 1,545 | 1,101 | 880 | 1,101 | 880 |
+| L1284 | 120 | 26,243 | 24,415 | 19,421 | 23,314 | 18,541 |
+| L2006 | 180 | 35,201 | 32,784 | 26,081 | 8,369 | 6,660 |
+| L2689 | 240 | 35,648 | 33,363 | 26,546 | 579 | 465 |
+
+原始行摘录：
+- L538：`[gs:zpkt] win=60 pkts=1545 zero=1101 pct=71.26 | nloop0=0 image=880 vreg=0 ...`
+- L1284：`[gs:zpkt] win=120 pkts=26243 zero=24415 pct=93.03 | nloop0=1 image=19421 vreg=1 ...`
+- L2006：`[gs:zpkt] win=180 pkts=35201 zero=32784 pct=93.13 | nloop0=0 image=26081 vreg=0 ...`
+- L2689：`[gs:zpkt] win=240 pkts=35648 zero=33363 pct=93.59 | nloop0=0 image=26546 vreg=0 ...`
+
+### B.3 两种口径算术（已用计算器复算）
+
+**口径甲 · 累计快照终值（正确的全运行合计）**：
+- zero = 33,363；image = 26,546；image/zero = 26,546/33,363 = **79.57%**。
+- 区间增量求和交叉核对：zero 1,101+23,314+8,369+579 = **33,363** ✓；image 880+18,541+6,660+465 = **26,546** ✓（与终值一致）。
+
+**口径乙 · 快照值直接求和（C1 `parse_obs_logs.ps1:43` 对 4 行取 Sum 的结果，非逐窗增量合计）**：
+- zero = 1,101+24,415+32,784+33,363 = **91,663**；image = 880+19,421+26,081+26,546 = **72,928**；image/zero = **79.56%**。
+- 口径乙把同一累计计数器在 4 个快照时刻重复计入，**不得表述为「逐窗合计」**；比例 79.6% 与口径甲接近，仅作旁证，不能代替终值。
+
+### B.4 口径锁定（G2 材料统一写法）
+
+- 全运行包计数一律引用口径甲终值：`zero=33,363, image=26,546（79.6%）`，并注明取自 L2689 累计快照行。
+- 若引用分窗数据，必须给区间增量（B.2 末两列），不得把口径乙的 91,663/72,928 称为逐窗求和。
+- obs/obs2 两日志 zpkt 分别为 2/1 个快照行，口径同上；本步未对其做分窗重算。
+
+## C. N2 全 33 窗 gsq/gsq2 重算（obs3，逐行解析，含锚点行号）
+
+### C.1 [gsq] 33 窗范围（生产者阻塞 / 队列水位）
+
+| 指标 | 前三窗旧口径（B2 S2 证据，偏窄） | 全 33 窗重算 | 最小值锚点 | 最大值锚点 |
+|---|---:|---:|---|---|
+| producer_blocks | 11–27 | **11–34** | L731 blocks=11 | L2261 blocks=34 |
+| peak_queue_kb | 8,377–8,447 | **8,349–8,447** | L2261 peakKb=8,349 | L731 peakKb=8,447 |
+| packets | 3,328–3,596 | **3,136–3,776** | L1271 pkts=3,136 | L2943 pkts=3,776 |
+
+- 忙/闲窗口范围（全 33 窗）：gs_busy_ms **3,933–6,341**；gs_idle_ms **0–18,113**（C1 §2.1 同值；本步逐行复算一致）。
+- 前三窗锚点：L731（busy=6,341 idle=18,113 blocks=11 peakKb=8,447 pkts=3,596）；L812（blocks=23 peakKb=8,377 pkts=3,328）；L911（blocks=27 peakKb=8,414 pkts=3,456）。
+
+### C.2 [gsq2] 33 窗范围（提交/图元口径）
+
+| 指标 | 全 33 窗范围 | 最小值锚点 | 最大值锚点 |
+|---|---:|---|---|
+| draws | **149,586–310,881** | L732 draws=149,586 | L912 draws=310,881 |
+| submit_ms | **2,827–4,238** | L732 submit=2,827 | L912 submit=4,238 |
+| build_ms 合计 | **0** | 33 行 build 均为 0（lean 开启跳过 build 计时，build_ms=0 不代表构建无耗时） | — |
+
+- 注：gsq2 `draws` 源为 `ps2_memory.cpp:1708` 的 `f[2]`（图元累加口径，非驱动绘制调用数）；其窗口值有升降，本步不推断其重置/累计语义，G2 指标拆分以 #05 方案为准。
+
+### C.3 [wait] 33 窗最大值（线程归属口径沿用 S2）
+
+- fence_max=4,839；bp_max=4,700；busy_max=4,913；idle_max=21,906。
+- 归属：vif1_fence/vif1_enqueue 属 VIF1/EE worker；gs_fence/gs_backpressure 是生产者在 GS 异步队列前阻塞；不得统称 GS worker 等待。GsWorker busy/idle 由 `g_gsqBusy/g_gsqIdle`（`[gsq]` 行，`ps2_memory.cpp:1701`）统计。
+
+### C.4 口径锁定
+
+- 后续材料引用 gsq 区间一律用全 33 窗数值（C.1/C.2）；前三窗旧口径仅作历史对照，不再作为区间结论。
+- 原始日志可由行号回溯：gsq L731…L3001（33 行）；gsq2 L732…L3002（33 行）；wait L729…L2999（33 行）。
+
+## D. 战区边界注记（避免越界归责）
+
+1. **RUNBATCH / SKIP_EMPTY 开关路径不在 B2 战区**：env `PS2X_DX11_RUNBATCH`、`PS2X_DX11_SKIP_EMPTY` 读取点位于 `ps2_dx11_gs_backend.cpp:2052`、`2039`（B1R 战区）；B2 战区内异步/批处理相关开关为 `PS2X_GS_ASYNC`（arbiter 128-138）、`PS2X_GS_BATCHPOP`（arbiter 145-158，默认 ON）、`PS2X_GIF_COALESCE`（arbiter 204-220，默认 ON）。
+2. **DMA 通道 / DMA chain 环回与标签**：其实现不在 `gs/` 目录（B2 只读覆盖范围）；B2 仅核 GIF 描述符解析、IMAGE/EOP、寄存器写入与 PSE 记忆在前端内的落点。DMA 通道/chain 归属 B4R（runtime/memory/调度脚本）与 B3（VIF1），跨区改动分别报批。
+3. 本步未读：`ps2_dx11_gs_backend.cpp`、`ps2_memory.cpp` 报告行改造、`ps2_vif1_interpreter.cpp`；相关结论沿用 G1 S2 标注。
+
+## E. 未验证项（G2 实跑闭合前不得标已证）
+
+1. SKIP_SCISSOR 早退与 COMPARE=1 基线的逐帧 VRAM/寄存器 diff；退化 scissor 硬件语义；与 PERSIST_RUN/SKIPDIAG 组合交互。
+2. gsq2 `draws` 计数器的窗口重置/累计语义（源在 B4R 文件，本步未改）。
+3. obs/obs2 两日志 zpkt 分窗增量（本步未重算）。
+4. 通道模型无法在本机复测 HEAD/工作区/源码行号；本步结论以 B2 本机只读摘录为准。
+
+===== END FILE =====
+===== FILE: r10_b2_g2-0_prompt.md | Size=10285 | Hash=363508BE9CF3 =====
+# 第10轮蜂群优化 · G2-0 门禁复核（子代理 B2 · GS 前端 / GIF 仲裁）
+
+## 一、请求事项
+
+请总指挥双通道（本步仅 Gemini 4 Neon 单通道）对 B2 的 G2-0 两项携带清零工作做只读复核并明确裁决：
+1. **SKIP_SCISSOR 源码门禁静态定位**是否准确、完整（开关读取 → 聚合门禁 → 早退分支 → 计数器/打印）；
+2. **N1 zpkt 口径对齐**与 **N2 全 33 窗 gsq/gsq2 重算**的数字、口径标注与原始日志行号是否与源码/日志一致。
+
+裁决口径：本步为只读分析与定位，不授权任何源码/CMake/默认开关改动。请明确给出「对／通过」还是「错／打回」；若打回，逐条列纠偏项（文件:行号 + 原文依据）。
+
+## 二、基线与战区
+
+- 仓库：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`；HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；`git status --porcelain` 17 行（6 M + 11 ??）。
+- B2 战区：`PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp`（8,692 行）、`ps2_gif_arbiter.cpp`（633 行）及随头文件；后端归 B1R，runtime/memory/脚本归 B4R，VU1/VIF 归 B3，测试源/注册归 B5。
+- 复核日志：`_diag\r9_g1_obs3_err.log`（3,040 行；wait=33 / gsq=33 / gsq2=33 / zpkt=4）。
+
+## 三、证据 A：SKIP_SCISSOR 静态定位（当前源码摘录）
+
+### A.1 开关读取（默认关，仅 `'1'` 开启）—— `gs_frontend.cpp:577-581`
+
+```cpp
+// R9-G2: actual early-skip behaviour for provably scissor-disjoint prims.
+// Default off; independent of PS2X_GS_SKIPDIAG (which is count-only).
+static inline bool scissorSkipOn()
+{
+    static const bool s_on = []() { const char *e = std::getenv("PS2X_GS_SKIP_SCISSOR"); return e && e[0] == '1'; }();
+    return s_on;
+}
+```
+
+- 注释 `541-543`：「PS2X_GS_SKIP_SCISSOR is a separate DEFAULT-OFF behaviour switch … it early-returns only for a provably disjoint non-degenerate scissor and must pass PS2X_GS_COMPARE=1.」
+- `static const` 缓存：进程首次读取后不再随 env 变化。
+
+### A.2 聚合门禁（原 597 行所在函数）—— `gs_frontend.cpp:595-598`
+
+```cpp
+static inline bool anyOn()
+{
+    return zpktOn() || splitOn() || skipOn() || scissorSkipOn() || persistOn();
+}
+```
+
+`anyOn()` 仅用于诊断帧节拍早退（`frameTick()` 1292-1295：`if (!anyOn()) return;`），不参与绘制提交正确性判定。
+
+### A.3 生效早退分支 —— `gs_frontend.cpp:8485-8493`
+
+```cpp
+const bool scissorSafeEmpty = gs_r9diag::skipNote(batch, m_vtxQueue);
+if (gs_r9diag::scissorSkipOn() && scissorSafeEmpty)
+{
+    s_gsSkipCount.fetch_add(1u, std::memory_order_relaxed);
+    gs_audit::skipGs();
+    gs_r9diag::zpktSkip();
+    gs_r9diag::scissorSkipApplied();
+    return;
+}
+```
+
+### A.4 `skipNote()` 判定条件 —— `gs_frontend.cpp:1097-1199`
+
+- 1101-1102：`!diag && !act` → 不跳过；1104-1105：`vc==0 || !v` → 不跳过。
+- 1115-1130：顶点 bbox；任一顶点非有限（NaN/Inf）→ `return false`（1124-1125）。
+- 1134-1138：外扩保守余量 `kScissorMarginPx = 1.0f`。
+- 1141：`scDegenerate = (sc.x1 < sc.x0 || sc.y1 < sc.y0)`；1143-1150：非退化时按半开区间 `[x0,x1+1)`/`[y0,y1+1)` 判 disjoint；**退化 scissor 不计 disjoint**。
+- 1156-1157：行为模式（无 diag）直接 `return scDisjoint`。
+- 1167-1197：diag 模式额外计数 ATST=NEVER / 全 FBMSK 无深度写 / alpha=0 安全候选（计数-only，不影响行为）。
+
+### A.5 计数器与打印
+
+- 1204-1209：`s_scissorApplied`；`scissorSkipApplied()` 仅在 `scissorSkipOn()` 时自增。
+- 1210-1218：`scissorPrintReset(frames)`，标签 `[gs:scissorskip] win=%llu skipped=%llu`；关闭时早退不打印。
+- 挂接：1314-1315（`frameTick()`）。
+- scissor 寄存器：复位初值 3775 `{0,639,0,447}`；写入 7121-7129（`GS_REG_SCISSOR_1/2`，各取 0x7FF）；上下文拷贝 3922。
+
+### A.6 本步静态结论
+
+1. 读取/门禁/早退/计数打印四段路径均已定位到文件:行号；默认关；除 `'1'` 外不开启。
+2. 早退仅限「非退化 + 余量外扩后仍 disjoint + 顶点有限」；退化 scissor、NaN/Inf 顶点不跳过。
+3. 未验证（G2 受控实跑项，不写成已证）：与 COMPARE=1 基线逐帧 VRAM/寄存器 diff 闭合；退化 scissor 硬件语义；与 PERSIST_RUN/SKIPDIAG 组合交互。
+
+## 四、证据 B：N1 zpkt 口径对齐（obs3，4 个累计快照行）
+
+### B.1 源计数器语义 —— `gs_frontend.cpp:727-741`
+
+```cpp
+static void zpktEnd()
+{
+    if (!zpktOn() || !t_zpkt.active) return;
+    ++s_z.pkts;
+    if (t_zpkt.appended == 0u)
+    {
+        ++s_z.zero;
+        if (t_zpkt.nloop0) ++s_z.nloop0;
+        if (t_zpkt.imgTags) ++s_z.image;
+        if (t_zpkt.vregTags) ++s_z.vreg;
+        ...
+    }
+}
+```
+
+`zero`=未追加图元的包计数；`image`=其中含 IMAGE tag 的包计数；**静态子集 `image ⊆ zero`**（image 自增仅在 `appended==0u` 分支内，732-737）。`s_z.*` 为进程内单调累计计数器，日志按 60/120/180/240 帧节拍打印快照，非逐窗独立计数。
+
+### B.2 原始日志行（`r9_g1_obs3_err.log`）
+
+| 日志行 | win | pkts 累计 | zero 累计 | image 累计 | 增量 zero | 增量 image |
+|---:|---:|---:|---:|---:|---:|---:|
+| L538 | 60 | 1,545 | 1,101 | 880 | 1,101 | 880 |
+| L1284 | 120 | 26,243 | 24,415 | 19,421 | 23,314 | 18,541 |
+| L2006 | 180 | 35,201 | 32,784 | 26,081 | 8,369 | 6,660 |
+| L2689 | 240 | 35,648 | 33,363 | 26,546 | 579 | 465 |
+
+原始摘录：
+- L538：`[gs:zpkt] win=60 pkts=1545 zero=1101 pct=71.26 | nloop0=0 image=880 vreg=0 ...`
+- L1284：`[gs:zpkt] win=120 pkts=26243 zero=24415 pct=93.03 | nloop0=1 image=19421 vreg=1 ...`
+- L2006：`[gs:zpkt] win=180 pkts=35201 zero=32784 pct=93.13 | nloop0=0 image=26081 vreg=0 ...`
+- L2689：`[gs:zpkt] win=240 pkts=35648 zero=33363 pct=93.59 | nloop0=0 image=26546 vreg=0 ...`
+
+### B.3 两种口径算术（计算器复算）
+
+**口径甲 · 累计快照终值（全运行合计，正确口径）**：zero=33,363；image=26,546；image/zero=**79.57%**。区间增量交叉核对：zero 1,101+23,314+8,369+579=**33,363** ✓；image 880+18,541+6,660+465=**26,546** ✓。
+
+**口径乙 · 快照值直接求和（C1 解析脚本对 4 行取 Sum，非逐窗增量）**：zero=1,101+24,415+32,784+33,363=**91,663**；image=880+19,421+26,081+26,546=**72,928**；image/zero=**79.56%**。口径乙把同一累计计数器在 4 个快照时刻重复计入，**不得表述为「逐窗合计」**；比例仅作旁证。
+
+### B.4 口径锁定（G2 材料统一写法）
+
+- 全运行包计数引用口径甲终值：`zero=33,363, image=26,546（79.6%）`，注明取自 L2689 累计快照行。
+- 分窗数据必须给区间增量（B.2 末两列）；不得把 91,663/72,928 称为逐窗求和。
+- obs/obs2 两日志 zpkt 为 2/1 个快照行，口径同上；本步未做分窗重算。
+
+## 五、证据 C：N2 全 33 窗 gsq/gsq2 重算（逐行解析，含锚点行号）
+
+### C.1 [gsq] 33 窗范围
+
+| 指标 | 前三窗旧口径（偏窄） | 全 33 窗重算 | 最小值锚点 | 最大值锚点 |
+|---|---:|---:|---|---|
+| producer_blocks | 11–27 | **11–34** | L731 blocks=11 | L2261 blocks=34 |
+| peak_queue_kb | 8,377–8,447 | **8,349–8,447** | L2261 peakKb=8,349 | L731 peakKb=8,447 |
+| packets | 3,328–3,596 | **3,136–3,776** | L1271 pkts=3,136 | L2943 pkts=3,776 |
+
+- 忙/闲范围（全 33 窗）：gs_busy_ms **3,933–6,341**；gs_idle_ms **0–18,113**。
+- 前三窗锚点：L731（busy=6,341 idle=18,113 blocks=11 peakKb=8,447 pkts=3,596）；L812（blocks=23 peakKb=8,377 pkts=3,328）；L911（blocks=27 peakKb=8,414 pkts=3,456）。
+
+### C.2 [gsq2] 33 窗范围
+
+| 指标 | 全 33 窗范围 | 最小值锚点 | 最大值锚点 |
+|---|---:|---|---|
+| draws | **149,586–310,881** | L732 draws=149,586 | L912 draws=310,881 |
+| submit_ms | **2,827–4,238** | L732 submit=2,827 | L912 submit=4,238 |
+| build_ms 合计 | **0** | 33 行 build 均为 0（lean 跳过 build 计时，build_ms=0 不代表构建无耗时） | — |
+
+- gsq2 `draws` 源为 `ps2_memory.cpp:1708` 的 `f[2]`（图元累加口径，非驱动绘制调用数）；窗口值有升降，重置/累计语义本步不推断，G2 指标拆分以 #05 方案为准。
+
+### C.3 [wait] 33 窗最大值与线程归属
+
+- fence_max=4,839；bp_max=4,700；busy_max=4,913；idle_max=21,906。
+- vif1_fence/vif1_enqueue 属 VIF1/EE worker；gs_fence/gs_backpressure 是生产者在 GS 异步队列前阻塞；不得统称 GS worker 等待。GsWorker busy/idle 由 `g_gsqBusy/g_gsqIdle`（`[gsq]` 行，`ps2_memory.cpp:1701`）统计。
+
+### C.4 口径锁定
+
+后续材料引用 gsq 区间一律用全 33 窗数值；前三窗旧口径仅作历史对照。回溯：gsq L731…L3001（33 行）；gsq2 L732…L3002（33 行）；wait L729…L2999（33 行）。
+
+## 六、战区边界注记
+
+1. RUNBATCH/SKIP_EMPTY 开关路径不在 B2 战区：env `PS2X_DX11_RUNBATCH`/`PS2X_DX11_SKIP_EMPTY` 读取点在 `ps2_dx11_gs_backend.cpp:2052`/`2039`（B1R）。B2 战区内异步/批处理开关：`PS2X_GS_ASYNC`（arbiter 128-138）、`PS2X_GS_BATCHPOP`（arbiter 145-158，默认 ON）、`PS2X_GIF_COALESCE`（arbiter 204-220，默认 ON）。
+2. DMA 通道 / DMA chain 环回与标签实现不在 `gs/` 目录；B2 仅核 GIF 描述符解析、IMAGE/EOP、寄存器写入与 PSE 记忆在前端内的落点。DMA 归属 B4R/B3，跨区改动分别报批。
+
+## 七、未验证项（G2 实跑闭合前不得标已证）
+
+1. SKIP_SCISSOR 早退与 COMPARE=1 基线逐帧 VRAM/寄存器 diff；退化 scissor 硬件语义；与 PERSIST_RUN/SKIPDIAG 组合交互。
+2. gsq2 `draws` 计数器窗口重置/累计语义（源在 B4R 文件，本步未改）。
+3. obs/obs2 两日志 zpkt 分窗增量（本步未重算）。
+4. 通道模型无法在本机复测 HEAD/工作区/源码行号；本步结论以 B2 本机只读摘录为准。
+
+## 八、裁决请求
+
+请逐项核验 A（SKIP_SCISSOR 定位）、B（N1 口径）、C（N2 全 33 窗重算）：
+- 若定位与数字、口径标注、行号均与源码/日志一致，请裁决「**对／通过，放行进入 G2-0-HW 硬件静态审计**」；
+- 若有出入，请逐条列出纠偏项（文件:行号 + 原文依据 + 应改口径），B2 将按意见返工后重新完整提交。
+
+===== END FILE =====
+===== FILE: r10_b2_g2-0_reply_gemini.md | Size=273 | Hash=F55D19E77392 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=ZEVftz...tuBQ)
+执行阶段: FAILED
+服务端错误:
+  - code=1060 message=Precondition check failed.
+
+===== END FILE =====
+===== FILE: r10_b3_g1-s1_prompt_run1.md | Size=7078 | Hash=3790E6A6B189 =====
+当前阶段/步骤：阶段3 - 子代理#B3 - 第1步（通道连通/身份自检 + 范围登记）
+
+本步目标：完成双通道连通与身份自检，登记 G1 只读范围与基线；本步不修改任何业务源码/CMake/脚本/测试/配置，不翻默认开关，不编译，不启动 ps2EntryRunner.exe。
+
+改动/分析内容：
+一、执行依据版本核对
+- 唯一执行依据：`C:\Users\nb\Desktop\zhz3\第10轮蜂群优化任务书（G0修订2版）.md`（版本号字符串：「G0修订2版」）；本提示词同时附基线快照 `C:\Users\nb\Desktop\zhz3\_diag\r10_g1_baseline_snapshot.md`。
+- G0 双通道放行回执（核对用，未代签）：
+  - Gemini 4 Neon：`C:\Users\nb\Desktop\zhz3\_diag\r10_g0_rev2_reply_gemini.md`，裁决原句「**裁定：『通过并放行启动 6 子代理进入 G1』**」，含 `实际响应模型: 4 Neon`、`执行阶段: ROUTED -> STREAMING -> COMPLETED`、`conversationId=c_c1382c99a12ea545`。
+  - GPT-6.1 Terra：`C:\Users\nb\Desktop\zhz3\_diag\r10_g0_rev2_followup_gpt61.md`，裁决原句「**G0 最终裁定：通过并放行启动 6 个子代理进入 G1**」，`model: GPT-6.1 Terra`、`answerTier: 6.1 Terra 极高`。
+
+二、本人亲自跑命令核实的基线（非照抄快照；仓库根 `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`，zhz3 根目录不是 git 仓库）
+1. `git -C ...\ApeEscape3_Recomp log -1` 退出码 0：
+   - HEAD commit：`cb0e586a498bfeb043decec257b64b5f9102ff4c`
+   - Author/Date：Silvern1fan，Mon Dec 7 18:57:15 2026 -0300
+   - 提交信息：`Merge pull request #28 from Yuukii-i/recomp/scenery-shadows`（feat: bring main up to the current playable state）
+2. `git status --porcelain`：**status_lines=17**（与快照一致）；脏项含 `M CMakeLists.txt`、`M PS2Recomp`、`M config.toml`、`M tools/clang_recomp/CMakeLists.txt`、`M tools/fix_hidden_entries.py`、`M tools/split_returns.txt`，以及未跟踪项 `?? SCAJ_201.44`、`?? _diag/`、`?? asia_config_raw.toml`、`?? build-recomp/`、`?? build_clang/`、`?? config_us.toml.bak`、`?? renderer_failure.txt`、`?? tools/fix_delay_slots_asia.py`、`?? tools/hidden_entries_asia.txt`、`?? tools/opt_recomp_codegen.py`、`?? vc140.pdb`。
+3. 可执行文件 `build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`：
+   - bytes=**173,209,600**；mtime=**2026-12-18 00:04:58**
+   - SHA256=`F4844031E6BF5C4D29B084F945CDA355313266BD2ABC24999FD4913DEB55CB61`（前缀 `F4844031E6BF`，与快照一致）
+4. 在 `build` 目录执行 `ctest -N` 退出码 0：`Test project C:/Users/nb/Desktop/zhz3/ApeEscape3_Recomp/build`，**Total Tests: 0**（零注册状态，B5 战区，本人不改 CMake/测试源）。
+
+三、B3 唯一可写/可分析范围（VU1/VIF 战区，任务书 §6 B3 行）
+本人负责源码：`PS2Recomp\ps2xRuntime\src\lib\ps2_vif1_interpreter.cpp`、`PS2Recomp\ps2xRuntime\src\lib\vu\vu1_func.inc`、`PS2Recomp\ps2xRuntime\src\lib\vu\ps2_vu1_core.cpp`、`PS2Recomp\ps2xRuntime\src\lib\vu\ps2_vu1_upper.cpp`，以及同区 VU 共享头/inc。本人实测的文件字节数/mtime/SHA256 如下（基线快照已含前四个主文件，哈希逐一比对一致；其余为同区共享文件，本次一并登记）：
+
+| 文件 | bytes | mtime | SHA256 |
+|---|---:|---|---|
+| lib\ps2_vif1_interpreter.cpp | 202147 | 2026-12-16 22:45:04 | `243C3CD10EE2A96ED458B5DFE5183AC65077E10D785DDB4C2E24A12F81EBC520` |
+| lib\vu\vu1_func.inc | 333774 | 2026-12-17 16:13:27 | `51CB68BB1D4AC08F881D1EE60C220F45B7DEA29C06EFD46D876F4E0D866E7CDB` |
+| lib\vu\ps2_vu1_core.cpp | 364186 | 2026-12-16 22:45:18 | `18E290C5FBDBC6FABF7FDBF1D5BC602CA7313C0EE1F67E6BB9B43FC2C5C40788` |
+| lib\vu\ps2_vu1_upper.cpp | 17893 | 2026-12-16 22:46:29 | `809B254DCCDA00B82452FF9E03172EC6C2FEAD49FF8C4A12B95A7362AE211208` |
+| lib\vu\ps2_vu1_detail.h | 1329 | 2026-12-16 09:25:06 | `046D2F2FAF5E9DF6D5443822CF874AF8799E4C69F841C415E2A748FC8CBAA4C7` |
+| lib\vu\vu1_flag_ring.h | 2257 | 2026-12-16 09:25:06 | `7813270B767F529E02EB3E5FE1C6F3E85879096DC5F641BC3CFEEC3569C3E690` |
+| lib\vu\vu1_hot_ops.h | 24645 | 2026-12-16 09:25:06 | `812906BC5E83918D19E821BCB0B0C839D7DAA5C60EC7BC9BF437A454C93F8D8A` |
+| lib\vu\vu1_native_api.h | 3347 | 2026-12-16 09:25:06 | `D75139FBCA0A9AC494EAC63807F94C2DF64CE2CFC33CABCC2074DF3D417AB08F` |
+| lib\vu\vu1_native_hand.inc | 109121 | 2026-12-16 09:25:06 | `E5EEFEF0F2EC7138EFF0B71AFE1BB1454F8747F265B8C85A5D25CBC806242B02` |
+| lib\vu\ps2_vu1_lower.cpp | 28969 | 2026-12-16 09:25:06 | `A5D5A71B7B7B744E35907DC561E442698B9A5308036F3CA30498E4F110BC5AC8` |
+| lib\vu\vu0_func.inc（同区，VU0 目标侧） | 57273 | 2026-12-16 09:25:06 | `DC3AF9EC6BF194A5A74EE10D4C6D0F918B18E40C17B306C8C8570DF32BE5F8E5` |
+| lib\vu\vu0_fast.inc（同区，VU0 目标侧） | 85704 | 2026-12-16 09:25:06 | `CC1BAF307B0F5905E2FDDEF77906520BA9AC0BE4FE5CDC2E088B026ACE52312B` |
+
+四、本步认领的台账项（`C:\Users\nb\Desktop\zhz3\_diag\r10_issue_ledger.md`）
+- **台账 ID 15**：`ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp:807-845`（旧行号，G1 以当前源码重新核对），高/VIF0 解包类，旧结论「只在 vl=0 写 VU0，其他格式消耗不更新目标」。本人 G1 任务：读格式/掩码/符号扩展/循环并确认当前游戏是否命中；B5 写测试（8/16 位/打包/边界）；若命中且有语义错误，先修 VIF0+回归再推进依赖正确画面的性能优化；未命中则记录风险与排期。
+- 线程归属与耗时归因相关项：任务书 §2.2 明确「VIF1 worker 与 GS worker 是两个线程/角色，不得混称」；§1.4 观测中 `vif1_worker_busy=3944≈95.3%` 是 vif1_worker_busy，不得写成 GS worker；跨线程时间不可相加，busy 不证明 GPU 满载。本人在 Step 2 将用代码/线程 ID 核实 VIF1 worker、GS worker、EE 主线程各自身份与关系，核对 `_diag/r9_g1_obs3_err.log` 的 wait/worker 字段对应哪个线程。
+
+五、写入边界与 G1 纪律声明
+- G1 严格只读：不修改 `ApeEscape3_Recomp` 下任何源码/CMake/脚本/测试/配置；不翻默认开关；不编译；不启动 ps2EntryRunner.exe；不执行 git checkout/reset/clean/commit。
+- 唯一可写：本人本阶段在 `_diag\` 下的 `r10_b3_*` 文件（prompt/报告/证据）。不手改 `r10_ask_commanders.ps1`、`r10_agent_sessions.json`、`r10_comm_log.md`、`r10_locks/**`、`r10_gate_ledger.md` 及他代理文件；不新建子代理。
+- 测试源与 CMake 注册属 B5 唯一写者；本人 G1 只在报告里给测试规格，不写测试源或 CMake。
+- 未实测项一律标「未验证」；结论将附当前源码文件:行号、命令、逐字原始输出摘录、时间/SHA。
+
+请总指挥裁决：请先确认你已收到并读到以上关键证据【复述：任务书版本「G0修订2版」；git HEAD `cb0e586a498bfeb043decec257b64b5f9102ff4c`；脏文件 17 行；exe SHA256 前缀 `F4844031E6BF`；ctest -N Total Tests: 0；台账 ID 15 由 B3 认领】，再判断本步是否正确？范围登记是否准确？有无走偏或引入新风险？是否放行进入 Step 2（只读 G1 分析与设计）？
+
+===== END FILE =====

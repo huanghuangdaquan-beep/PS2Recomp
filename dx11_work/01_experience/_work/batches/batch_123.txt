@@ -1,0 +1,664 @@
+﻿===== FILE: r16_builder_b_report.md | Size=23354 | Hash=8BA387BD9D70 =====
+# R16 Builder-B 第二阶段落地报告（T1 arbiter 停机 / 脚本部署链 / Studio 编译准备）
+
+- 角色：Builder-B；阶段：R16 第二阶段（按 `r16_critic_report.md` §8.1.1 / §8.2 / §8.3 放行约束落地）。
+- 纪律：本轮**未执行** cmake/ninja/cl/msbuild/ctest/runner/GUI/实机；未改 `ps2_runtime.cpp`、`EeScheduler.cpp`、`ps2xTest\**`、`ps2_memory.cpp`；未触碰 `_diag\r16_backup\`；未做 git 操作。
+- 证据基线：`_diag\r16_builder_b_audit.md`（只读审计）、`_diag\r16_backup\`（R16 改前快照）。
+- 源码根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\`；本报告行号均对应当前落盘文件。
+
+---
+
+## 1. T1 arbiter 完整停机（`ps2_gif_arbiter.cpp`）
+
+### 1.1 改动文件与行号证据
+
+文件：`PS2Recomp\ps2xRuntime\src\lib\gs\ps2_gif_arbiter.cpp`（改前 649 行 → 改后 712 行）。
+
+| 位置 | 符号 / 行号 | 改动 |
+|---|---|---|
+| `GsAsyncState` 成员 | L42 `bool stop = false;`；L43 `std::thread worker;` | 新增停机标志（受 `st.m` 守护）与 joinable 工作线程句柄；替代原 `detach`。 |
+| `PacketPool` 持有 | L73 `static PacketPool pool;`（函数局部静态值对象） | 去掉 `static *new`，静态值持有；析构由静态回收，不再泄漏。 |
+| `GsAsyncState` 持有 | L133 `static GsAsyncState state;`（注释 R16-T1：shutdown 前由 join 回收） | 同上，去掉 `static *new`；`gsAsync()` 既有静态访问接口签名不变。 |
+| worker 单包路径谓词 | L355 `cvWork.wait(lock, [&] { return !st.q.empty() || st.stop; });`；L356-357 `if (st.stop && st.q.empty()) break;` | 停机唤醒；队列排空后退出循环，不丢弃在途包。 |
+| worker 批量路径谓词 | L402 同上谓词；L403-404 `if (st.stop && st.q.empty()) break;` | 同上，批量消费者两段循环均覆盖。 |
+| `gsFlushPending()` 停机拒绝 | L287-293 停机后清空本地 `t_gsPending` 并返回；L306-307 背压谓词纳入 `st.stop`；L316-317 停机唤醒的包 `continue` 不入队 | 停机后本地挂起包丢弃（不入异步队列），阻塞生产者被停机事件唤醒。 |
+| 停机 API | L477-495 `extern "C" void ps2_gs_async_shutdown()` | 幂等：置 stop → 双 CV 唤醒 → 等队列排空/空闲 → 锁外 join。 |
+| 复位 API | L498-511 `extern "C" void ps2_gs_async_reset()` | 幂等：先 shutdown，再清队列/计数/忙位/stop/started/回调，供热重启重新 spawn。 |
+| `drain()` 停机拒绝 | L660-663 未 started 且 `st.stop` 则返回，不重新 spawn；L669-670 停机后拒绝提交；L681 背压谓词 `|| st.stop`；L685-686 停机唤醒包 `continue`；L666 `st.worker = std::thread(gsAsyncWorker)`（joinable，无 detach） | 停机后不再起新线程；背压被停机事件解除；提交路径不复活线程。 |
+| **`GsAsyncState` 安全析构（R16 回归修复）** | L53-67 `~GsAsyncState() noexcept` | 静态值析构时若 worker 仍 joinable（测试启动 worker 后未调 shutdown 即退出），置 stop→双 CV 唤醒→等队列排空/空闲→锁外 move 后 join；`!joinable()` 直接返回（shutdown 已 join，保持幂等）；无 detach 兜底，异常必须上浮而非用脱离线程掩盖，析构内不触发 `~std::thread` terminate（0xc0000409）。 |
+
+未改头文件：`ps2xRuntime\include\runtime\gs\ps2_gif_arbiter.h`（mtime 2026-12-16，未触碰）。新 API 为 `extern "C"` 自由函数，C 侧对接点在其局部作用域内按既有模式声明（参照 `ps2_vif1_interpreter.cpp:5-6` 的 `extern "C"` 声明方式），本轮不向头文件加声明。
+
+### 1.2 对外接口签名
+
+```cpp
+// 幂等停机：停生产者后调用；排空既有 GIF 包，join 工作线程。可重复调用。
+extern "C" void ps2_gs_async_shutdown();
+
+// 幂等复位：先 shutdown，再清空状态，允许热重启后 drain() 重新 spawn 工作线程。
+extern "C" void ps2_gs_async_reset();
+```
+
+既有 `extern "C"` 符号保留未动：`ps2_gs_async_fence`、`ps2_gs_async_stats`、`ps2_gs_async_batch`、`ps2_gs_async_ticket`、`ps2_gs_async_wait_ticket`。
+
+### 1.3 静态持有改造要点
+
+- 原 `static PacketPool* pool = new PacketPool;` / `static GsAsyncState* state = new GsAsyncState;` 改为函数局部静态值对象。join 链路落地后，线程不再脱离 `GsAsyncState` 生命周期，"OS 回收泄漏"的理由不再成立；静态值在进程退出时随静态回收析构，无裸 `new` 泄漏。
+- 既有访问函数 `pool()` / `gsAsync()` 签名与调用点不变，行为兼容。
+
+### 1.4 停机时序与竞态论证
+
+**时序（正常停机，EE/游戏线程已先停止提交）：**
+
+```
+生产者线程(EE)                  arbiter 锁域 st.m                 worker 线程
+─────────────                  ────────────────────────          ─────────────────
+停止调用 drain/flush
+  │
+  ├─ ps2_gs_async_shutdown()
+  │   lock(st.m)
+  │   if (!started) return
+  │   stop = true
+  │   cvWork.notify_one()  ───────────────────────────────▶ 唤醒阻塞中的 worker
+  │   cvIdle.notify_all()  ───────────────────────────────▶ 唤醒阻塞生产者/背压
+  │   cvIdle.wait( q.empty() && !busy )  ── 等待排空 ──▶   继续消费 q 中存量包
+  │   排空后:  toJoin = move(worker)
+  │   unlock(st.m)
+  │   toJoin.join()        ◀─────────────────────────────── 退出循环 → 线程结束
+  │
+  └─ 完成；再无提交入口
+```
+
+**死锁规避（关键）：**
+
+1. **join 不持锁**：线程句柄在锁内 `std::move` 到局部 `toJoin`，`st.m` 释放后才 `toJoin.join()`（L490-494）。若在持 `st.m` 路径 join，worker 回调 `st.fn` 完成后重获 `st.m` 会阻塞，主线程持锁等 join → 自死锁。
+2. **排空先于 join**：`cvIdle.wait` 谓词 `q.empty() && !busy` 满足后才移交线程；存量 GS 包不被截断，在途回调已完成。
+3. **唤醒双覆盖**：`cvWork` 唤醒消费者（worker 可能阻塞在谓词上），`cvIdle` 唤醒阻塞在背压/排空等待上的生产者；停机事件通过谓词中的 `st.stop` 解除等待，不依赖虚假唤醒。
+4. **停机后提交被拒绝**：`drain()`/`gsFlushPending()` 在停机后不入队、不 respawn；停机唤醒的包直接丢弃（本地挂起 `t_gsPending` 清掉，队列中存量包由 worker 排空）。
+
+**竞态边界：**
+
+- `stop` 仅在 `st.m` 内读写；worker 谓词、提交路径谓词均在锁内求值，不存在无锁读。
+- `worker` 句柄只在锁内移交；`joinable()` 判断与 `move` 同属锁域，不会出现两个线程同时 join 同一 `std::thread`。
+- `reset()` 先 `shutdown()`（此时句柄已 join 且为空），再加锁清状态；`started=false` 后 `drain()` 才允许重新 spawn，不会与旧线程并发。
+- 保留异步批处理行为：worker 批量路径、批通知（`workerWaiting` 时 `cvWork.notify_one()`）、票券/fence 等待语义未改。
+
+### 1.5 跨 Builder 对接建议（本轮未改，归 Builder-C）
+
+- `~PS2Runtime()` / 运行期重置路径应在停止 EE 调度后调用 `ps2_gs_async_shutdown()`；热重启（reload）场景调 `ps2_gs_async_reset()`。
+- 既有 UAF 证据链（审计已记录，本轮不动）：`ps2_runtime.cpp:2758-2759` lambda 捕获 `this` 调 `m_gs.processGIFPacket`；成员逆序析构 `m_gs` 先于 `m_gifArbiter`（`ps2_runtime.h:552-554`）；`~PS2Runtime()` 2597-2649 无 fence/stop/join。参照模式：`EeScheduler` 的 `PresentLatchWorker`（`EeScheduler.cpp:2817-2855`，`stopAndDrain` 2829-2849，析构 449-454、reset 458 调用）已是 joinable 停机样板。
+- 调用点声明方式：C 侧文件内局部 `extern "C" void ps2_gs_async_shutdown();`，不要求改 arbiter 头文件。
+
+---
+
+## 2. 脚本 / 部署链
+
+### 2.1 `scripts\run.ps1`（改前 182 行 → 改后 190 行）
+
+文件：`ApeEscape3_Recomp\scripts\run.ps1`。
+
+| 行号 | 改动 |
+|---|---|
+| L27 | 新增 `[string]$BuildDir` 参数，缺省取环境变量 `PS2X_BUILD_DIR`，未设置则默认 `build-r11`。 |
+| L41-42 | `$runnerDir` 解析为 exe 目录 `$repoRoot\$BuildDir\PS2Recomp\ps2xRuntime`；`$runnerExe` 为同目录 `ps2EntryRunner.exe`。`-WorkingDirectory $runnerDir` 即 exe 目录，保证同目录 SDL2/ffmpeg/OpenEXR 等兄弟 DLL 被加载器解析（R16 实测修复 0xC0000135，详见 §8）。 |
+| L44-47 | 产物不存在时 `Write-Error` + `exit 1`，报错路径含完整 exe 路径；不再静默回退跑旧 `build\` exe。 |
+| L34-36 | `-CheckOnly` 模式把 `TimeoutSeconds` 钳到 2 秒，用于短时边界验证。 |
+| L175-182 | ExitCode 读取包 try/catch：未退出先 `WaitForExit(3000)`；读取失败记日志并置 `$exitCode=-1`，不再让 `ExitCode` 抛异常击穿脚本。 |
+| L187-190 | 超时分支 `exit 124`；正常分支 `exit $exitCode` 回传真实退出码。 |
+| L167-174 | finally 释放读流/读者并删除临时 out/err（既有保护，未降级）。 |
+
+### 2.2 两个启动 bat（桌面根目录）
+
+文件：`C:\Users\nb\Desktop\zhz3\启动游戏.bat`（41 → 43 行）、`启动游戏_DX11.bat`（49 → 51 行）。
+
+| 改动 | 位置 |
+|---|---|
+| 新增 `if not defined PS2X_BUILD_DIR set "PS2X_BUILD_DIR=build-r11"` | 裸 bat L10 / DX11 L14；环境变量已存在时不覆盖。 |
+| 预检与启动路径改用 `%PS2X_BUILD_DIR%\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe` | 裸 bat L34/L40；DX11 L41/L48。 |
+| 末尾补 `exit /b %ERRORLEVEL%` | 裸 bat L43；DX11 L51；回传 runner 真实退出码（`endlocal`/`pause` 不清 ERRORLEVEL）。 |
+| 行尾保留裸 LF（CRLF=0）；`setlocal/endlocal`、`PS2X_GS_COMPARE=` 清空既有逻辑未动。 |
+
+### 2.3 实际执行验证方案（供总控串行执行，本轮不跑）
+
+**约束：** 不得并行跑游戏；一次一个进程；超时后必须清进程树；先验产物存在再启动。
+
+1. **产物存在性预检（无进程启动）**
+   - 确认 `build-r11\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe` 存在（实测 173,263,872 B，2026-12-19 20:41:51，R15 最新产物）；`build\` 下 173,209,600 B 旧二进制不得被脚本冒充。
+2. **`run.ps1 -CheckOnly` 短时边界**
+   - `powershell -File scripts\run.ps1 -CheckOnly`（ELF 缺省 `SCAJ_201.44`，仓库根存在）；超时 2 秒后脚本按进程树 Kill（PS7 `Kill($true)` / WinPS5.1 `taskkill /T /F`），预期 `exit 124`；检查 `logs\run_<ts>.log` 已落盘、临时 out/err 已删。
+   - 正常退出码路径：带 ELF 与短超时启动，观察 `$exitCode` 回传；非零退出不得被吞成 0。
+3. **两个 bat 各一次（串行）**
+   - 先 `启动游戏.bat`（SDL + Vulkan 软件光栅），计时到窗口/启动日志后手动关闭或任务管理器收尾；再 `启动游戏_DX11.bat`。
+   - 验证环境变量作用域：`setlocal` 内变量不泄漏到外层会话；`PS2X_BUILD_DIR` 外部预置时脚本沿用、不被默认值覆盖。
+   - 每次结束后确认无残留 `ps2EntryRunner.exe` 进程；若有，`taskkill /T /F /PID <pid>` 清理后再跑下一个。
+4. **反退化检查**：脚本硬编码旧 `build\` 路径已移除；改 `PS2X_BUILD_DIR=build-test` 时应指向对应目录产物（`build-test\ps2xRuntime\ps2EntryRunner.exe`，16,949,760 B），不得回退 `build-r11`。
+
+---
+
+## 3. Studio 真实编译准备（`PS2Recomp\ps2xStudio\**`）
+
+### 3.1 静态一致性核对（未编译，符号级）
+
+Studio 源码：`src\main.cpp`、`src\GUI.cpp`、`src\ui\StyleManager.cpp`；头：`include\GUI.hpp`、`include\StudioState.hpp`、`include\ui\StyleManager.hpp`；字体：`external\Font\Font_1.ttf`、`Font_2.ttf`。
+
+已逐一核对跨 TU 符号一致：
+
+- analyzer 侧：`ElfAnalyzer` 的 `analyze / getFunctions / importGhidraMap / ctor` 与调用点一致。
+- recompiler 侧：`PS2Recompiler` 的 `initialize / recompile / generateOutput`；`RecompilerConfig` 字段（`inputPath/outputPath/singleFileOutput/stubImplementations/skipFunctions`，`types.h:178-189`）；`ConfigManager::saveConfig`（`config_manager.h:18`）。
+- `MiniTest::Run`、GUI 四个符号、`StyleManager` 六个函数均在 `StyleManager.cpp` 内定义。
+- `StudioState.hpp` 未改（587/587 行，diff 0）；`main.cpp` 未改（165/165 行，diff 0）。
+
+### 3.2 本轮 CMake 修复（运行期资产缺口）
+
+文件：`PS2Recomp\ps2xStudio\CMakeLists.txt`（152 → 159 行，+7/−0）。
+
+- 原 CMake 无字体拷贝/安装规则；运行期按相对路径 `external/Font/` 查找字体（`StudioState.hpp` ScanFonts/SetupFonts），产物目录解析不到。
+- 新增 `POST_BUILD` 规则（L156-159）：把 `external/Font` 拷贝到 `$<TARGET_FILE_DIR:ps2xStudio>/external/Font`，随可执行文件一并就位。
+- 未删源、未 stub、未用占位目标换通过。
+
+### 3.3 真实编译前置条件（总控需满足）
+
+**FetchContent 依赖（网络/缓存）：** `ps2xStudio\CMakeLists.txt` L11-59 拉取 5 个仓库：
+
+| 依赖 | 仓库 | 标签 |
+|---|---|---|
+| imgui | ocornut/imgui | docking（shallow） |
+| ImGuiColorTextEdit | BalazsJako/ImGuiColorTextEdit | master（shallow） |
+| imgui_club | ocornut/imgui_club | main（shallow） |
+| ImGuiFileDialog | aiekick/ImGuiFileDialog | master（shallow，先 `FetchContent_Populate`） |
+| SDL2 | libsdl-org/SDL | release-2.32.10（shallow，静态/共享开关 L39-52） |
+
+- 既有 4 个 build 缓存（`build/build-recomp/build-r11/build-test`）`PS2X_BUILD_STUDIO=OFF`，`build\_deps` 仅有 imgui v1.92.7 / raylib / rlimgui / sdl3，**缺 SDL2 / colortextedit / club / file-dialog**；全新独立目录首次配置需联网拉取；离线环境须预置这些 FetchContent 源码到 `_deps` 或用 `FETCHCONTENT_SOURCE_DIR_<name>` 覆盖。
+- 链接侧：Studio CMakeLists L125-135 链接 `ps2_recomp_lib`、`ps2_analyzer_lib`、`ps2_test_lib`。根 `CMakeLists.txt:20-24` 默认把 recomp/analyzer/test/Studio 全关；独立 Studio 配置必须显式打开这些缓存变量，否则链接目标缺失。
+- 根 `CMakeLists.txt:24` 为 `set(PS2X_BUILD_STUDIO OFF CACHE BOOL ...)`（无 FORCE）；命令行 `-D` 优先于该 set，全新目录可生效；若实测缓存仍为 OFF，需根 CMakeLists 侧调整（不在 Builder-B 本轮授权范围，报总控裁决）。
+
+### 3.4 总控串行构建命令（独立目录，不复用既有缓存）
+
+```powershell
+# 源码根：C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp
+cmake -S . -B build-studio -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DPS2X_BUILD_STUDIO=ON `
+  -DPS2X_BUILD_RECOMP=ON `
+  -DPS2X_BUILD_ANALYZER=ON `
+  -DPS2X_BUILD_TEST=ON
+
+cmake --build build-studio --target ps2xStudio
+```
+
+- 生成器/编译器沿用既有 `build-r11`：Ninja + VS2022 BuildTools MSVC 14.44.35207（cl.exe 路径见 `build-r11\CMakeCache.txt`）。
+- 产物：`build-studio\PS2Recomp\ps2xStudio\ps2xStudio.exe`；字体由 POST_BUILD 规则落到同级 `external\Font\`。
+- 编译通过后再做 GUI 启动验证；本轮不运行。
+
+### 3.5 未取证 / 遗留
+
+- Studio 未经任何编译器验证；SDL2/SDL3 同链接符号冲突、imgui 后端版本匹配、`ps2_test_function_table` 对象条件链接（CMakeLists L114-116）均待真实编译结果复核。
+- `StudioState.hpp` 中 `std::async`/`workerThread` future（L320/398/423）与多处 `catch(...)` 站点本轮未改动；编译期/运行期行为留待后续。
+
+---
+
+## 4. Diff 统计（对比 `_diag\r16_backup\`）
+
+| 文件 | 备份行数 | 现行行数 | 新增行 | 删除行 |
+|---|---:|---:|---:|---:|
+| `ps2_gif_arbiter.cpp` | 649 | 734 | 94 | 9 |
+| `scripts\run.ps1` | 182 | 216 | 37 | 3 |
+| `启动游戏.bat` | 41 | 43 | 5 | 3 |
+| `启动游戏_DX11.bat` | 49 | 51 | 5 | 3 |
+| `ps2xStudio\CMakeLists.txt` | 152 | 159 | 7 | 0 |
+| `ps2xStudio\include\StudioState.hpp` | 587 | 587 | 0 | 0 |
+| `ps2xStudio\src\main.cpp` | 165 | 165 | 0 | 0 |
+| `ps2xRuntime\src\lib\gs\ps2_vk_gs_backend.cpp` | 3405 | 3409 | 6 | 2 |
+
+## 5. 静态自检记录
+
+- `ps2_gif_arbiter.cpp`：花括号 97/97，圆括号 518/518；`new GsAsyncState/PacketPool` = 0；全树 `.detach()` = 0。
+- `ps2_vk_gs_backend.cpp`：花括号 488/488；圆括号差值与备份基线一致（既有字符串/注释计数差，非本轮引入）；折半点仅隔行门控一处。
+- `run.ps1`：PowerShell 语法解析错误 0（`Parser::ParseFile`）。
+- bat：LF 行尾保留；退出码回传语句在位。
+- 本轮未运行任何编译器/构建器/游戏进程。
+
+## 6. 风险与边界
+
+1. **C 侧对接未闭环**：shutdown/reset 调用点在 `ps2_runtime.cpp`/`EeScheduler.cpp`（归 Builder-C）；在调用点落地前，进程退出路径仍可能触发审计记录的析构 UAF，本轮只把可 join 停机能力交到接口层。
+2. **停机后丢包语义**：`shutdown()` 排空队列存量包；停机时刻尚未提交到 arbiter 的本地挂起包（`t_gsPending`）被丢弃。若 C 侧需要停机前无损 flush，应在 shutdown 前先走既有 fence/flush 路径。
+3. **Studio 编译未实证**：3.3/3.4 的前置条件与命令基于静态核对；真实编译错误（头文件缺失、符号未导出、链接冲突）需总控构建后回传，再由 Builder-B 在授权文件内修。
+4. 未改动 R16 备份快照、未改禁止清单内文件；未覆盖或降级旧产物冒充新产物。
+5. **R16 CTest 回归修复（0xc0000409）**：首轮把 `GsAsyncState` 改为静态值对象后，未调 `shutdown()` 即退出的用例在静态析构时 `worker` 仍 joinable，`~std::thread` 调 `std::terminate()` 导致进程退出码 0xc0000409。已在 `~GsAsyncState()` 内补齐停机→唤醒→排空→锁外 join 的完整析构链路（L53-66），覆盖未启动/已 shutdown/空队列/仍有队列项各路径；无 detach 兜底（join 已 move 出的线程不抛，异常上浮），`shutdown()` 幂等性不受影响。待总控重编、重跑 CTest 复核 21 项退出码。
+
+## 7. R10-1 隔行门控残留修复（`ps2_vk_gs_backend.cpp`）
+
+### 7.1 背景与基线
+
+- 派单：Critic §10 R10-1，闭合 480-line 同类残留。`planGpuPresent` 的 `sizeOf` lambda 仍无条件按 `h > 448u && h <= 896u` 折半，未按隔行（SMODE2 INT）门控。
+- 基线：该文件已在 R16 备份 `_diag\r16_backup\ps2xRuntime\src\lib\gs\ps2_vk_gs_backend.cpp`（3405 行）；改动前 live 与备份 diff=0，未覆盖既有备份；本次仅在 live 上修改，备份保持 R16 改前快照。
+- 参照口径：`gs_frontend.cpp:4355-4362`、`gs_cpu_backend.cpp:662-675 decodeDisplaySize`（`interlaced = (smode2 & 1ull) != 0ull; if (interlaced && h > 448u && h <= 896u) h = (h+1)/2;`）。
+
+### 7.2 改动行号
+
+文件：`PS2Recomp\ps2xRuntime\src\lib\gs\ps2_vk_gs_backend.cpp`（3405 → 3409 行，+6/−2），函数 `planGpuPresent`（L1916）：
+
+| 行号 | 改动 |
+|---|---|
+| L1918 | lambda 捕获由 `[]` 改为 `[&rq]`（取请求 `smode2`）。 |
+| L1925-1927 | 注释：480→240 场折半仅用于隔行模式，对齐 frontend/cpu 后端口径。 |
+| L1928 | `const bool interlaced = (rq.smode2 & 1ull) != 0ull;` |
+| L1929-1930 | 折半条件改为 `if (interlaced && h > 448u && h <= 896u) h = (h + 1u) / 2u;`；非隔行 480 保留完整显示高度。 |
+
+### 7.3 自检与边界
+
+- 全文件其余 `/ 2u` 折半点仅上述一处（L1930）；L1207 `rows = max(448u, ...)` 为行数下限，与折半无关。
+- 括号配平：花括号 488/488；圆括号基线备份即 1977/1978（字符串/注释正则计数既有 1 差，非本轮引入），本轮 +2/−2 保持同一差值。
+- 未改其他后端；`rq.smode2` 字段见 `gs_types.h:280`。未编译/未跑 CTest，交总控重编复核。
+
+## 8. R16 实测修复：`run.ps1` 工作目录错误（0xC0000135 STATUS_DLL_NOT_FOUND）
+
+### 8.1 实测现象与根因
+
+- 实测 `scripts\run.ps1 -CheckOnly` 启动 0.03s 退出，退出码 `-1073741515`（0xC0000135 STATUS_DLL_NOT_FOUND）。
+- 根因：R16 改的路径语义把 `$runnerDir` 只解析到 build 树根（`build-r11`），而 `-WorkingDirectory $runnerDir` 指向该目录；exe 同目录的兄弟 DLL（SDL2.dll、avcodec-61/avformat-61、OpenEXR/Imath、freetype/harfbuzz 等）不在加载器搜索路径，进程镜像一加载就找不到依赖 DLL。
+- 备份原版语义：`$runnerDir = $repoRoot\build\PS2Recomp\ps2xRuntime`（exe 目录），`$runnerExe = $runnerDir\ps2EntryRunner.exe`，WorkingDirectory 即 exe 目录。R16 第一版把 exe 相对路径拼到 build 树根，目录语义错了。
+
+### 8.2 修复行号（`scripts\run.ps1`，182 → 192 行，+13/−3）
+
+| 行号 | 改动 |
+|---|---|
+| L39-40 | 注释：`runnerDir` 为 exe 目录（兄弟 DLL 同目录），WorkingDirectory 必须指向此处。 |
+| L41 | `$runnerDir = Join-Path (Join-Path $repoRoot $BuildDir) "PS2Recomp\ps2xRuntime"`。 |
+| L42 | `$runnerExe = Join-Path $runnerDir "ps2EntryRunner.exe"`。 |
+| L44-47 | 缺产物 `Write-Error` + `exit 1`，报错含完整 exe 路径；`-WorkingDirectory $runnerDir`、日志、超时/进程树 Kill、ExitCode try/catch 逻辑均未改动。 |
+
+### 8.3 自检与边界
+
+- PowerShell AST 解析错误 0；`build-r11\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe` 存在，同目录 28 个 DLL（SDL2/ffmpeg/OpenEXR 等）已核对为兄弟文件。
+- 未改 bat 与其他文件；未编译/未实跑。待总控再跑 `-CheckOnly`：预期 2s 超时后 `exit 124`（不再是 0xC0000135）。
+
+## 9. R16 实测修复：Vulkan loader DLL 未入 PATH（残留 0xC0000135）
+
+### 9.1 实测现象与根因
+
+- 复跑 `-CheckOnly`：WorkingDirectory 已正确，但干净环境仍 0.03s 退出 0xC0000135；把 `C:\Tools\vulkan-sdk\Bin` 加入 PATH 后正常启动、2s 超时 `exit 124`（日志 `_diag\r16_runps1_checkonly3.log`）。
+- 根因：exe 同目录 28 个 DLL 不含 `vulkan-1.dll`（Vulkan 加载器）；两个 bat 用 `set PATH=C:\Tools\vulkan-sdk\Bin;%PATH%` 预置，而 `run.ps1` 未设置，加载器在干净环境找不到 `vulkan-1.dll`。
+
+### 9.2 修复行号（`scripts\run.ps1`，182 → 216 行，+37/−3）
+
+接在 exe 存在性校验之后（L47 后）：
+
+| 行号 | 改动 |
+|---|---|
+| L49-51 | 注释：exe 目录不随附 Vulkan loader；仅本进程 PATH 前置 SDK Bin，子进程继承、父进程 PATH 不动。 |
+| L52 | 先查 `<runnerDir>\vulkan-1.dll`（exe 目录自带则直接用）。 |
+| L54-57 | 候选顺序：`$env:VULKAN_SDK\Bin` → `C:\Tools\vulkan-sdk\Bin` → 可选 `$env:VULKAN_SDK_BIN`。 |
+| L58-63 | 遍历候选，命中 `vulkan-1.dll` 即记录目录并 break。 |
+| L65-70 | 命中目录未在 PATH 时前置到 `$env:PATH`；`Write-Host "[vulkan] loader DLL resolved from: <dir>"`；两处都不存在则保持原样，让原加载器错误显现，不额外报错。 |
+
+### 9.3 自检与边界
+
+- PowerShell AST 解析错误 0；本机实测：`VULKAN_SDK` 为空、`C:\Tools\vulkan-sdk\Bin\vulkan-1.dll` 存在、runner 目录无 `vulkan-1.dll`，脚本将落到硬编码 SDK Bin 并前置。
+- 仅修改本进程 `$env:PATH`，不改动用户/系统环境变量；未改 bat 与其他文件，未编译/未实跑。待总控复跑 `-CheckOnly` 复核 `exit 124`。
+
+===== END FILE =====
+===== FILE: r16_builder_c_audit.md | Size=26671 | Hash=ECCBE168726F =====
+# R16 第一阶段只读审计报告 — Builder-C
+
+- 角色：Builder-C（内核 / GS 后端 / 平台 / 探针线程生命周期 / VK 锁存链）
+- 阶段：R16 Phase-1 **只读审计**。本阶段未修改任何产品文件，未执行 cmake / ninja / cl / msbuild / ctest / 实机；未触碰 `_diag\r16_backup\`（仅核对 manifest）。
+- 审计基准：R15 已 PASS（`_diag\r15_report.md`、`_diag\r15_builder_c_batch2_report.md`）。本报告行号均为 **R15 后当前源码** 实测行号，不沿用旧快照。
+- 源码根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp`
+
+---
+
+## 0. 结论速览
+
+| # | 站点 | 文件:行号 | 线程类型 | 安全停机点 | 风险等级 | 处置边界 |
+|---|------|-----------|----------|-----------|----------|----------|
+| A | CID1 close 后 5s 探针读取 | `Kernel\Syscalls\RPC.cpp:2773–2779`（enclosing `sceSifSendCmd`，2478） | detached，捕获 `rdram` 值拷贝 | **无**。无 stop 标志、无 join、无线程注册表 | 中（UAF 窗口最长 5s；线程体内部未复查边界） | ARCH_DEFER：本阶段只提接口/止血方案，不硬改 |
+| B | 日志周期 flush 守护 | `ps2_runtime.cpp:1422–1428`（`ps2xLogSetup`，1411） | detached，匿名 lambda，不捕获 | **无**。循环 `for(;;)`，仅 `std::atexit` 兜底 flush | 低（不触 guest 指针；进程退出后内核回收） | 可低成本改 joinable；留待放行后实现 |
+| C | AN1 转储观察线程 | `ps2_runtime.cpp:11392–11440`（`ps2xAn1StartWatcher`，11390） | detached，匿名 lambda，不捕获 | **无**。循环 `for(;;)`，轮询按键/文件/20s 周期 | 低-中（只读全局 `g_an1*`；随进程退出） | 可改 joinable；依赖 `PS2X_AN1=1` 环境变量才启动 |
+| — | VK 设备丢失锁存链 | `gs\ps2_vk_backend.cpp:14/42/47/54` 等 | 无后台线程；纯 atomic + C 入口 | 锁存/清除入口齐备 | 已静态闭环 | 非实机可做 **纯 atomic 往返桩测**；真实 VkResult 分类分支仍保持静态复核 |
+
+> 既有可 join 参照（本 R15 已落地，供后续改造对齐）：
+> - `dev\dev_console.cpp:44/175/190/354/357–361`：模块级 `s_devConsoleThread` + `s_devConsoleStop`，`ps2xDevConsoleShutdown()` 先置停再 join，`joinable()` 守卫防重复 join；循环谓词复用 `rt->isStopRequested()` 与 stop 标志。
+> - `render\rd_fsr_vk.cpp:130/131/150/152/154/588–592`：`s_watch` 标志 + `s_watchdog` 句柄，shutdown 置 `s_watch=false` 后 `join()`，用 move 到局部变量避免重复 join。
+> - `ps2_runtime.cpp:9287/9304/11021–11030`（ft3Thread）、`9236/11035–11038`（gameThread）：run() 内局部 joinable，停机段先置停再 join。
+
+---
+
+## 1. 站点 A：RPC.cpp:2773 detached 探针线程
+
+### 1.1 定位与证据
+
+- 线程创建/ detach：`ps2xRuntime\src\lib\Kernel\Syscalls\RPC.cpp:2773` `std::thread([rdram]() {` … `2779 }).detach();`
+- 包络函数：`void sceSifSendCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)`，RPC.cpp:2478（`sceSifCallRpc` 2473–2476 转发到 `SifCallRpc`）。该站点位于 CID1 opcode `0x03 Open` 关闭分支的 `case` 内（switch 起 2617）。
+- 线程体（2773–2779）：
+  ```cpp
+  std::thread([rdram]() {
+      for (int sec = 1; sec <= 5; ++sec) {
+          std::this_thread::sleep_for(std::chrono::seconds(1));
+          uint32_t d30 = *reinterpret_cast<const uint32_t *>(rdram + (ae3MapData(0x00771BB8u) & 0x01FFFFFFu));
+          probe_ae::onBpDev30Log(d30);
+      }
+  }).detach();
+  ```
+- 捕获：**仅** `rdram`（指针值拷贝）；不捕获 `ctx`、`runtime`、`this`。
+- 回调落点：`probe_ae::onBpDev30Log`，定义于 `probe_ae.cpp:4956–4961`；该回调只做 `bhLog` / `ps2xSafeLog` / `std::printf` + `fflush`，不持有可共享结构（无 mutex、无 map）。
+- 同文件其它线程：RPC.cpp 内仅此一处 `.detach()`；3781/3808 的 `std::thread` 只是 `std::this_thread::get_id()` 哈希取 tid，未创建线程。
+- 周边静态状态：`s_cid1StreamJobs` + `s_cid1JobsMutex`（RPC.cpp:342–343）；`s_cid1PendingReplies` + `s_cid1LatMutex`（355–356）。探针线程 **不访问** 这些队列。
+
+### 1.2 共享状态与生命周期归属
+
+- `rdram` 是 EE 主存缓冲区，所有权归 `PS2Runtime`（`m_memory.getRDRAM()`，见 `ps2_runtime.cpp:9178/9188`）。`sceSifSendCmd` 由 EE 线程在 SIF 派发路径上调用，`rdram` 随 runtime 内存生命周期有效。
+- 探针线程在 CID1 close 完成后 **异步** 延长对该缓冲区的读取窗口 5 秒。若 runtime 在 5 秒内析构（退出、重置、重新加载），缓冲区被释放/复用，线程后续 1–5 次读取即 **悬垂指针解引用（UAF）**。
+- 线程体内部 **未复查边界**：2776 直接 `rdram + (ae3MapData(...) & 0x01FFFFFFu)` 解引用；而同分支 2717–2718、2766–2767 的读取均带 `rdram && (addr + 4 <= PS2_RAM_SIZE)` 守卫。即便不考虑生命周期，该线程体也缺少等价的边界复查（次要观察项，不是本轮主缺陷）。
+
+### 1.3 时序图（风险窗口）
+
+```
+EE 线程 / PS2Runtime                         探针 detached 线程（2773）
+─────────────────────────────                ──────────────────────────────
+sceSifSendCmd(rdram,ctx,runtime)
+  CID1 close 分支:
+  onBpCloseLog(...)
+  派发 thread(rdram) ──────────────────────► t0:  sleep 1s
+  return（EE 线程继续）                        t1:  读 rdram+0x771BB8 → onBpDev30Log
+                                              t2:  sleep 1s → 读 → 回调
+                                              ...
+                                              t5:  最后一次读 → 回调 → 线程退出
+
+风险路径：t0 < T_destruct ≤ t5
+  ~PS2Runtime():  s_activeRuntime=nullptr (2599)
+                  requestStop() (2604)
+                  子系统/音频/窗口清理 (2606–2636)
+                  主存缓冲区释放/复用
+  → 探针线程在 T_destruct 之后的读取落在已释放/复用内存：UAF / 竞态读。
+```
+
+### 1.4 死锁 / 竞态分析
+
+- **死锁**：探针线程不持锁、不回调任何会加锁的运行时子系统；`onBpDev30Log` 路径无 mutex。当前形态 **不存在自锁或 AB-BA 死锁**。
+- **竞态**：
+  1. 生命周期竞态（主风险）：`rdram` 无引用计数/无存活握手，detach 线程在 runtime 析构后仍可解引用。
+  2. 日志竞态：`ps2xSafeLog` 本身走 `s_logMutex`（见 `ps2_runtime.cpp:1411`），多线程写日志有锁保护；但探针线程在 runtime 日志缓冲已 flush/销毁之后再写，行为依赖 `ps2xSafeLog` 对失效 target 的容错（未在本阶段深查）。
+  3. 数据竞争：探针读取的主存区域，EE/IOP 线程在窗口内可能继续写入；探针只采样计数，不做写入，方向上是单向读，破坏面有限。
+
+### 1.5 是否存在安全停机点
+
+**不存在。** 依据：
+- 无 stop 标志 / 条件变量 / 等待器；
+- 线程句柄未被任何模块级静态成员保存，析构路径无法 join；
+- `PS2Runtime::requestStop()`（8036）/ `isStopRequested()`（8045）只作用于 EE scheduler 与游戏/ft3 线程，RPC.cpp 探针线程不订阅该谓词；
+- `~PS2Runtime()`（2597–2648）停机序列中没有针对该探针线程的排空步骤。
+
+### 1.6 最小止血与接口方案（仅设计，不在本阶段落地）
+
+按侵入度从低到高三档，供后续放行选择：
+
+**方案 A — 生命周期收窄（最小改动，不改线程模型）**
+- 删除 5 秒延时轮询；在 `sceSifSendCmd` 同分支内 **同步** 读一次 `dev30`（带 2766 同款边界守卫）后即回调。
+- 收益：消除异步 UAF 窗口；代价：丢失“关闭后 5 秒内 dev30 变化”的采样语义（探针用途，可接受性由总控裁定）。
+
+**方案 B — RPC.cpp 模块级 joinable 注册表（推荐）**
+- 在 RPC.cpp 匿名命名空间新增：
+  - `static std::atomic<bool> s_probeStop{false};`
+  - `static std::mutex s_probeMtx;`
+  - `static std::vector<std::thread> s_probeThreads;`（或固定句柄 + 占位握手）。
+- 派发线程改为：循环谓词 `while (!s_probeStop.load())`，每轮 `sleep_for` 拆分短间隔（如 100ms）以便及时停；句柄入 `s_probeThreads`。
+- 新增内部排空函数（可经 `ps2xDevConsoleShutdown()` 同级的 C 入口，或在 `~PS2Runtime()` 前段调用）：
+  1. `s_probeStop.store(true)`；
+  2. 逐个 `joinable() → join()`；
+  3. 清空注册表。
+- 边界：RPC.cpp 不持有 `PS2Runtime*`，stop 谓词用本模块独立 atomic；不要把 EE `requestStop` 语义硬塞进 RPC 探针。
+
+**方案 C — 线程句柄挂到 PS2Runtime，析构统一 join**
+- 在 `PS2Runtime` 增加 probe 线程句柄/向量与 stop 标志；`sceSifSendCmd` 把句柄交回 runtime；`~PS2Runtime()` 在 `requestStop()` 之后、子系统清理之前 join。
+- 侵入度最高，需要触达 `ps2_runtime.cpp` 头文件成员；本阶段头文件禁止改动，留待后续。
+
+**待明确的接口/握手要素**（方案 B/C 通用）：
+- stop 标志：`std::atomic<bool>`，release 写 / acquire 读；
+- 排空握手：先置停 → 通知（如线程在 `cv.wait_for` 上则 `notify_one`）→ join；
+- 重复停机守卫：`joinable()` 判断 + 句柄 move 到局部变量（对齐 `rd_fsr_vk.cpp:589–592` 写法）；
+- 线程体必须在每次循环开头复查 stop，禁止长 `sleep_for(1s)` 阻塞停止响应；
+- 探针读取前补 `rdram && addr+4 <= PS2_RAM_SIZE` 边界守卫（对齐 2766）。
+
+---
+
+## 2. 站点 B：ps2_runtime.cpp:1422 日志 flush 守护线程
+
+### 2.1 证据
+
+- 定义：`static void ps2xLogSetup(FILE *target)`，`ps2_runtime.cpp:1411`；线程 1422–1428。
+- 线程体：
+  ```cpp
+  std::thread([]() {
+      for (;;) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          ps2xFlushLog();
+      }
+  }).detach();
+  ```
+- 启动条件：`ps2xLogSetup` 仅在 `!s_logSync`（环境变量 `PS2X_LOG_SYNC != 1`）时启动线程；`s_logSync` 1410；`ps2xFlushLog` 声明 1409、定义 1451。
+- 兜底：1421 注册 `std::atexit([](){ ps2xFlushLog(); })`；崩溃路径 4833/4874/4944/6194 也会 `ps2xFlushLog()` 后 `abort()`。
+- 共享状态：只访问日志缓冲/`s_logMutex` 保护的日志目标；**不捕获任何 guest 指针、不持有 `PS2Runtime*`**。
+
+### 2.2 生命周期与风险
+
+- 性质：进程级后台守护，不是 per-runtime 资源。线程随进程生命周期存在，退出由内核回收；`atexit` 保证最后一次 flush。
+- 风险：低。没有 guest 内存悬垂问题；主要缺点是不可主动停止、重复 shutdown 路径无法 join（当前进程内单例，实际影响小）。
+- 竞态：`ps2xFlushLog` 走日志锁，多线程 flush 与主线程写日志互斥；未见自锁。
+
+### 2.3 停机点与改造建议（设计）
+
+- 现状无安全停机点（`for(;;)` 无谓词）。
+- 低成本改法：对齐 `rd_fsr_vk` 模式：
+  - 模块级 `static std::atomic<bool> s_logFlushStop{false};` + `static std::thread s_logFlushThread;`；
+  - 循环谓词 `while (!s_logFlushStop.load())`，`sleep_for(100ms)`；
+  - 提供 `ps2xLogFlushShutdown()`（或并入现有停机序列）：先置停 → `joinable()` 守卫 → `join()`；
+  - 因该线程在 `ps2xSafeLog` 首次调用时惰性启动，需防“未启动就 shutdown”“重复 shutdown 重复 join”两种边界。
+- 注意：`ps2xFlushLog` 在 abort/崩溃路径被直接调用，改造不得在崩溃路径上追加 join（避免死锁）。
+
+---
+
+## 3. 站点 C：ps2_runtime.cpp:11392 AN1 转储观察线程
+
+### 3.1 证据
+
+- 定义：`static void ps2xAn1StartWatcher()`，`ps2_runtime.cpp:11390`；线程 11392–11440。
+- 启动条件：`static bool ps2xAn1Init()`，11215–11228；仅当环境变量 `PS2X_AN1=1`（`e[0]=='1' && e[1]=='\0'`）时 `ps2xAn1StartWatcher()`（11223）。`bool g_an1 = ps2xAn1Init();` 11229（静态初始化期）。
+- 线程体：`for(;;)` 每 100ms 一轮：
+  - Win32 读 `GetAsyncKeyState(VK_F9/VK_F10)`（11402–11413），F9 触发 `ps2xAn1Reset()`（11405/11419），F10 触发 `ps2xAn1DumpAll()`（11408/11424）；
+  - 文件触发：`an1_reset.txt` / `an1_dump.txt` 存在则删除并 reset/dump（11416–11427）；
+  - 20 秒周期自动 dump：`g_an1Seq != lastSeq` 时 `ps2xSafeLog` + `ps2xAn1DumpAll()`（11428–11437）。
+- 共享状态：
+  - `g_an1Seq`（11214，注释标注“read racy on purpose, probe only”）；
+  - `g_an1Mtx` + `g_an1Map` + `g_an1First`（11243；reset 11383–11386）；
+  - `ps2xAn1Reset` 11380–11389；`ps2xAn1DumpAll` 见 11361 一带；`ps2xAn1Poll(f9,f10)` 11444（主线程每帧调用，9596–9597）。
+- 捕获：匿名 lambda，**不捕获** `this`/`rt`；不持有 guest 指针。
+
+### 3.2 生命周期与风险
+
+- 性质：探针/诊断后台，仅在 `PS2X_AN1=1` 下启动；处理全局 AN1 映射与序列计数，不绑定某个 runtime 实例。
+- 风险：低-中。不读 guest RDRAM，悬垂面有限；风险集中在：
+  1. 无停止谓词，进程退出前一直轮询；
+  2. 与主线程 `ps2xAn1Poll`、`ps2xAn1DumpAll` 共享 `g_an1*`，映射/计数由 `g_an1Mtx` 保护，`g_an1Seq` 标注为有意 racy；
+  3. 静态初始化期（11229）拉起线程，早于 `PS2Runtime` 构造；停机若在析构后发生，需保证 watcher 不再触碰已释放结构。
+- 竞态/死锁：watcher 调用的 reset/dump 内部取 `g_an1Mtx`；未见反向持锁回调，当前无死锁证据。
+
+### 3.3 停机点与改造建议（设计）
+
+- 现状无安全停机点。
+- 低成本改法（对齐 B / rd_fsr 模式）：
+  - 模块级 `static std::atomic<bool> s_an1Stop{false};` + `static std::thread s_an1Watcher;`；
+  - 循环谓词 `while (!s_an1Stop.load())`，100ms `sleep_for`；
+  - 排空：置停 → `joinable()` 守卫 → `join()`；在 `~PS2Runtime()` 或独立 AN1 shutdown 入口调用；
+  - 因线程在静态初始化启动，shutdown 必须幂等（重复调用不重复 join），且进程退出路径 `at_quick_exit` 注册的 dump（11222）与 watcher join 的先后需要明确：先 join 观察线程，再执行 exit dump。
+- 环境变量未开时线程未创建，shutdown 路径要容忍“无线程可 join”。
+
+---
+
+## 4. 既有停机序列对照（R15 后现状）
+
+### 4.1 `run()` 内局部 joinable 线程（ps2_runtime.cpp）
+
+- `gameThread`：9236 创建；join 11035–11038（`if (gameThread.joinable()) gameThread.join();`）。
+- `ft3Thread`：9287 声明；9304 赋值；停机段 11021–11030：`ft3Stop=true`（持 `ft3Mutex`）→ `ft3Cv.notify_one()` → `joinable()` 守卫 → `join()`。
+- 该停机段位于 `run()` 返回前；`requestStop()` 在 11034 调用。
+
+### 4.2 `~PS2Runtime()`（ps2_runtime.cpp:2597–2648）
+
+顺序：
+1. 2599 `s_activeRuntime.store(nullptr, release)`；
+2. 2602–2603 `ps2xLevelHoldShutdown()`；
+3. 2604 `requestStop()`；
+4. 2605 `ps2xDevConsoleShutdown()`（先置停再 join 命令线程，dev_console.cpp:357–361）；
+5. 2606–2607 IOP subsystem/host 重置；
+6. 2609–2621 音频停止；
+7. 2623–2627 调试 UI 回调；
+8. 2629–2636 SDL 关闭 / 窗口关闭；
+9. 2638–2639 模块列表清理、Discord 停止；
+10. 2641–2647 异常兜底。
+
+**缺口**：析构序列中 **没有** 对 RPC 探针线程（站点 A）、日志 flush 守护（站点 B）、AN1 watcher（站点 C）的排空/join 步骤；gameThread/ft3Thread 的 join 在 `run()` 局部作用域完成，不经过析构。
+
+### 4.3 既有 joinable 参照写法
+
+- dev_console：`s_devConsoleStop`（43）、`s_devConsoleThread`（44）；`commandThreadLoop` 谓词 `!rt->isStopRequested() && !s_devConsoleStop`（190）；`ps2xDevConsoleShutdown()` 357–361。
+- rd_fsr_vk：`s_watch`（130）、`s_watchdog`（131）；exchange 防重入（150）；shutdown 588–592 置停后 move 到局部变量 join。
+
+---
+
+## 5. VK 设备丢失锁存链：非实机触发验证评估
+
+### 5.1 现状符号表（R15 后实测行号）
+
+定义文件：`ps2xRuntime\src\lib\gs\ps2_vk_backend.cpp`
+
+| 符号 | 链接/位置 | 行号 | 说明 |
+|------|-----------|------|------|
+| `g_vkDeviceLost` | 匿名命名空间内 `std::atomic<bool>{false}` | 14 | **全工程唯一** 的设备丢失 atomic；禁止跨 TU 复制 |
+| `vkOk(VkResult, const char*)` | 匿名命名空间 | 16–27 | 自检后端内部判定；DEVICE_LOST/OOM 置锁存 |
+| `ps2x_vk_device_lost()` | `extern "C" bool` | 42–45 | 查询入口，acquire 读 |
+| `ps2x_vk_clear_device_lost()` | `extern "C" void` | 47–50 | 清除入口，release 写 |
+| `ps2x_vk_report_device_lost(int vkResult)` | `extern "C" void` | 54–58 | 跨 TU 统一锁存 setter；仅 DEVICE_LOST/OOM 置位 |
+
+消费侧本地助手（各 TU 匿名命名空间，**不** 复制设备丢失 bool，仅各有自己的限流计数 `g_vkLostReports`）：
+
+| 文件 | 限流计数 | 助手 | 接线站点（行号 / 标签） |
+|------|----------|------|--------------------------|
+| `gs\ps2_vk_gs_backend.cpp` | 78 `g_vkLostReports` | 79–88 `noteVkFatalResult` | 434 oneShotCopy:submit；435 oneShotCopy:waitIdle；1244 completeAsync:fence；1329 startAsync:submit；2306 syncRender:submit/wait；3150 completeRtAsync:fence；3220 startRtAsync:submit（共 7 站） |
+| `render\rd_gfx_vk.cpp` | 57 `g_vkLostReports` | 58–66 `noteVkFatalResult` | 1041 endOneTimeCmd:submit；1042 endOneTimeCmd:waitIdle；1063 endOneTimeCmdAsync:submit；3448 frameUpload:submit（共 3 站） |
+| `platform\ps2_sdl_platform.cpp` | （本地助手 123–127） | `noteVkFatalResult` | legacy：2707/2710 present:fence；2729/2732 present:acquire；2946/2949 present:queue；RD：3589 rdPresent:fence；3615/3617 rdPresent:acquire；3727/3729 rdPresent:queue（共 6 站） |
+
+SURFACE_LOST 分支（不进设备丢失锁存，仅重建交换链）：
+- legacy：2742 acquire SURFACE_LOST；2958 present SURFACE_LOST；
+- RD：3627 acquire SURFACE_LOST；3738 present SURFACE_LOST。
+
+### 5.2 可纯桩测（非实机、无 VkInstance/Device）的部分
+
+`g_vkDeviceLost` 是纯 atomic，默认 `false`，不依赖任何 Vulkan 对象。下列断言可在现有 `ps2x_tests` harness 内直接完成，**不需要显卡、不需要创建实例**：
+
+1. **初始态**：`ps2x_vk_clear_device_lost()` 后 `ps2x_vk_device_lost() == false`。
+2. **DEVICE_LOST 锁存**：`ps2x_vk_report_device_lost(VK_ERROR_DEVICE_LOST)` → 查询为 `true`；再次上报 OOM 仍保持 `true`（粘性锁存）。
+3. **OOM 锁存**：单独用 `VK_ERROR_OUT_OF_DEVICE_MEMORY` 置位 → `true`。
+4. **非致命码不置位**：`VK_SUCCESS`、`VK_NOT_READY`、`VK_ERROR_OUT_OF_HOST_MEMORY`（非设备 OOM）等上报后仍为 `false`；先 clear 再逐个喂码。
+5. **清除往返**：置位 → `ps2x_vk_clear_device_lost()` → `false`。
+6. **链接存在性**：以上三条 C 符号在测试二进制中可解析（无悬空符号）。
+
+### 5.3 不能纯桩测、保持静态复核的部分
+
+- 各 TU `noteVkFatalResult` 内部对 `VkResult` 的分类分支：助手是 TU 匿名命名空间内局部函数，黑盒测试不可达；其 DEVICE_LOST/OOM 判定、前 4 条限流日志、失败路径 fence 复位顺序，仍需静态复核。
+- 真实 `vkQueueSubmit` / fence wait / acquire / present 收到 DEVICE_LOST 后的状态清理、`vkFailed_` 兜底路径。
+- SURFACE_LOST 与 DEVICE_LOST 的语义分流：SURFACE_LOST 只重建交换链、不永久锁死设备；该分流在真实呈现路径上才触发。
+- 自检后端 `ps2x_vk_selftest()`（60 起）的实例/设备创建与 readback，本身就是实机路径，不在桩测范围。
+- 设备实例隔离语义（自检后端 vs 真实 GS 后端共用同一标志）：沿用 Critic §16.1 待总控裁定，本报告不下结论。
+
+### 5.4 落地测试的具体改动清单（建议，不在本阶段实施）
+
+测试侧现状（只读核查）：
+- `ps2xTest\CMakeLists.txt`：`ps2_test_lib` 源文件清单 23–41；`ps2x_tests` 链接 `ps2_runtime`（51–56、81–86）；`MiniTest` 注册器见 `include\MiniTest.h`，`main.cpp` 逐个调用 `register_*_tests()`。
+- `ps2_runtime` 静态库已包含 `ps2_vk_backend.cpp`（`ps2xRuntime\CMakeLists.txt:402`）、`ps2_vk_gs_backend.cpp:403`；SDL3 分支含 `ps2_sdl_platform.cpp:447`、`rd_gfx_vk.cpp:449`、`rd_fsr_vk.cpp:452`。
+
+建议新增：
+1. 新测试文件 `ps2xTest\src\ps2_vk_device_lost_tests.cpp`：
+   - 顶部 `extern "C"` 局部声明三条入口（include 目录无公开头文件声明，已核查 `ps2xRuntime\include` 无匹配符号）：
+     ```cpp
+     extern "C" bool ps2x_vk_device_lost();
+     extern "C" void ps2x_vk_clear_device_lost();
+     extern "C" void ps2x_vk_report_device_lost(int vkResult);
+     ```
+   - 需要 `VkResult` 码时直接引用 `<vulkan/vulkan.h>`（测试二进制已随 `ps2_runtime` 链接 Vulkan）；或用整型码常量避免头文件依赖。
+   - 定义 `void register_ps2_vk_device_lost_tests()`，内部 `MiniTest::Case(...)` 注册 5.2 节用例；每用例开头 `clear` 隔离。
+2. `ps2xTest\CMakeLists.txt`：把新 .cpp 加入 `ps2_test_lib` 源文件列表（23–41 区段）。
+3. `ps2xTest\src\main.cpp`：补前向声明（5–21 区段）并在 `MiniTest::Run()` 前调用 `register_ps2_vk_device_lost_tests()`（28–44 区段）。
+
+### 5.5 成本与风险评估
+
+- **成本：低。** 复用现有 harness 与 `ps2_runtime` 链接，不新增独立 harness；不引入新第三方依赖；测试用例不创建 VkInstance，不依赖显卡驱动。
+- **风险点：**
+  1. `ps2_runtime` 静态库拉入 SDL3/raylib/imgui/ffmpeg，但测试二进制现状已链接，不增量加重。
+  2. 测试进程内若其它用例先触发真实 VK 路径，可能残留锁存态；每用例开头 `clear` 隔离即可。
+  3. 若将来把 `noteVkFatalResult` 提升为可测入口（如非匿名命名空间或导出诊断函数），可再补分类分支覆盖；当前不强求。
+- **结论**：5.2 节纯 atomic 往返桩测 **低成本可行**；5.3 节真实错误注入与状态清理 **保持静态复核限定**，不为此搭独立 Vulkan mock harness。
+
+---
+
+## 6. R15 后当前源码行号清单（避免旧行号）
+
+| 项 | 文件 | 当前行号 |
+|----|------|----------|
+| `g_vkDeviceLost` atomic 定义 | `gs\ps2_vk_backend.cpp` | 14 |
+| `ps2x_vk_device_lost()` | 同上 | 42–45 |
+| `ps2x_vk_clear_device_lost()` | 同上 | 47–50 |
+| `ps2x_vk_report_device_lost(int)` | 同上 | 54–58 |
+| `ps2x_vk_selftest()` | 同上 | 60 起 |
+| gs_backend 限流计数/助手 | `gs\ps2_vk_gs_backend.cpp` | 78 / 79–88 |
+| gs_backend 7 站点 | 同上 | 434, 435, 1244, 1329, 2306, 3150, 3220 |
+| rd_gfx_vk 限流计数/助手 | `render\rd_gfx_vk.cpp` | 57 / 58–66 |
+| rd_gfx_vk 3 站点 | 同上 | 1041, 1042, 1063, 3448 |
+| sdl_platform 助手 | `platform\ps2_sdl_platform.cpp` | 123–127 |
+| sdl_platform legacy 站点 | 同上 | 2707/2710, 2729/2732, 2946/2949 |
+| sdl_platform RD 站点 | 同上 | 3589, 3615/3617, 3727/3729 |
+| sdl_platform SURFACE_LOST 分支 | 同上 | 2742, 2958, 3627, 3738 |
+| rd_fsr_vk 标志/句柄/启停 | `render\rd_fsr_vk.cpp` | 130, 131, 150, 152, 154, 588–592 |
+| dev_console 句柄/标志/停机 | `dev\dev_console.cpp` | 43, 44, 175, 190, 354, 357–361 |
+| RPC 探针 detach 站点 | `Kernel\Syscalls\RPC.cpp` | 2773–2779（包络 `sceSifSendCmd` 2478） |
+| RPC CID1 静态队列/互斥 | 同上 | 342–343, 355–356 |
+| runtime 日志 flush 守护 | `ps2_runtime.cpp` | 1410, 1411, 1421, 1422–1428, 1451 |
+| runtime AN1 watcher | 同上 | 11214, 11215–11228, 11229, 11243, 11380–11389, 11390, 11392–11440, 11444 |
+| `~PS2Runtime()` | 同上 | 2597–2648 |
+| `requestStop()` / `isStopRequested()` | 同上 | 8036–8043 / 8045–8048 |
+| `s_activeRuntime` | 同上 | 1170 |
+| `run()` / gameThread / ft3Thread | 同上 | 9174；9236；9287, 9304；join 11021–11038 |
+| EeScheduler 未匹配中断诊断（REJECT-C1 已闭环） | `Kernel\EeScheduler.cpp` | 389–390, 477–478, 2013, 2035, 2053–2076 |
+
+---
+
+## 7. 明确不改项与理由（沿用 Critic 边界）
+
+| 项 | 处置 | 理由 / 边界 |
+|----|------|-------------|
+| `probe_ae.cpp` detach 探针（约 4251） | ARCH_DEFER，本阶段不改 | 无安全停机点，需架构级线程生命周期重构；与站点 A 同类，留待放行后统一方案 |
+| `probe_prof.cpp` detach 线程（约 997） | ARCH_DEFER，本阶段不改 | 同上；无 join 点、无 stop 谓词 |
+| `probe_prof` / `probe_ae` 探针字符串 | NOT_A_BUG / 低危，不改 | R15 Batch2 已核：当前常量下不越界；Critic 判低危 |
+| EE 中断 pending 锁存 + 晚注册回放 | ARCH_DEFER，不改 | EeScheduler 未匹配中断只做诊断计数，不锁存、不补发；REJECT-C1 仅闭环 `cause<32` 越界守卫（2056/2066–2075） |
+| VIF 相关 | 不属 Builder-C | 本轮不触达 `ps2_vif1_interpreter.cpp` 等 VIF 文件 |
+| VK 真实错误注入 harness | 不搭 | 5.3 节：保持静态复核；仅落地 5.2 节纯 atomic 往返桩测 |
+
+---
+
+## 8. 静态检查记录（本阶段未编译）
+
+- 未执行 cmake / configure / ninja / cl / msbuild / ctest / 实机运行；未修改任何产品源文件。
+- 已做的只读核验：
+  1. 三处 detach 站点定位：线程创建、捕获列表、包络函数、共享静态状态、停机谓词归属（RPC.cpp、ps2_runtime.cpp 全文检索 `std::thread` / `.detach()` / `.join()`）。
+  2. 停机序列对照：`~PS2Runtime()` 2597–2648、`run()` 11021–11038、dev_console 357–361、rd_fsr_vk 588–592。
+  3. VK 锁存符号唯一性：`gs\` 与 `render\` 目录全量检索 `std::atomic`，设备丢失 `bool` 仅 `ps2_vk_backend.cpp:14` 一处；其余为各 TU 独立限流计数（`g_vkLostReports`），无第二份设备丢失标志。
+  4. 测试工程可行性：核查 `ps2xTest\CMakeLists.txt`、`src\main.cpp`、`MiniTest.h`、`ps2xRuntime\CMakeLists.txt` 源文件归属与链接关系；确认无公开头文件声明三条 C 入口，测试内需局部 `extern "C"` 声明。
+  5. 备份未触碰：`_diag\r16_backup\` 与 `r16_backup_manifest.txt` 仅读取核对。
+
+### 待总控裁定 / 后续开放项
+
+- 站点 A/B/C 改造档位选择（方案 A 收窄 / B 模块级注册表 / C 挂 runtime）。
+- 是否落地 5.4 节 VK 锁存往返桩测（建议低优先，纯 atomic 语义保障为主）。
+- 自检后端与真实 GS 后端共用设备丢失标志的实例隔离语义（Critic §16.1）。
+
+===== END FILE =====

@@ -1,0 +1,288 @@
+﻿===== FILE: r9_b4_report.md | Size=26412 | Hash=58493AAE3C7F =====
+# R9-B4 报告：EE / DMA / Stall / 平台层只读审计 + 纯观测开关
+
+- 轮次：第 9 轮蜂群 G1 · B4（EE/DMA/Stall/平台）
+- 日期：2026-12-17（JST）
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`
+- 约束遵守：**未启动游戏、未整树构建、未 git checkout/reset/clean**；本轮仅写
+  1. `PS2Recomp\ps2xRuntime\src\lib\ps2_memory.cpp`（新增默认关 `PS2X_DMA_AUDIT`，全部为 `R9-B4` 标记块）；
+  2. 本报告。
+  `ps2_runtime.cpp` 本轮**只读未改**（其 `M` 状态为 r8 遗留的 `PS2X_STALL_DIAG_FIX`）。`main.cpp`、`ps2_sdl_platform.cpp`、`ps2_vu1_*.cpp`、`ps2_vif1_interpreter.cpp`、`gs_frontend.cpp` 等均只读。
+
+---
+
+## 0. 结论前置（给总控）
+
+1. **Stall 误报根因与 r8 判定一致，FIX=1 逻辑正确、副作用可忽略；建议 G2 转正为“默认开 + 保留 `PS2X_STALL_DIAG_FIX=0` 回退”**，但转正前需总控串行实跑一次“hook 已武装（玩法场景）”的对照（见 §1.4）。G1 按要求**未改默认**。
+2. **DMA 侧静态上不存在“零字节 GIF 包”进入前端的路径**：mode0 `qwc=0` 在入队 lambda 直接丢弃、链遍历为空不入队、`submitGifPacket` 拒绝 `<16B`。因此 `zeroPkt=29987/32210(93%)` **不是空 DMA 传输造成的**，更可能是“非空但不含绘制图元”的 GIF 包（寄存器写 / XGKICK 零循环 / PATH3 等）。已新增默认关 `PS2X_DMA_AUDIT=1`，用运行时计数把 `zeroQwc / emptyChain / gifReject / gifQw1 / emptyFlush / prescan` 量化，供总控串行实跑与 B2 的 zeroPkt 对齐（§3）。
+3. **平台默认路径最值得 G2 处理的一项**：`ps2_memory.cpp:3093-3109` 的 `[probe] fu dma` 在**每次 DMA CHCR 启动**都做一次全局 `std::mutex` + `std::map::operator[]`（无环境开关、无编译门），是 DMA kick 热路径上唯一无条件的宿主侧锁/树查找；其余平台项（整帧 memcpy、pad 轮询、标题更新、10s 转储）均为低频或必要工作，风险低（§4）。
+4. **VU1 默认路径已被前几轮充分优化**（快速函数引擎、MXCSR 直写、探针整块跳过、native 分派）；本轮仅发现 1 处可忽略的重复 `isEnabled()` 调用与若干“探针门后”的统计，无明确浪费（§5）。
+5. 单 TU 编译 **exit 0**：`_diag\r7_r9b4_v1.obj`（5,224,036 B），日志 `_diag\r7_r9b4_v1_compile.log`（§6）。
+6. **native-hit 长跑/玩法验证清单已给出**（§2）：r8 已证明计数代码在运行二进制内、短窗口全零是“未到达调用链”而非未编译；G1 不能跑游戏，需总控按清单串行实跑。
+
+---
+
+## 1. `PS2X_STALL_DIAG_FIX` 转正评估
+
+### 1.1 误报根因代码（当前磁盘行号，已逐行复核）
+
+| 环节 | 位置 | 说明 |
+|---|---|---|
+| 时间戳初值=进程启动 | `ps2_runtime.cpp:1241` | `static auto g_lastSceneTransitionTime = steady_clock::now();` |
+| 唯一更新点（场景钩子） | `ps2_runtime.cpp:4074-4092`（写时间戳在 `:4092`） | AE3 SceneManager 钩子 `0x15A488`；仅当 `curScene/nextScene` 变化才更新时间戳与两个 atomic |
+| 场景停留秒数 | `ps2_runtime.cpp:10909` | `timeInScene = now - g_lastSceneTransitionTime`；钩子从未武装时无限增长 |
+| 10s 报告门 | `ps2_runtime.cpp:10914-10916` | `timeInScene>=10 && timeInScene/10 != s_lastStallReported10s`，每 10s 一次 |
+| cur/vtable 读取 | `ps2_runtime.cpp:10917-10918` | `g_trackedCurScene` / `g_trackedCurVtable`（relaxed） |
+| 误报日志 | `ps2_runtime.cpp:10946` | `[stall:diag] Same scene for Ns: cur=0x00000000 (vtable=0x00000000) ...` |
+
+r8 实测（`r8_obs_err.log`）：钩子未武装时 `cur=vtable=0`，基线每 10s 打一条 “Same scene”，与真实卡顿无关。
+
+### 1.2 FIX=1 逻辑正确性
+
+当前实现（`ps2_runtime.cpp:10919-10950`）：
+
+- `:10927-10930` `static const bool s_stallDiagFix`：进程内只读一次 `PS2X_STALL_DIAG_FIX`，默认关。
+- `:10931` `stallProbeInactive = (cur==0 && vtable==0)`：两个值同时为 0 才判定“探针未武装”。
+- `:10932` `s_stallInactiveNoted`：每个“未武装片段”只打一次纠正行。
+- `:10933-10942` FIX 开且未武装：仅在上升沿打一条 `suppressed false same-scene report ...`（`:10938`），**不打**误导性 “Same scene”。
+- `:10943-10950` else（FIX 关，或探针已武装）：`s_stallInactiveNoted=false` 复位并走原基线日志 + `probe_ae::onBlStallDiag(...)`（`:10949`）。
+- `:10951-10977` `[stall:lib]/[stall:timer]/[stall:gs]/[stall:intc]` 原始转储在两种模式下都照常输出，排障信息未丢。
+- `:10979-10988` `onBlStuckSec` 不受影响。
+
+**边界正确性**：
+
+- 若只出现 `cur=0,vtable!=0`（或反之，钩子读到半更新状态），`stallProbeInactive=false`，走基线分支（保守，不抑制），不会漏报。
+- 探针武装后 `timeInScene` 会在钩子更新时间戳（`:4092`）后归零；`s_stallInactiveNoted` 在下次进入 10s 门且 active 时由 `:10945` 复位。
+- 一个**仅日志层面的小边界**：复位发生在 10s 门内；若探针在两次 10s 边界之间短暂武装又失活，新片段的首条纠正行可能延迟到下一个“active 的 10s 边界”才复位标志。不影响任何客户机语义，仅影响纠正行的时机/条数。
+
+### 1.3 副作用评估
+
+- `probe_ae::onBlStallDiag` 当前在 `probe_ae.cpp:4006-4010`：
+  - `:4007` 探针关或无 rdram 直接 return；
+  - `:4008-4009` 仅 `setScheduler(scheduler)` 与 `s_cachedRdram=rdram`（幂等指针缓存；rdram 进程生命周期内稳定）；
+  - `:4010` 无条件 `return; // Task BM`，其后为死代码。
+  - 因此 FIX 抑制分支跳过 `:10949` 调用，在默认配置（bh 探针关）下**零行为差异**；即使 bh 探针开，跳过的也只是两个幂等缓存刷新，无状态机/计时/客户机副作用。
+- 解析器影响：`_diag\r8_parse_summary.ps1:339` 仅以正则 `\[stall:diag\]` **计数行数**，`:624` 输出 count；不解析 “Same scene for Ns” 文本、不断言最小条数。FIX 默认开后该计数会从“每 10s 一条”降为“每个未武装片段一条”（r8_obs 实测 150s 仅 1 条），属预期口径变化，不会让解析脚本报错。其它外部脚本未在本轮全量审计，建议总控 G2 前确认没有脚本依赖 “Same scene for” 字面量。
+
+### 1.4 G2 转正建议（G1 不改默认）
+
+**建议：G2 可将默认值翻为开（`PS2X_STALL_DIAG_FIX` 未设置时视为 1），同时保留 `=0` 显式回退。** 依据：
+
+1. 纯日志抑制 + 跳过一个实际空操作的探针调用，无客户机语义改动；
+2. r8_obs 150s 实跑已验证：抑制生效、原始寄存器转储保留、对照 r8_base 基线行为一致；
+3. 解析器只数 marker，不依赖被抑制文本。
+
+**转正前必须由总控串行补一次验证（G1 不能跑游戏）**：
+
+- 在**玩法场景**（钩子 `0x15A488` 已武装、日志出现 `[scene] SceneManager transition`、`cur/vtable` 非 0）长跑 ≥10 分钟，确认：
+  1. 真实场景停留时仍正常输出 `Same scene for Ns: cur=0x... (vtable=0x...)`（走 `:10946` else 分支）；
+  2. `[stall:lib/timer/gs/intc]` 转储节奏不变；
+  3. 无新增崩溃/卡顿/日志异常。
+- 若总控希望彻底消除“跳过 `onBlStallDiag` 缓存刷新”的理论差异，G2 可把 `:10949` 的调用移到抑制判断**之前**（无条件调用，函数内部本就提前 return），再决定默认开。此为行为保持型重构，需总控批准后由 B4 或对应 owner 实施。
+
+---
+
+## 2. native-hit 长跑 / 玩法场景验证方案
+
+### 2.1 只读静态结论（本轮复核，未改 recomp 源码）
+
+- r8 已把 4 个隐藏入口计数加入 `recomp_source\sub_00497100_0x497100.cpp`（`:154/:176/:198/:223` 调用 `r8NativeHit`），并在 r8 五个短运行中确认：exe 内含字符串、stderr 通道正常、计数为 0 是“未被调用”而非未编译/未链接。
+- 历史 r6/r7 日志证明这些入口（`0x49711c/24/2c/38`，FPU 微桩）由间接调用进入，调用源 PC 为 `0x496168 / 0x16bed0 / 0x166618 / 0x165f20`；r8 的 120–150s 菜单/卡顿窗口未到达这些调用链。
+- 本轮未修改 `recomp_source`（在超仓 `.gitignore` 内，且非 B4 可写范围）；计数代码维持 r8 状态。
+
+### 2.2 需总控串行实跑的验证清单（G1 禁止跑游戏）
+
+> 必须**串行**：同一时刻只跑一个 `ps2EntryRunner.exe`，避免日志/存档/手柄/音频设备互扰；每次运行前清空或另存 `_diag` 日志。
+
+1. **构建确认（总控）**：合并 B1–B5 后整树构建 + 重链；确认 `ps2EntryRunner.exe` mtime 更新，且 `findstr /C:"native-hit-summary" ps2EntryRunner.exe` 能找到字符串（排除旧二进制）。
+2. **环境变量（建议一组）**：
+   `PS2X_STALL_DIAG_FIX=1`、`PS2X_DMA_AUDIT=1`、`PS2X_VIF1_AUDIT=1`（后两者默认关，显式打开便于同窗口对齐）；`PS2X_VERBOSE_LOG` 保持默认（0）以免日志量淹没。
+3. **场景覆盖（按到达历史调用链的优先级）**：
+   - 开机→标题→主菜单→存档读取（≥2 min）；
+   - **进入实际关卡/玩法**：移动、跳跃、攻击/抓取、载具/载具射击、过场动画、小游戏、存档/读档；每个动作段 ≥3–5 min；
+   - 若知道 r6/r7 触发 FPU 桩的具体操作（历史源 PC `0x496168` 等），优先复现该操作；
+   - 连续长跑 ≥20–30 min（覆盖多场景切换、内存/纹理复用）。
+4. **采集与判定**：
+   - `rg -n "\[r8\] native-hit" <err.log>`：玩法段应出现 4 个首命中行与周期 `summary`；若全程为 0，需同时记录“已到达的场景/PC”作为“未覆盖调用链”的证据，不能据此判死代码。
+   - `rg -n "\[dmaaudit\]" <err.log>`：见 §3.3 判定阈值。
+   - `rg -n "stall:diag" <err.log>`：未武装时每片段仅 1 条 suppressed；武装后应恢复 `Same scene`。
+   - `rg -n "\[vif1audit\]" <err.log>`：`callRetBal=0`、`cum_open` 稳态回落（r8 已验证，回归确认即可）。
+   - 记录 FPS、`[wait] window_ms`、`vif1_fence`、`gs_backpressure`，与无审计开关的同场景基线对比，确认审计本身无可见帧率回退（默认关，理论开销为每站点一次可预测 false 分支 + 窗口打印）。
+5. **对照实验**：同一玩法场景分别跑“全默认”与“三开关开”，各 ≥5 min，比较 FPS/卡顿；若开关开启导致明显回退，回传 B4 优化埋点（当前设计为关时零 atomic RMW）。
+6. **失败处置**：若玩法段 native-hit 仍为 0 但历史日志证明该场景应触发，再排查函数表索引 `register_functions.cpp:425153-425156` 是否被后续注册覆盖（属 B2/重编译侧，不在 B4 可写范围）。
+
+---
+
+## 3. DMA 路径审计 + 新增 `PS2X_DMA_AUDIT`（默认关）
+
+### 3.1 静态链路结论：没有“空 GIF 包”被提交
+
+当前磁盘行号（本轮新增埋点后）：
+
+| 检查点 | 位置 | 结论 |
+|---|---|---|
+| mode0 `qwc=0` 直接丢弃 | `ps2_memory.cpp:3117-3120`（`if (qwCount == 0) return;`） | 零 QWC 普通 DMA 不入 pending、不进 GIF/VIF |
+| 链遍历为空不入队 | `ps2_memory.cpp:4024` `if (!chainBuf.empty())`；空链 else 埋点 `:4042-4048` | 全零标签链不构造 `PendingTransfer` |
+| GIF 提交拒绝过小包 | `ps2_memory.cpp:4644-4651`（`<16B` 拒绝并计数） | 任何 `<16B` 数据不会到前端 |
+| pending 消费后清空 | GIF `:4367`、VIF1 `:4528` | 单次遍历后 `clear()`，无重复消费 |
+| VIF1 worker 单次处理 | `:1132` `s_vif1Process(...)`；出队/回收各一次 | 与 r8 §3.1 一致 |
+
+**因此 `zeroPkt=93%`（gs_frontend 统计的“processGIFPacket 内追加图元数为 0”）不是 DMA 空传输**：能到达 `submitGifPacket` 的包都 ≥16B，且 mode0/空链已在更上游被丢弃。93% 更可能来自：
+
+- 单 QW（16B）的 GIF 标签包（NLOOP=0 / 仅寄存器写 / XGKICK 零循环 / PATH3 控制）；
+- 非空但只含 AD 寄存器写、不含绘制图元的包；
+- PATH3 掩码 FIFO / 内部 flush 产生的零图元提交（`flushMaskedPath3Packets`，`:4600` 附近，走 arbiter/回调而非 `submitGifPacket`，故不在新计数内——见 §3.4 限制）。
+
+### 3.2 逐包/逐 kick 固定开销（默认路径，静态估值）
+
+| 项 | 位置 | 每次成本（静态量级，未实测） | 风险 |
+|---|---|---|---|
+| **`[probe] fu dma` 全局锁+map** | `ps2_memory.cpp:3093-3109`（`std::mutex s_fuMutex`、`std::map s_fuSeen`、`operator[]`、每 20000 次 `printf+fflush`） | **每次 CHCR 启动都加锁 + 红黑树查找/插入**；i3-4170 上粗估 ~50–200ns/次（首次插入含堆分配）。若每秒数千 kick，约 0.1–1ms/s 量级；锁为同线程无竞争时仍有原子指令+屏障 | **中（热路径无条件锁/树）**，但改动默认日志/锁行为需总控批准，G1 未动 |
+| GIF 提交 fence | `ps2_memory.cpp:4659` `ps2_vif1_fence()` | 快路径一次 atomic load+分支；worker 忙时真实阻塞（r8 窗口 `vif1_fence≈3095ms/3265ms`，是主等待，非空包税） | 低（正确性必需，PERF-HN） |
+| GIF 探针起止 | `:4661` 附近 `onBhSubmitGifStart/End` | 探针关时 `isBhProbeEnabled()` 静态缓存判定后立即返回 | 低 |
+| GIF FQC 两遍扫描 | `:4289-4302`（第一遍算 QWC）+ 后续提交遍 | 每 flush 对 pending GIF 向量遍历 2 次；通常每批 1 个传输，量级可忽略 | 低 |
+| 异步 VIF1 源链预扫描 | `:3914` 起（`dma1WorkerCopyEnabled()` 默认开，`:754-758`）；预扫描 `:3979-3986` | 默认异步 worker 模式下，源链先 scan-only 遍历一次（不拷 payload），worker 再真遍历一次；标签解析成本随链长。r8 实测 5.71MB/s、39.5k tags/s、CALL/RET 配平，未显示异常 | 中低（设计取舍，PERF-GC；新开关可量化 ticks） |
+| mode0 VIF1 拷贝 | `:1375` `v.assign(p,p+n)`（`vif1EnqueueCopy`） | 每块一次 memcpy（EE 缓冲复用所必需）；r8 `[wait]` 已有 copy bytes/ticks | 低（必要） |
+| 寄存器读触发 fence | GIF_STAT `:5190-5192`；VIF1_STAT `:5209`；VIF1_MARK `:5225` | 游戏轮询状态寄存器时每次走 fence 快路径；worker 忙时可能阻塞。属既有同步语义 | 低-中（需实测轮询频率） |
+| 空 flush | `processPendingTransfers` 入口 `:4280` | 每次 kick 后无条件调用；向量全空时仅 3 个 empty 判断 + 空 vector `clear()`（无操作）。新开关计数 `emptyFlush` | 低 |
+
+### 3.3 新增开关 `PS2X_DMA_AUDIT`（默认关，纯计数）
+
+- 开关：`ps2_memory.cpp:696-703` `dmaAuditEnabled()`，读 `PS2X_DMA_AUDIT=1`，static 只读一次；**默认关**。关时每个埋点仅一次可预测 false 分支，不做 atomic RMW（与 r8 `PS2X_VIF1_AUDIT` 同模式）。
+- 计数器（`:682-694`，全部 relaxed atomic）：
+  - `kicks` + `ch[8]`：CHCR 启动总数与 8 个通道分布（`0x10008000→0 … 0x1000F000→7`）；
+  - `mode0ZeroQwc`：普通模式 QWC=0 的 kick；
+  - `emptyChain(v0/v1/gif)`：链模式遍历后 payload 为空的次数（按 VIF0/VIF1/GIF 分）；
+  - `prescan(chains,ticks)`：异步 worker 源链预扫描次数与 TSC 周期；
+  - `gif(submit,bytes,qw1,reject)`：`submitGifPacket` 调用数、总字节、**恰好 16B（单 QW 标签、无 payload）** 的次数、`<16B` 拒绝数；
+  - `emptyFlush`：pending 三向量全空仍调用 `processPendingTransfers` 的次数。
+- 输出：复用 `[wait]` 约 1s 窗口（首次窗口以当前值初始化，避免启动累计污染），格式：
+
+```
+[dmaaudit] window_ms=<ms> kicks=<n> ch=[c0..c7] zeroQwc=<n> emptyChain(v0=<n>,v1=<n>,gif=<n>) prescan(chains=<n>,ticks=<n>) gif(submit=<n>,bytes=<n>,qw1=<n>,reject=<n>) emptyFlush=<n> | cum_kicks=<n> cum_gif=<n> cum_gifBytes=<n>
+```
+
+- 埋点位置：kick `:3091`；预扫描 `:3982-3986`；空链 `:4042-4048`；空 flush `:4283-4287`；GIF 提交/拒绝 `:4646-4658`。
+- **与 zeroPkt 对齐的判读方法（需总控实跑）**：
+  1. 若 `zeroQwc/emptyChain/gifReject` 窗口增量长期≈0，证实“空 DMA 包不是 zeroPkt 来源”；
+  2. `gifQw1/gifSubmit` 比值高，说明大量提交是单 QW 标签/寄存器包，与 B2 的 zeroPkt 93% 同源（非空但无图元）；
+  3. `emptyFlush` 高说明存在“kick 了但无传输”的冗余冲刷（可作为 G2 优化候选，但需先确认 DSTAT/中断完成语义，**G1 不改**）；
+  4. `prescan.ticks/chains` 与 `[wait] vif1_*` 对照，量化双遍历税。
+
+### 3.4 限制
+
+- `flushMaskedPath3Packets`（`:4600` 附近）与部分 PATH3 直连回调路径不经过 `submitGifPacket`，其包不计入 `gifSubmit`；若 B2 怀疑 PATH3 掩码 FIFO 是 zeroPkt 来源，需另加埋点（建议 G2，仍默认关）。
+- 计数为 host 侧 DMA 行为，不能替代 GS 前端“图元数”统计；两者需同一时间窗对齐。
+
+---
+
+## 4. 平台默认路径开销审计（`ps2_runtime.cpp` / `main.cpp` / `ps2_sdl_platform.cpp`）
+
+> 估值为**静态量级推断**（操作类型 × r8 日志可见频率），未实跑测量；精确 ms 需总控用 `PS2X_PROF_SAMPLE`/计时窗口回填。`main.cpp` 仅启动期，无热循环。
+
+| # | 位置 | 现象 | 静态估值 | 风险 | 建议（G1 未改，需总控批准） |
+|---|---|---|---|---|---|
+| P1 | `ps2_sdl_platform.cpp:2450-2463` | 每帧 `cpuFrame.resize` + 整帧 `memcpy`（640×448×4≈1.15MB；stride 不等时逐行拷） | 4fps≈4.6MB/s、60fps≈69MB/s，相对内存带宽很小；resize 容量稳定后无分配。**DX11 权威帧源所需，非浪费** | 低 | 若未来 DX11 直接消费 GS 纹理可消除；当前不动 |
+| P2 | `ps2_sdl_platform.cpp:2583-2586` | **无条件** `[probe] ps2xSdlPresent call #%u`，每 100 次 present 一行（`ps2xSafeLog` 即使重定向 NUL 仍做 vsnprintf+mutex+fwrite，见 `ps2_runtime.cpp:1430-1447`） | 4fps 时约 1 行/25s，CPU 可忽略；属遗留探针 | 低 | G2 可加环境门或删除（需 MainAgent 批准，B4 不可写该文件） |
+| P3 | `ps2_sdl_platform.cpp:3278-3346` | 每次手柄轮询 `g_padMutex` 加锁 + 约 20 次 `SDL_GetGamepadButton/Axis`；键盘映射在锁外 | 同线程无竞争锁（~10–30ns）；SDL 调用本身为主要成本，频率随 VBlank/帧 | 低 | 无需改；若实测 pad 轮询占比高，可缓存按键状态 |
+| P4 | `ps2_runtime.cpp:10990-10993` → `ps2_sdl_platform.cpp:2991/3148` | 每秒 `snprintf` 标题 + `SDL_SetWindowTitle`（或 SetWindowText） | 1 次/s，可忽略 | 低 | 无需改 |
+| P5 | `ps2_runtime.cpp:10951-10977` | 每 10s 4 行 stall 转储：多次 guest RAM `memcpy`/`read32`（约 12 次 MMIO 读）+ `ps2xGetIntcSummary()` 构造 `std::string` | 0.1Hz，可忽略；FIX=1 时仍保留（设计如此） | 低 | 无需改；若要进一步降噪可加开关，但会损失排障信息 |
+| P6 | `ps2_runtime.cpp:9805/9857/9908/9911-9912/9936` | present/取帧路径多次调用 `ps2xRdActive()`、`ps2xRdTakeoverOn()` | 外部函数（`rd_view.cpp:1624-1627`、`:1674` 起），每次为非内联调用 + 若干静态/原子判定；每帧约 5 次，4fps 下可忽略，60fps 约 300 次/s 仍为 µs 级 | 低 | 若未来帧率提高且 profile 显示该函数显著，可内联/缓存；属 render 子系统，需对应 owner |
+| P7 | `main.cpp:290-296` | 启动期 6 次 `getenv`（`PS2X_*` 渲染/日志开关） | 一次性，无热路径成本 | 无 | 无需改 |
+| P8 | `ps2_sdl_platform.cpp:2694` | Vulkan 回退路径 `vkWaitForFences(UINT64_MAX)` 阻塞等待 GPU | 仅 DX11 初始化失败/不可用时走 Vulkan；默认 DX11 成功时在 `:2621` 提前 return，不执行 | 低（默认路径不触发） | 无需改 |
+
+**平台层 TOP 结论**：默认 DX11 路径上没有发现“重复 getenv / 热循环日志 / 无谓锁”的高税项；唯一带“热路径无条件锁+树”性质的是 DMA kick 的 `[probe] fu dma`（§3.2 P-DMA），但它在 `ps2_memory.cpp`（B4 可写），本轮按 G1 约束未改默认行为，仅报告供 G2 决策。
+
+---
+
+## 5. `ps2_vu1_*.cpp` 只读审查
+
+| 位置 | 现象 | 估值/风险 | 建议 |
+|---|---|---|---|
+| `ps2_vu1_core.cpp:2439,2446,2465` | 每次 XGKICK 三次 `probe_ae::isEnabled()`（`:2439` 与 movie verify 组合、`:2446` 取时钟、`:2465` 统计块） | 每次 kick 3 次原子/静态判定；r8 约 10k kicks/s，量级 <0.1ms/s，**低** | G2 可把 `isEnabled()` 结果提升为函数内一个局部 `const bool`（需改该文件，B4 本轮只读） |
+| `ps2_vu1_core.cpp:2459` | 默认 XGKICK 走 `m_activeMemory->submitGifPacket(Path1,...)` | 真实工作；其 fence 成本见 §3.2，非 VU1 侧浪费 | 无需改 |
+| `ps2_vu1_core.cpp:2469-2512` | `countPrimsInXgkickPacket`、`decodeXgkickPacketStats`、多处 `memcpy` 抓包 | 全部在 `probe_ae::isEnabled()`（`:2465`）或 `isVu3dProbeEnabled()`（`:2472`）门后；默认关时不执行 | 无需改 |
+| `ps2_vu1_core.cpp:3593-3598` | `HpExecGuard` 每次 execute 构造 | `hprof::on()` 关时 t0=0、析构仅一次分支，无 TSC | 无需改 |
+| `ps2_vu1_core.cpp:3600-3633` | 宽屏缩放：`dataSize==16384` 时每 run 做 `k>1` 判定；`k==1`（默认）走 else 仅一次 `s_hasScaled998` 判定 | 每 run 数次浮点/分支，10k runs/s 可忽略；真正的 `memcmp/memcpy` 仅在宽屏 k>1 且数据变化时 | 无需改 |
+| `ps2_vu1_core.cpp:3637-3642` | 快速函数引擎入口条件（约 10 个比较 + generation 检查） | 已为 PERF-V1G 优化：探针/verify/replay/capture/survey 全关时才走；默认配置命中 | 无需改 |
+| `ps2_vu1_core.cpp:5737` | 每次 `run()` 调 `getDecodedInstructionPairForPc(...)` 校验/重建缓存 | 缓存命中时为函数调用+generation 比较；r8 已大量优化（PERF-V40 等），低 | 若 profile 显示显著可再缓存“已校验 generation”，需 B3/owner 评估 |
+| `ps2_vu1_core.cpp:5744-5747` | 每次 run `_mm_getcsr()`+`_mm_setcsr()`（RC=向零），析构恢复 | 约 10k runs/s × 数周期，可忽略；PERF-JL 已避免 x87 `fesetround`（原 ~3% EE 线程） | 无需改 |
+| `ps2_vu1_upper.cpp:16` | `PS2X_VU_FAST` getenv | static 缓存一次 | 无需改 |
+| `ps2_vif1_interpreter.cpp:1251-1301` | `PS2X_UNPACK_FAST/VERIFY/SIMD`、`PS2X_V1J_CHECK` 等 | 均 static 缓存；默认 SIMD 解包路径，验证路径默认关 | 无需改（B3 域） |
+
+**VU1 总结**：未发现默认路径上的明显浪费；剩余项均为“每 run/kick 数次廉价判定”级别，且多数已有 PERF-* 优化注释。真正的 VU1 热点（native 分派命中率、`vu1_func.inc` 函数级开销）属 B3 域，需其 profile 数据支撑，本报告不越界改文件。
+
+---
+
+## 6. 单 TU 编译验证
+
+命令（PowerShell 7）：
+
+```powershell
+pwsh -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 `
+  -Src C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\ps2_memory.cpp `
+  -Tag r9b4_v1
+```
+
+结果：**exit=0**；`_diag\r7_r9b4_v1.obj`（5,224,036 B）、`.pdb`（1,921,024 B）、`_compile.log`（16 B，无 error/warning 输出）。未做链接（单 TU 语法/代码生成检查）；新增符号均为文件内 `static`，无跨 TU 新符号。
+
+`ps2_runtime.cpp` 本轮未改，未重复编译（r8 已 exit 0，且本轮无编辑）。
+
+---
+
+## 7. `git diff --name-only` 核对
+
+仓库结构：`ApeEscape3_Recomp` 为超仓；`PS2Recomp` 为嵌套 git 仓库（超仓中显示为 submodule）。
+
+超仓 `git -C ...\ApeEscape3_Recomp diff --name-only`：
+
+```
+CMakeLists.txt
+PS2Recomp
+config.toml
+tools/clang_recomp/CMakeLists.txt
+tools/fix_hidden_entries.py
+tools/split_returns.txt
+```
+
+嵌套仓 `git -C ...\ApeEscape3_Recomp\PS2Recomp diff --name-only`（含 B1–B5/r8 等并行未提交改动；**B4 本轮只新增 `ps2xRuntime/src/lib/ps2_memory.cpp` 中 `R9-B4` 标记块**）：
+
+```
+ps2xIOP/src/spu2/spu2_mixer.cpp
+ps2xIOP/src/spu2_state.cpp
+ps2xRecomp/include/ps2recomp/code_generator.h
+ps2xRecomp/src/lib/code_generator.cpp
+ps2xRecomp/src/lib/function_emitter.cpp
+ps2xRecomp/src/lib/ps2_recompiler.cpp
+ps2xRuntime/CMakeLists.txt
+ps2xRuntime/include/ps2_runtime.h
+ps2xRuntime/include/runtime/ee_scheduler.h
+ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+ps2xRuntime/src/lib/gs/gs_frontend.cpp
+ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp
+ps2xRuntime/src/lib/probe_ae.cpp
+ps2xRuntime/src/lib/ps2_memory.cpp
+ps2xRuntime/src/lib/ps2_runtime.cpp
+ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+ps2xRuntime/src/lib/vu/vu1_func.inc
+ps2xRuntime/src/main.cpp
+```
+
+`ps2_memory.cpp` diff 规模（**含 r8 遗留与并行代理改动，非本轮单独行数**）：`389 insertions(+), 9 deletions(-)`；本轮 B4 自增约 126 行（计数器/辅助函数、窗口打印、7 个埋点），全部带 `R9-B4` 注释。`ps2_runtime.cpp` 的 `M` 为 r8 `PS2X_STALL_DIAG_FIX` 遗留，**本轮未编辑**。
+
+---
+
+## 8. 未验证项 / 限制
+
+1. **未启动游戏**（G1 约束）：`PS2X_DMA_AUDIT` 各计数、stall FIX 在玩法场景的行为、native-hit 长跑命中、平台项实际 ms 均未实测；需总控按 §2/§3.3 串行实跑回填。
+2. 平台/VU1 的“估值”为静态量级推断，未用 profiler 测量；`ps2xRdActive` 等外部谓词的完整实现位于 `render/rd_view.cpp`（只读引用，未逐行审计其内部是否有更重操作）。
+3. `PS2X_DMA_AUDIT` 未覆盖 PATH3 掩码 FIFO 直连提交（`flushMaskedPath3Packets`）与 VIF0/VIF1 寄存器读触发的 fence 频率；若实跑显示这些是 zeroPkt/等待主因，G2 再补埋点。
+4. 行号基于 2026-12-17 16:1x 磁盘状态；并行代理若继续编辑 `ps2_memory.cpp/ps2_runtime.cpp`，行号可能漂移，以 `rg "R9-B4|PS2X_STALL_DIAG_FIX|PS2X_DMA_AUDIT"` 字符串为准。
+5. 未做完整链接/整树构建（G1 禁止）；单 TU 编译通过不代表最终链接无冲突（本轮无跨 TU 新符号，风险低）。
+6. `recomp_source/` 被超仓 `.gitignore` 忽略，native-hit 计数改动不出现在 `git diff`（r8 已记录其行号与编译产物）。
+7. 未发现需要立即回滚的疑似重编译 bug；所有 G2 建议（stall 默认开、fu 探针加门、空 flush 优化、VU1 重复判定合并）均**未在 G1 实施**，需总控批准并由对应 owner 执行。
+
+===== END FILE =====

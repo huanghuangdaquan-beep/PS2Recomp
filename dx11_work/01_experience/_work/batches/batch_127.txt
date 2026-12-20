@@ -1,0 +1,1035 @@
+﻿===== FILE: r16_critic_report.md | Size=104357 | Hash=4BC24BD3059B =====
+# R16 红队独立预审报告（Critic · Phase-1 基线与设计审查）
+
+> 角色：独立红队 Critic。本轮只读：未改任何产品文件、未编译、未实机；未触碰 `_diag\r16_backup\`。
+> 审查对象：R16 目标清单所涉 live 源码（路径根 `C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp`）。
+> 方法：先于 Builder 报告独立通读 live 源码，逐项给出真实行号、缺陷证据、可接受的最小修复设计、验收标准，以及必须拒绝的偷懒/降级做法。后续 Builder 实现出来后逐轮复核并追加 §。
+> 基线参照：R15 已 PASS（`_diag\r15_critic_report.md` §1–29）；R15 遗留 ARCH_DEFER 项在本轮转为正式目标。
+
+## 0. 预审结论速览
+
+| 目标 | 现状定性 | 本轮处置 |
+|---|---|---|
+| 1. 线程生命周期（9 处 detach / 2 处 deliberate leak） | 全部属实：无 stop 标志、无条件变量唤醒、无 join；泄漏理由在“worker 脱离静态析构”，一旦改为停机前 join，理由即不成立 | 列入正式修复目标，逐组给设计口径；见 §1、§2 |
+| 2. 待取证硬件语义（SPU DMA INTC 位映射 / SPR CALL-RET 子链栈 / EE IPU DMA） | 均为“静态模型 + 运行期未取证”状态；现有守卫为死 no-op 或 2 级栈 | 取证目标，禁止猜位/禁凭推测改语义；见 §3 |
+| 3. R15 未验证项（Studio 编译 / run.ps1+bat / VK 丢失链） | Studio 三个构建目录全部 `PS2X_BUILD_STUDIO=OFF`、无 exe；两个 bat 与 run.ps1 解析到 `build\` 旧二进制；VK 丢失链 helper 已接 C 入口，但仍有零星站点未路由 | 见 §4 |
+| 4. CTest 11 项基线失败 | 1 项 ps2x_tests SEGFAULT + 10 项 gs_cache.clut.*，与 r11 基线一致；根因本轮未隔离 | 排查口径见 §5；禁止削弱测试变绿 |
+
+**预审初裁：暂不进入实现。** 目标清单覆盖项均已在源码定位到证据；但 §2 各组必须在设计阶段明确停机握手时序与排序，§3 取证项在拿到运行期/ELF 证据前不得改产品语义。任何 Builder 交付若含 §2 各节列出的“拒绝做法”，直接 REJECT。
+
+---
+
+## 1. 线程生命周期：总览表（live 源码实测）
+
+| # | 线程 / 角色 | 文件（相对 PS2Recomp） | 启动 / detach 行号 | 停止标志 | 等待 CV | join | 池 / 状态泄漏 | 现有退出路径 |
+|---|---|---|---|---|---|---|---|---|
+| T1 | GS 异步 worker（GIF 包批处理） | `ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp` | thread :607；detach :607 | 无 | cvWork :28、cvIdle :29 | 无 | `PacketPool` :61/:69 `new`；`GsAsyncState` :129 `new` | worker 循环 :331–385 无限 `for(;;)`，无退出条件 |
+| T2 | VIF1 worker（VIF1 命令环形缓冲） | `ps2xRuntime/src/lib/ps2_memory.cpp` | thread :1199；detach :1199 | 无 | 无（无 CV） | 无 | `VifBufPool` :889/:896 `new`；`Vif1AsyncState` :785 静态值对象 | worker :1074 起无限 `for(;;)` |
+| T3 | DMA1 拷贝 worker（IOP 环形缓冲） | `ps2xRuntime/src/lib/ps2_memory.cpp` | thread :1325；detach :1325 | 无 | 无（无 CV） | 无 | 随 VifBufPool 泄漏 | worker :1218 起无限 `for(;;)` |
+| T4a | VU1 vpExec 线程 0 | `ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp` | thread :1565；detach :1565 | 无 | `vpConsumerCv` | 无 | — | worker :2436 起无限 `for(;;)`，阻塞于 `vpConsumerCv`（`vpPopEvent1` 系 :2227 起） |
+| T4b | VU1 vpExec2 线程 1 | 同上 | thread :1528；detach :1528 | 无 | `vpPopEvent1Wait` | 无 | — | worker :2591 起无限 `for(;;)`，阻塞于 `vpPopEvent1Wait` |
+| T5 | RPC 探针延迟采样线程（sleep 5×1s 后读 rdram） | `ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp` | lambda 线程 :2773–2779；detach :2779 | 无 | 无（`std::this_thread::sleep_for` 轮询） | 无 | 捕获裸 `rdram` 指针 | 5 次循环后函数返回，线程自然结束；无关机握手 |
+| T6 | 日志冲刷 daemon | `ps2xRuntime/src/lib/ps2_runtime.cpp` | thread :1422–1428；detach :1428 | 无 | 无（`sleep_for(1s)`） | 无 | — | 无限循环；`atexit` 注册最终 flush（:1411–1420），进程退出时线程可能仍在睡眠 |
+| T7 | AN1 观察守护线程（仅 `PS2X_AN1=1` 启动） | `ps2xRuntime/src/lib/ps2_runtime.cpp` | thread :11392–11440；detach :11440 | 无 | 无（`Sleep(250)` 轮询） | 无 | — | 无限循环；启动点 :11213–11221 受 `PS2X_AN1` 门控 |
+| T8 | probe_ae 场景采样线程 | `ps2xRuntime/src/lib/probe_ae.cpp` | lambda 线程 :4160–4251；detach :4251 | 无 | 无（`sleep_for(1ms)` 轮询） | 无 | `s_cachedRdram` :86 静态裸指针 | 无限 `while(true)`；读 `s_cachedRdram` 与 `s_bmScheduler->thread(1)` 上下文 |
+| T9 | probe_prof 采样线程（worker 由环境二选一：eeSamplerWorker / cgSamplerWorker） | `ps2xRuntime/src/lib/probe_prof.cpp` | thread :996；detach :997；`s_cgSamplerStarted` CAS 去重 :994 | 无 | 无（hTimer `WaitForSingleObject(INFINITE)` 或 `Sleep(1)` 轮询） | 无 | — | 同时只跑一条采样流水线；`eeSamplerWorker` :763 起 `while(true)` :859；`cgSamplerWorker` :177 起 `while(true)` :350 |
+| 附 | probe_ae buSampler 线程（未 detach，也未 join） | `ps2xRuntime/src/lib/probe_ae.cpp` | `s_buSamplerThread = std::thread(...)` :5675；运行标志 `s_buSamplerRunning` :5668 | 有标志，但**无任何代码将其置 false** | 无 | 无（`std::thread` 静态对象） | 标志位存在但从未停机 | 静态析构时 `std::thread` 仍 joinable → 析构器调 `std::terminate`（潜伏终止路径），见 §2.8 |
+
+### 1.1 已有的正确参照模式（修复应对齐，不得另造一套）
+- `ps2_runtime.cpp` 主序列停机：ft3 线程 `ft3Stop=true` + `ft3Cv.notify_one()` + `joinable()` 判空 + `join()`（:11021–11030）；`requestStop()` 后 `gameThread.join()`（:11034–11038）。
+- ft3 线程局部状态：`ft3Ring`/`ft3WriteCount`/`ft3Mutex`/`ft3Cv`/`ft3Stop` 为 run 内局部对象，生命周期与停机序列同域（:9285–9304）。
+- EeScheduler 自身已有 stop-drain-join 序列（`ps2xRuntime/src/lib/Kernel/EeScheduler.cpp` 2815–2896），可作为工作线程排空时序的对照。
+
+### 1.2 停机排序的硬约束（设计口径）
+1. 停机入口必须在 PS2Runtime 主序列：先停生产者（EE/game 线程 `requestStop()`），再按依赖顺序排空各工作线程队列，最后 join；缓冲/池释放在所有 join 完成之后。
+2. 任何工作线程在 join 前必须满足：队列内已排队任务处理完毕（或在停机语义下明确丢弃并记录）、不再访问已释放的 rdram/scratchpad/vram/iop 环形缓冲。
+3. 禁止在持有工作线程锁的线程内 join 自身（死锁）；禁止 join 后又向已停线程提交任务。
+4. 热重启（reset）路径：detach 线程若在 reset 后仍运行，会与新缓冲/新状态形成跨代竞态；修复必须覆盖“正常退出 / 关闭窗口 / 热重启”三条路径，不能只修进程退出。
+
+---
+
+## 2. 逐项分析与验收口径
+
+### 2.1 T1 GS 异步 worker（ps2_gif_arbiter.cpp）
+
+**证据（live 实测）**
+- 状态结构 `GsAsyncState` :25–36：`std::mutex m`、`cvWork` :28、`cvIdle` :29、FIFO 队列 `q`、`queuedBytes`、`busy`、`enqueuedPkts`/`processedPkts`。
+- 延迟初始化：`packetPool()` :67–70（`static PacketPool *p = new PacketPool()`）；`gsAsync()` :127–131（`static GsAsyncState *s = new GsAsyncState()`），注释明写 “leaked on purpose: detached worker outlives static destruction”。
+- 启动：:602–607，`std::thread` 构造后直接 `detach()`。
+- 循环：单包路径 :331–385（`cvWork.wait` 谓词 `!st.q.empty()` :340；批量路径 :385 再等 `cvWork`）；无停止谓词。
+- 生产者背压：`cvIdle.wait` :294/:620，队列字节达 `kGsAsyncMaxBytes` 时阻塞等待 worker 排空。
+
+**缺陷定性**
+- 无停止标志：worker 永久运行；进程退出/关闭窗口后线程可能在访问静态池与 GS 后端。
+- 泄漏理由依赖“detached worker 比静态析构活得久”；一旦 worker 被 join 在静态析构之前，`new` 池/状态可改为静态值对象或在停机序列显式释放，不再需要故意泄漏。
+- 竞态面：停机时生产者可能正阻塞在 `cvIdle` 背压；worker 若直接退出而不排空，生产者被永久挂起；反之未排空就 join 又可能越过缓冲释放边界。
+
+**可接受的最小修复设计**
+- 在 `GsAsyncState` 增加 `std::atomic<bool> stopping`（或 `bool` 受 `m` 保护）；worker 等待谓词改为 `!st.q.empty() || st.stopping`；取任务后先检查 stopping，排空剩余队列（或按既定停机语义丢弃），置 `busy=false` 并 `cvIdle.notify_all()` 后返回。
+- 停机 API（如 `gsAsyncShutdown()`）：加锁置 stopping → `cvWork.notify_one()` → 等待 `q.empty() && !busy`（复用现有 :451 的 idle 谓词模式）→ 由持有线程对象的一方 join；线程句柄从局部/静态指针提升为可 join 成员。
+- 池/状态：join 完成后释放 `PacketPool`/`GsAsyncState`；顺序上晚于所有 GS 后端对象析构。
+- 与现有 `gsAsyncWait()` :439–451、ticket 等待 :485–495 的语义对齐：停机等待复用同一 idle 条件，不另造等待原语。
+
+**必须拒绝的偷懒/降级做法（出现即 REJECT）**
+- 仅把 `detach()` 删掉而不存线程句柄（`std::thread` 未 joinable 析构即 terminate）。
+- 停机直接 `taskkill`/强杀进程代替线程握手。
+- 保留 `new` 故意泄漏、仅加注释“进程退出 OS 回收”。
+- worker 收到 stopping 后丢弃队列但不唤醒阻塞在 `cvIdle` 的生产者。
+- 跳过排空直接 join，导致在途 GIF 包写 vram 被截断。
+
+**验收标准**
+- 静态：所有启动点保存线程句柄；停机序列有置标志→唤醒→排空→join→释放完整链路；无新增 `new` 泄漏。
+- 动态（Builder 侧实机）：正常退出与关闭窗口路径无崩溃/死锁/残留进程（进程句柄计数归零）；HW_RT=1 跑 60–90s 后退出无 GS 后端悬挂访问；热重启不出现跨代队列串包。
+
+### 2.2 T2 VIF1 worker（ps2_memory.cpp :1074–1199）
+
+**证据**
+- `Vif1AsyncState` :785 起：互斥量/环形缓冲/写读序号；`vifAsync()` :801 取静态值对象。
+- `VifBufPool` :889–896：`static VifBufPool *p = new VifBufPool()`，注释 “leaked on purpose like Vif1AsyncState (detached worker)”。
+- worker :1074 起无限循环；`std::thread` :1199 `detach()`。
+- 该 worker 无 CV：轮询环形缓冲读写序号（现有模型）。
+
+**缺陷定性**
+- 无停止谓词、无唤醒；sleep 轮询期间无法被立即通知。
+- 池泄漏与 T1 同因：worker 脱离静态析构。
+
+**最小修复设计**
+- 状态内增加 `stopping` 原子标志与一个 `condition_variable`（供停机唤醒 sleep 等待）；worker 循环谓词：`!stopping || 队列尚有待处理项`；停机置标志后 notify，worker 排空或按停机语义结束，返回前释放对环形缓冲的访问。
+- 线程句柄提升为可 join 成员；`vifAsync()` 状态对象在 join 后析构；`VifBufPool` 同步释放。
+- 注意生产者侧 `vif1AsyncSubmit`（:901 起）在停机后不得再入队；停机顺序先封提交入口。
+
+**拒绝做法**
+- 把轮询 sleep 改长/禁用异步来“规避”线程问题（静默降级 PS2X_VIF1_ASYNC 路径）。
+- 停机时直接丢弃环形缓冲不排空，导致 VIF1 命令序列被截断。
+- 新增 `static std::thread` 但从不 join（静态析构 terminate 风险，同 §2.8）。
+
+**验收标准**
+- 静态：停机链路完整；环形缓冲在 join 后释放。
+- 动态：退出/关窗无死锁、无残留进程；VIF1 异步路径在回归实机中命令处理计数与停机前一致，无半条命令挂在缓冲里。
+
+### 2.3 T3 DMA1 拷贝 worker（ps2_memory.cpp :1218–1325）
+
+**证据**
+- worker :1218 起无限循环，处理 IOP 环形缓冲；:1325 `detach()`；无 CV、无标志。
+
+**缺陷定性**：与 T2 同型。
+
+**最小修复设计**
+- 与 T2 共用停机原语（同一 `Vif1AsyncState`/池对象内补 stop 标志 + CV）；停机先停 DMA1 提交，再 notify、排空、join，最后随池释放。
+- 若 T2/T3 共用环形缓冲或互斥量，停机谓词必须覆盖两条流水线各自的在途计数，不得只等一条。
+
+**拒绝做法 / 验收**：同 §2.2；额外要求：IOP 环形缓冲读取在 join 前已归零，不留半拷贝。
+
+### 2.4 T4a/T4b VU1 vpExec 双线程（ps2_vif1_interpreter.cpp）
+
+**证据**
+- 线程 0：:1565 `detach()`，worker :2436 起，阻塞于 `vpConsumerCv`；线程 1：:1528 `detach()`，worker :2591 起，阻塞于 `vpPopEvent1Wait`。
+- 事件环形缓冲与等待原语：`vpPopEvent1` 系 :2227 起（含 `vpFlushCv`/`vpFlushMutex`）；两条 CV 分别守护两条流水线。
+
+**缺陷定性**
+- 双线程均无停止谓词；停机时线程正睡在 CV 上，不会被唤醒。
+- 两线程分别消费不同事件环，停机必须分别置标志、分别 notify、分别 join；只停一条不构成闭环。
+
+**最小修复设计**
+- 状态内为每条流水线增加 `stopping` 标志；worker 等待谓词 `!ring.empty() || stopping`；停机 API：置两标志 → 分别 notify 两条 CV → 排空（或按停机语义结束）→ 分别 join。
+- 线程句柄由 detach 提升为成员；事件环在两个 join 完成后释放。
+- 复核 `vpFlush*` 等待路径（:2227 起）在停机语义下不与 join 互锁：不得在持 flush 锁的位置 join。
+
+**拒绝做法**
+- 只给线程 0 加停机、遗漏线程 1（或反之）。
+- 停机用 `VPExeStop` 之类全局开关硬切，不排空事件环。
+- join 与提交接口在同一临界区内互调。
+
+**验收标准**
+- 静态：双线程句柄、双标志、双 CV、双 join 链路齐备；事件环释放晚于双 join。
+- 动态：退出/关窗两条 VU1 线程均结束；回归实机无 VU1 事件丢失导致的画面崩溃。
+
+### 2.5 T5 RPC 探针延迟采样线程（RPC.cpp :2773–2779）
+
+**证据**
+- 线程 lambda 循环 5 次 `sleep_for(1s)` 后从 `rdram` 读值；捕获裸指针；:2779 `detach()`；无停机握手。
+
+**缺陷定性**
+- 生命周期短（5s），但关机/热重启发生在这 5s 内时，线程在 rdram 被重置/释放后继续解引用 → 悬空读风险。
+- 探针性质：非游戏主路径；最小止血应优先于“做成标准工作线程”。
+
+**可接受方案（二选一，须在设计说明中写明取舍）**
+- A（最小止血）：把延迟采样改为非线程化——记录延迟样本所需要的寄存器/地址，在后续 tick 主循环里取一次；删除该 detach 线程。
+- B（标准线程）：加停止标志 + CV（sleep 改为等待谓词），停机 notify + join；捕获 rdram 指针在停机后不再解引用。
+- 无论哪种：样本读取必须带缓冲有效性校验（地址掩码 + 大小界），不得在 reset 后沿用旧裸指针。
+
+**拒绝做法**
+- 保留 detach + 裸指针，仅在日志里“记录风险”。
+- 把该探针线程并入其他工作线程而不加握手。
+
+**验收标准**：静态上不存在悬空读路径；动态上快速开/关窗口（含 5s 内退出）无 RPC 探针访问崩溃。
+
+### 2.6 T6 日志冲刷 daemon（ps2_runtime.cpp :1422–1428）
+
+**证据**
+- 无限循环 `sleep_for(1s)` 冲刷日志；:1411–1420 注册 `atexit` 最终 flush；线程 :1428 `detach()`。
+
+**缺陷定性**
+- 进程退出时 daemon 可能在睡眠；`atexit` flush 与线程冲刷存在交错；静态日志流析构后线程若再写日志，是未定义行为。
+- 该线程非游戏逻辑路径，停机优先级可低于 GS/VIF1/VU1 工作线程，但必须有确定终点。
+
+**最小修复设计**
+- 加 `stopping` 标志 + CV（`wait_for` 谓词）；停机序列在所有其他工作线程 join 之后：置 stopping → notify → join；join 前完成最后一次 flush，日志流析构在 join 之后。
+- 与现有 `atexit` 最终 flush 去重：停机路径负责主动 flush，`atexit` 仅作兜底。
+
+**拒绝做法**：保留 detach 依赖进程退出；或让日志线程在日志流析构后仍写 stderr。
+
+### 2.7 T7 AN1 观察守护线程（ps2_runtime.cpp :11392–11440）
+
+**证据**
+- 仅 `PS2X_AN1=1` 时于 :11213–11221 启动；循环 `Sleep(250)` 轮询按键/文件；:11440 `detach()`；无标志。
+
+**缺陷定性**：探针守护线程；停机需在 PS2Runtime 退出序列中随探针通道一并结束。
+
+**最小修复设计**
+- 增加 stopping 标志 + CV（替换 `Sleep` 轮询为 `wait_for`）；停机置标志 notify 后 join；未启动（门控关闭）时不得有 joinable 句柄。
+- 该线程读取的 AN1 状态/文件句柄在 join 后关闭。
+
+**拒绝做法**：门控关闭路径留下残留守护线程；或把 250ms 轮询改长充当“停机”。
+
+### 2.8 T8 probe_ae 场景采样线程 + 附 buSampler 潜伏终止路径
+
+**证据**
+- 场景采样 lambda :4160–4251，`while(true)` 1ms 轮询，读 `s_cachedRdram` :86 与 `s_bmScheduler->thread(1)`；:4251 `detach()`。
+- `s_buSamplerThread` :5675 以 `std::thread` 赋值（**未 detach**）；`s_buSamplerRunning` :5668 为运行标志，但全仓检索无任何位置将其置 false，也无 `s_buSamplerThread.join()`。
+- 风险：静态析构时若 `s_buSamplerThread.joinable()`，`std::thread` 析构器调用 `std::terminate`；这是比 detach 更明确的潜伏终止路径。
+
+**缺陷定性**
+- 主采样线程：无停机握手，读静态裸指针。
+- buSampler：标志位存在但停机链路缺失；静态对象生命周期与线程生命周期错配。
+
+**最小修复设计**
+- 主采样线程：停止标志 + CV（或 1ms 轮询中检查原子标志）；停机 notify/唤醒后退出；读 rdram 前校验缓冲有效性；线程句柄 join。
+- buSampler：补停机路径——`s_buSamplerRunning=false` → notify → `join()`；句柄/标志随 probe 模块静态生命周期管理，析构前确保已 joinable=false。
+- 两个线程的指针捕获在停机后一律失效（复位为 nullptr），防止误用。
+
+**拒绝做法**
+- 仅给 `s_buSamplerRunning` 补注释、不补 join。
+- 把 buSampler 也改成 detach 来回避 terminate（把缺陷从 terminate 换成悬空访问）。
+- 探针线程访问 rdram 不带有效性校验。
+
+### 2.9 T9 probe_prof 采样线程（probe_prof.cpp）
+
+**证据**
+- 单线程模型：`cgStartSamplerIfEnabled()` :985–998；`PS2X_PROF_EE=1` 选 `eeSamplerWorker`，否则 `PS2X_PROF_SAMPLE=1` 选 `cgSamplerWorker`；`s_cgSamplerStarted` CAS :994 保证只启动一次；`std::thread samplerThread(...)` :996，:997 `detach()`。
+- 两条 worker 变体：`eeSamplerWorker` :763 起 `while(true)` :859；`cgSamplerWorker` :177 起 `while(true)` :350；等待方式为 hTimer 可等待定时器 `WaitForSingleObject(INFINITE)` 或 `Sleep(1)`（:972–981）。均无标志/CV/join。
+
+**最小修复设计**
+- 为该采样线程补停止标志；等待路径改为可被停机唤醒（CV `wait_for` 替代 INFINITE 定时器睡眠，或轮询中检查原子标志）；停机结束在途采样（丢弃采样项并记录）后 join；采样缓冲区在 join 后释放。
+- 因两条 worker 变体互斥运行，停机链路只需对应一条线程；但标志/句柄管理不得依赖“当前是哪条 worker”。
+
+**拒绝做法 / 验收**：同 §2.8；不得把定时器睡眠改长充当停机；采样缓冲不得在线程结束前释放。
+
+### 2.10 线程组之间的依赖顺序（停机序列建议）
+1. 封提交入口（EE/game 线程 `requestStop()`；GS/VIF1/VU1/各探针新入队路径关闭）。
+2. 反向依赖排空：VIF1/DMA1 拷贝 → GS 异步 worker → VU1 双线程（生产者先停，消费者排空）。
+3. 探针线程（probe_ae / probe_prof / RPC / AN1）。
+4. 日志 daemon（最后，保证其余线程日志落盘）。
+5. 全部 join 完成后：释放各池/状态对象，再析构后端与缓冲。
+- 热重启（reset）路径复用同一停机序列后再重建；不得在旧 worker 仍运行时分配新缓冲。
+
+---
+
+## 3. 待取证硬件语义（静态模型 + 运行期证据缺口）
+
+### 3.1 SPU DMA INTC 真实位映射（iop_memory.cpp）
+
+**证据**
+- `iop_memory.cpp` :288–330：DMA SPU0/SPU1 触发路径计算 `irq = (channel >> 2) & 0x1F`，得 0x24=36、0x28=40；:315 守卫 `if (irq < 32u)` 不满足，OR 锁存被跳过；:322–327 仅打印限流诊断 `[iop-dma] irq %u (0x%02X) >= 32: INTC_STAT latch skipped`。
+- intrman 注册表：`iop_intrman.cpp` :37 `RegisterIntrHandler` 以 `a0` 为键存 handler 表；`EnableIntr` :46 仅当 `a0<32` 写掩码位；`dispatchInterrupt` :95–112 按原始 irq 号查表派发。即 handler 表本身可容纳 ≥32 号中断，但当前 DMA 路径既不锁存 INTC_STAT 也不调用 `dispatchInterrupt(36/40)`。
+
+**定性**：当前为死 no-op（诊断打印）；真实 IRQ 位映射未取证。
+
+**取证路径（必须按此顺序留证据）**
+1. 运行期 intrman 注册表快照：记录 `RegisterIntrHandler` 的 a0 号、handler 函数地址、参数；核对本作 SPU2 DMA 实际注册的中断号。
+2. ELF 反汇编 / import 表交叉验证：SPU2 模块注册中断的调用号与参数。
+3. 实机日志：DMA SPU0/SPU1 完成时的 INTC_STAT/MASK 观测。
+- 禁止凭文档记忆或推测把 36/40 折成某个 <32 号位写入锁存；证据不足前保持诊断口径。
+
+**可接受修复**：证据确认真实位号后，在守卫内补正确的 INTC_STAT 锁存与 `dispatchInterrupt` 派发；证据不足则 ARCH_DEFER 保留探针。
+
+**验收**：修复必须附注册表快照/反汇编/日志三类证据中至少两类；测试不得通过伪造中断号变绿。
+
+### 3.2 SPR 链式 DMA CALL/RET 子链栈（ps2_memory.cpp）
+
+**证据**
+- 链走查 `walkOld` :3320–3386 / `walkNew` :3696–3749：TAG_CALL=5 入栈（`asr0`/`asr1`/`asp` 两级返回地址），TAG_RET=6 出栈；现有模型仅两级栈。
+
+**定性**：静态链模型存在；本作是否触发 CALL/RET 子链嵌套、嵌套深度是否超过两级，运行期未取证。若真实 DMAC 链栈深度与两级模型不一致，RET  unwind 会错位。
+
+**取证路径**
+1. 静态：扫描 DMA 链 tag 流中 CALL/RET 出现次数与嵌套深度（探针计数 aw3/scanHitSpr 等现有计数器可复用）。
+2. 运行期：实机/回放中记录 CALL 嵌套深度峰值、RET 栈空/溢出事件。
+- 取证前禁止扩大/缩小栈深度；若证据显示深度需求 >2，再按证据调整栈模型并补链测试。
+
+**验收**：附深度峰值与触发场景日志；修复不破坏现有单级/两级链测试。
+
+### 3.3 EE 侧 IPU DMA（ps2_runtime.cpp / ps2_memory.cpp）
+
+**证据**
+- HLE 覆盖：`ps2_runtime.cpp` 4100–4160 `ps2xIpuIdecJob`（0x100E64 覆盖路径）；IPU DMA 通道 0x1000C000（toIPU）/0x1000C400（fromIPU）在 reset 路径 :9070–9097 排空计数，但未见真实 DMA 搬运建模。
+
+**定性**：本作是否真实走 IPU DMA（而非仅 HLE IDEC 调用）运行期未取证；不得在无证据下补一套完整 IPU DMA 引擎。
+
+**取证路径**：探针观测 IPU DMA 通道 CHCR/记录寄存器写入与 job 触发；结合 ELF 确认动画/影片段是否走 IPU。证据落地后再决定补建模或维持 HLE。
+
+**验收**：取证结论（触发/不触发 + 证据位置）写入报告；未取证部分保持现状，不做推测性搬运。
+
+---
+
+## 4. R15 未验证项复核
+
+### 4.1 ps2xStudio 真实编译检查
+
+**证据**
+- 源码：`ps2xStudio/src/{GUI.cpp,main.cpp,StyleManager.cpp}`、`include/StudioState.hpp`；构建定义 `ps2xStudio/CMakeLists.txt`：依赖 `ps2_recomp_lib`/`ps2_analyzer_lib`/`ps2_test_lib` + imgui/colortextedit/file_dialog/SDL2/OpenGL（:63–135）。
+- 实测三个构建目录 CMakeCache：`build`、`build-r11`、`build-test` 均 `PS2X_BUILD_STUDIO:BOOL=OFF`；全盘无 `ps2xStudio.exe`。即 Studio 全部 TU 从未在本机构建过，语法/链接状态未知。
+
+**验收口径（二选一，须落地证据）**
+- A：独立构建目录配置 `PS2X_BUILD_STUDIO=ON`（依赖 recomp/analyzer/test 库同步 ON），完成配置+编译（链接可受 FFmpeg DLL 等外部依赖限制，但 TU 编译必须通过）；留存构建日志与产物清单。
+- B：至少对每个 Studio TU 做单 TU 语法编译（`cl /c /std:c++20` + 对应 include 路径与预定义宏），逐 TU 留存命令与错误清单；链接问题单独标注。
+- 禁止：把 Studio 源文件从 glob 移除/注释掉来“通过构建”；禁止用空 stub 替换未验证依赖。
+
+### 4.2 scripts/run.ps1 与两个启动 bat
+
+**证据（实测路径解析）**
+- `scripts/run.ps1` :37–44：`repoRoot\build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`；ELF 默认 `SCAJ_201.44`。
+- `启动游戏.bat` :33–39、`启动游戏_DX11.bat` :40–47：同样检查并启动 `build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`。
+- 磁盘实测 runner exe 三份：
+  - `build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`：173,209,600 B，2026-12-18 00:04:58（**旧二进制**，脚本路径解析到此处）。
+  - `build-r11\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`：173,263,872 B，2026-12-19 20:41:51（R15 最新产物）。
+  - `build-test\ps2xRuntime\ps2EntryRunner.exe`：16,949,760 B，2026-12-19 20:16:23。
+- 结论：脚本/批处理硬编码 `build\` 目录，实际会启动旧二进制；新构建在 `build-r11\`。这是部署链路缺陷，与代码正确性无关，但会让实机验证跑错产物。
+- 环境变量：`启动游戏.bat` 走 `PS2X_GS_VULKAN=1`（llvmpipe）；`_DX11.bat` 走 `PS2X_GS_DX11=1/PS2X_DX11=1`；两者均设 `PS2X_GS_ASYNC=1`、`PS2X_VIF1_ASYNC=1`（即 §2 线程默认开启路径）。
+
+**验收口径**
+- 脚本路径与实际产物目录对齐（可配置构建目录/按 mtime 选最新/固定 build-r11，方案须写明）；缺产物时报错退出，不静默跑旧 exe。
+- 实机执行验证：run.ps1 CheckOnly（2s 启动）与两个 bat 各自至少一次启动，记录窗口出现/出帧/退出码；DX11 与 Vulkan 两条路径分别覆盖。
+- 禁止：把旧二进制重新拷贝到 `build\` 冒充对齐；禁止在脚本里关掉 ASYNC 线程来规避 §2 问题。
+
+### 4.3 Vulkan 设备丢失锁存链（静态限定）
+
+**证据（live 实测，相对 R15 记录已有变化）**
+- 统一入口：`ps2_vk_backend.cpp` :14 原子 `g_vkDeviceLost`；:54–57 `extern "C" ps2x_vk_report_device_lost` 锁存；:44 读取、:49 复位。
+- GS VK 后端 `ps2_vk_gs_backend.cpp` :75–91 `noteVkFatalResult` helper 已接 C 入口；已路由站点：:434/:435（oneShotCopy submit/waitIdle）、:1244（completeAsync fence）、:1329（startAsync submit）、:2306（syncRender submit/wait）、:3150（completeRtAsync fence）、:3220（startRtAsync submit），共 7 处。
+- RD VK 后端 `rd_gfx_vk.cpp` :54–70 helper 已接 C 入口；已路由：:1041/:1042（oneTimeCmd submit/waitIdle）、:1063（async submit）、:3448（frameUpload submit），共 4 处。
+- 残留未路由站点（本轮静态发现，待评估）：
+  - `ps2_vk_gs_backend.cpp` :1879 `vkCreateComputePipelines` 失败仅 `return false`，未锁存 DEVICE_LOST/OOM；:3361 `vkGetQueryPoolResults` 非 NOT_READY/SUCCESS 结果被静默丢弃。
+  - `rd_gfx_vk.cpp` :186 `probeVkAlloc`、:237 `probeVkCreateGraphicsPipelines`、:258 `probeVkCreateComputePipelines` 包装器把 res 透传给上层；:2141 `vkAllocateMemory`、:2152 `vkMapMemory`、:1346 `vkGetQueryPoolResults` 结果未走 helper。
+- 平台层 `ps2_sdl_platform.cpp` 已有 fence/ acquire/ present 多处 DEVICE_LOST/OOM 判断（:125/:2707/:2729/:2946/:3590/:3615/:3727）。
+
+**定性**：主提交/等待/围栏路径已统一锁存；包装器与查询/分配/映射站点是否需要补 helper，属低severity 静态缺口，须在不改变现有降级语义前提下评估。
+
+**验证口径**
+- 低成本可构造的非实机触发（如注入模拟 VkResult 路径/单元桩）可做锁存链验证；若无可信注入点，如实保持“静态限定：未做设备丢失实机触发验证”，不得声称已覆盖。
+- 禁止：仅在 helper 内加打印而不补未路由站点；禁止把 DEVICE_LOST 降级为普通警告继续渲染。
+
+---
+
+## 5. CTest 11 项基线失败：排查口径
+
+**当前证据（`_diag\r15_ctest2.log`，与基线 `r11_b5_g1b_ctest.log` 失败 ID 完全一致）**
+
+| ID | 测试 | 现状 | 本轮口径 |
+|---|---|---|---|
+| 1 | ps2x_tests | `***Exception: SegFault 2.34 sec`；套件内 CodeGenerator 多项 Passed，部分 VU 注释用例 [Failed] 后整体段错误 | 需定位段错误发生用例（日志前段断点），区分“真实内存错误”与“套件夹具/环境问题”；根因证据入报告 |
+| 22 | gs_cache.clut.retained_palette | ***Failed 0.09s | CLUT 缓存产品缺陷候选，按测试断言反查缓存页/保留逻辑 |
+| 23 | gs_cache.clut.clut_uses_page_cache | ***Failed 0.08s | 同上 |
+| 24 | gs_cache.clut.cbp0_conditional | ***Failed 0.08s | 同上 |
+| 25 | gs_cache.clut.cbp1_conditional | ***Failed 0.08s | 同上 |
+| 26 | gs_cache.clut.reserved_cld | ***Failed | 同上 |
+| 29 | gs_cache.clut.shared_contexts | ***Failed | 同上 |
+| 30 | gs_cache.clut.csa_ct32 | ***Failed | 同上 |
+| 31 | gs_cache.clut.csa_ct16 | ***Failed | 同上 |
+| 32 | gs_cache.clut.csa_ct16s | ***Failed | 同上 |
+| 35 | gs_cache.clut.high_planes | ***Failed | 同上 |
+
+**硬性口径**
+- 产品真 Bug：修到过，测试断言不变；修复前后失败日志都要留存。
+- 基线固定问题（环境/夹具/历史断言口径）：给出日志与配置证据，说明为何不改测试；禁止通过放宽断言、跳过用例、改期望值让测试变绿。
+- 本轮预审尚未隔离任何一项的根因；Builder 修复时须逐项标注“产品 Bug 已修 / 基线问题有证据 / 仍待取证”。
+
+---
+
+## 6. 预审打回条件（REJECT 触发器汇总）
+
+1. §2 任一线程：无停机标志/唤醒/排空/join 完整链路，或保留故意泄漏、或删除 detach 不存句柄。
+2. §2 停机排序违反“先停生产者→排空消费者→探针→日志→最后释放缓冲/池”，或在锁内 join 自身。
+3. §3 取证项在无运行期/ELF 证据下改产品语义（猜 INTC 位号、扩 SPR 栈深度、补整套 IPU DMA）。
+4. §4.1 Studio 以删源/ stub 换编译通过；§4.2 脚本对齐靠拷贝旧二进制；§4.3 声称已做设备丢失触发验证而无证据。
+5. §5 以削弱测试断言/跳过用例方式变绿。
+6. 热重启路径未纳入线程停机覆盖，只修进程退出。
+
+## 7. 行号锚点附录（live 源码，相对 PS2Recomp）
+
+- `ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp`：GsAsyncState :25–36；PacketPool :61/:67–70；gsAsync :127–131；worker :331–385；cvIdle 背压 :294/:620；启动 detach :607；gsAsyncWait :439–451；ticket 等待 :485–495。
+- `ps2xRuntime/src/lib/ps2_memory.cpp`：Vif1AsyncState :785；vifAsync :801；VifBufPool :889–896；vif1Worker :1074；vif1 detach :1199；dma1CopierWorker :1218；copier detach :1325。
+- `ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp`：vpExec2 线程 :1528；vpExec 线程 :1565；vpPopEvent1 系 :2227；worker0 :2436；worker1 :2591。
+- `ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp`：探针线程 :2773–2779。
+- `ps2xRuntime/src/lib/ps2_runtime.cpp`：ft3 停机 :11021–11030；gameThread join :11034–11038；日志 daemon :1411–1428；AN1 门控 :11213–11221；AN1 线程 :11392–11440；IPU job :4100–4160；IPU 通道排空 :9070–9097。
+- `ps2xRuntime/src/lib/probe_ae.cpp`：s_cachedRdram :86；场景采样线程 :4160–4251；buSampler 标志 :5668；buSamplerThread :5675。
+- `ps2xRuntime/src/lib/probe_prof.cpp`：cgSamplerWorker :177/:350；eeSamplerWorker :763/:859；启动去重 CAS :994；采样线程 :996；detach :997。
+- `ps2xIOP/src/emulator/core/iop_memory.cpp`：SPU DMA INTC 守卫与诊断 :288–330。
+- `ps2xIOP/src/emulator/imports/iop_intrman.cpp`：RegisterIntrHandler :37；EnableIntr :46；dispatchInterrupt :95–112。
+- `ps2xRuntime/src/lib/gs/ps2_vk_backend.cpp`：g_vkDeviceLost :14；读取 :44；复位 :49；C 入口 :54–57。
+- `ps2xRuntime/src/lib/gs/ps2_vk_gs_backend.cpp`：helper :75–91；已路由 :434/:435/:1244/:1329/:2306/:3150/:3220；残留 :1879/:3361。
+- `ps2xRuntime/src/lib/render/rd_gfx_vk.cpp`：helper :54–70；已路由 :1041/:1042/:1063/:3448；残留 :186/:237/:258/:1346/:2141/:2152。
+
+> 后续轮次：Builder 报告/实现到达后，按 §6 触发器逐项复核并追加 §8+。
+
+---
+
+## 8. Phase-1 四份 Builder 审计复核（Critic 独立裁决）
+
+> 复核对象：`r16_builder_a_audit.md`、`r16_builder_b_audit.md`、`r16_builder_c_audit.md`、`r16_builder_d_audit.md`。
+> 复核方式：只读，未改产品文件、未编译/实机；关键行号已在 live 源码逐一回锚（§8.7 锚点表）。裁决口径：PASS=设计/取证方向可放行实现；REJECT=定性或做法不成立，必须按约束返工；附必做约束与拒绝项。
+
+### 8.1 线程生命周期（R16 目标 1）——总裁决
+
+**任务硬口径（沿用 §1.2/§6）**：T1–T9 本轮必须落地 stop 标志 + 条件变量唤醒 + join + 队列排空；不得以“无安全停机点 / ARCH_DEFER”整体跳过。停机排序：先停生产者（EE/game 线程）→ 排空消费者（VIF1/DMA1 → arbiter → VU1）→ 探针线程 → 日志 daemon → 全部 join 后再释放缓冲/池；热重启复用同一序列。
+
+#### 8.1.1 Builder-B · arbiter T1 —— 设计 **PASS**，须按约束落地
+
+- 证据复核通过：`std::thread(gsAsyncWorker).detach()` :607；等待谓词仅 `!st.q.empty()` :340/:385；`PacketPool` :67–70、`GsAsyncState` :127–131 故意 `new`；`~PS2Runtime()` 内**无** fence/stop/join 调用（runtime 全文检索 `gs_async_fence|gs_async_shutdown|async_wait_ticket|arbiter` 0 命中）；成员逆序析构 `m_gs` 先于 `m_gifArbiter`，worker 回调经 `[this]` lambda 持悬空指针 → UAF 窗口属实。
+- 必做约束：
+  1. `GsAsyncState` 增 `std::atomic<bool> stop` + `std::thread worker`；worker 谓词 `!st.q.empty() || st.stop`；收到 stop 后排空（或按既定语义丢弃并留痕），退出前 `flushRecycleStash()`，`busy=false` 并 `cvIdle.notify_all()`。
+  2. 新增幂等 `ps2_gs_async_shutdown()`：加锁置 stop → `cvWork.notify_one()` → 等待 `q.empty() && !busy`（复用现有 :451 idle 谓词）→ 线程句柄移局部 join；未 started 直接返回。
+  3. `drain()` 入队前检查 stop，停机后拒绝提交；生产者本地挂起的 `t_gsPending/t_gsBatch` 停机前 flush。
+  4. 调用点对接 Builder-C：`~PS2Runtime()` 在 `requestStop()` 之后、`m_gs` 析构之前调用 shutdown；`EeScheduler::reset()` 并列调用，防旧包进入新会话。
+  5. join 完成后再释放 `PacketPool`/状态；泄漏理由在 join 改造后不成立。
+- 红线（出现即 REJECT）：
+  - join 路径持有 `st.m`（worker 回调后重获锁即死锁）；
+  - 仅做止血 fence 排空、不补 stop/join 就交付（止血 1 只能作过渡期附加，不能替代 join 改造）；
+  - 删 `detach` 却不存线程句柄；保留 `new` 泄漏并以“OS 回收”解释；未排空即 join 截断在途 GS 包。
+
+#### 8.1.2 Builder-C · T5 RPC 探针 / T6 日志 daemon / T7 AN1 watcher —— “无安全停机点、ARCH_DEFER 不硬改”定性 **REJECT**
+
+- 复核结论：三个线程循环均为短睡眠（1s / 100ms / 100ms）或轮询，无持锁长等待；参照既有 `ft3Thread`（:11021–11030）、`dev_console`（:357–361）、`rd_fsr_vk`（:588–592）模式，stop atomic + CV `wait_for`（短间隔拆分以便及时停）+ `joinable()` 守卫 join，**技术上可安全汇合**。C 报告“风险低、进程退出内核回收”不能作为不落地理由；本轮必须实现。
+- 逐站点约束：
+  - **T5 RPC.cpp:2773–2779**：捕获裸 `rdram` 指针、5 秒内多次解引用，runtime 析构/重置后即 UAF。二选一：
+    - A（最小改动）：删除 5 秒异步轮询，同分支同步读一次 `dev30`（带 :2766 同款 `rdram && addr+4<=PS2_RAM_SIZE` 边界守卫）后回调，消除异步窗口；
+    - B（标准线程）：模块级 `s_probeStop` atomic + `s_probeThreads` 注册表，循环谓词 `!stop`，100ms 短间隔睡眠，停机置停→notify→逐个 joinable 判 join；RPC 模块不持有 `PS2Runtime*`，stop 谓词用本模块独立 atomic，不硬塞 EE `requestStop`。
+    - 无论哪种：线程体补边界守卫；禁止保留 detach + 裸指针。
+  - **T6 日志 daemon（runtime:1422–1428）**：模块级 `s_logFlushStop` + `s_logFlushThread`；循环谓词 `!stop`；`ps2xLogFlushShutdown()` 先置停→`joinable()` 守卫→join。边界：惰性启动须容忍“未启动即 shutdown”和“重复 shutdown 不重复 join”；崩溃/abort 路径**不得追加 join**（避免死锁）；`atexit` 兜底 flush 保留。
+  - **T7 AN1 watcher（runtime:11392–11440）**：模块级 `s_an1Stop` + `s_an1Watcher`；`while(!stop)` 100ms 轮询；shutdown 幂等；环境变量未开时线程未创建，join 路径必须容忍无线程；顺序上先 join 观察线程，再执行 `at_quick_exit` 注册的 dump。
+- 拒绝项：把轮询 sleep 改长充当停机；日志线程在日志流析构后仍写；AN1/RPC 探针线程在停机后解引用旧裸指针。
+
+#### 8.1.3 Builder-D · T2/T3 vif1+copier、T4a/T4b vpExec 双线程、T8 probe_ae BM/BU、T9 probe_prof —— 整体标 ARCH_DEFER **REJECT**；分析与接口设计 **PASS**
+
+- 证据复核通过（live 回锚）：
+  - vif1Worker :1074，`cvWork.wait` 谓词 :1101；dma1CopierWorker :1218，`cvCopierWork.wait` 谓词 :1234；现有排空谓词 :1553（`q.empty() && !busy && copierQ.empty() && !copierBusy`）；回调槽 `s_vif1DrainArbiter/Process/QueueDmacCause/WalkChain` 绑定 `[this]`（:2577–2578/:3170–3179/:4460–4461），析构 :479–526 不通知、不排空、不 join、不解绑槽 → 在飞任务经 `[this]` 解引用已释放数组为 UAF。
+  - vpExec :2436 / vpExec2 :2591；`vpPopEvent` 忙等 :2212–2233，无退出谓词；两 worker 只访问静态环形/影子缓冲，UAF 面低于 T2，但退出时忙等无法汇合。
+  - probe_ae BM lambda :4160–4251，`while(true)` :4161；`s_cachedRdram` :86、`s_bmScheduler` :4132 均为非 atomic 裸指针且从不置空。BU：`s_buSamplerRunning` :5653、`s_buSamplerThread` :5654、线程赋值 :5676；全文件无置 false、无 join —— 静态 `std::thread` 析构时仍 joinable 即 `std::terminate`，属潜伏终止路径，必须修。
+  - probe_prof 单线程 :996（worker 环境二选一），detach :997；cg `while(true)` :350、ee `while(true)` :859；ToolHelp32 枚举宿主进程，不碰 guest RDRAM。
+- 必做约束：
+  1. **vif1/copier**：`PS2Memory` 增 `m_vif1Stop` atomic + 两句柄；worker 谓词 `stop || !q.empty()`；shutdown 先 notify 全部 CV，等 :1553 排空谓词清零，再置空 `s_vif1*` 槽，然后 `joinable()` 判 join，最后回收 `VifBufPool`。顺序红线：先停 EE 侧 kick → 排空 → 解绑 → join → 释放缓冲。
+  2. **vpExec/vpExec2**：双线程分别 `s_vpStop`/句柄；`vpPopEvent` 谓词纳入 stop；停机 stop→notify→排空→分别 join；事件环释放晚于双 join。
+  3. **probe_ae BM**：增 stop + 句柄；`s_cachedRdram/s_bmScheduler` 改 atomic 指针或停机时置空；采样前校验缓冲有效。**BU**：补 `running=false` → notify → `joinable()` 判 `join()`；消除静态线程 terminate 隐患。
+  4. **probe_prof**：增 `s_profStop`；worker `while(!stop)`；句柄保存并在停机汇合。
+- 拒绝项（出现即 REJECT）：
+  - 裸改 detach→join 而不补 stop 谓词（空队列等待上永久死锁，D 报告 §1.4-1 已自证）；
+  - 强制终止线程；清空在飞任务即 join；停机后向已停线程投递；
+  - 探针裸指针停机后沿用；BU 线程只加注释不补 join（或反过来把 BU 也改 detach 回避 terminate）。
+
+#### 8.1.4 跨 Builder 停机序列（实现对接口径）
+
+1. `requestStop()` 停 EE/game 线程；关闭 VIF1/VU1/arbiter 新提交入口。
+2. 排空：vif1Worker + dma1CopierWorker → arbiter GsAsyncWorker → vpExec/vpExec2。
+3. 探针线程：probe_ae BM/BU、probe_prof、RPC 探针。
+4. 日志 daemon（最后，保证其余线程日志落盘）。
+5. 全部 join 完成后：回收池/状态对象，再析构后端与缓冲。
+6. 热重启（reset）复用同一序列后再重建；不得在旧 worker 运行时分配新缓冲。
+- 接口归属：shutdown 入口汇总在 PS2Runtime 停机序列（Builder-C 文件），调用 B/D 提供的各模块 shutdown；C 报告 §4.2 列的缺口（RPC/log/AN1 无排空步骤）本轮必须补齐。
+
+### 8.2 脚本 / 部署链（Builder-B）—— 方向 **PASS**，须实际执行验证
+
+- 已复核：`run.ps1` :37–44 与两 bat :33–37/:40–44 硬编码 `build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`；磁盘实测该路径为 173,209,600 B / 2026-12-18 旧二进制，R15 新产物在 `build-r11\`（173,263,872 B）。脚本会静默启动旧 exe。
+- 必做约束：
+  1. 路径与实际产物目录对齐（可配置构建目录 / 按 mtime 选最新 / 固定 build-r11，方案须写明）；缺产物时报错退出，不得静默跑旧二进制。
+  2. 两个 bat 启动 exe 后显式 `exit /b %ERRORLEVEL%`，回传真实退出码（现状 bat 末尾 `endlocal`+`pause`，exe 退出码不透出）。
+  3. `run.ps1` :174 `$process.ExitCode` 读取补异常保护：强杀 `WaitForExit(3000)` 超时且进程仍存活时，访问 ExitCode 可能抛异常；强杀段 catch 之外的读取处需覆盖。
+  4. 实际执行验证：`run.ps1 -CheckOnly`（2s 边界）+ 两个 bat 各至少一次启动；记录窗口出现/出帧/退出码/临时文件清理；串行门禁——同一时刻仅一个游戏实例，上一轮未完全终止前不得启动下一轮。
+- 拒绝项：把旧二进制重新拷回 `build\` 冒充对齐；在脚本里关闭 ASYNC 线程规避 §8.1 问题。
+
+### 8.3 ps2xStudio 编译（Builder-B）—— 方案框架 **PASS**，必须拿真实编译器结果
+
+- 已复核：`build/build-r11/build-test/build-recomp` CMakeCache 均 `PS2X_BUILD_STUDIO=OFF`；全盘无 `ps2xStudio.exe`；`build\_deps` 仅 imgui/raylib/rlimgui/sdl3，缺 SDL2/colortextedit/club/file-dialog。Studio TU 从未在本机构建，语法/链接状态无证据。
+- 验收口径：
+  1. **闭环（要求项）**：独立构建目录 `-DPS2X_BUILD_STUDIO=ON`，完成配置+编译（链接可受外部依赖限制，但 TU 编译必须通过）；留存构建日志与产物清单。前置：5 个 FetchContent 依赖（imgui docking、ImGuiColorTextEdit、imgui_club、ImGuiFileDialog、SDL2 2.32.10）离线预置或网络可达；排查 SDL2/SDL3 同链接符号冲突；补字体 `external\Font\*.ttf` 拷贝/安装规则。
+  2. **摸底（仅限辅助）**：`StudioState.hpp` 单 TU 语法检查（clang `-fsyntax-only` / MSVC `/Zs` + recomp/analyzer/test 三 include）只能核验头 API 表面；**不覆盖** `GUI.cpp`/`main.cpp` 的 imgui/SDL 调用，不能作为编译通过证据。
+- 拒绝项：删 Studio 源文件 / 注释掉未验证依赖 / 空 stub 替换来“通过构建”；方案 A 因外部依赖不可行时，必须如实记录缺口，不得静态判 PASS。
+
+### 8.4 硬件语义取证（Builder-D）—— 取证口径 **PASS**，禁止无证据改语义
+
+#### 8.4.1 SPU DMA INTC 位映射
+- 复核通过：`iop_memory.cpp` :312 守卫 `irq<32`，36/40 越界跳过锁存，:316–327 限流诊断；`iop_intrman.cpp` :37 注册表键=guest `a0`，:95–112 `dispatchInterrupt` 按原始 irq 查表、不读 I_STAT；DMA 派发用同一越界键号，guest 音频驱动不可能在 36/40 注册 handler，两路完成回调当前不派发。
+- 闭环判据（最小探针改动）：intrman case 4 入口记录 `a0`/handler 地址/`gpr[28]`/调用来源 PC（去重限流落盘）；IOP 主循环观测 I_STAT/I_MASK（1F801070/1F801074）置位位号；DMA 到期派发点 :664–665 记录键号与通道 CHCR 地址对齐。注册表出现 3（DMA）/9（SPU2）且事件对齐后，再修订常量与锁存位。
+- 红线：禁止凭 PS2Tek 表直接把常量改成 3/9（DMAC 完成与 SPU2 语音中断是两类源，逐通道归属需 guest 注册行为确认）；证据不足前保持 R15 现状（越界诊断，不改常量）。
+
+#### 8.4.2 SPR 链式 DMA CALL/RET 子链栈
+- 复核厘清两条链路径，不得混淆：
+  - **GIF 链**（channel 0xA000）：`walkOld/walkNew` 已有两级返回地址栈（asr0/asr1/asp）。
+  - **SPR 通道**（0xD000/0xD400）：`tryProcessScratchpadDma` :4181–4190，`default`（含 5=CALL/6=RET）按 CNT 扁平搬运，**无返回地址栈**。
+- 取证：复用 :4165–4171 探针按 tagId 0–7 分桶计数；5/6 计数为 0 则闭环确认不触发、保持现状；非 0 再采 2–3 段 CALL/RET 链 tag 序列与地址，对照真机语义设计栈，实现前先留证据。
+- 红线：无 tagId 分布证据前不扩/不缩栈深。
+
+#### 8.4.3 EE 侧 IPU DMA
+- 复核通过：静态 recomp_source 主游戏段多次写 0xB000/0xB400/0x7010（附录 B 33 处）；动态 R15 已采集场景 `movie=0`、无 ipu-dma 记录；IPU 通道只做探针记录、不入搬运队列，emulator 无 IPU/MPEG 解码路径。
+- 取证：开 `PS2X_IPU_LOG=1` 跑全片头/过场；汇总 `g_ipuProbeDma3/Dma4` 计数与 `[ipu-dma]` MPEG 前缀判定。0 闭环确认该场景集合不触发；非 0 另立独立 IPU 批次设计，当前禁止补解码搬运。
+
+### 8.5 CTest 11 项基线失败（Builder-A）—— 部分 **PASS**，一处漏分类须补齐
+
+**已取证、可按夹具/陈旧期望处理（不得削弱语义）**：
+1. `VU0 macro mappings cover all S1/S2 enums`（code_generator_tests.cpp:1269–1300）：测试运行期以相对 CWD 重开 `instructions.h`，构建目录无 include 树 → 枚举空。夹具路径缺陷，非产品 Bug。修法：CMake `target_compile_definitions` 注入头文件绝对路径，测试优先读定义路径；不改动期望值。
+2. `VU random helpers emit line comments on separate lines`（:2009–2036）：产品已重构为 `ps2x_vu0_rnext/rinit/rxor` helper，断言仍校验旧内联变量/注释。陈旧期望。修法：断言改为校验 helper 调用点与保留的 C320 注释；**先对照 helper 实现确认 LFSR 数值等价**，不得回退内联实现、不得删用例。
+3. `sceGsSyncVCallback ... callback stack`（ps2_gs_tests.cpp:4113–4146）：err 实测 `[reserveAsyncCallbackStack] sp=0x000f7ff0`，落在新池 `[0x000C8000, 0x000F8000)`；测试阈值 `0x01F00000` 属 C333 迁移前旧布局。证据已在手，可把断言阈值改为新池区间；**保留“必须进预留栈、不复用调用者栈”的语义**。
+
+**必须先产品排查，禁止先改测试**：
+4. #1 `ps2x_tests` SEGFAULT（0xC0000005，退出码 -1073741819）：崩溃帧/故障指针待 cdb/WinDbg 抓取；崩溃窗口在 `GIF DMA chain IRQ stops only when TIE is set`（ps2_memory_tests.cpp:1783–1829）前后，候选：GIF 回调生命周期 / 链缓冲移动语义 / PS2Memory 析构 / 异步 VIF1 残留任务。定位前不判产品 Bug 也不判夹具缺陷。
+5. 10 项 `gs_cache.clut.*`（#22/23/24/25/26/29/30/31/32/35）：断言文本已取证（读回黑 0x0 / 残留旧调色板 / CT16 半透明黑等三类），产品语义候选；调试构建逐项跟踪 CLUT 槽位/CBP 比较/源读取/CSA/nibble 复用后再判。
+6. `GS T4 CSM1 CLUT cache survives source VRAM reuse`（ps2_gs_tests.cpp:2594–2655）：同 5 组待取证。
+
+**A 报告缺口（须补）**：套件内实际记录 **6** 个 `[Failed]`，A 只分类了 5 个；遗漏项 `latched host presentation preserves 480-line display height`（err 18–21：last row R/G/B 未保留）——该子用例属产品候选还是陈旧期望尚未定性，补齐分类前不得进入修复。
+
+**测试基建要求**：CTest 包装固定 `PS2X_VERBOSE_LOG=1`，避免再次“退出码非零但无失败原因”；夹具路径统一走 CMake 绝对路径，不依赖进程 CWD。
+**红线**：删用例 / 放宽 TIE 或 CLUT 断言 / 改期望值变绿 / 产品路径加 taskkill 兜底；前后失败日志必须留存。
+
+### 8.6 Vulkan 设备丢失锁存桩测（Builder-C）—— 建议本轮落地，口径 **PASS**
+
+- 纯 atomic 往返桩测低成本可行（不创建 VkInstance、不依赖显卡）：初始态 false；DEVICE_LOST 粘性锁存；OOM 置位；非致命码（SUCCESS/NOT_READY/OUT_OF_HOST_MEMORY 等）不置位；清除往返；三条 C 符号在测试二进制可解析。
+- 落地改动（按 C 报告 §5.4）：新测试 `ps2xTest/src/ps2_vk_device_lost_tests.cpp`，局部 `extern "C"` 声明三入口；加入 `ps2_test_lib` 源清单；`main.cpp` 前向声明并在 `MiniTest::Run()` 前注册；每用例开头 `clear` 隔离残留锁存。
+- 保持静态限定（不为此搭 mock harness）：各 TU `noteVkFatalResult` 分类分支（匿名命名空间黑盒不可达）；真实 submit/fence/acquire/present 错误注入与 `vkFailed_` 状态清理；SURFACE_LOST 与 DEVICE_LOST 语义分流；自检后端与真实 GS 后端共用标志的实例隔离语义（沿用 §16.1 待总控裁定）。
+- 残留未路由站点（列入下一轮评估，不阻塞本轮桩测）：`ps2_vk_gs_backend.cpp` :1879（pipeline 创建失败未锁存）、:3361（query 结果静默丢弃）；`rd_gfx_vk.cpp` :186/:237/:258/:1346/:2141/:2152。
+
+### 8.7 本轮放行结论
+
+| Builder | 审计结论 | 进入实现的条件 |
+|---|---|---|
+| A（CTest 根因） | 部分 PASS：3 项夹具/陈旧期望口径成立；SEGFAULT/CLUT/480-line 待取证 | 先补齐 480-line 子用例分类；产品候选项不得先改测试 |
+| B（arbiter / Studio / 脚本） | 设计 PASS：arbiter 停机接口方向正确；Studio 方案 A 闭环 + 方案 B 摸底分层；脚本路径/退出码/实跑验证口径成立 | 按 §8.1.1 / §8.2 / §8.3 约束落地；Studio 必须拿到真实编译器结果 |
+| C（RPC / log / AN1 / VK 桩测） | “无安全停机点”定性 REJECT：三站点均可 stop+CV+join；VK 桩测口径 PASS | 三站点按 §8.1.2 实现；崩溃路径不得追加 join；桩测按 §8.6 落地 |
+| D（memory / vif1 / probe_ae / probe_prof / 硬件取证） | 整体 ARCH_DEFER REJECT；死锁/UAF/裸指针分析与接口设计 PASS；硬件取证口径 PASS | 按 §8.1.3 补 stop+排空+解绑+join；硬件项按 §8.4 探针取证，无证据不改语义 |
+
+> 复核限制：本轮未编译、未实机；实机退出路径无崩溃/死锁/残留进程、HW_RT=1 60–90s 回归，留待 Builder 实现后由 Critic 下一轮动态复核。
+
+---
+
+## 9. Phase-2 四份实现报告复核（Critic 独立裁决）
+
+> 复核对象：`r16_builder_a_report.md` / `b` / `c` / `d`，及 `r16_normal_exit_test.ps1`。
+> 方式：只读，未改产品文件、未编译/实机；符号、行号、停机谓词、回调槽、头文件原型、备份哈希均在 live 源码回锚。
+> 裁决：**静态 PASS**=源码走查与接口协调通过，待编译/实机动验；**REJECT**=定性或做法不成立，须返工；**MUST-FIX**=编译前必须处理的缺陷。
+
+### 9.1 线程生命周期 T1–T9 逐项核验
+
+| 项 | 提供方 | live 证据 | 裁决 | 核验结论 |
+|---|---|---|---|---|
+| T1 arbiter 停机/复位 | B | `ps2_gif_arbiter.cpp` shutdown :477–495；reset :498–511；谓词 :355/:402；drain 拒提交 :660–686；静态值池 :73、静态值状态 :133；`.detach()` 全树 0 | **静态 PASS** | started 守卫；排空谓词 `q.empty()&&!busy` 在锁内成立；句柄 `move` 出锁后 join（:490–494），无持锁 join；reset 先 shutdown 再清队列/计数/忙位/stop/started/回调；`new` 泄漏已消除。跨 Builder 调用点见 9.2 |
+| T2 vif1Worker | D | 状态成员 `stop`/`vif1Thread`/`copierThread` :846–848；谓词 :1142；排空谓词 :1461；解绑槽 :1465–1468；join :1469–1470；池回收 :1472；析构防御 :504–508 | **静态 PASS** | 双检拒投（:1393/:1399/:1415/:1421）；先排空→解绑 `[this]` 槽→join→回收池；顺序与 §8.1.3 一致 |
+| T3 dma1CopierWorker | D | 谓词 :1277；排空并入 :1461；句柄 :1470 | **静态 PASS** | 与 T2 同一停机路径；copierQ 排空谓词覆盖 |
+| T4a vpExec | D | 句柄 :1570；谓词 :2226；退出判定 :2459–2461；停机 :2731–2752 | **静态 PASS** | stop 置位→双 CV notify→锁内等 `stop&&head==tail`→锁外 join |
+| T4b vpExec2 | D | 句柄 :1533；谓词 :2269；退出判定 :2608–2610；并入 :2744–2751 | **静态 PASS** | 两消费者共享 `vpEventTail`；双 join 齐备 |
+| T5 RPC 探针 | C | 状态 :321–324；线程体 :2786–2799；边界守卫 :2794；shutdown :3529–3543 | **静态 PASS** | 锁内 stop+swap 出向量→notify→锁外逐个 join；停机进行中跳过派发；裸指针解引用前有 `!rdram||off+4>RAM_SIZE` 守卫 |
+| T6 日志 daemon | C | 状态 :1050–1053；线程体 :1429–1441；shutdown :1474–1486 | **静态 PASS** | 谓词 `!stop` + CV wait_for；move 句柄出锁→notify→锁外 join；join 后补 flush；`PS2X_LOG_SYNC=1` 时句柄默认非 joinable，no-op 安全；崩溃路径不调 shutdown |
+| T7 AN1 watcher | C | 状态 :11296–11299；线程体 :11446–11504；shutdown :11507–11518 | **静态 PASS** | 同 T6 模式；未开门控无线程，join 路径容忍；先 join 观察线程再走退出钩子 dump |
+| T8 probe_ae BM/BU | D | BM 停 :4138–4139/:4164；BU 标志 :5658/CV :5661/worker :5665–5683/句柄 :5689–5690；shutdown :5696–5708；裸指针置空 :5706–5707 | **静态 PASS** | BU `running=false`→notify→join；BM 轮询 `s_aeStop` 退出后 join；两句柄汇合后才置空裸指针，无“worker 仍跑而指针被置空”窗口 |
+| T9 probe_prof | D | 状态 :36–37；worker 谓词 :353/:862；句柄 :999；shutdown :1004–1007；非 Win32 空桩 :1012 | **静态 PASS** | 单 worker 二选一；stop 置位后 0.5–1ms 定时器周期内退出；joinable 判 join；幂等 |
+
+**全树残留扫描**：`PS2Recomp` 全树 `.detach()` 命中 0；`std::thread` 句柄均已保存，无静态 joinable 析构 terminate 隐患（BU 已修）。
+
+**停机序列对接（C 侧，`ps2_runtime.cpp:2639–2655`）**：memory(vif1/copier) → vpu(vpExec) → gs(arbiter) → RPC → probe_ae → probe_prof → log → AN1；全部位于 `m_iopSubsystem.reset()`（:2657）之前。
+- 顺序复核：vif1 worker 回调经 `s_vif1DrainArbiter` 触 arbiter，故 vif1 先排空、arbiter 后停，当前顺序满足；vpExec 与 arbiter 无交叉依赖，先后不构成死锁。
+- EeScheduler 对接：析构 :456 `ps2_gs_async_shutdown()`；reset :462 `ps2_gs_async_reset()`（B 接口），局部声明 :26–27。
+
+### 9.2 符号 / 头文件 / 备份协调核验
+
+| 符号 | 定义 | 声明 | 状态 |
+|---|---|---|---|
+| `ps2_memory_async_shutdown` | ps2_memory.cpp:1475 | ps2_memory.h:75（文件作用域） | ✓ 一致 |
+| `ps2x_r16_probe_spr_dump` / `_ipu_dump` | ps2_memory.cpp:1482/:1497 | ps2_memory.h:78/:79（文件作用域） | ✓ 一致 |
+| `ps2_vif1_vpu_shutdown` | ps2_vif1_interpreter.cpp:2731 | runtime 局部 extern（runtime:2640） | ✓ 一致 |
+| `ps2_gs_async_shutdown` / `_reset` | arbiter:477/:498 | EeScheduler 局部 :26/:27；runtime 局部 :2641 | ✓ 一致 |
+| `ps2_rpc_probe_shutdown` | RPC.cpp:3529 | runtime 局部 :2642 | ✓ 一致 |
+| `ps2_probe_ae_shutdown` | probe_ae.cpp:5696 | probe_ae.h:722（命名空间作用域） | ✓ 一致 |
+| `ps2_probe_prof_shutdown` | probe_prof.cpp:1004 | probe_ae.h:905（命名空间作用域） | ✓ 一致（注：声明放在 probe_ae.h 而非 probe_prof.h，可接受，链接不依赖头文件） |
+| `ps2x_r16_probe_iop_dump` | iop_memory.cpp:391（命名空间作用域 free 函数） | **iop_memory.h:74 位于 `class IopMemory` 内部** | **MUST-FIX（见 9.8-F1）** |
+
+**备份核验**：三份改动头文件（ps2_memory.h 16647→live 17025、probe_ae.h 38257→38480、iop_memory.h 3835→3985）在 `r16_backup\` 均有预编辑副本，哈希与 live 不同 ✓；但 `r16_backup_manifest.txt` 哈希清单**漏列这三个 `.h`**（清单 25 项，无头文件）——备份实体在位，清单簿记需补齐。
+
+### 9.3 探针取证现状（§8.4 落地核验）
+
+**已就位（默认关闭、零成本）**
+- SPU DMA INTC 探针：iop_memory.cpp :357–375 采集触发次数/字长/末次 I_STAT/MASK；常量 0x24=36/0x28=40 未改，未猜位；越界跳过锁存的诊断保留。
+- SPR CALL/RET：ps2_memory.cpp :63–75 分桶计数 + 64 条证据环；采集点 :4307–4316；dump :1482–1495。
+- IPU DMA：块计数 :3186/:3205；dump :1497–1503；未补解码/搬运。
+
+**缺口（闭环前必须补）**
+1. **INTC 注册表快照缺失**：`iop_intrman.cpp` case 4（RegisterIntrHandler）未加 a0/handler/gp/来源 PC 去重记录；该文件不在 D 允许清单，本轮未动。仅凭 DMA 派发与 I_STAT/MASK 对齐，不足以闭环 3/9 位映射——须补 intrman 层取证（见 9.8-F3）。
+2. **三个 dump 未接入 runtime**：全 `ps2xRuntime/src` 检索 `ps2x_r16_probe_iop_dump/_spr_dump/_ipu_dump`，仅见定义，**无任何调用点**。ps2_memory.cpp 注释 :1480 写“Called from PS2Runtime teardown”，与现状不符。探针证据将不可见：须由 C 在停机序列（缓冲释放前）按门控调用，或 D 提供调试入口（见 9.8-F2）。
+3. **C 报告 §3/§7 记录过期**：C 称 `ps2_probe_prof_shutdown` 未落地；live 源码 :1004–1007 已落地。代码无问题，报告文字需更正，避免后续误判链接缺失。
+
+### 9.4 脚本 / 部署链与 Studio 准备（B）
+
+**脚本（live 核验通过）**
+- `run.ps1` :27 BuildDir 缺省 `build-r11`（可被 `PS2X_BUILD_DIR` 覆盖）；:39–44 产物不存在即 `Write-Error`+`exit 1`，不静默回退旧 exe；ExitCode 读取包 try/catch :176–182，超时 `exit 124`，正常 `exit $exitCode`。
+- 两 bat：:10/:14 默认 `build-r11`；预检 `exit /b 1`；末尾 `exit /b %ERRORLEVEL%`（裸 :43、DX11 :51），退出码透出。
+- 遗留：脚本实跑验证尚未做（本轮未实机）；按 §8.2 口径，总控须串行跑 CheckOnly + 两 bat，留窗口/出帧/退出码/残留进程记录。
+
+**Studio（仅准备，未编译，符合 §8.3）**
+- CMakeLists 字体 POST_BUILD 规则 :156–159 就位；`StudioState.hpp`/`main.cpp` 未改（diff 0）。
+- 前置条件已记录：5 个 FetchContent 依赖离线预置或网络可达；独立 `build-studio` 目录须显式 ON recomp/analyzer/test；SDL2/SDL3 符号冲突、imgui 后端版本、`ps2_test_function_table` 条件链接待真实编译复核。本轮无删源、无 stub、无占位目标。
+
+### 9.5 CTest 修复复核（A）
+
+**已落地（允许文件内，断言未削弱）**
+- `code_generator_tests.cpp` :102–119 `resolveInstructionHeaderPath()`：`__FILE__` 派生 + CMake 宏优先 + 空串兜底；VU0 宏用例候选 :1293–1300；VU random 断言 :2042–2059 改为校验 helper 调用点与 C320 注释。
+- `ps2_gs_tests.cpp` :43–45 新池区间常量；:4145–4149 断言改为 `[floor,top)` 区间，保留“必须进预留栈、不复用调用者栈”（`callbackSp != kGsCallbackCallerSp`）。
+- 复核：用例未删；`IsTrue` 未降格；期望未改向“变绿”；旧内联实现未回退。
+
+**待产品排查（禁止先改测试）**
+- #1 SEGFAULT：dump 帧指向 480-line 用例越界读（故障地址 = RAX+0x12b600，479×640×4；堆缓冲 ≈640×240×4）；崩溃根因在产品高度减半，不在测试断言。
+- 480-line 产品候选：`gs_frontend.cpp:4355–4357` 减半按高度阈值 `>448` 判定，未按隔行标志（smode2）；非隔行 480（dh=479→480）被误减半到 240。语义裁决（非隔行 480 是否应保持 480）需总控/C 拍板；修后回归越界读是否消失。
+- 10+1 CLUT 候选：锚点 `gs_cpu_backend.cpp` LoadClut :1010、LoadClutUnlocked :1059、LookupCLUT :2149、ReadTextureVramUnlocked :1193；前端触发 :7090/:7121。
+- GIF DMA chain IRQ（内联 F，ps2_memory.cpp 路径）：D 侧候选，尚未抓转储帧。
+
+**移交口径**：允许 A/后端 Owner 在**先备份**前提下修 `gs_cpu_backend.cpp` / `gs_frontend.cpp`；CLUT 组按 §4.3 锚点逐项开 probe 复核，排查前不放宽 CLUT 断言。`ps2xTest/CMakeLists.txt` 的 `PS2X_TEST_INSTRUCTIONS_H` 注入补丁为可选加固，`__FILE__` 派生已是兜底，不打亦可工作。
+- 遗留待核：VU helper LFSR bit4/22 与旧内联是否逐值等价（旧内联已移除无备份），需运行时侧再核。
+
+### 9.6 VK 锁存桩测（C）
+
+- 新文件 `ps2xTest/src/ps2_vk_device_lost_tests.cpp`（66 行）：初始态/DEVICE_LOST 粘性/OOM 置位/非致命码不置位/清除往返 5 用例；局部 `extern "C"` 声明三入口，不引 Vulkan 头。
+- 接线：CMakeLists :41 入 `ps2_test_lib`；main.cpp :22 声明、:46 注册。
+- 分类一致性核对：setter（ps2_vk_backend.cpp:56–57）仅 DEVICE_LOST(-3)/OUT_OF_DEVICE_MEMORY(-4) 置位，HOST_MEMORY(-1) 不置位，与桩测用例一致 ✓。
+- 保持静态限定：noteVkFatalResult 分类分支、真实 submit/fence/acquire/present 错误注入与状态清理、SURFACE_LOST 分流、实例隔离语义；残留未路由站点（gs :1879/:3361；rd :186/:237/:258/:1346/:2141/:2152）留下一轮。
+
+### 9.7 编译前必须修 / 补清单
+
+**阻塞项（串行编译 build-r11 / build-test 前处理）**
+
+| 编号 | 问题 | 处置 | 责任方 |
+|---|---|---|---|
+| F1 | `iop_memory.h:74` 把 `extern "C" ps2x_r16_probe_iop_dump()` 声明在 `class IopMemory` 内部，cpp:391 却是命名空间作用域 free 函数——声明/定义作用域不匹配，类成员未定义（当前无调用点故链接不报，但属错误接口形态） | 二选一：把声明移出类到命名空间作用域（对齐 ps2_memory.h:78 模式）；或定义改为 `IopMemory::ps2x_r16_probe_iop_dump()`。改后核对头/源签名一致 | D（iop 名下） |
+| F2 | 三个 r16 dump 函数无调用点，探针证据不可见；ps2_memory.cpp:1480 注释与现状不符 | 在 runtime 停机序列（缓冲释放前）按门控调用三个 dump，或补调试键入口；修正注释 | C 接线 / D 提供入口 |
+| F3 | intrman case 4 注册表快照缺失，INTC 位映射闭环证据不足 | 补 a0/handler/gp/来源 PC 去重记录，与 DMA 派发点、I_STAT/MASK 对齐后再议常量修订；禁止猜位 | 下一轮取证（清单归属待总控拍板） |
+
+**非阻塞项（可随编译/后续轮次处理）**
+- F4：C 报告 §3/§7 过期文字（prof shutdown 已落地），更正记录即可。
+- F5：`r16_backup_manifest.txt` 补列三个改动 `.h` 哈希；备份实体已在位。
+- F6：CMake 可选补丁 `PS2X_TEST_INSTRUCTIONS_H` 未注入；`__FILE__` 兜底可用。
+- F7：Studio 未实证；独立 `build-studio` 编译由总控安排，错误回传后 B 在授权文件内修。
+
+### 9.8 静态复核结论与下一轮动态验收
+
+- **静态裁决：PASS（附 F1/F2 编译前必修）**。T1–T9 停机链路在源码走查上闭合：stop 标志 + CV 唤醒 + 队列排空 + 回调解绑 + 锁外 join + 缓冲后释放；全树无 detach 残留；线程句柄无静态 joinable 隐患。
+- **动态验收待跑（本轮未实机，不得提前判通过）**：
+  1. 正常退出 / 关窗 / 关闭信号三条路径：无崩溃、无死锁、无残留进程（`r16_normal_exit_test.ps1` PID 级观测，退出码/超时/子进程递归记录）。
+  2. HW_RT=1 60–90s 回归：出帧、无设备丢失、无 GS/VIF1/VU1 线程悬挂。
+  3. 串行编译 build-r11 与 build-test；CTest 复跑，核对 VK 桩测 5 用例通过；基线 11 项失败中夹具/陈旧期望项转绿，产品候选项仍按 §9.5 排查。
+  4. 探针取证实跑：`PS2X_R16_PROBE=1` + `PS2X_IPU_LOG=1` 覆盖片头/过场；SPU INTC / SPR CALL-RET / IPU DMA 三类证据落盘后再判语义改动。
+- 本轮 Critic 未改产品文件、未编译、未实机。
+
+---
+
+## 10. Phase-3 收尾改动复核（Critic 独立裁决）
+
+> 复核对象：F1（iop_memory.h 声明移命名空间）、F3（iop_intrman.cpp/.h 注册表快照探针）、F2（runtime 四 dump 接线）、A 的三处产品修复（480-line 隔行折半 / T4 CLUT 旋绕 / 绘制期 CLUT 重载尊重 CLD 跳过），及新增备份。
+> 方式：只读，未改产品文件、未编译/实机；live 源码逐行回锚，改动与 `r16_backup` 镜像副本做 Compare-Object 差分。
+> 裁决口径：**静态 PASS**=走查通过待动验；**REJECT**=做法不成立须返工；**MUST-FIX**=编译前必须处理。
+
+### 10.1 F1 — `iop_memory.h` 作用域修复：**PASS**
+
+- 头文件 :92–94：`extern "C" void ps2x_r16_probe_iop_dump();` 已移出 `class IopMemory`，落在 namespace `ps2x::iop::detail` 作用域；类内不再残留该成员声明。
+- 实现 iop_memory.cpp:391：同名 free 函数定义，无 `IopMemory::` 限定，与头文件作用域一致。
+- 对照 ps2_memory.h:78/:79 既有 free-function 模式，形态正确；无成员未定义、无链接错位风险。
+- 差分：相对备份仅新增注释 + 声明行，未改动类内其余成员。
+
+### 10.2 F3 — intrman 注册表快照探针：**PASS**（取证闭环第一层就位）
+
+**采集点（iop_intrman.cpp）**
+- case 4 RegisterIntrHandler :79–95：记录原始 guest 源号 `a0`、handler PC `a2`、argument `a3`、gp `gpr[28]`、`dispatchPc=gpr[pc]`、`callerRa=gpr[31]`、`regCount` 与 `registered=true`；受 `g_r16IntrmanMutex` 保护。
+- case 5 ReleaseIntrHandler :96–110：置 `registered=false/enabled=false`，累计 release 计数。
+- case 6 EnableIntr :111–121、case 7 DisableIntr :122–134：同步 `enabled` 状态。
+- reset() :52–61：探针开启时清空注册表。
+- dump :192–209：打印 regTotal/releaseTotal/条目数，逐条输出 irq、registered、enabled、handler、arg、gp、dispPc、callerRa、regCount。
+
+**合规核验**
+- 门控：`r16IntrmanProbeOn()` 读 `PS2X_R16_PROBE`，默认关闭零成本；未推断任何 INTC 位映射，0x24/0x28 DMA 常量未改。
+- 线程安全：map 操作在互斥锁内；总数用 `std::atomic`；dump 持锁遍历。
+- 差分：相对备份为纯增量（includes + 匿名命名空间结构/表/计数 + 四个 case 采集 + dump），未改写既有 dispatch/dispatchInterrupt 语义。
+- 无害备注：case 6 对从未注册过的 `a0` 会经 `operator[]` 建一条 `registered=false` 默认记录，dump 时以 `registered=0` 显示，不影响判定。
+
+**仍待闭环（非本轮缺陷）**：DMA 派发点（iop_memory.cpp :357–375）的 I_STAT/MASK 与本注册表对齐后，才能判定 SPU0/SPU1 真实 IRQ 位；证据未齐前禁止改常量、禁止猜位。
+
+### 10.3 F2 — 四 dump 接线：**PASS**（附一处排序建议）
+
+**接线（ps2_runtime.cpp:2647–2665）**
+- 局部 `extern "C"` 声明齐备：iop/spr/ipu/intrman 四 dump；调用顺序：memory → vpu → gs → RPC → probe_ae → probe_prof → **iop dump → spr dump → ipu dump** → log daemon → AN1 → **intrman dump** → `m_iopSubsystem.reset()` :2667。
+- 合规：dump 全部在工作线程排空之后、缓冲/子系统释放之前；每条 dump 内部自判门控，默认零成本；探针证据本轮起可见。
+- 符号一致性：四 dump 在各自 cpp 定义、头文件或局部 extern 声明，runtime 调用点无缺失符号（全树 Grep 16 处命中，定义/声明/调用三对应）。
+
+**排序 nit（非阻塞，建议修）**
+- intrman dump 位于 `ps2xLogShutdown()` :2663 之后；若日志 daemon 负责 stderr 归集/落盘，该 dump 可能只进控制台、不进日志文件。建议把 intrman dump 前移到 :2660–2662 同批（仍在 `m_iopSubsystem.reset()` 之前），使四路证据走同一落盘路径。功能上不构成死锁/UAF。
+
+### 10.4 A 产品修复复核
+
+#### 10.4.1 480-line 隔行折半（gs_frontend.cpp:4355–4362）：**PASS**
+
+- 旧逻辑：`if (height > 448u && height <= 896u) height=(height+1)/2`，非隔行 480（dh=479→480）被误折半到 240，主机展示帧欠分配。
+- 新逻辑：`const bool interlaced = (request.smode2 & 1ull) != 0ull; if (interlaced && height > 448u && height <= 896u) ...`；仅隔行场折半，非隔行 480 保留全高。
+- 字段就位：`request.smode2` 由 `m_privRegs->smode2` 填充（:4126）；结构体字段在 gs_types.h:280 / ps2_memory.h:203 均有定义。
+- 差分：相对备份仅折半条件与注释改动，宽度/钳制/默认值路径未动。
+
+#### 10.4.2 T4 CLUT 旋绕 / doSwizzle（gs_cpu_backend.cpp:1097）：**静态 PASS**
+
+- 旧 `const bool doSwizzle = !fourBit && (sixteenBit || (thirtyTwoBit && s_clut32Swizzle == 1));`
+- 新 `const bool doSwizzle = sixteenBit || (thirtyTwoBit && s_clut32Swizzle == 1);`
+- 静态等价核对：fourBit 两路均 false；sixteenBit 两路均 true；thirtyTwoBit 两路均随 swizzle 开关；eightBit 两路均排除。表达式为简化，未见语义翻转。
+- 目标旋绕：CSM1 地址位 3/4 交换（:604–609 保留其余位）；目的端掩码 16-bit `0x1FF`、8/4-bit `0x0FF`（:1110），4-bit 16 条目地址不越界。
+- 残余待动验：T4 CSM1 样片在 CPU 后端的条目旋绕与目地址保留，需 CTest/实机复核；静态未见缺陷。
+
+#### 10.4.3 绘制期 CLUT 重载尊重 CLD 跳过（gs_cpu_backend.cpp:1494–1503）：**PASS**
+
+- 旧：`if ((s_clutDrawtimeReload == 1 || effCbp != s_lastLoadedClutCbp) && effCbp != 0u)` —— cbp 不一致即在绘制期强制从 VRAM 重载，破坏共享 CLUT 上下文与保留型 CLD 状态。
+- 新：`if (s_clutDrawtimeReload == 1 && effCbp != s_lastLoadedClutCbp && effCbp != 0u)` —— 绘制期重载仅在显式环境变量 `PS2X_GS_CLUT_DRAWTIME_RELOAD=1` 时触发；TEX0/TEX2 写入已走 LoadClut，cld 0/6/7 与条件跳过保留当前 CLUT 缓冲。
+- 基线 `s_lastLoadedClutCbp` 由 LoadClut 末尾 :1146 维护；门禁条件顺序正确。
+- 注意（动态检查项）：默认关闭绘制期重载后，若既有通过用例曾依赖 cbp 不一致触发重载，CTest 复跑需重点核对 CLUT 组；不得为转绿放宽 CLUT 断言。
+
+#### 10.4.4 残余一致性站点（R10-1，非编译阻塞）
+
+另有三处展示高度折半**仍未按隔行门控**，独立解码 display 寄存器：
+- gs_cpu_backend.cpp:670（`decodeDisplaySize`）
+- ps2_vk_gs_backend.cpp:1925（`planGpuPresent` 尺寸推导）
+- ps2_runtime.cpp:2324（bq 展示高度推导）
+
+这些站点与 frontend 同属“>448 即折半”旧口径。若非隔行 480 在 CPU/VK 展示路径仍被折半，可能再现欠分配；动态验收必须覆盖 Progressive 480 的 CPU 后端与 VK GPU 展示两条路径，若复现欠分配，应按 smode2 INT 位统一门控，禁止只修 frontend。
+
+### 10.5 备份核验
+
+- 本轮新增备份实体在位：`ps2xIOP/.../iop_intrman.cpp`、`iop_intrman.h`、`ps2xRuntime/.../gs_cpu_backend.cpp`、`gs_frontend.cpp`，与 live 差分均符合 §10.1–10.4 所述改动范围。
+- **簿记缺口（沿用 §9-F5）**：`r16_backup_manifest.txt` 仍缺失（目录下无该文件），27+ 备份文件无哈希清单。备份实体可用，但恢复前无法逐项核对快照一致性；建议补齐 manifest（路径 + SHA256 + 时间戳）。
+
+### 10.6 编译前必改项结论
+
+**无新增编译阻塞项。** 静态走查结果：
+- 头文件/实现作用域一致，四 dump 符号定义-声明-调用三对应；intrman.cpp 所需 `<atomic>/<cstdio>/<cstdlib>/<map>/<mutex>` 均已 include；frontend `smode2` 字段存在。
+- 未发现持锁 join、残留 detach、静态 joinable 句柄、未解绑 `[this]` 回调或缓冲释放先于 join 的新缺陷。
+
+**编译/动验前建议处理（非阻塞）**
+1. R10-1：三处未门控折半站点列入动态核对清单；若 Progressive 480 欠分配复现，统一按 smode2 INT 位门控。
+2. intrman dump 前移到 iop/spr/ipu 同批，避免证据只进控制台。
+3. 补备份 manifest 哈希清单。
+4. CTest 复跑重点：VK 桩测 5 用例通过；CLUT 组不因绘制期重载默认关闭而误挂；480-line 用例越界读随 frontend 修复消除。
+
+**本轮 Critic 未改产品文件、未编译、未实机；编译结果与 HW_RT 回归留待总控下一轮动态复核。**
+
+---
+
+## 11. Phase-4 编译期修复复核（Critic 独立裁决）
+
+> 复核对象：主构建期发现并修复的 4 处本轮代码问题（D×1 / C×3）；`r16_build5.log` BUILD_EXIT=0；测试构建串行进行中。
+> 方式：只读复核 live 源码与构建日志，未改产品文件、未实机；exe 体积与 SHA256 已在磁盘回算核对。
+
+### 11.1 修复 1 — `ps2_memory.cpp` `shutdownVif1Async` 声明歧义：**PASS**
+
+- 问题：前向声明缺失/匿名 namespace 内声明导致重载歧义，析构与 `ps2_memory_async_shutdown()` 解析不到唯一函数。
+- 现状（ps2_memory.cpp）：
+  - :488 闭合上一个匿名 namespace；:500 文件域唯一声明 `void shutdownVif1Async();`（注释 :498–499 标明 file-scope 目的）。
+  - :508–512 `~PS2Memory()` 调用；:1452 定义；:1478 `extern "C" ps2_memory_async_shutdown()` 在 :1480 调用。
+- 核验：全文件 `shutdownVif1Async` 仅一处声明、一处定义，匿名 namespace 内不再有重载；析构/停机入口/定义三处签名一致。
+- 语义保持：停机行为未改（stop→notify→排空→解绑→join→回收池），仅消除编译期歧义；无新增裸指针、无提前释放缓冲。
+
+### 11.2 修复 2 — `ps2_runtime.cpp` 函数体内 `extern "C"` C2598：**PASS**
+
+- 问题：块作用域链接规范被 MSVC 拒绝（C2598）。
+- 现状：10 个跨模块停机/dump 符号声明上移至文件全局作用域 :20–29：
+  `ps2_memory_async_shutdown`、`ps2_vif1_vpu_shutdown`、`ps2_gs_async_shutdown`、`ps2_rpc_probe_shutdown`、`ps2_probe_ae_shutdown`、`ps2_probe_prof_shutdown`、`ps2x_r16_probe_iop_dump`、`ps2x_r16_probe_spr_dump`、`ps2x_r16_probe_ipu_dump`、`ps2x_r16_probe_intrman_dump`。
+- 核验：`~PS2Runtime()` 函数体内不再含 `extern "C"` 块作用域声明；全局声明与各模块 `extern "C"` 定义链接形态一致。其余文件域 `extern "C"`（dllimport 系统调用、既有探针符号）均在全局/namespace 作用域，未受影响。
+
+### 11.3 修复 3 — `ps2_runtime.cpp` `ps2xLogShutdown`/`ps2xAn1Shutdown` 缺前置声明 C3861：**PASS**
+
+- 问题：两个 TU 内后置定义在析构处先引用，缺前置声明（C3861）。
+- 现状：全局 extern 前置声明 :32–33：`extern "C" void ps2xLogShutdown();` / `extern "C" void ps2xAn1Shutdown();`；定义分别在 :1489、:11517。
+- 核验：析构 :2664–2665 调用顺序为 Log→An1；前置声明与定义 C 链接一致；崩溃/退出路径不 join 的既有口径未变。
+
+### 11.4 修复 4 — `RPC.cpp` `handleOne` lambda 提前裸 return C2561：**PASS**
+
+- 问题：停机分支在 `-> uint32_t` lambda 内裸 `return;`，非 void lambda 返回 void（C2561）。
+- 现状（RPC.cpp:2786–2802）：守卫反转为 `if (!s_probeStop.load(...)) { 起线程 → push 到 s_probeThreads; }`；停机进行时**跳过派生但不提前返回**，继续 lambda 既有正常流程到正常返回点。
+- 核验：
+  - 内层采样线程 lambda（:2788）为 void 推断，其内裸 `return;` 合法；边界守卫 `!rdram || probeOff+4 > PS2_RAM_SIZE` 保留（:2796）。
+  - 未在持锁状态 join（`s_probeMtx` 外层加锁，join 在 shutdown 路径）；停机跳过派生不改变已入队任务的排空语义。
+  - 无新的裸指针解引用、无句柄泄漏。
+
+### 11.5 停机序列位置复核（§10.3 nit 已消解）
+
+- 现状析构顺序 :2654–2665：memory → vpu → gs → RPC → probe_ae → probe_prof → iop dump → spr dump → ipu dump → **intrman dump** → Log daemon → AN1；之后 :2667 `m_iopSubsystem.reset()`。
+- intrman dump 已从 Log 停机之后前移到与其余三路 dump 同批（:2663），四路证据走同一日志落盘路径；§10.3 提出的排序 nit 不再存在。
+
+### 11.6 备份 manifest 更正（Critic 自核）
+
+- §10.5 记“manifest 缺失”系路径查找错误：清单实际位于 `_diag\r16_backup_manifest.txt`（31 条：相对路径 + 字节数 + SHA256），备份实体与清单均在位。
+- 复核：清单 31 项与 `r16_backup\` 镜像文件一一对应；本轮 4 处修复涉及的 ps2_memory.cpp、ps2_runtime.cpp、RPC.cpp 均在清单内（备份为改动前快照）。
+
+### 11.7 构建产物核对
+
+| 项 | 报告值 | 磁盘回算 | 核对 |
+|---|---|---|---|
+| 主构建日志 | `r16_build5.log` BUILD_EXIT=0 | 日志 :11 `BUILD_EXIT=0`；无 error C/LNK/fatal | ✓ |
+| exe 体积 | 173,277,696 B | `build-r11\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe` = 173,277,696 B | ✓ |
+| exe SHA256 | `D3A2BD9316EA19EFF520F48DF475A7E1AF666F130E181C1D9ADC9C3329DFE90A` | 回算一致 | ✓ |
+| 测试构建 | 串行进行中 | `r16_build_test.log` 152/159，尚未出 BUILD_EXIT；扫描仅 C4819 代码页警告（既有基线，非阻塞），无 error | 待汇总 |
+
+### 11.8 结论与遗留动态验收
+
+- **4 处编译修复裁决：全部 PASS**，语义保持，未发现新缺陷（持锁 join / 残留 detach / 静态 joinable 句柄 / 未解绑回调 / 缓冲先于 join 释放均未复现）。
+- 主构建成功且产物哈希可复算；测试构建结果、CTest 复跑、HW_RT=1 60–90s 回归、三路径退出无崩溃/死锁/残留进程，留待总控下一轮动态汇总后给终裁。
+- 既有遗留（沿用 §9–10）：R10-1 三处未门控折半站点（cpu_backend:670 / vk_gs:1925 / runtime:2324）待 Progressive 480 动验；SPU INTC / SPR CALL-RET / IPU DMA 取证待探针实跑落盘；VK 真实错误注入与 SURFACE_LOST 分流未接线。
+- 本轮 Critic 未改产品文件、未编译、未实机。
+
+---
+
+## 12. Phase-5 最新 patch 静态复核（T8 RAII / F9 分派 / R10-1 折半门控）
+
+> 复核对象：Builder-C §10（T8 静态 RAII 兜底）、§11（F9 dispatchGuestBranch 按 MissingFunctionPolicy 分派）；Builder-A §8.8 / Builder-B §7（R10-1 三处残留折半站点）；Builder-C 正在补 runtime BQ 站点。
+> 方式：只读静态复核 live 源码与 Builder 报告，未改文件、未编译/实机。转储证据在位：`crashdumps\r16_clut\ps2_gs_clut_cache_tests.exe_261220_035900.dmp`（222,335,379 B，0xc0000409 / abort param0=7）、`crashdumps\r16_ps2x\ps2x_tests.exe_261220_035943.dmp`（255,764,519 B，dispatchGuestBranch 无条件 abort）。
+
+### 12.1 T8 静态 RAII 三组：**PASS**
+
+#### 12.1.1 LogFlushDaemon（ps2_runtime.cpp:1067–1088 / worker :1464–1476 / shutdown :1509–1513）— **PASS**
+
+- 成员 `stop / thread / mtx / cv` 同 bundle；`~LogFlushDaemon()` 调 `shutdown()`；shutdown 取锁→`stop==true` 直接返回（幂等）→置 stop→`move` 线程出锁→放锁→`cv.notify_all()`→锁外 `join`。
+- worker 引用 `s_logFlushDaemon.*`：`unique_lock(mtx)` + `cv.wait_for` 谓词 stop；stop 即 break；解锁后 `ps2xFlushLog()`，再 relock。
+- 核验：无持锁 join；重复 shutdown 第二次进入即返回，不再移动/join 空线程；线程成员在 dtor 体 join 之后才析构，worker 不引用已析构 cv/mutex。
+
+#### 12.1.2 An1WatcherState（:11343–11364 / worker :11514–11568 / shutdown :11572–11575）— **PASS**
+
+- 同构 RAII：`stop / watcher / mtx / cv`；幂等 shutdown，锁外 join；worker 引用 `s_an1WatcherState.*`，解锁区间执行按键/文件/自动 dump，relock 循环。
+- 静态析构顺序：`s_logFlushDaemon`(:1088) 先于 `s_an1WatcherState`(:11364) 构造；析构反向——AN1 watcher 先 join，log daemon 后 join。AN1 worker 运行期调 `ps2xSafeLog`/`ps2xAn1DumpAll` 时 log daemon 仍存活，不存在跨析构期使用已析构对象。
+
+#### 12.1.3 ProbeSampler（RPC.cpp:323–345 / 派生 :2804–2823 / shutdown :3553–3555）— **PASS**
+
+- 成员 `stop / mtx / cv / vector<thread> threads`；shutdown 取锁→幂等→置 stop→`swap` 出线程向量→放锁→notify→锁外逐个 join；析构调 shutdown。
+- 派生站点：外层 `lock_guard(mtx)` 下 `if (!stop) { std::thread(...); threads.push_back(move); }`；停机进行跳过派生但不提前返回（§11.4 C2561 修复保持）。内层采样 lambda 为 void 推断，裸 `return;` 合法；边界守卫 `!rdram || probeOff+4 > PS2_RAM_SIZE` 保留。
+- 核验：无持锁 join；线程向量 swap 后无残留 joinable；worker 捕获 rdram/probeOff 值，不引用已析构 bundle 成员。
+
+#### 12.1.4 RAII 覆盖范围与残余风险
+
+- **已覆盖**：log daemon、AN1 watcher、RPC sampler 三组静态线程在未显式 shutdown 时由静态析构兜底 join，消除 0xc0000409 / terminate 根因。
+- **残余风险 R12-1（非阻塞，须记录）**：`probe_ae`（BM `s_bmThread` :4140、BU `s_buSamplerThread` :5659）与 `probe_prof`（`s_profThread` :37）仍是**静态 `std::thread` 但无 RAII 析构**，安全依赖 runtime 统一停机序列显式 join（probe_ae :5696–5708、probe_prof :1004–1008）。若存在“未走 PS2Runtime 析构、但探针线程已派生”的退出路径，静态析构期仍可能 terminate。当前探针线程由 runtime/RPC 路径派生，纯 GS 测试场景不启动；建议后续同构补 RAII 兜底。
+- **全树 `.detach()` 复核**：0 命中；EeScheduler 线程为实例/局部成员（`m_executorThread`、局部 worker），由 `stopPresentLatchWorker()` 在析构/reset join，非静态 joinable，不在本兜底范围。
+
+### 12.2 F9 — `dispatchGuestBranch` 按 MissingFunctionPolicy 分派：**PASS**（附 2 项残余）
+
+**live 核验（ps2_runtime.cpp:6257–6291）**
+- 进 `reportMissingFunction` **之前**取 `const MissingFunctionPolicy policy = missingFunctionPolicy();`（:6266），避免与 report 改状态产生歧义。
+- 日志改为 `[missing-target] ... policy=%u`（:6267–6271），不再写 `[abort]`；`reportMissingFunction` 照常调用（:6272）。
+- `SkipCallDebug`(:6274–6285)：`!ctx` → flush + `return false`；否则 `ctx->pc = fallthroughPc` → flush + `return true`（true=已回到 fallthrough，与分派契约 :401 一致）。
+- Stop / ContinueToTarget / BreakOnce(:6287–6290)：flush + `return false`；`ctx->pc` 保留在 target（Stop 已 `requestStop`），展开生成调用者；**任何分支都不再 `std::abort()`**。
+- 枚举对照 ps2_runtime.h:382–395：Stop=0 / ContinueToTarget=1 / BreakOnce=2 / SkipCallDebug=3，语义与报告 §11.2 表一致；`reportMissingFunction` 内 BreakOnce 首报 `__debugbreak`(:5243–5247)、Stop `requestStop`(:5255–5260)、`ctx->pc=targetPc`(:5250–5253) 保留。
+- 测试对照 expansion_tests :458–508：Stop 用例 IsFalse + stopRequested + pc=target ✓；ContinueToTarget IsFalse + pc=target + 未停止 ✓；断言未被放宽。
+
+**残余风险 R12-2**
+- `reportMissingFunction` 前置解引用：:5113 `const uint32_t pc = ctx->pc;` 在 `if (ctx)` 守卫(:5250) **之前**，空 ctx 会先崩。F9 调用点的 `!ctx` 判断(:6277)在 reportMissingFunction(:6272) **之后**；当前调用链 ctx 非空（测试传 `&ctx`），未触发，但顺序属隐患。建议：调用点先判空再 report，或 reportMissingFunction 入口加空守卫。
+- **测试覆盖缺口 R12-3**：expansion_tests 仅覆盖 Stop / ContinueToTarget；`BreakOnce(2)`、`SkipCallDebug(3)` 两条分支无对应用例，本轮为静态走查通过。SkipCallDebug 返回 true/回 fallthrough 的语义建议补一条用例。
+
+### 12.3 R10-1 三处折半站点口径一致性：**PASS**
+
+| 站点 | live 现状 | 门控口径 | 裁决 |
+|---|---|---|---|
+| `gs_frontend.cpp:4355–4362`（§10 已判） | `interlaced = request.smode2 & 1`；`if (interlaced && h>448 && <=896) h=(h+1)/2` | SMODE2 INT 位门控，保留 448..896 区间守卫 | PASS |
+| `gs_cpu_backend.cpp:662–685`（A §8.8） | `decodeDisplaySize(display64, smode2, ...)` 新增 smode2 形参；:674 `interlaced=(smode2&1ull)!=0`；:675 同构门控；调用点 :5491–5492 均传 `request.smode2` | 与 frontend 一致 | PASS |
+| `ps2_vk_gs_backend.cpp:1918–1937`（B §7） | `sizeOf` lambda 捕获 `[&rq]`；:1928 `interlaced=(rq.smode2&1ull)!=0`；:1929 同构门控；非隔行 480 保留全高 | 与 frontend/cpu 一致 | PASS |
+| `ps2_runtime.cpp:2351–2355`（C 补） | :2353 读 priv reg `0x40` 为 `smode2_bq`；:2354 `(smode2_bq&1) && h>448 && <=896` 才折半；区间守卫保留 | 同构门控 | PASS（小核对项见 R12-4） |
+
+**口径结论**：四处折半均改为“SMODE2 INT 位（bit0）门控 + 448..896 区间守卫”，非隔行 480 保留全高；隔行 448/240 既有行为未改。`rq.smode2` 字段见 gs_types.h:280。
+
+**小核对项 R12-4（非阻塞）**：runtime BQ 直接读 priv reg `0x40` 作 smode2；其余 BQ 读取（dispfb 0x70 / display 0x80，回退 0x90/0xA0）沿用既有硬件寄存器偏移约定。重编实跑后应核对该偏移与 GS SMODE2 寄存器映射一致；若 0x40 指向非 SMODE2，门控会误判，需按寄存器表校正。
+
+### 12.4 编译前必改项结论
+
+**无新增编译阻塞项。** 静态核验：
+- T8 三组 RAII 成员/析构/幂等/锁外 join 一致；无块作用域 `extern "C"` 残留（沿用 §11 修复）；所需 `<atomic>/<mutex>/<condition_variable>/<thread>/<vector>` 均已 include。
+- F9 分支括号配平；`MissingFunctionPolicy` 枚举同 TU 可见；无 `std::abort` 遗留于缺失目标路径。
+- R10-1 四处签名/调用点闭合，无悬空前向声明。
+
+**重编/动验前建议处理（非阻塞）**
+1. R12-1：评估 probe_ae/probe_prof 静态线程同构补 RAII 兜底；至少确认所有退出路径先经 runtime shutdown。
+2. R12-2：`reportMissingFunction` 入口或 F9 调用点补 ctx 空守卫。
+3. R12-3：补 BreakOnce / SkipCallDebug 策略用例。
+4. R12-4：实跑核对 BQ smode2 寄存器偏移。
+5. 动态验收：主构建/测试构建结果、CTest 复跑（VK 桩测 5 用例 + 480-line + CLUT 组）、HW_RT=1 60–90s 回归、三路径退出无崩溃/死锁/残留进程；SPU INTC / SPR CALL-RET / IPU DMA 探针取证仍待实跑落盘。
+
+**本轮 Critic 未改产品文件、未编译、未实机。**
+
+---
+
+## 13. Phase-6 收口前最终静态红队复核（第二轮修复）
+
+> 复核对象：C 报告 §13（EeScheduler 缺失函数策略收尾）、§14（jump 不嵌套内联）、§15（IPU helper 派发 / MPEG 空队列等待）、§16.1（VK 夹具常量对齐 SDK）、§17（VU1 即时快路径默认 OFF）；D 报告 §9.2（FBRST.STC 权威 stat 清零）、§10（raw IMAGE 续传补喂）。
+> 方式：只读静态复核 live 源码 + run8 实测日志，未改文件、未编译/实机。实测基线：`r16_ps2x_run8_out.txt` Total 450 / Passed 449 / Failed 1（仅剩 VK 夹具未重建）。
+
+### 13.1 C §13 — EeScheduler 缺失函数按策略收尾：**PASS**（附风险 R13-1）
+
+**live 核验（EeScheduler.cpp:677–740）**
+- policy 在 `reportMissingFunction` **之前**读取（:681）；日志 `[missing] ... policy=%u`，不再 `[abort]`；无任何分支 `std::abort()`。
+- SkipCallDebug(3)：RA 非 0 且 `hasFunction(RA)` → `context.pc=RA; continue`；否则落入干净收尾（:702–712）。
+- Stop(0)/ContinueToTarget(1)/BreakOnce(2)：`running && !invocations.empty()` → pop 栈顶 `GuestInvocation`，`onComplete(completed.context, activeContext())` 回写 v0，`EeDispatcherTransfer` 既有 catch（:726–731）；无 invocation → `requestStop()`；随后 `continue`（:718–739）。
+- 收尾路径与既有正常完成路径 :633–639 逐行同构；activeContext 在 pop 后回到父 invocation。
+
+**风险 R13-1（死循环 / 丢结果分析，静态）**
+- 丢结果：onComplete 入参 `completed.context` + `activeContext()` 回写，v0 保留；与 §13.2 既有模式一致，未见结果丢失。
+- 死循环：本分支不重派缺失 PC；pop 后调度器回到父 invocation 的 activeContext，循环头 :558–592 会重选线程/补挂 invocation，不会在同一 PC 上空转。**残余边界**：若父 activeContext 的 pc 仍指向缺失目标（调用栈损坏或未挂返回地址），下一轮会再次命中本分支；该场景属上下文损坏，应依赖 `requestStop`/切片检查点兜底，建议动验时观察是否出现重复 `[missing]` 同 PC 日志。
+- 实测：kernel 用例 “an override that branches to an invalid PC completes without builtin fallback”（runtime kernel tests :1420–1439）在 run8 已 **Passed**。
+
+### 13.2 C §14 — jump 到已注册目标仅回 pc、不嵌套内联：**PASS**
+
+- `ps2_runtime.cpp:6147–6155`：DirectJump/IndirectJump 且 `hasFunction(targetPc)` 时，`ctx->pc=targetPc; return false;`，解开当前生成包装交中心调度器；不再 `targetFn(...)` 内联调用。
+- call 路径未动（:6141 注释“never return false for calls/transfers”保留）；缺失目标仍走 :6157 后续 unrecompiled/report 分支。
+- 实测：expansion 用例 “jump returns to central dispatcher without nesting”（:409–433）契约为 `continuedInCaller==false`、`gGuestJumpTargetCount==0`、`ctx.pc==0x3400`，与改动一致。
+
+### 13.3 C §15.1 — IPU sceIpuInit 派发 guest SetD4 helper：**PASS**
+
+**live 核验（IPU.cpp:82–127）**
+- `hasFunction(kIpuSetD4HelperPc=0x00126428u)` 守卫；helperCtx 复制调用者 ctx，`SET_GPR_U32(a0,1)`，`pc=helper`；构造 `GuestInvocation{kind=HleCall, context=helperCtx, onComplete=...}`；`eeScheduler().invokeCurrent()`（noreturn，抛 `EeDispatcherTransfer` 交调度器，:121 后 `return` 不可达，无缺陷）。
+- onComplete：`base.r[2]=completed.r[2]` 保留 helper 返回（v0，EE 约定 r[2]），再 `completeIpuInit(runtime)` 在 helper 完成后程序 `IPU_CTRL=0x40000000`、清 `IPU_CMD`。
+- helper 缺失：legacy 跳过分支 `completeIpuInit + setReturnS32(ctx,0)`，配对用例语义不变。
+- 类型可见性：`GuestInvocation/GuestInvocationKind/SET_GPR_U32` 经 `ee_scheduler.h`/Common.h 可见；`invokeCurrent` 已补挂栈帧并在空栈时设 sp。
+- 实测：“IPU init executes its guest helper as a scheduler invocation” 与 “skips missing optional helper” 两条在 run8 均 **Passed**。
+
+**风险备注 R13-2**：onComplete 回写依赖 `base` ctx 非空；当前调用链由 invokeCurrent 调度，base 为挂起的父 invocation，ctx 有效。若未来出现 ctx=null 的 HLE 派发，`base.r[2]` 解引用需先补空守卫（沿用 §12-R12-2）。
+
+### 13.4 C §15.2 — MPEG GetPicture 空队列 live 外部等待：**PASS**
+
+**live 核验（MPEG.cpp:2363–2495）**
+- else 分支（:2438–2448）：不再自动置 `streamEnded=true`；`blockOnPictureWait = !eofSeen && !streamEnded && !decoderFailed`；`picturesServed` 在等待路径不累加。
+- 等待注册（:2451–2465）：`waitExternal(EeWaitReason::Mpeg, kMpegPictureWaitType, mpegAddr, 回调)`；回调先判 `v0≥0` 再重入 `sceMpegGetPicture`；`waitExternal` noreturn，控制只经完成 lambda 回到本函数。
+- token 生命周期：wait 与 8 处 `completeExternalWait(kMpegPictureWaitType, mpegAddr/completedMpegId, KE_OK/WAIT_DELETE)`（:1897/1952/1988/2148/2195/2289 等）key 一致；唤醒点覆盖 AddBs/flush/EOF。
+- 重入分析：完成回调重入后，若队列仍空但已 EOF/ended/failed，`blockOnPictureWait=false`，落到既有空白/兜底帧路径，不会无限等待；单线程 guest 调度下同一 mpegAddr 不会并发双等待。
+- 实测：“waits for new decoder output instead of duplicating the last frame” 与 “blocks as a typed scheduler wait and resumes on EOF” 两条在 run8 均 **Passed**。
+
+### 13.5 C §16.1 — VK 夹具常量对齐 SDK：**PASS**
+
+- 测试夹具（ps2_vk_device_lost_tests.cpp:19–23）：`DEVICE_LOST=-4`、`OUT_OF_DEVICE_MEMORY=-2`、`OUT_OF_HOST_MEMORY=-1`、`NOT_READY=1`、`SUCCESS=0`，注释标明 SDK 来源；与捆绑 `vulkan_core.h` 枚举一致。
+- 产品分类（ps2_vk_backend.cpp:54–58）用 SDK 枚举 `VK_ERROR_DEVICE_LOST / VK_ERROR_OUT_OF_DEVICE_MEMORY` 置位，非字面量；其余 4 个 TU（sdl_platform / vk_gs / rd_gfx_vk）为调用方，无重复定义。
+- 残留：该唯一未过用例 “DEVICE_LOST latches sticky” 系夹具旧值未重建生效；本轮无产品改动，待重建后复核。
+
+### 13.6 C §17 — VU1 即时快路径默认 OFF：**PASS**
+
+**live 核验（ps2_vu1_core.cpp）**
+- `s_vuImmFlags` :907、`s_vuImmWrites` :2012：判定式 `e && e[0]=='1'`；未设 env / `0` / 其他值均走延迟参考模型；显式 `PS2X_VU_IMM=1` / `PS2X_VU_IMMF=1` 才恢复即时落位。
+- 全部调用点均为 `s_vuImm* && !s_vfyRef` 条件守卫（:1532/1601/1643/1673/2019/2073/2100/2708/6015/6645/6654 等）；native 对 :6034 要求两者同时为真。默认 OFF 后自然路由到延迟管道，未改分支逻辑；verifier 参考 pass `s_vfyRef` 不受开关影响。
+- **正确性声明核验**：9 项 VU1 断言编码的是架构延迟/四周期标志/车道级停机/写回周期语义；run8 在 env `PS2X_VU_IMM=0 PS2X_VU_IMMF=0` 下 9 项全部转绿（449/450），与“快路径为根因”的结论一致。
+- **性能声明核验（残余观察）**：默认关意味着游戏运行走延迟参考模型，理论上较旧默认开的即时快路径有性能代价；本轮无 perf 数据。kill-switch 保留，游戏侧可按需 `=1` 开启；建议 HW_RT 实跑后对比 VU1 繁忙场景帧率/周期数。
+
+### 13.7 D §9.2 — FBRST.STC 早返回同步清权威 stat：**PASS**
+
+- ps2_memory.cpp:3046–3058：早返回分支内 `vif1_regs.stat &= ~kVif1StcClearMask`（位 8–13，含 INT bit11），`g_vif1PendingStc.store(false)`；published 原子位 `fetch_and(~mask)` 保留。
+- 幂等：下一 fence/STAT 读路径 :3061–3062 `exchange(false)` 为空操作；pendingStc 排空不残留旧位。
+- 实测：“VIF irq command sets STAT.INT and CODE until FBRST.STC clears it” 在 run8 **Passed**（:769 INT bit11 清零断言）。
+
+### 13.8 D §10 — DIRECT 后 raw IMAGE 续传补喂：**PASS**（附边缘风险 R13-3）
+
+**live 核验（ps2_vif1_interpreter.cpp:2891–2941）**
+- 入口收窄：`m_vif1PendingPath2ImageQwc != 0` 且 `availQw>0`；peek 下一 4B opcode，解码方式与主循环 :2951 一致（`>>24 & 0x7F`）。
+- DIRECT/DIRECTHL(0x50/0x51) 头：**不消费**，落回 DIRECT 分支既有 pending 子块（:3313/3332–3374）；非 DIRECT：`chunkQw=min(pending, availQw)`，合成 `16+chunkQw*16` 包，tag `nloop=chunkQw`、仅清零时置 eop bit15、`kGifFmtImage<<58`；载荷 memcpy raw qword。
+- 提交路径与 DIRECT 既有实现逐字段对齐：vpOn 走 `s_vpKeep + VP_GIF2` 事件、hl 取 pending 记录；非 vpOn 走 `submitGifPacket(Path2, ..., true, pendingHl)`；pending 递减归零清 hl，`pos += chunkQw*16; continue`。
+- 既有通过用例不受影响：完整 IMAGE（:2079/:2050）与纯数据 DIRECT（:1386）pending=0，分支不触发。
+- 实测：“raw image qwords continue PATH2 image upload”（:2115）与 “image continuation after packed setup”（:2168）在 run8 均 **Passed**。
+
+**边缘风险 R13-3**：若某个 raw image qword 高字节恰为 0x50/0x51，会被 peek 判为 DIRECT 头而延后交 DIRECT 分支；该字节属像素数据，命中率极低，且交回的 DIRECT 分支同样持有 pending 状态；静态未见误吃真实 VIF code 的路径，动验时保留 IMAGE 截断计数日志观察。
+
+### 13.9 实测基线与编译前结论
+
+- **run8 基线**：450 项 / 449 Passed / 1 Failed；唯一未过为 VK `DEVICE_LOST latches sticky` 夹具常量（待重建生效，非产品缺陷）。
+- 已转绿复核：EeScheduler 缺失函数收尾、jump 不嵌套、IPU helper 派发（2 条）、MPEG 空队列等待（2 条）、FBRST.STC、两条 raw IMAGE 续传、9 项 VU1 延迟语义。
+- **编译前必改项：无新增阻塞。** 静态核验：本轮新增类型/符号均经既有头可见；括号/作用域/锁外 join 复核通过；无 `.detach()` 残留；测试断言未放宽、未删用例。
+
+### 13.10 遗留风险与簿记
+
+- **R13-1**：EeScheduler 父上下文仍指向缺失 PC 的损坏栈边界，动验留意重复 `[missing]` 同 PC。
+- **R13-2**：IPU/MPEG HLE onComplete 对 base ctx 解引用，空 ctx 守卫沿用 §12-R12-2。
+- **R13-3**：raw qword 高字节巧合 0x50/0x51 的极低概率边缘，实跑观察 IMAGE 截断日志。
+- **R13-4（簿记缺口）**：备份 manifest 31 项，`ps2_runtime.cpp` 备份实体在位但未列入清单；`IPU.cpp`、`MPEG.cpp`、`ps2_vu1_core.cpp`、`ps2_vk_device_lost_tests.cpp` 未见改前备份（测试夹具为本轮新文件，无基线要求）。建议补录 manifest 哈希，改动文件补改前快照。
+- **性能观察**：VU1 快路径默认 OFF 的运行期代价待 HW_RT 实跑对比。
+- **未闭环取证（沿用 §9–12）**：SPU INTC / SPR CALL-RET / IPU DMA 探针实跑落盘；VK 真实 submit/fence/acquire/present 错误注入与 SURFACE_LOST 分流；probe_ae/probe_prof 静态线程 RAII 兜底（R12-1）。
+
+**本轮 Critic 未改产品文件、未编译、未实机。**
+
+---
+
+## 14. Phase-7 收口复核：main.cpp 正常退出析构结构（红队终裁）
+
+> 复核对象：C 报告 §18（`ps2xRuntime/src/main.cpp` 正常退出路径让 `~PS2Runtime()` 在 `_Exit(0)` 前真实执行）。
+> 方式：只读源码与报告，未编译/未运行。核对四条退出路径、debugPanel/runtime 析构反序、`_Exit` 与 join/dump 先后、行号/括号/备份，并复核 R12-1~R12-4、R13-4 现状。
+
+### 14.1 结构核验（main.cpp:352–415）
+
+**声明与块结构（live 回锚）**
+- :352–356 `#if PS2X_ENABLE_DEBUG_UI && !PLATFORM_VITA`，`PS2DebugPanel debugPanel;` 声明于外层 try 块（runtime 之前）。
+- :357–391 内层块：`PS2Runtime runtime;`（:358）→ initialize(:378) / loadELF(:384) / `runtime.run()`(:390)；块闭括号 :391，离开块即 `~PS2Runtime()`。
+- :393–401 析构后：DEBUG 保存位置、`cout/cerr.flush`、`__llvm_profile_write_file()`（Win32 PGO no-op）、`std::_Exit(0)`。
+- :403–414 两个 catch：异常回卷后 flush + `_Exit(1)`。
+
+### 14.2 四条路径析构必执行核对
+
+| 路径 | 控制流 | `~PS2Runtime()` 是否执行 | 裁决 |
+|---|---|---|---|
+| initialize 失败 | :378–382 `return 1` | 回卷内层块 → runtime 析构；再回卷外层（面板析构） | **必执行** |
+| loadELF 失败 | :384–388 `return 1` | 同上，内层块回卷先析构 runtime | **必执行** |
+| run() 正常返回 | :390 → 块闭 :391 | 块退出触发析构，随后 :393–401 才 flush/_Exit | **必执行** |
+| 异常 | :403/407 catch | 栈回卷穿过内层块 → runtime 析构；再回卷外层面板；catch 内 `_Exit(1)` | **必执行** |
+
+- 析构侧保护：`~PS2Runtime()` 整体包在 try/catch（ps2_runtime.cpp:2659–2724），异常不外泄进回卷；`requestStop` → vif1/vpu/gs/rpc/ae/prof 关停 join（:2669–2674）→ 四组 r16 dump（:2675–2678）→ log/AN1（:2679–2680）→ 面板 shutdown 回调（:2699–2703）。
+- 结论：**正常关窗路径下统一停机序列 join 与四组探针 dump 不再被 `_Exit` 跳过**；旧问题（80s 关窗日志无 `[r16-probe]`）的结构性根因已消除。
+
+### 14.3 debugPanel / runtime 析构反序安全
+
+- 声明顺序：`debugPanel`（外层）→ `runtime`（内层）；C++ 析构反序：runtime 先析构，面板后析构。
+- runtime 析构内 :2699–2703 调 `m_debugUiShutdownCallback(*this, m_debugUiUserData)`（userData=`&debugPanel`，main.cpp:376）——回调发生时面板对象仍存活，悬空指针风险消除 ✓。
+- 非 DEBUG_UI 构建无面板对象，内层块仅 runtime，顺序不受影响 ✓。
+- **观察项（非阻塞，非新缺陷）**：成功路径 `_Exit(0)` 仍会跳过面板对象的析构（`_Exit` 不回卷栈）；但析构关键期（runtime→面板回调）在 `_Exit` 之前完成，且面板不持有 joinable 线程（前轮复核全树无 `.detach()`），不构成 R16 阻塞。若后续要求 ImGui 资源完整释放，再评估在 `_Exit` 前显式画面板 shutdown。
+
+### 14.4 `_Exit` 位置与停机序列先后
+
+- 三条 join/dump 全部发生在 `~PS2Runtime()` 体内（:2669–2680），先于 :393 的 flush 与 :401 `_Exit(0)`；异常路径 `_Exit(1)` 在 catch 内，回卷已先完成 runtime 析构 ✓。
+- `__llvm_profile_write_file()` 保留在析构之后、`_Exit` 之前：`_Exit` 绕过 profile 运行时 atexit 钩子，手动落盘意图不变 ✓。
+
+### 14.5 行号 / 括号 / 备份核对
+
+- **行号**：报告 §18.2 所述 :352–356 面板、:357–391 runtime 块、:393–401 析构后收尾、:378–388 失败 return、:403–414 catch，与 live 一致 ✓。
+- **括号**：main.cpp `{`=54 / `}`=54；`(`=231 / `)`=231，配平 ✓（报告 §18.4 记 54/54 一致）。
+- **备份**：`r16_backup\ps2xRuntime\src\main.cpp` 在位（15,560 B，409 行，与改动前基线一致）；live 16,094 B / 415 行，diff 58 行 ✓。
+- **簿记更正（修正 §13 R13-4）**：`ps2_runtime.cpp` 备份哈希已与 manifest 核对一致（506,965 B / `ABAE…1C1E`），**已列入清单**；§13 误记“未列入清单”予以更正。实际未列入清单的是 `ps2xRuntime/src/main.cpp` 备份实体；`IPU.cpp`、`MPEG.cpp`、`ps2_vu1_core.cpp` 未见改前备份实体（测试夹具为本轮新文件）。
+
+### 14.6 既有残留项现状复核
+
+| 编号 | 事项 | §13 时状态 | 本轮复核 | 现状 |
+|---|---|---|---|---|
+| R12-1 | probe_ae/probe_prof 静态线程无 RAII 析构，依赖 runtime 停机序列 join | 残余风险 | 静态线程定义未变；join 现由已必执行的 `~PS2Runtime()` 调用（:2673–2674）。若进程在 runtime 构造前/析构后被强拆，静态析构期仍有 terminate 可能 | **仍成立（非阻塞）** |
+| R12-2 | `reportMissingFunction` 入口先解引用 ctx、空守卫靠后；F9 调用点判空在 report 之后 | 残余风险 | 代码未改 | **仍成立（非阻塞）** |
+| R12-3 | BreakOnce(2)/SkipCallDebug(3) 分支无测试覆盖 | 测试缺口 | 未补用例 | **仍成立（非阻塞）** |
+| R12-4 | runtime BQ `0x40` 作 smode2 寄存器偏移待实跑核对 | 待动验 | 未改 | **仍成立（待 HW_RT 动验）** |
+| R13-4 | 备份 manifest 簿记 | 缺口 | main.cpp 实体在位未入清单；IPU/MPEG/vu1_core 无备份；ps2_runtime.cpp 已入清单且哈希一致 | **收窄后仍成立（非阻塞）** |
+
+### 14.7 R16 最终放行裁决
+
+**静态复核结论：放行。** 本轮 main.cpp 结构修复使正常/异常/失败四条路径的 `~PS2Runtime()` 必执行，统一停机序列（join 排空 → 四组 r16 dump → log/AN1）与面板回调在 `_Exit` 前走到；无新增编译阻塞项。
+
+**真正阻塞项（静态）：无。**
+
+**放行后动态验收门槛（总控重建主 exe / 测试构建后必过，不达标即回拦）**
+1. 正常关窗退出 `exit=0`；无残留工作线程（vif1/copier/VU1/GS arbiter/RPC/probe_ae/probe_prof/log/AN1）；
+2. 正常关窗日志落盘四组 `[r16-probe]`（iop/spr/ipu/intrman）；
+3. CTest：450 项复核 run8 基线 449/1 唯一未过为 VK 夹具（重建后应转绿）；IPU/MPEG/VIF 续传/STC/9 项 VU1 不得回退；
+4. HW_RT=1 60–90s 回归：出帧、无设备丢失、无线程悬挂；三路径退出无崩溃/死锁/残留。
+
+**遗留观察（不阻塞 R16 收口，进入下一轮 backlog）**：R12-1~R12-4、R13-4 簿记；VU1 快路径默认 OFF 的运行期性能对比；VK 真实错误注入与 SURFACE_LOST 分流；SPU INTC / SPR CALL-RET / IPU DMA 探针实跑取证。
+
+**本轮 Critic 未改产品文件、未编译、未运行。**
+
+===== END FILE =====

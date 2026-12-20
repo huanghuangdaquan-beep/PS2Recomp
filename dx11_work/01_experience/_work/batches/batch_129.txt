@@ -1,0 +1,639 @@
+﻿===== FILE: r7_b2_report.md | Size=27110 | Hash=4ED8F159A3F5 =====
+# R7-B2 报告：隐藏入口注册 + guest-fallback-interp COP1 语义补齐
+
+- 执行者：B2（Builder-2）
+- 日期：2026-12-17
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`
+- 唯一可写边界内实际改动：
+  1. `tools/hidden_entries_asia.txt`（追加 4 个地址 + 1 行说明注释，原 6 行未删）
+  2. `recomp_source/register_functions.cpp`（脚本追加 4 行注册，**+4 / -0**）
+  3. `recomp_source/sub_00497100_0x497100.cpp`（脚本追加 1 个 switch 块 + 4 个 label，**+12 / -0**）
+  4. `PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp`（仅 guest-fallback-interp 函数段，3 处 R7-B2 增量）
+- `tools/fix_hidden_entries.py`：**未修改**（索引算法正确，详见 §4）。
+- 离线核验工具：`_diag/r7_b2_elf_check.py`（只读，输出 `_diag/r7_b2_elf_check.out.txt`）。
+- 改动前备份：`_diag/r7_b2_backup/`（register_functions.cpp、sub_00497100_0x497100.cpp、hidden_entries_asia.txt）。
+
+---
+
+## 0. 结论（先看这里）
+
+1. 全部 `_diag/*.log`（108 个文件，含 UTF-16/UTF-8 自动解码）中，`[guest-fallback-interp] entry targetPc` **只有 4 个唯一目标**：`0x0049711c / 0x00497124 / 0x0049712c / 0x00497138`；`UNIMPLEMENTED` 共 **8 个唯一 (pc,inst,op,funct)**，全部落在 `0x49711c–0x497150` 区间。
+2. 用 ELF `SCAJ_201.44` 逐条核对：上述 4 个 entry 都是**合法函数入口**（前一条为 `jr $ra`，或位于 `j` 尾调用的延迟槽之后），已追加到 `hidden_entries_asia.txt` 并由脚本完成 label/case/函数表注册。
+3. 任务书草稿里把 `0x497134/44/48/50` 也列为“小函数入口”，**ELF 与生成代码均证明它们不是入口**：`0x497134`、`0x497150` 是 `jr $ra` 的延迟槽指令；`0x497144`（sub.s）、`0x497148`（lwc1）是 `0x497138` 函数体中部指令（前一条是 `addiu $t7`，不是跳转边界）。脚本对延迟槽地址会因找不到非 Delay-Slot 指令注释而跳过（本次 dry/apply 均 `skipped: 0`，因为我们根本没把它们放进地址文件）。
+4. 函数表索引按 `(pc-0x100000)>>2` 计算，4 个新槽为 **941127 / 941129 / 941131 / 941134**（任务书括号中的 941134=0x497134、941135=0x497138、941138=0x497144、941139=0x497148、941141=0x497150 均有 1–2 的偏差，**以实际计算为准**；`941141` 早已被 `0x497154` 占用）。
+5. 解释器补齐 COP1 单精度算术/ACC 组与 LWC1/SWC1：`ps2_runtime.cpp` 新增分支位于 **5388–5446 行**，计数器 5215–5216，低频 summary 5231–5239。语义全部复用生成代码同款 `FPU_*` 宏（`ps2_fadd/sub/mul/div/sqrt`、`fabsf`、比特拷贝、`ctx->f_acc`）。
+6. 单 TU 编译 `ps2_runtime.cpp`：**exit=0**，零 error/warning；obj `_diag/r7_b2_v1.obj`（18,297,598 字节，2026-12-17 09:22:56），日志 `_diag/r7_b2_v1_compile.log`（17 字节，仅回显文件名）。
+7. **未做实跑**（按总控纪律，ps2EntryRunner.exe 由总控串行调度）；`recomp_source` 的 clang 整库编译由总控执行 `build_clang` 目标验证。验收清单见 §8。
+
+---
+
+## 1. 日志全量提取（证据）
+
+扫描范围：`C:\Users\nb\Desktop\zhz3\_diag\` 下全部 `*.log / *.err / *.txt`（108 个），自动处理 UTF-8/UTF-16。提取脚本：`_diag/r7_b2_elf_check.py`，原始输出：`_diag/r7_b2_elf_check.out.txt`。
+
+### 1.1 entry targetPc（4 个唯一，出现在 5 个日志）
+
+| targetPc | 出现日志（最后写入者，去重前） |
+|---|---|
+| `0x0049711c` | run_opt_after_err.log, run_opt_after2_err.log, run_opt_cpu_err.log, run_opt_diag2_err.log, run_r6fix1_err.log |
+| `0x00497124` | 同上 |
+| `0x0049712c` | 同上 |
+| `0x00497138` | 同上 |
+
+`run_opt_diag2_err.log` 原始行（逐字）：
+
+```
+[guest-fallback-interp] entry #0 targetPc=0x0049711c from sourcePc=0x00496168 kind=IndirectCall ra=0x00496170
+[guest-fallback-interp] entry #4 targetPc=0x00497138 from sourcePc=0x0016bed0 kind=IndirectCall ra=0x0016bed8
+[guest-fallback-interp] entry #4 targetPc=0x0049712c from sourcePc=0x00166618 kind=IndirectCall ra=0x00166620
+[guest-fallback-interp] entry #5 targetPc=0x00497138 from sourcePc=0x00166404 kind=IndirectCall ra=0x0016640c
+[guest-fallback-interp] entry #5 targetPc=0x00497124 from sourcePc=0x00165f20 kind=IndirectCall ra=0x00165f28
+```
+
+sourcePc 分布在 `0x00165f20 / 0x00166404 / 0x00166618 / 0x0016bed0 / 0x00496168`，均为 `IndirectCall`（函数指针表间接调用），与“函数表无槽→解释器回退”的根因一致。
+
+### 1.2 UNIMPLEMENTED（8 个唯一指令）
+
+| pc | inst | op | funct | 解码 | 性质 |
+|---|---|---|---|---|---|
+| `0x00497120` | `0x46006006` | 0x11 | 0x06 | `mov.s $f0,$f12` | `jr $ra`@0x49711c 的延迟槽 |
+| `0x00497128` | `0x460c6002` | 0x11 | 0x02 | `mul.s $f0,$f12,$f12` | `jr $ra`@0x497124 的延迟槽 |
+| `0x0049712c` | `0x460c6018` | 0x11 | 0x18 | `adda.s $f12,$f12` | 合法入口（函数体首条） |
+| `0x00497134` | `0x460c601d` | 0x11 | 0x1d | `msub.s $f0,$f12,$f12` | `jr $ra`@0x497130 的延迟槽 |
+| `0x00497138` | `0x460c6042` | 0x11 | 0x02 | `mul.s $f1,$f12,$f12` | 合法入口（函数体首条） |
+| `0x00497144` | `0x46016001` | 0x11 | 0x01 | `sub.s $f0,$f12,$f1` | 0x497138 函数体中部 |
+| `0x00497148` | `0xc5e10000` | 0x31 | 0x00 | `lwc1 $f1,0($t7)` | 0x497138 函数体中部 |
+| `0x00497150` | `0x46010002` | 0x11 | 0x02 | `mul.s $f0,$f0,$f1` | `jr $ra`@0x49714c 的延迟槽 |
+
+全部日志中**没有**出现 `swc1(0x39)`、`ldc1(0x35)`、`sdc1(0x3d)`，也没有 op=0x11 下除 `0x01/0x02/0x06/0x18/0x1d` 之外的 funct；没有 `PC out of range` 等其它形状的 guest-fallback 行（脚本统计 OTHER=0）。
+
+---
+
+## 2. ELF 指令核验（SCAJ_201.44，单 LOAD 段 vaddr=0x00100000）
+
+工具按 program header 做 vaddr→file offset 映射后读字并解码。关键窗口（`>>` 为候选地址）：
+
+```
+0x00497114: 080da0d8  J 0x00368360
+0x00497118: 27bd0010  ADDIU $29,$29,16        ; J 的延迟槽（恢复 sp）
+>>0x0049711c: 03e00008  JR $31
+0x00497120: 46006006  MOV.S $f0,$f12          ; JR 延迟槽
+0x00497124: 03e00008  JR $31
+0x00497128: 460c6002  MUL.S $f0,$f12,$f12     ; 延迟槽
+0x0049712c: 460c6018  ADDA.S $f12,$f12
+0x00497130: 03e00008  JR $31
+0x00497134: 460c601d  MSUB.S $f0,$f12,$f12    ; 延迟槽
+0x00497138: 460c6042  MUL.S $f1,$f12,$f12
+0x0049713c: 3c0f0068  LUI $15,0x0068
+0x00497140: 25efdb58  ADDIU $15,$15,-9384     ; $t7 = 0x67DB58
+0x00497144: 46016001  SUB.S $f0,$f12,$f1
+0x00497148: c5e10000  LWC1 $f1,0($15)
+0x0049714c: 03e00008  JR $31
+0x00497150: 46010002  MUL.S $f0,$f0,$f1       ; 延迟槽
+0x00497154: 27bdff30  ADDIU $29,$29,-208      ; 下一个函数 sub_00497154 序言
+```
+
+### 2.1 确认合法入口（4 个，已注册）
+
+| 地址 | 前一条/边界证据 | 结论 |
+|---|---|---|
+| `0x49711c` | 前一条 `0x497118 addiu $sp,0x10` 是 `j 0x368360`（0x497114）的延迟槽；本地址是新的 `jr $ra` 叶函数 | 合法（日志 IndirectCall 目标） |
+| `0x497124` | 前一条 `0x497120 mov.s` 是 `jr $ra`@0x49711c 的延迟槽；本地址 `jr $ra` | 合法 |
+| `0x49712c` | 前一条 `0x497128 mul.s` 是 `jr $ra`@0x497124 的延迟槽；本地址 `adda.s` | 合法 |
+| `0x497138` | 前一条 `0x497134 msub.s` 是 `jr $ra`@0x497130 的延迟槽；本地址 `mul.s` | 合法 |
+
+### 2.2 排除的 false positive（6 个，**不**加入地址文件、**不**注册函数表）
+
+| 地址 | 指令字节 | 排除理由 |
+|---|---|---|
+| `0x497120` | `46006006` mov.s | `jr $ra`@0x49711c 的延迟槽；不是函数入口，函数指针不会指向延迟槽 |
+| `0x497128` | `460c6002` mul.s | `jr $ra`@0x497124 的延迟槽 |
+| `0x497134` | `460c601d` msub.s | `jr $ra`@0x497130 的延迟槽；生成代码中该行带 `(Delay Slot)`，脚本也会跳过（见 §4） |
+| `0x497144` | `46016001` sub.s | 位于 0x497138 函数体中部：前一条 0x497140 是 `addiu $t7`，无跳转/序言边界；日志中它只是解释器顺序执行到的 PC，从未作为 entry target |
+| `0x497148` | `c5e10000` lwc1 | 同上，0x497138 函数体中部（`$t7=0x67DB58` 后取常量） |
+| `0x497150` | `46010002` mul.s | `jr $ra`@0x49714c 的延迟槽；下一个函数序言在 0x497154 |
+
+补充：对整个 ELF 文件做 4 字节小端指针扫描，`0x49711c/24/2c/38/34/44/48/50` 均无静态数据指针命中（函数表/虚表在运行时由重定位或构造生成），因此入口判定以“运行时 IndirectCall 日志 + 指令边界 + 生成代码”三者一致为准。
+
+---
+
+## 3. 地址 → 函数表索引对照表
+
+索引公式（脚本 `fix_hidden_entries.py:204`）：`slot = (pc - 0x100000) >> 2`。
+
+| PC | 计算 slot | 注册前状态 | 本次动作 | 注册后位置 |
+|---|---:|---|---|---|
+| `0x0049711c` | **941127** | 空槽 | 新增 | `register_functions.cpp:425153` |
+| `0x00497124` | **941129** | 空槽 | 新增 | `register_functions.cpp:425154` |
+| `0x0049712c` | **941131** | 空槽 | 新增 | `register_functions.cpp:425155` |
+| `0x00497138` | **941134** | 空槽 | 新增 | `register_functions.cpp:425156` |
+| `0x00497134` | 941133 | 空槽 | **不注册**（延迟槽） | — |
+| `0x00497144` | 941137 | 空槽 | **不注册**（函数体中部） | — |
+| `0x00497148` | 941138 | 空槽 | **不注册**（函数体中部） | — |
+| `0x00497150` | 941140 | 空槽 | **不注册**（延迟槽） | — |
+| `0x00497100` | 941120 | 已注册 `sub_00497100_0x497100`（`register_functions.cpp:262665`） | 不动 | — |
+| `0x00497154` | 941141 | 已注册 `sub_00497154_0x497154`（`:262666`） | 不动 | — |
+
+任务书 §5/B2 草稿中“941134=0x497134、941135=0x497138、941138=0x497144、941139=0x497148、941141=0x497150”与公式不符（实际 0x497138=941134、0x497144=941137、0x497148=941138、0x497150=941140，且 941141 属于 0x497154）。本报告以脚本公式与既有条目（0x497100→941120、0x497154→941141）双重核对为准。
+
+`g_ps2RecompiledFunctionTableSlotCount = 1338314`，4 个新槽均在范围内；注册前逐一确认 941127/29/31/34 无任何 `g_ps2RecompiledFunctionTable[N]` 占用，不存在覆盖既有条目。
+
+---
+
+## 4. fix_hidden_entries.py 算法核对（未改脚本）
+
+- 索引：`fix_hidden_entries.py:204` `slot = (w - 0x100000) >> 2`，与既有成功条目一致（0x497100→941120、0x497154→941141）。**无 bug，未修改**。
+- 去重：`:69` 用正则收集已注册地址；`:157` `if not c or c[0]==w or w in registered: continue`，不会覆盖函数起点或已注册地址。
+- 归属：`:58-62` `containing()` 用生成文件头 `// Address: 0xstart - 0xend` 二分查找；`sub_00497100_0x497100.cpp` 头为 `0x497100 - 0x497154`，4 个地址均在范围内。
+- label 插入：`:190-202` 只在非 Delay-Slot 的 `// 0x<hex>:` 注释前插 `label_<pc>:`；延迟槽（0x497134/0x497150）会落到 `skipped: no instruction line`。本次地址文件只含 4 个合法入口，故 `skipped: 0`。
+- switch：该函数原本没有 `switch (ctx->pc)`，脚本走 `:179-187` 分支，在首个 `ctx->pc = 0x497100u;` 前插入 switch（default: break），正常入口 0x497100 不受影响。
+- 注册锚点：`:226-229` 要求 `    }\n};\nstatic const GeneratedFunctionTableInitializer` 唯一（CRLF 下 Python 通用换行转 LF，实测 count=1），新行插在初始化器末尾 `    }` 之前。
+- `--addrs` 参数解析（`:24-26`）同时支持 `--addrs=path` 与 `--addrs path`；`--addrs` 模式下 `base_cands = addr_cands`（`:152`），地址文件中的每个地址都经 `:159` 的 `w in addr_cands` 放行（仍需通过 containing/label 检查）。
+- 幂等：正式执行后再次 dry-run 应为 0（见 §5.3）。
+
+---
+
+## 5. 执行过程与 diff 证据
+
+### 5.1 地址文件追加（保持原格式，原 6 行未删）
+
+`tools/hidden_entries_asia.txt` 原内容（7 行，含首行注释）保持不动，末尾追加：
+
+```
+# R7-B2: indirect-call targets verified as legal entries in SCAJ_201.44 (preceded by jr ra + delay slot); 0x497120/28/34/50 are delay slots and 0x497144/48 are mid-function instructions, so they are NOT entries
+0x0049711C
+0x00497124
+0x0049712C
+0x00497138
+```
+
+### 5.2 dry-run 输出
+
+追加前（现有 6 个地址，证明幂等、无新增）：
+
+```
+hidden entries to patch: 0
+files to write: 0 registrations: 0 skipped: 0
+dry run, nothing written
+```
+
+追加后（`_diag/r7_b2_dry_run.txt`）：
+
+```
+hidden entries to patch: 4
+  0x49711c (in 0x497100)
+  0x497124 (in 0x497100)
+  0x49712c (in 0x497100)
+  0x497138 (in 0x497100)
+files to write: 1 registrations: 4 skipped: 0
+dry run, nothing written
+```
+
+### 5.3 正式执行
+
+命令（`PS2X_BACKUP_DIR=_diag\r7_b2_backup`，脚本自身也会备份被改文件）：
+
+```powershell
+cd C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp
+python tools\fix_hidden_entries.py --addrs tools\hidden_entries_asia.txt
+```
+
+输出（`_diag/r7_b2_apply.txt`）：
+
+```
+hidden entries to patch: 4
+  0x49711c (in 0x497100)
+  0x497124 (in 0x497100)
+  0x49712c (in 0x497100)
+  0x497138 (in 0x497100)
+files to write: 1 registrations: 4 skipped: 0
+patched
+```
+
+### 5.4 生成代码核对
+
+`recomp_source/register_functions.cpp:425153-425156`（初始化器末尾，锚点前）：
+
+```cpp
+        g_ps2RecompiledFunctionTable[941127] = sub_00497100_0x497100; // 0x49711c
+        g_ps2RecompiledFunctionTable[941129] = sub_00497100_0x497100; // 0x497124
+        g_ps2RecompiledFunctionTable[941131] = sub_00497100_0x497100; // 0x49712c
+        g_ps2RecompiledFunctionTable[941134] = sub_00497100_0x497100; // 0x497138
+```
+
+`recomp_source/sub_00497100_0x497100.cpp`：
+
+- switch 块 **22–28 行**（case 顺序为脚本插入的逆序，C++ switch 顺序无关）：
+
+```cpp
+    switch (ctx->pc) {
+        case 0x497138u: goto label_497138; // C334
+        case 0x49712cu: goto label_49712c; // C334
+        case 0x497124u: goto label_497124; // C334
+        case 0x49711cu: goto label_49711c; // C334
+        default: break;
+    }
+```
+
+- label：`label_49711c:` @57、`label_497124:` @78、`label_49712c:` @99、`label_497138:` @123（均插在对应非延迟槽指令注释之前；label 位于函数体作用域、嵌套 `{}` 块之外，goto 不跨越带初始化的变量作用域，C++ 合法）。
+- 一致性脚本核对：4 个 label 唯一、4 个 case 唯一、每个 case 都有对应 label。
+- 进入 0x49712c 时执行 `FPU_SET_ACC(ctx, FPU_ADD_S(f12,f12))` 后落入既有 `jr ra` 块（延迟槽 msub.s）；进入 0x497138 时执行 mul/lui/addiu/sub/lwc1 后落入既有 `jr ra` 块（延迟槽 mul）。函数体原有语句零改动。
+
+### 5.5 只增不减证明
+
+`recomp_source/` 被 `.gitignore` 第 9 行忽略（`git check-ignore -v` 确认），所以 `git diff --stat` 对这两个文件无输出；改用改动前备份 `_diag/r7_b2_backup/` 做逐行 `Compare-Object`：
+
+- `sub_00497100_0x497100.cpp`：**added=12 removed=0**（switch 6 行 + 4 label + 2 个空行/结构行，均为新增）。
+- `register_functions.cpp`：**added=4 removed=0**（即上面 4 行）。
+
+未运行任何 `git checkout/reset/clean/restore`。
+
+---
+
+## 6. guest-fallback-interp COP1 语义补齐（ps2_runtime.cpp）
+
+改动全部位于 `executeUnrecompiledCode` 的 `execInst` lambda 及其入口日志段，未触碰其它逻辑。
+
+### 6.1 计数器与低频 summary
+
+- `ps2_runtime.cpp:5214-5216`：新增函数内静态计数 `s_cop1Handled`、`s_fpuLoadStore`（普通 `uint64_t`，与既有 `s_interpCount` 同为 EE 单线程访问，无原子开销）。
+- `ps2_runtime.cpp:5231-5239`：每 1000 次 fallback 调用打印一行 summary（不逐条刷屏）：
+
+```cpp
+if ((s_interpCount % 1000u) == 0u)
+{
+    ps2xSafeLog("[guest-fallback-interp] summary calls=%u cop1=%llu fpuLdSt=%llu\n",
+                s_interpCount,
+                static_cast<unsigned long long>(s_cop1Handled),
+                static_cast<unsigned long long>(s_fpuLoadStore));
+    fflush(stderr);
+}
+```
+
+### 6.2 COP1（op=0x11）与 FPU 访存分支
+
+`ps2_runtime.cpp:5384-5446`（`execInst` 的非 SPECIAL switch 内，LUI 与 DADDIU 之间）：
+
+- 字段解码（MIPS/PS2 EE）：`fmt=rs(25-21)`、`ft=rt(20-16)`、`fs=rd(15-11)`、`fd=shamt(10-6)`、`funct=5-0`。
+- `fmt != 16`（非单精度）：调用既有 `reportUnimplementedInterp(i_pc,i_inst)` 保留 UNIMPLEMENTED 日志（原始指令字可还原 fmt）。
+- `fmt==16` 实现 funct：
+
+| funct | 指令 | 实现（与生成代码同款宏） |
+|---|---|---|
+| 0x00 | add.s | `ctx->f[fd] = FPU_ADD_S(ctx->f[fs], ctx->f[ft])` |
+| 0x01 | sub.s | `FPU_SUB_S` |
+| 0x02 | mul.s | `FPU_MUL_S` |
+| 0x03 | div.s | `FPU_DIV_S` |
+| 0x04 | sqrt.s | `FPU_SQRT_S(ctx->f[fs])` |
+| 0x05 | abs.s | `FPU_ABS_S(ctx->f[fs])`（`fabsf`，清符号位） |
+| 0x06 | mov.s | `FPU_MOV_S(ctx->f[fs])`（宏即 `(float)`，**比特拷贝不归一化**，与生成代码一致） |
+| 0x07 | neg.s | `FPU_NEG_S` |
+| 0x18 | adda.s | `FPU_SET_ACC(ctx, FPU_ADD_S(fs,ft))`（ACC=fs+ft） |
+| 0x19 | suba.s | `FPU_SET_ACC(ctx, FPU_SUB_S(fs,ft))` |
+| 0x1A | mula.s | `FPU_SET_ACC(ctx, FPU_MUL_S(fs,ft))` |
+| 0x1C | madd.s | `f[fd] = FPU_ADD_S(ctx->f_acc, FPU_MUL_S(fs,ft))` |
+| 0x1D | msub.s | `f[fd] = FPU_SUB_S(ctx->f_acc, FPU_MUL_S(fs,ft))` |
+
+- 未实现 funct（含 0x08–0x0F 转换、0x1B/0x1E/0x1F、0x20–0x25 等）：`handled=false` 并走 `reportUnimplementedInterp`，行为与改动前一致（该函数按 pc 去重、上限 200 条，不会刷屏）。
+- `op=0x31` LWC1（5430–5438）：`ea = readGPR32(rs) + signExt(imm16)`，`read32(ea)` 取原始 32 位，`memcpy` 成 float 写入 `ctx->f[ft]`（无转换）。
+- `op=0x39` SWC1（5439–5446，防御性补齐；当前日志未出现）：`memcpy` 取 `ctx->f[ft]` 原始位后 `write32(ea,bits)`。
+- 访存使用解释器既有的 `read32/write32` lambda（内部 `rdram + (a & PS2_RAM_MASK)`），与同 switch 内 LW/SW 完全一致；`std::memcpy` 在本 TU 已大量使用。
+- 计数器仅在成功处理时自增（`s_cop1Handled`/`s_fpuLoadStore`）。
+
+### 6.3 指令编码验证（用日志真实 inst 逐字对照）
+
+| 日志 inst | 字段（fmt/ft/fs/fd/funct） | 反汇编 | 命中分支 |
+|---|---|---|---|
+| `0x46006006` | 16 / 0 / 12 / 0 / 0x06 | `mov.s $f0,$f12` | 0x06 → `f[0]=FPU_MOV_S(f[12])` |
+| `0x460c6002` | 16 / 12 / 12 / 0 / 0x02 | `mul.s $f0,$f12,$f12` | 0x02 |
+| `0x460c6018` | 16 / 12 / 12 / 0 / 0x18 | `adda.s $f12,$f12` | 0x18 → `f_acc=ADD(f12,f12)` |
+| `0x460c601d` | 16 / 12 / 12 / 0 / 0x1d | `msub.s $f0,$f12,$f12` | 0x1d → `f[0]=SUB(f_acc,MUL(f12,f12))` |
+| `0x460c6042` | 16 / 12 / 12 / 1 / 0x02 | `mul.s $f1,$f12,$f12` | 0x02（fd=1） |
+| `0x46016001` | 16 / 1 / 12 / 0 / 0x01 | `sub.s $f0,$f12,$f1` | 0x01 |
+| `0xc5e10000` | op=0x31, rs=15, rt=1, imm=0 | `lwc1 $f1,0($t7)` | LWC1 → `f[1]=float(read32(t7))` |
+| `0x46010002` | 16 / 1 / 0 / 0 / 0x02 | `mul.s $f0,$f0,$f1` | 0x02 |
+
+语义一致性证据：生成代码 `sub_00497100_0x497100.cpp:102`（adda）、`:111`（msub）、`:126`（mul）、`:135`（sub）、`:138`（lwc1 用 `FAST_READ32`+memcpy）、`:145`（mul）所用宏与本解释器完全相同；`FPU_ADD/SUB/MUL/DIV/SQRT` 定义于 `PS2Recomp/ps2xRuntime/include/ps2_runtime_macros.h:1092-1097`，底层 `ps2_fadd/fsub/fmul/fdiv/fsqrt`（同文件 434-438 行）实现 PS2 单精度 flush/NaN 处理；`FPU_MOV_S`（1099 行）为比特拷贝。
+
+### 6.4 未实现项（如实保留）
+
+- `ldc1(0x35)/sdc1(0x3d)`：当前全部日志未出现；PS2 EE FPU 为 32 个单精度寄存器，双字访存语义在本工程无现成参考（grep 未找到 LDC1/SDC1 处理），不臆造，保留 default UNIMPLEMENTED。若未来日志出现，按“两条 32 位访问/或 EE 实际行为”再补。
+- COP1 转换类 funct（0x08–0x0F、0x20–0x25）与非 S fmt：日志未出现；保留 UNIMPLEMENTED（原始 inst 可解码）。需要时可直接复用 `FPU_ROUND_W_S/FPU_TRUNC_W_S/FPU_CVT_S_W` 等宏（macros.h:1101-1112）。
+
+---
+
+## 7. 编译验证
+
+命令（总控提供的单 TU 脚本，参数与 ninja 一致，仅重定向 /Fo /Fd）：
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 `
+  -Src "C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\ps2_runtime.cpp" `
+  -Tag b2_v1
+```
+
+结果：**exit=0**；`ps2_runtime.cpp` 回显；`Select-String "error|warning C"` 无任何匹配。
+
+- obj：`C:\Users\nb\Desktop\zhz3\_diag\r7_b2_v1.obj`，18,297,598 字节，2026-12-17 09:22:56
+- pdb：`_diag\r7_b2_v1.pdb`（脚本同目录生成）
+- 日志：`C:\Users\nb\Desktop\zhz3\_diag\r7_b2_v1_compile.log`（17 字节）
+- 编译批处理：`_diag\r7_b2_v1_compile.bat`
+
+`recomp_source` 不参与 `build\compile_commands.json`（401 个 TU 仅含 ps2xRuntime 等），按总控约定由 `build_clang` 目标统一编译：`unity_0_cxx.cxx` 含 register_functions.cpp、`unity_105_cxx.cxx` 含 sub_00497100_0x497100.cpp。本次生成代码为脚本机械插入（与历史 487 个 C334 条目同构，docs/HYPOTHESES.md:502 记载该批补丁曾 `cl /Zs` 通过），但**我未自行运行 cmake/clang 编译 recomp_source**（边界禁止写 build_clang、禁止 cmake --build）。
+
+---
+
+## 8. 总控验收清单（串行执行，B2 不抢跑）
+
+1. 重建 clang 预编译库（只由总控执行）：
+   ```powershell
+   cmake --build "C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build_clang" --target recomp_source_clang
+   ```
+   预期：unity_0（register）与 unity_105（sub_00497100）编译通过；若报错优先看 425153-425156 行与 sub 文件 22-28/57/78/99/123 行。
+2. 主构建：
+   ```powershell
+   cmake --build "C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build" --target ps2EntryRunner
+   ```
+3. 90s 实跑（总控统一调度，先确认无残留 ps2EntryRunner.exe）：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File "C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1" `
+     -Root "C:\Users\nb\Desktop\zhz3" -Seconds 90 -Tag r7_b2
+   ```
+4. 日志核对（对新 `run_r7_b2_*_err.log`）：
+   - `grep "\[guest-fallback-interp\] entry"` 对 `0x49711c/24/2c/38` 应**归零**（函数表已命中，不再进解释器）；`UNIMPLEMENTED` 对 `0x497120/28/2c/34/38/44/48/50` 应**归零**。若仍有其它地址的 entry，按 §9 追加。
+   - 若 fallback 仍被其它隐藏入口触发，`[guest-fallback-interp] summary` 每 1000 次一行，`cop1=`/`fpuLdSt=` 计数应增长且不再出现 COP1 UNIMPLEMENTED。
+   - `[stall:diag]`：`cur=0x0` 长期不变、`kicks` 不涨的现象应改善（需实跑确认；B2 不宣称已修复，只提供机制修复）。
+   - `[vfunc] fallback=0` 必须保持（本次未碰 VU1）。
+   - `[prof] fps` 如实记录（R1 DX11 提交墙未修前，FPS 可能仍低，不能把性能收益记在 B2 头上）。
+5. 正确性：确认无新增崩溃/花屏/静音回归；若 `0x497138` 路径（常量 0x67DB58 的 lwc1）结果异常，优先核对该常量在亚洲版 ELF 的数据内容与 `FAST_READ32` 地址映射（本次未改该读取逻辑）。
+
+---
+
+## 9. 若实跑出现新的 targetPc（同流程追加）
+
+1. 提取：`python _diag\r7_b2_elf_check.py`（或对新日志 `Select-String "entry .*targetPc"`），取唯一 `targetPc` 与 `UNIMPLEMENTED pc/inst/op/funct`。
+2. ELF 核验：在 `_diag/r7_b2_elf_check.py` 的候选集合里加入新地址（脚本自动打印 pc-8/pc-4/pc 指令与解码），确认是合法入口：前一条为 `jr/j/jal`（含延迟槽）或本地址是 `addiu sp,sp,-N` 序言；**延迟槽指令（注释带 `(Delay Slot)`）和函数体中部指令不要加入**。
+3. 追加到 `tools/hidden_entries_asia.txt`（一行一个 `0xXXXXXXXX`，`#` 注释可保留；不删旧行）。
+4. 先 dry：
+   ```powershell
+   python tools\fix_hidden_entries.py --dry --addrs tools\hidden_entries_asia.txt
+   ```
+   确认 `hidden entries to patch` 数量与预期一致、`skipped: 0`（若 skipped 为 `no instruction line`，说明是延迟槽/无注释地址，需人工判断，不要强塞）。
+5. 正式执行（建议带备份）：
+   ```powershell
+   $env:PS2X_BACKUP_DIR="C:\Users\nb\Desktop\zhz3\_diag\r7_b2_backup2"
+   python tools\fix_hidden_entries.py --addrs tools\hidden_entries_asia.txt
+   ```
+6. 核对：`register_functions.cpp` 新槽 `(pc-0x100000)>>2`、sub 文件 label/case；备份对比只增；交总控重建 `recomp_source_clang` + 主构建 + 90s 复测。
+7. 若新 UNIMPLEMENTED 是 COP1 funct/op：在 `ps2_runtime.cpp:5388` 的 switch 内按 MIPS 字段补分支（复用 `FPU_*` 宏），单 TU 编译后交总控。
+
+---
+
+## 10. 改动文件、回退开关与未验证项
+
+### 10.1 改动文件清单（git 视角）
+
+- `tools/hidden_entries_asia.txt`：未跟踪文件（`??`，仓库原本就未纳入版本控制），追加 4 地址 + 1 注释。
+- `recomp_source/register_functions.cpp`、`recomp_source/sub_00497100_0x497100.cpp`：被 `.gitignore` 忽略，git 不显示；备份在 `_diag/r7_b2_backup/`。
+- `PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp`：子模块 `PS2Recomp` 内 ` M`（已修改），仅 3 处 R7-B2 增量（5214-5216、5231-5239、5384-5446）。
+- 新增只读工具/产物：`_diag/r7_b2_elf_check.py`、`_diag/r7_b2_elf_check.out.txt`、`_diag/r7_b2_dry_baseline.txt`、`_diag/r7_b2_dry_run.txt`、`_diag/r7_b2_apply.txt`、`_diag/r7_b2_v1.obj/.pdb/_compile.log/_compile.bat`、`_diag/r7_b2_backup/`。
+
+### 10.2 回退
+
+- 地址文件：删除末尾 R7-B2 注释行与 4 个 `0x004971xx` 行即可（原 6 行未动）。
+- recomp_source：用 `_diag/r7_b2_backup/register_functions.cpp`、`sub_00497100_0x497100.cpp` 覆盖回去（或删除 425153-425156 四行、sub 文件 22-28 switch 块与 57/78/99/123 四个 label）。
+- ps2_runtime.cpp：删除三处 `R7-B2` 标记块（5214-5216 计数、5231-5239 summary、5384-5446 COP1/LWC1/SWC1），恢复为仅 `reportUnimplementedInterp` 的 default 行为；不影响任何既有分支。
+- 无新增环境变量/开关：COP1 实现是“补齐未实现指令”，行为只在原本会打 UNIMPLEMENTED 并跳过运算的回退路径上生效；正常 recompiled 路径（函数表命中后）完全不经过该解释器。
+
+### 10.3 未验证项（不编造）
+
+1. **未实跑游戏**：按总控纪律未启动 ps2EntryRunner.exe；`[guest-fallback-interp]` 归零、stall/kicks 推进、FPS 变化均为待总控 90s 实跑验证的预期，不是已测结论。
+2. **未编译 recomp_source**：`build_clang/recomp_source_clang.lib` 由总控重建；脚本生成代码与历史 C334 同构且经逐行核对，但 clang 编译结果以总控构建为准。
+3. **COP1 数值精度**：NaN payload、异常标志（FPU exception flags）未逐位模拟；本工程生成代码本身也只保证单精度数值与 `ps2_f*` 行为一致（不模拟 NaN payload/异常位），解释器与之一致。
+4. **LDC1/SDC1、COP1 转换类与非 S fmt**：日志未出现，保留 UNIMPLEMENTED；若后续实跑出现，按 §9.7 补。
+5. `0x497138` 读取的常量 `0x67DB58` 内容未做数据级核对（本次未改该逻辑，且生成代码与 ELF 指令一致）。
+
+===== END FILE =====
+===== FILE: r7_b3_report.md | Size=20512 | Hash=DE39B3FEFA79 =====
+# R7 B3 报告：VU1/VIF1 热路径审计与局部优化（第二堵墙预备）
+
+- 轮次：第 7 轮蜂群优化 · B3（Builder-3 VU1/VIF1 热路径）
+- 日期：2026-12-17
+- 工程：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（子模块 `PS2Recomp`）
+- 唯一改动文件：`PS2Recomp\ps2xRuntime\src\lib\vu\vu1_func.inc`（3 处 hunk，+21/-1，含本轮新增注释）
+- 未改动：`ps2_vu1_core.cpp`、`ps2_vu1_upper.cpp`、`ps2_vif1_interpreter.cpp`（仅审计/读取）；未碰 `gs\*`、`ps2_memory.cpp`、`ps2_runtime.cpp`、`CMakeLists.txt`；未写 `build\`；未启动游戏。
+
+---
+
+## 0. 结论摘要
+
+1. **审计结论：VU1 功能引擎主热路径在上一轮（PERF-V1G/P/Q/R、PERF-BE、PERF-V1I、PS2X_VU_FAST 等）已被反复优化，本轮未发现“确定的、量级可观的”默认开启冗余。** 热点 handler（1EE0 蒙皮 / 2440 刚体 / 2900 裁剪 / 00A8）的顶点循环均已是 AVX2 8 宽或紧标量循环；`getenv` 全部为函数内 static 缓存或每 kick/每 run 一次；`s_taken/s_fallback` 为普通 `uint64_t`、每 run 至多自增一次且日志每 64 次+5s 才输出；正常模式无锁、无 `std::string`/`filesystem` 构造、无每顶点 `memcpy` 诊断。
+2. **本轮落地 1 项确定的诊断死写清理（带开关、默认安全）**：`t_seq`（PROBE-BG 微步 PC 序列）在正常游戏中每一条 VU 微指令都做一次 thread_local 读+条件写，但唯一消费方是离线 replay 失配报告（`PS2X_VU1_REPLAY_FUNC=1`）。新增 `PS2X_VU1_SEQTRACE`（默认 auto：仅 replay 开启时记录；`=1` 强制开；`=0` 强制关）。**不改变任何 VU 内存/GIF 输出语义，`[vfunc] fallback=0` 不受影响。**
+3. **收益预期（诚实）**：该项为诊断卫生性质，预估运行时收益极小（亚毫秒/秒量级，未实测；R1 的 GS 提交墙未修前 fps 不会有可感知变化）。真正可能有量级的候选（undo log 整段拷贝、upper 操作数归一化）因**风险高/当前 fallback=0 时为冷路径**，本轮只列候选、不改，需总控在 R1 后按第 6 节验证。
+4. **编译**：`ps2_vu1_core.cpp`（`vu1_func.inc` 唯一包含它的 TU，`ps2_vu1_core.cpp:3582`）单 TU 编译 **exit=0**；obj/pdb/log 见第 7 节。
+5. **编译选项**：三个相关 TU 的 `compile_commands.json` 均为 `/O2 /DNDEBUG /std:c++20 /GL /fp:fast /arch:AVX2`，**无缺失选项**，无需改 CMake（`/Zi` 与 `/O2` 重复出现仅为无害的命令行拼接）。
+
+---
+
+## 1. 审计覆盖范围
+
+| 文件 | 覆盖内容 |
+|---|---|
+| `vu1_func.inc`（约 6610 行） | 微步解释器主循环 `vu1FuncRunInner`（约 5349-5580）；外层 `vu1FuncRun`（约 6100-6290）；入口/统计/提交 `vu1FuncExec`（6452-6539）；`kick()`（2108-2221）；undo log（526-590）；热点 handler `1EE0`（3787-4360）、`2440`（3479-3625）、`2900` 裁剪（约 3140-3473）、`00A8`；`scene`/`watch`/`vx`/`hprof` 命名空间开关；`reportMaybe`（6311 起）；`t_seq`/`t_newN` 探针 |
+| `ps2_vu1_core.cpp` | 功能引擎快速入口与 VNC 采样自检（3634-3760）；replay 失配与 `traceSeq` 消费（5062-5140）；全部 `getenv` 站点（42 处，均为 static 初始化或 replay 配置）；`s_vuHotFast`（1491-1494） |
+| `ps2_vu1_upper.cpp`（532 行全读） | 上管指令分发；Q/I 懒归一化（71-72，上一轮已做）；vs/vt/acc 归一化（47-52） |
+| `ps2_vif1_interpreter.cpp` | 每 kick 缓存与主 VIF code 循环（2722-2870）；全部 18 处 `getenv`（均为 static 初始化/每 kick）；`g_vif1PendingStc` 原子交换（2848-2849）；unpack 快速路径开关（1251-1362） |
+| `build/compile_commands.json` | `ps2_vu1_core.cpp`/`ps2_vu1_upper.cpp`/`ps2_vif1_interpreter.cpp` 的实际编译参数 |
+
+上一轮已合入、本轮**未重复修改**的内容（git 工作区/提交中确认）：`PS2X_VIF1_FAST`（VIF worker/trace 缓存）、`PS2X_VU_FAST`（VU 单元索引缓存 + upper Q/I 懒归一化，`ps2_vu1_core.cpp:1486-1494`、`ps2_vu1_upper.cpp:11-18,71-72`）、VIF `vw::Iter`、`PS2X_VU1_FUNC_NEW`、PERF-V1G/P/Q/R/I 等。
+
+---
+
+## 2. 发现明细（文件:行号 + 证据）
+
+### F1【已改】`t_seq` 微步 PC 序列在正常模式为死写（诊断默认关闭）
+
+- 生产端（编辑后）：`vu1_func.inc:5389`
+  ```cpp
+  if (seqTraceOn && t_seqN < 64u) t_seq[t_seqN++] = static_cast<uint16_t>(h);
+  ```
+  每个 VU 微指令步进执行一次；`t_seqN` 为 `thread_local uint32_t`（5326），每 run 在 5353 重置。
+- 唯一消费端：`ps2_vu1_core.cpp:5111-5127`，且外层条件是 `if (vu1func::replayFuncOn())`（5111）；`traceSeqLen()/traceSeq()`（`vu1_func.inc:5327-5328`）全工程仅在 `ps2_vu1_core.cpp:5117-5118` 被引用。`replayFuncOn()` 仅在 `PS2X_VU1_REPLAY_FUNC=1` 时为真（`vu1_func.inc:6305-6309`）。
+- 正常游戏（无 replay、无 `PS2X_VU1_SEQTRACE`）下，该序列从不被读取，却在每步做 TLS 读 + 预测分支 + 条件写。
+- 结论：确定的诊断冗余；量级小（见 §0.3），但符合任务书 §8.4/§14.3“诊断默认不进热路径”。
+
+### F2【候选·未改】undo log 对输出段做逐 qword 旧值拷贝（潜在量级最大，但风险高）
+
+- `logRange()`：`vu1_func.inc:581-590`，对 `count` 个 qword 逐个写 `UndoEnt{qword, old[16]}`（`UndoEnt` 526-530、`UndoLog` 531-567、`undoLog()` 568-572）。
+- 热点调用：刚体 `3499`（`4*N+1` qword）、蒙皮主路径 `4150`（`span=4N+1`，N 最大 300）、裁剪 `3387`（`polyCount*4`），以及大量其它 handler（2072/2075/3155/3163/4371…）。
+- 用途：功能引擎在某个 handler 声明 fallback 时，由调用方把 VU 内存恢复到 run 开始状态（`ps2_vu1_core.cpp:3639` 注释：“vuData is restored by the undo log”）。`stq()`（574-579）也走同一日志。
+- 预估收益：N≈300 的蒙皮 draw 约 1200 qword ×（2B 索引 + 16B 拷贝 + 掩码地址），每 draw 数 µs 量级（**未实测**）；在 2C4T 弱单核上可能是 VU1 侧仅次于顶点数学的固定开销。
+- 为何本轮不改：**这是 fallback 正确性机制，任务明确禁止删 fallback/改恢复语义。** “每 run 开始整段 16KB 快照、fallback 时整段恢复”的替代方案只有在“功能引擎入口前该 run 没有任何 VU 写”时才与现有逐 qword 恢复等价；需先定位调用方实际恢复循环、确认是否存在部分写入/跨 run 残留，并在强制 fallback + replay 比对下验证。属高风险改动，留待 R1 后单独立项（见 §6 C1）。
+
+### F3【候选·未改】`scene::on() && ps2xRdActive()` 重复外部调用（默认配置已被短路，收益可忽略）
+
+- 位置：`kick()` `vu1_func.inc:2174`、`2209`；提交前缀判定 `6496`、`6524`。
+- `scene::on()`（`vu1_func.inc:707-711` 附近）= `PS2X_SCENE` 静态值 `|| ps2xRdActive()`；`ps2xRdActive()`（`rd_view.cpp:1624`）= `ps2xRdViewOn() && !ps2xRdForceClassic()`，跨 TU 外部调用（relaxed 原子读）。
+- 代数上 `(E || R) && R == R`。但默认配置 `E=false、R=false` 时，`scene::on()` 内部求值一次 `R=false` 后外层 `&&` 短路，**并不会产生第二次调用**；只有 `PS2X_SCENE=1` 或 RD 视图激活时才多一次调用。且 6496/6524 位于 GIF 32B 串行前缀决策路径，改动敏感。`/GL` LTCG 下也可能已内联/CSE。
+- 结论：源码层面的重复，但基线（无 RD）无额外开销，本轮不改。若要改，仅建议在 RD 调试模式下 A/B 比对 GIF 字节。
+
+### F4【候选·未改】`vncNote()` 每 handler 线性扫描（采样自检才消费）
+
+- 定义：`vu1_func.inc:5316-5323`（`t_newN` 上限 32，顺序比较）；每个新 handler 分发点调用（如 `0x0840/0x0CC0/0x1090/0x02E0` 等，插入后约 5511 起）。
+- 消费：`ps2_vu1_core.cpp:3674-3736`，仅在 VNC 采样到期（`s_vncDue`，默认每 128 run，3658）且 `t_newN!=0` 时使用。`t_newN` 每 run 重置（`vu1_func.inc:5352`，外层 6209 另有重置）。
+- 预估：函数 `static inline`，`t_newN=0` 时仅一次预测分支；有新 handler 时最多 32 次比较/调用，量级很小。
+- 为何不改：要彻底跳过需在 core 与 inc 间加“VNC 武装”线程标志与 setter（inc 文本包含于 core，可做但增加耦合），且必须保证 VNC 新 handler 检测不丢；诊断收益不抵改动面。
+
+### F5【候选·未改】watch m8 每 run 的两个 TLS 初始化
+
+- `vu1_func.inc:5370-5371`：`watch::t_m8Mscal = top; watch::t_m8Handler = 0;`
+- 读取点仅在 spike/clipbad 诊断内：`2212`（`watch::spikeOn()` 门控，2209）、`3445`（`m9On = watch::spikeOn()`，3218）、`3465`（`cb1On = watch::clipbadDumpOn()`，3206）。
+- 可改为 `if (watch::spikeOn() || watch::clipbadDumpOn())` 才写；收益为每 run 2 次 TLS 存储（极小）。因属诊断初始化且与两个独立开关耦合，本轮不改动，避免为微小收益扩大 diff。
+
+### F6【候选·未改】upper 解释器对 vs/vt/acc 无条件归一化（fallback=0 时为冷路径）
+
+- `ps2_vu1_upper.cpp:47-52`：每条 upper 指令对 `vf[fs]/vf[ft]/acc` 各做 4 次 `normalizeOperand`（共 12 次非内联调用），即使该指令不读对应操作数（如 ITOF/FTOI/CLIP/ABS 等）。Q/I 懒归一化上一轮已做（71-72）。
+- 风险：按 opcode 精确分类“哪些数组被读”容易误判（`applyFmacDest`/MAC/flag 副作用、特殊组 0x3C-0x3F 选择子），属任务禁止的“大改 VU1 语义”边缘。且本游戏主镜像 `fallback=0`，功能引擎不经过 `execUpper`，当前运行时收益接近零。
+- 建议：R1 后若发现 VU1 解释器仍有占比（例如其它镜像 fallback），再按“仅跳过未读数组、保留 Q/I 既有逻辑”的方式做，并以 `PS2X_VU1_VERIFY=1` 全量比对。
+
+### F7【审计正面结论】热路径无 getenv/锁/字符串/原子日志问题
+
+- `getenv`：`vu1_func.inc` 内全部位于函数局部 static lambda（如 `funcNewOn` 5351、`replayFuncOn` 6305、`scene::on`、`watch::spikeOn/on` 1301-1317、`hprof::on` 294-298）；`ps2_vu1_core.cpp` 42 处均为 static 初始化或 replay/capture 配置（3453-3570、4141-4188 等），快速入口 3637-3658 全部 static 缓存；`ps2_vif1_interpreter.cpp` 18 处同样为 static/每 kick（2753、2773 等），主 code 循环（2841 起）内无 `getenv`。
+- 统计原子性：`s_taken/s_fallback` 为普通 `static uint64_t`（`vu1_func.inc:6474/6479`），仅在 `stats=true` 时每 run 自增；`reportMaybe()`（6311）每 64 次且距上次≥5s 才格式化输出，正常模式无逐调用日志。`[vfunc]` 日志频率与上一轮一致。
+- 锁：`std::mutex`/`std::atomic` 仅出现在 probe 写盘/线程统计路径（如 `s_feWriterMutex`、`s_dyMutex`、`s_vdMutex`、m8 采集），正常模式由 env 短路，不进入。
+- 字符串/文件系统：`<filesystem>`（14）与 `std::string` 仅用于 capture/replay/日志路径；正常提交路径为定长 `memcpy`/`_mm_storeu`。
+- VIF1：每 code 的 `g_vif1PendingStc.load + exchange`（`ps2_vif1_interpreter.cpp:2848-2849`）是 STC 待处理标志的功能逻辑，**不能删**；worker 身份/trace/pipe 等已在每 kick 缓存（2756-2782）。
+
+### F8【构建】AVX2/Release 选项齐备，无需改 CMake
+
+`build/compile_commands.json` 中三个 TU 的命令均含：
+`/O2 /DNDEBUG /std:c++20 /GL /fp:fast /arch:AVX2`（另有 `/Zi`、重复 `/O2`，无害）。
+未发现“缺 `/arch:AVX2` 或 Release 标志缺失”的问题；按边界要求未修改 `CMakeLists.txt`。
+
+---
+
+## 3. 改动清单（改前 / 改后 / 语义不变论证）
+
+文件：`PS2Recomp\ps2xRuntime\src\lib\vu\vu1_func.inc`
+
+### 3.1 新增模式读取函数（5329-5347）
+
+改前：无此函数；`t_seq` 无条件记录。
+
+改后：
+```cpp
+// PS2X_VU1_SEQTRACE: unset=auto (record only when PS2X_VU1_REPLAY_FUNC=1 ...);
+// =1 force on; =0 force off. Env is read once.
+inline bool seqTraceActive()
+{
+    static const int s_mode = []() -> int {
+        if (const char *e = std::getenv("PS2X_VU1_SEQTRACE"))
+        {
+            if (e[0] == '1') return 1;
+            if (e[0] == '0') return 0;
+        }
+        if (const char *r = std::getenv("PS2X_VU1_REPLAY_FUNC"))
+            return (r[0] == '1') ? 1 : 0;
+        return 0;
+    }();
+    return s_mode != 0;
+}
+```
+
+### 3.2 每 run 缓存一次（5354）
+
+改前：`t_seqN = 0;`（5353）后直接进入微步循环。
+
+改后：在其后新增
+```cpp
+const bool seqTraceOn = seqTraceActive(); // R7-B3: cache the mode once per VU1 run
+```
+
+### 3.3 微步写入加门控（5389）
+
+改前：
+```cpp
+if (t_seqN < 64u) t_seq[t_seqN++] = static_cast<uint16_t>(h); // PROBE-BG
+```
+改后：
+```cpp
+if (seqTraceOn && t_seqN < 64u) t_seq[t_seqN++] = static_cast<uint16_t>(h); // PROBE-BG (R7-B3: gated)
+```
+
+**为何不改变输出语义**：
+- `t_seq/t_seqN` 是纯诊断数组，唯一读取点 `ps2_vu1_core.cpp:5117-5127` 位于 `replayFuncOn()` 失配报告内；该场景下 `PS2X_VU1_REPLAY_FUNC=1`，auto 模式自动为开，记录内容与改前逐字节一致（同一 `h`、同一上限 64、同一重置时机 5353）。
+- 正常游戏（无 replay）下该数组本就无人读取；关闭写入不影响 VU 内存、GIF 包、MAC/status、flag、PC/周期或 fallback 判定。
+- 未触碰任何浮点舍入、handler 分派、`s_taken/s_fallback`、undo log、MAC/status 行为；`[vfunc] taken/fallback` 统计路径无改动。
+- 显式 `PS2X_VU1_SEQTRACE=1` 可在任何模式恢复旧行为；`=0` 强制关闭（此时 replay 的 BG seq 行为空，属用户显式选择，报告中已说明）。
+
+---
+
+## 4. 开关表
+
+| 变量 | 位置 | 默认 | 作用 / 回退 |
+|---|---|---|---|
+| `PS2X_VU1_SEQTRACE`（新增） | `vu1_func.inc:5334-5347` | 未设置=auto：仅当 `PS2X_VU1_REPLAY_FUNC=1` 时记录 | `=1` 强制记录（完全恢复旧行为）；`=0` 强制不记录。首次读取经函数内 `static` 缓存，热路径无 `getenv` |
+| `PS2X_VU1_REPLAY_FUNC`（既有，未改） | `vu1_func.inc:6305` | 关 | 离线 replay 失配比对；开启时 auto 自动打开 seq 记录 |
+| `PS2X_VU1_FUNC`（既有，未改） | `vu1_func.inc:6301-6303` | 开（`!=0`） | `=0` 关闭功能引擎走精确解释器（总控既有回退手段） |
+| `PS2X_VU1_FUNC_NEW`（既有，未改） | `vu1_func.inc:5351` | 开 | `=0` 关闭新 handler 分派 |
+| `PS2X_VU_FAST`（既有，未改） | `ps2_vu1_core.cpp:1491`、`ps2_vu1_upper.cpp:15` | 开 | `=0` 恢复 Q/I 无条件归一化等 |
+
+回退本轮改动：设置 `PS2X_VU1_SEQTRACE=1` 即可恢复无条件记录；或直接 `git checkout` 该文件的本轮 3 个 hunk（**注意：工作区含前几轮未提交改动，禁止整文件 checkout/reset，应只反向应用本轮 diff**）。
+
+---
+
+## 5. 候选清单（本轮未改，附预估/风险/验证）
+
+| 编号 | 位置 | 候选 | 预估收益 | 风险 | 建议验证 |
+|---|---|---|---|---|---|
+| C1 | `vu1_func.inc:581-590`（`logRange`）、`531-572`（UndoLog）；调用 3499/4150/3387 等 | 评估“每 run 一次 16KB 连续快照 + fallback 整段恢复”替代逐 qword undo；或对不跨 1024 边界的连续段用连续 memcpy 批量记录 | 中（N≈300 蒙皮 draw 每 draw 数 µs，未实测） | 高：fallback 内存恢复正确性；需先定位调用方恢复循环并确认入口前无部分写 | 强制 fallback（`PS2X_VU1_FUNC=1` + 构造 div0/别名）与 `PS2X_VU1_REPLAY_FUNC=1` 比对 VU 内存/GIF；A/B fps；确认 `fallback=0` 不变 |
+| C2 | `vu1_func.inc:2174/2209/6496/6524` | `scene::on() && ps2xRdActive()` 化简为单次 `ps2xRdActive()` | 基线≈0（默认短路）；RD 调试模式每 kick/run 少一次跨 TU 调用 | 低-中：6496/6524 在 GIF 前缀决策路径；并发切换 RD 状态的极端竞态 | RD 模式下比对 GIF 字节与 `[rd]` 日志；LTCG 后反汇编确认是否已内联 |
+| C3 | `vu1_func.inc:5316-5323`（`vncNote`）、core 3657-3736 | 仅在 VNC 采样到期时武装 `t_newN` 记录（加线程标志/setter） | 小（每 handler 一次预测分支/至多 32 次比较） | 中：漏武装会使 VNC 新 handler 检测失效（仅诊断） | 开启 `PS2X_VU1_NEWCHECK_EVERY=1` 跑 replay，确认 VNC 仍能发现新 handler 并输出 mismatch |
+| C4 | `vu1_func.inc:5370-5371` | m8 诊断 TLS 初始化按 `spikeOn()\|\|clipbadDumpOn()` 门控 | 极小（每 run 2 次 TLS 写） | 低：需确认 m9/cb1 所有读取点均在对应开关内（已核 2212/3445/3465） | 开 `PS2X_SPIKE_WATCH=1` 与 clipbad 开关各跑一次，确认 dump 中 mscal/handler 非空 |
+| C5 | `ps2_vu1_upper.cpp:47-52` | 按 opcode 跳过未读的 vs/vt/acc 归一化（Q/I 已做） | 当前≈0（fallback=0 时 execUpper 冷）；其它镜像 fallback 时可能中等 | 中-高：操作数使用分类错误会改变结果/flag | `PS2X_VU1_FUNC=0` + `PS2X_VU1_VERIFY=1` 全量比对；逐 opcode 单测 |
+| C6 | `ps2_vif1_interpreter.cpp:2848-2849` | （非优化项，仅记录）STC 原子 exchange 是功能逻辑，勿删 | — | 高（删了会丢 STC 清状态） | 不建议动 |
+
+---
+
+## 6. 总控验收清单（R1 修好、GS 反压下降后统一实跑）
+
+> 本轮按约束**未运行游戏、未做 cmake build**；以下由总控串行执行。
+
+1. **重建**：`cmake --build C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build --target ps2EntryRunner`（仅总控可跑；本轮未写 build 目录）。
+2. **90s 同路线实跑**，采集：
+   - `[vfunc] taken=... fallback=0`：taken 数应与基线同路线量级一致（历史参考 `d6b2281a:114624/114624/0/8`），**fallback 必须仍为 0**，`fb_pcs` 不得新增。
+   - `[wait]`、`[gsq2]`、`[prof] fps`、`[stall:diag]`：与改动前基线对比；本轮为诊断门控，预期 fps 在噪声内、无回退（也不期待可测提升）。
+3. **replay 诊断回归**：`PS2X_VU1_REPLAY_FUNC=1` 跑失配样本，确认 mismatch 报告里的 `BG ... seq=` 仍输出（auto 生效）；再分别验证 `PS2X_VU1_SEQTRACE=1`（强制记录）与 `=0`（seq 为空）。
+4. **回退开关**：若任何异常，先设 `PS2X_VU1_SEQTRACE=1`（恢复旧记录行为，无需重编译）；若需彻底回退代码，仅反向应用本轮 `vu1_func.inc` 的 3 个 hunk（勿整文件 checkout，工作区有前几轮改动）。
+5. **R1 后复测 C1**：若 VU1 成为下一堵墙（`vif1_worker_busy` 中 SubmitRun 阻塞下降、VU1 占比上升），优先评估候选 C1（undo log），按其验证方法做强制 fallback/replay 比对后再决定是否合入。
+
+---
+
+## 7. 编译验证（单 TU，exit=0）
+
+- 命令：
+  ```
+  pwsh -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 `
+    -Src "C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\vu\ps2_vu1_core.cpp" `
+    -Tag b3_v1
+  ```
+- 结果：**exit=0**（脚本输出 `exit=0`）。
+- 产物：
+  - obj：`C:\Users\nb\Desktop\zhz3\_diag\r7_b3_v1.obj`，9,804,272 字节，mtime 2026-12-17 09:44:11
+  - pdb：`C:\Users\nb\Desktop\zhz3\_diag\r7_b3_v1.pdb`，3,575,808 字节，mtime 2026-12-17 09:44:10
+  - 日志：`C:\Users\nb\Desktop\zhz3\_diag\r7_b3_v1_compile.log`（18 字节，无 error/warning；脚本另存 `r7_b3_v1_compile.bat`）
+- 二进制内已确认含 `PS2X_VU1_SEQTRACE` 与 `PS2X_VU1_REPLAY_FUNC` 字符串（obj ASCII 扫描 True），证明改动参与编译。
+- `vu1_func.inc` 仅被 `ps2_vu1_core.cpp:3582` 包含，故无需单独编译 upper/vif1；这两个文件本轮未修改。
+
+---
+
+## 8. 未验证项 / 局限
+
+1. **未实跑游戏、未做离线自检**（约束禁止启动 `ps2EntryRunner.exe`/capture 脚本）；运行时行为与 fps 收益由总控在 R1 后统一验收。
+2. F1 的实际周期节省未用 profiler 测量；“亚毫秒/秒级”为按微步频率的量级估计，非实测。
+3. C1（undo log 快照化）未定位调用方具体恢复循环代码，未做任何修改；其等价性需在实施前专门核实。
+4. 未反汇编确认 `/arch:AVX2` 下热点循环的实际指令选择（编译参数已确认，但代码生成未逐函数核对）。
+5. 本轮未修改 `ps2_vu1_core.cpp`/`ps2_vu1_upper.cpp`/`ps2_vif1_interpreter.cpp`，故未对它们单独跑编译脚本（它们在既有构建中已编译；如需可由总控补跑 b3_v2/b3_v3）。
+6. 工作区存在前几轮未提交改动，本轮 `git diff` 仅显示本文件相对 HEAD 的 21 增 1 删（即本轮 3 个 hunk），未触碰其它文件。
+
+===== END FILE =====

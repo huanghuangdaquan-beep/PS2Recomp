@@ -1,0 +1,288 @@
+﻿===== FILE: r7_critic_report.md | Size=53837 | Hash=029F937E078F =====
+# 第 7 轮蜂群优化 · C1 红队审查报告（只读）
+
+- 审查人：C1 Critic（只读；仅写本文件与 `_diag\r7_critic_*.log`）
+- 日期：2026-12-17
+- 审查口径：每条“已通过”必须有 文件:行号 / 命令输出 / 日志行；无证据判 FAIL（证据不足）。未实跑项明确标“未实测（卡点：总控串行构建/实跑）”。
+- 工作区事实：根仓与子模块 `PS2Recomp` 均含前几轮未提交改动；`git diff` 是相对 HEAD 的全量 diff，本轮归属靠 hunk 内容/时间戳/报告声明交叉区分。
+
+---
+
+## 战区 B4 — Verdict: PASS（源码改动与统计推导成立；运行期数值未实测，须总控复测）
+
+审查对象：`_diag\r7_b4_report.md`；改动文件 `PS2Recomp\ps2xRuntime\src\lib\ps2_memory.cpp`（本轮仅一处统计基线 hunk）。
+
+### 一、审查清单与逐条结论
+
+| # | 审查项 | 结论 | 证据 |
+|---|---|---|---|
+| 1 | 声称的新增行号 1452-1482 / 1487 / 1491 / 1496-1497 / 1540-1541 与现状一致 | PASS | 现文件 `ps2_memory.cpp:1452-1459` 为 B4-R4 注释，`1460-1481` 为 `struct B4WaitBaseline`，`1482` 为 `static B4WaitBaseline s_waitBase;`；`1487` ms 用 `s_waitBase.t0`；`1491` tpm 用 `tsc0`；`1496-1497` 增量与 `prev` 更新；`1540-1541` 窗口末重置 `t0/tsc0`。行号偏差仅“注释+结构体+static”整体区间表述，无实质错位。 |
+| 2 | 本轮只改统计口径，未改等待/唤醒/锁/调度 | PASS | `git diff`（已导出 `_diag\r7_critic_ps2mem.diff`，281 行）中 fence 函数仅两个 hunk：`@@ -1409,24 +1450,51 @@`（新增基线、删旧 `s_t0/s_tsc0/s_prev` 三行 static）与 `@@ -1469,8 +1537,8 @@`（窗口末重置改指 `s_waitBase`）。等待原语 `cvIdle.wait`（`ps2_memory.cpp:1433`）、`pending` 读（1428）、锁（1431）、`notify_all`（1066/1069）、worker 循环（974-1072）均未在 diff 中改动。其余 hunk（`@@ -222` PERF-EE2 内存快路径、`@@ -1784` 起 read/write 探针）为前几轮改动，B4 报告 §3.3/§9 已明确提示勿误伤，归属正确。 |
+| 3 | 旧首行异常根因（s_prev 零初始化 + 窗口时钟只覆盖 checkpoint 间隔）推导成立 | PASS | diff 删除行证实旧 `s_t0/s_tsc0/s_prev` 声明在 `if ((++s_calls & 0xFFF)==0)` 块内，且 `s_prev[i]=cur` 仅在 `ms>=1000` 分支内（旧 diff 第 90-108 行）。首 checkpoint 时 `ms≈0` 不打印、不更新 prev；首次打印时 `v=(cur-0)/tpm` 为生命周期累计，而 `window_ms` 仅为 checkpoint 间隔。日志逐字吻合：`run_opt_diag2_err.log:888` `window_ms=17854 ... vif1_fence=24169 (n=24) ... gs_backpressure=23987 | busy=24411 idle=15797`；`889` gsq `27787+12419=40206`；`890` gsq2 `draws=432980 submit_ms=24095`；`891-892` fsite `waits=22 ms=24147.8`。 |
+| 4 | “后续窗口正常”反证 tpm 与单 worker 计数无重复 | PASS | `run_opt_after2_err.log`：1047 行 `w=15025 busy=14878 idle=147`（和=15025）；1259 行 `w=18897 busy=18676 idle=216`（和=18892，差 5）；1451 行 `w=19181 busy=18949 idle=238`（和=19187，差 -6）。与报告 §2.2 表格一致。 |
+| 5 | 计数器写入点/线程归属（[0][5] EE、[4][6] worker、[3] 生产者、[2] GS fence） | PASS | 全树 grep：`g_waitTicks[6]` 仅 `ps2_memory.cpp:984`；`[4]` 仅 1033/1042；`[1]` 1233/1253；`[0]/[5]` 1328-1329（sync_lag）与 1435-1436（fence）；`[3]` `ps2_gif_arbiter.cpp:286/607`；`[2]` `ps2_gif_arbiter.cpp:437`。`t_onVif1Worker` 在 worker 启动置位（956），fence（1425）与 sync_lag（1310）均在 worker 线程早退，worker 不会把自身等待重复计入 EE 的 [0]。 |
+| 6 | B4WaitBaseline 构造时机（首次 EE fence、早退之后、magic static 线程安全） | PASS（含 1 条非阻塞假设） | 基线在 `ps2_memory.cpp:1460-1482`，位于 `if (!vif1AsyncEnabled() || t_onVif1Worker) return;`（1425）与 `pending` 等待块（1428-1449）之后；函数内 static 由 C++ 保证一次性线程安全初始化。worker/async 关路径不会构造。注意：构造发生在“首次 fence 的 pending 等待完成之后”，故首次 fence 自身的等待不计入首个窗口（分子与窗口起点同时排除，不破坏比值，仅首窗少计一次等待）。 |
+| 7 | 基线是否引入数据竞争 / 重复清零 g_waitTicks / 破坏 s_prev 重置语义 | PASS | `g_waitTicks` 为 `std::atomic<uint64_t>`（627），基线仅 `load` 快照（1468），从不清零；打印块仍按窗口 `cur-prev` 增量并更新 `prev`（1495-1497）。GS/front/VK 三个统计函数本就是 exchange 读后清零：`ps2_gif_arbiter.cpp:440-447`、`gs_frontend.cpp:1749`、`ps2_vk_gs_backend.cpp:52`；全树 grep 确认其消费者仅 `ps2_memory.cpp` 打印块（1516/1522/1523）与新增基线（1470/1473/1474），提前 exchange 不影响任何执行逻辑。`s_fenceSites` 为 EE 线程静态环（1340 注释），基线清零 n/ticks（1475-1479）与打印后清零（1538）语义一致；残留 fn/cur/ra 因匹配要求 `s.n!=0`（1443）、空槽复用要求 `!s.n`（1444）而不会误匹配。 |
+| 8 | gs_frontend.cpp 本轮零改动、默认热路径 lean、无确定低风险收益 | PASS | 文件 mtime `2026-12-16 22:47:14`，早于 B4 编译（12-17 09:21）；`git diff --stat` 为 80 行（70+/10-），7 个 hunk 头均为既有 FEAT-RD/PROBE-RDP/PERF-EXTRA 标记（`@@ -35`、`-155`、`-1989`、`-2333`、`-6324`、`-7016`、`-7220`），无 B4-R4 标记。抽查行号全部属实：lean 默认开 `2134-2147`；build 计时 lean 跳过 `6077/6091-6092`；latch 原子门控 `7074-7075`；gw `7076`；gsskip `7077-7085`；状态/几何变化 flush `7109-7113`；reserve `7119-7120`；入队+顶点拷贝 `7122-7127`；满 512 flush `7128-7129`；SubmitRun 与 submit/draws 原子 `7153-7155`；clear `7190`；flushDeferred `7193-7197`。顶点拷贝必需（`m_vtxQueue` 后续被覆盖，SubmitRun 延迟到 flush）的推理成立。 |
+| 9 | `[prof] pixels=0` 口径结论与跨边界建议 | PASS（行号已漂移，语义成立） | 全树 grep：`g_profPrims` 仅在 `gs_cpu_backend.cpp:937` 递增，`g_profPixels` 仅在 `gs_cpu_backend.cpp:1984/2647/2924/3168/3353` 等 CPU 光栅路径递增；DX11 后端无任何递增。`[prof]` 打印当前在 `ps2_runtime.cpp:10827-10829`，exchange 在 `10819-10820`（B4 报告写的 10744-10754 是 B2 改动前的旧行号，B2 在 5214/5384 段新增约 90 行导致下移；语义结论不受影响）。§7.1 补丁明确标注“仅示意、未应用”，追加字段而非改名、不破坏 `grep prims=` 的方向正确；其 `cpuPrims` 与 `prims` 同源重复是有意标注，非缺陷。 |
+| 10 | 单 TU 编译证据真实性 | PASS（exit code 未落盘，须整树构建终验） | `_diag\r7_b4_v1.obj` 5,206,084B、`r7_b4_v1.pdb` 1,912,832B，mtime 均为 2026-12-17 09:21:33，晚于源文件 09:20:37；`r7_b4_v1_compile.log` 16B 经十六进制核对为 `ps2_memory.cpp\r\n`（cl /nologo 回显），无 warning/error 文本。编译脚本 `_diag\r7_compile_tu.ps1:62-71` 把 `$LASTEXITCODE` 打到 stdout（第 65 行）但**不写入 log 文件**；B4 报告所称 exit=0 无落盘命令输出可独立复核。obj/pdb 新鲜且源文件更早，构成编译成功的强旁证，但最终以总控整树 `cmake --build` 为准。 |
+| 11 | 是否偷偷改行为 / 越界 / 动 B1-B3 文件 | PASS | 本轮仅 `ps2_memory.cpp` 一个文件、一个统计 hunk（git diff 281 行中其余为前几轮 PERF-EE2 等）；未改 `ps2_dx11_gs_backend.cpp`、未改 gs_frontend.cpp、未动构建脚本；报告 §9 诚实声明未实跑、未跑 cmake、未 git checkout。 |
+
+### 二、阻塞项
+
+无代码级阻塞项。以下为**必须由总控实跑闭环**的验收项（B4 未实跑，不能仅凭源码判“运行期已通过”）：
+
+- **R4-复测-1（首窗数值关系）**：总控整树构建后用 `capture_game.ps1 -Tag r7_b4_wait` 跑约 90s，取**进程第一条** `[wait]` 行，期望：`vif1_fence ≤ window_ms`（允许 TSC/时钟 <5% 误差）；`vif1_worker_busy+vif1_worker_idle ≈ window_ms`（<5%）；`n` 为单窗实际等待次数（稳态约 12，不再是生命周期 24）；同窗口 `[gsq] gs_busy+gs_idle ≈ window_ms`、`[gsq2] draws/submit_ms` 为单窗增量（不再首行 432980/24095 量级）、`[fsite] waits/ms` 为单窗值。
+- **R4-复测-2（后续窗口不回归）**：第 2 条及以后 `[wait]` 保持 busy+idle≈window、fence≈busy≈backpressure 的嵌套关系；`[prof] fps`、`vsyncTick`、`kicks`、画面/操作与修复前同档（本次只动统计，若 fps 变化需排查是否为 B1/B2 同批合入所致）。
+- **R4-复测-3（整树编译）**：`cmake --build C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build --target ps2EntryRunner` 实际 exit code 与 exe 时间戳回传；单 TU 的 exit=0 仅为旁证。
+- 复测命令与环境：沿用任务书 §6 已知命令（`PS2X_VIF1_ASYNC=1`、默认不开 DMA1 copier）；日志路径回传后由 C1 复审。
+
+### 三、非阻塞建议（不影响本轮 PASS）
+
+- **N4-1（`[tl]` 首窗同样是生命周期口径）**：`g_tlJobs/g_tlFences/...` 在 `ps2_memory.cpp:1504-1510` 也是 exchange 读后清零，基线未快照它们；若 `PS2X_TL=1`（默认关，`ps2_memory.cpp:866`），首条 `[tl]` 仍会混入启动累计。当前默认关闭、影响为零；若总控要在首窗使用 `[tl]`，建议在 `B4WaitBaseline` 构造里一并 exchange 一次（需同时确认 `g_tlOn` 时这些计数器的初始化顺序）。
+- **N4-2（多 EE 线程假设）**：基线构造对 `s_fenceSites` 的清零（1475-1479）与另一 EE 线程在 1438-1448 的写入之间无额外同步；当前工程 EE 客逻辑单线程（调用点 `ps2_runtime.cpp:9065`、`ps2_memory.cpp:1717/2736/4436/4599/4811/4969/4986/5002` 均为 EE 路径），报告 §2.3/§9 已披露。若未来出现多宿主 EE 线程并发调用 fence，需加锁或改为 thread_local 环。
+- **N4-3（报告行号漂移）**：`[prof]` 打印当前为 `ps2_runtime.cpp:10827-10829`（exchange 10819-10820），fence 调用点 `ps2_runtime.cpp:9065`（报告写 8990）。B2 合入后建议 B4 报告下次引用时刷新行号；结论本身不变。
+- **N4-4（编译 exit 落盘）**：建议 `r7_compile_tu.ps1` 把 `exit=$code` 追加写入 `*_compile.log`（当前只写 stdout），便于 Critic 离线复核；属工具改进，不影响本次代码。
+
+---
+
+## 战区 B5 — Verdict: PASS（脚本与两处改动静态成立、默认路径不变；SKIP_VK 与脚本进程清理须总控实跑）
+
+审查对象：`_diag\r7_b5_report.md`、`_diag\r7_ab_run.ps1`；改动 `ps2xRuntime/src/main.cpp`、`ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp`（工作区 diff 另含前几轮 DX11 上传/present 等 hunk，已按 B5 标记区分）。
+
+### 一、审查清单与逐条结论
+
+| # | 审查项 | 结论 | 证据 |
+|---|---|---|---|
+| 1 | 脚本只 Stop 自己启动的 PID、已有 runner 时报错退出且不杀进程 | PASS | `r7_ab_run.ps1:73-78` 启动前 `Get-Process ps2EntryRunner`，存在即 `throw`（非零退出、无任何 Stop）；启动用 `Start-Process -PassThru`（171-178），停止仅 `Stop-Process -Id $ownPid`（204），兜底 `taskkill /PID $ownPid /T /F`（208），PID 来自本次 `$process.Id`（180）。`-NoStop` 时不停止（200）。 |
+| 2 | `-EnvOverride` 后置覆盖、`$null` 删除；不改 capture_game.ps1 默认 | PASS | 基线 env 先写入当前进程（100-102），override 后应用（109-123），`$null` 走 `Remove-Item`（112-115）。基线 10 个键与 `capture_game.ps1` 逐一比对一致（FRONTEND/GS_DX11/DX11/GS_ASYNC/VIF1_ASYNC/EEDC/ISO/DEFAULT_BOOT_ELF/SDL_RD/VK_ICD + vulkan PATH）。`capture_game.ps1` mtime 2026-12-16 17:45:54（本轮之前），未被修改；其 `Stop-Process -Id $process.Id` 行为也未动。 |
+| 3 | summary 字段真实、路径/产物存在 | PASS | `summary` 237-262 行所有字段均由实测变量计算：`Pid/ExeTimestampUtc/ExeSha256`（233-235）、`DurationMs`（223）、`ExitCode`（196/218，被杀时取不到则 null 并 try/catch）、`NaturalExit/StoppedByScript`（195/205）、`OutBytes/ErrBytes`（228-231，退出后等 150ms 再取）。exe/ELF/ISO/VK ICD 四个路径 `Test-Path` 均为 True（2026-12-17 复核）。Tag 正则防路径穿越（50-52）。ParseFile 日志 `r7_b5_script_parse.log` 42B：`PARSE OK: no syntax errors (10011 bytes)`，与脚本 10011B 一致。 |
+| 4 | main.cpp 选项首参修复正确、标准位置参数行为不变 | PASS | diff 仅一个 hunk `@@ -205,10 +205,26 @@`（`_diag\r7_critic_b5_main.diff`）：旧逻辑 `argc>=2 && argv[1]` 直接返回；新逻辑从 i=1 扫描，空串跳过、`--iso` 消费其值（`++i`）、其余 `-` 选项跳过、返回首个位置参数，无位置参数则落到原 `PS2X_DEFAULT_BOOT_ELF` 分支。已核对 main.cpp 唯一带值选项就是 `--iso`（`main.cpp:317-328`，其余仅布尔/`.iso` 后缀），不存在“其它带值选项被误当 ELF”的遗漏。标准 `ps2EntryRunner.exe SCAJ_201.44` 首参不以 `-` 开头，返回分支与旧代码等价。 |
+| 5 | SKIP_VK 开关默认关闭、三条件门控、默认路径逐字节保持 | PASS | `sdlVulkanInitSkipped()` 静态缓存且要求 `PS2X_DX11=1 && PS2X_GS_DX11=1 && PS2X_DX11_SKIP_VK=1`（`ps2_sdl_platform.cpp:292-303`）。未设/设 0 时：init 走原 `InitVulkan` 失败即 shutdown+return false（1804-1813）；`ps2xSdlActive()` 为 `active && window && (device!=NULL || vkSkipped)`（1842-1843），`vkSkipped=false` 时与原条件等价；upload 条件 `!skipStagingCopy && !vkSkipped`（2475）在 DX11 已 active 时本就 `skipStagingCopy=true`，无额外变化；present 仅在 DX11 提交失败后、VK 回退之前插入 `vkSkipped` 早退（2623-2641），成功路径在 2621 已 return；shutdown 清标志（3246）。结构体字段（123）与 reset（208）齐备。 |
+| 6 | 跳过模式无 null VK 解引用的静态风险 | PASS（须实跑确认） | `ps2xSdlPresent` 在 DX11 分支前（2577-2591）只有 active 检查与探针日志，无 VK 调用；DX11 成功即 return（2621），失败且 skipped 时直接 return（2640），不进入 2665 起的 VK staging 回退。VK 资源销毁有 null 判空（报告引 3106/3143/3149，未逐行复核，属 shutdown 路径）。RD/FSR/ImGui 等依赖 VK 的功能在跳过模式不可用，报告 §3.2 已明确告知，且基线 `PS2X_SDL_RD=0`、未开 FSR/调试 UI。 |
+| 7 | 编译证据 | PASS（exit 未落盘，整树构建终验） | `r7_b5_main.obj` 3,850,106B/`r7_b5_main.pdb` 1,568,768B，mtime 09:21:19 晚于 main.cpp 09:16:03；日志 17B=`unity_0_cxx.cxx`。已核实该 unity TU（`build\PS2Recomp\ps2xRuntime\CMakeFiles\ps2EntryRunner.dir\Unity\unity_0_cxx.cxx`）确实 `#include ".../src/main.cpp"`（另一 `recomp_source.dir` 的 unity 不含 main，未被误用）；专用 `/Y-` 脚本 `r7_b5_compile_nopch.ps1:47` 确实把 `/Yu` 替换为 `/Y-`。`r7_b5_sdl2.obj` 4,844,098B/`r7_b5_sdl2.pdb` 1,847,296B，09:22:26 晚于源 09:21:39；日志 22B=`ps2_sdl_platform.cpp`。两份日志均无 warning/error，但 exit code 只在脚本 stdout、未写入 log（同 B4 N4-4）。 |
+| 8 | 扫描范围/计数与“每条有证据” | PASS（M3 定级略激进，见 N5-4） | 独立复核文件数：runtime 89 cpp/54 h、IOP 26 cpp/25 h，与报告 §1 一致。M1/M2 已修且行号属实；M3 `LibC.cpp:327`（`::strcpy`）/`:448`（`::strcat`）无长度边界，函数区间 317-340/438-460 属实；L1/L5/L6/L8 均给了具体行号与“为何非缺陷”的推理，非单纯“可能”。SPU2 未改且给了函数级理由。 |
+| 9 | 越界/默认行为/脚本误杀 | PASS | B5 可写范围内仅 main.cpp、ps2_sdl_platform.cpp、r7_ab_run.ps1 及 `_diag\r7_b5_*`；未改 capture_game.ps1、未改 SPU2、未改 build/。默认（不设 SKIP_VK、标准位置参数）行为不变；未新增线程/亲和性/默认提权（`PS2X_SCHED` 默认关，报告 §6.1 与 `ps2_runtime.cpp:9216-9240` 等一致，行号因 B2 合入可能再漂移）。 |
+
+### 二、阻塞项
+
+无代码级阻塞。以下须总控串行实跑闭环（B5 未实跑，不能宣称运行期通过）：
+
+- **R5-复测-1（脚本与基线）**：用 `r7_ab_run.ps1 -Tag r7_b5_base -Seconds 90`（不设 SKIP_VK）跑一次，核对：`r7_r7_b5_base_summary.json` 的 `Pid/ExitCode/NaturalExit/StoppedByScript/DurationMs/OutBytes/ErrBytes/ExeSha256/EffectiveEnv` 真实；到时进程被清理、无残留 `ps2EntryRunner.exe`；日志中 `[prof] fps`、`[dx11]`、`[wait]` 与 capture 基线同档（排除 B1/B2 同批改动影响）。
+- **R5-复测-2（SKIP_VK 实验路径）**：`-EnvOverride @{ PS2X_DX11_SKIP_VK='1' }` 跑 90s：启动日志出现一次 `[sdl] Vulkan init skipped...`；无 VK null 解引用/崩溃；DX11 present 正常、音频/输入可用；若 DX11 失败应只出现节流的 `[sdl-present] ... frame dropped` 且不进 VK 回退。对比内存/线程数（任务书 R4）。
+- **R5-复测-3（互斥）**：先启动一个 runner（或手动占用进程名），再跑脚本，期望非零退出、**不杀**已有 PID；`-DryRun` 同样应被互斥拦截（脚本 73 行在 DryRun 分支之前）。
+- **R5-复测-4（整树构建）**：总控 `cmake --build ... --target ps2EntryRunner` 实际 exit code 与 exe 时间戳；单 TU 编译不代表链接通过（main 走 unity、sdl 独立 TU）。
+
+### 三、非阻塞建议
+
+- **N5-1（父进程环境污染）**：脚本只对基线 10 键做 Set、对 override 键做覆盖，未清理父 shell 里遗留的其它 `PS2X_*`（如上次 A/B 的 `PS2X_DX11_BATCH`），且 `EffectiveEnv` 只快照基线+override 键（126-133），泄漏变量不会进 summary。建议启动前清除已知 `PS2X_*` 键或在 summary 记录全部 `PS2X_*` 环境，保证 A/B 可复现。
+- **N5-2（DryRun 留文件）**：`-DryRun` 也会写 `r7_<tag>_summary.json`（162），报告 §7.2 称“临时 summary 已删除”是 B5 手工删除，脚本本身不删；建议 DryRun 不写盘或自动清理。
+- **N5-3（-NoStop 残留）**：`-NoStop` 会留下游戏进程，报告已披露；建议 summary 里显式给清理命令（`Stop-Process -Id <Pid>`）。
+- **N5-4（M3 定级）**：guest `strcpy/strcat`（`LibC.cpp:327/448`）确无 host 侧长度参数，但是否可越界写取决于 guest 源串是否保证 NUL 与 RDRAM 映射/分配余量；报告定为“中”并跨边界未改是稳妥的。建议 Kernel/Stubs owner 用 `strnlen`+RAM 区间或在 `getMemPtr` 保证可写长度，B5 不越界正确。
+- **N5-5（行号漂移）**：B2 合入后 `ps2_runtime.cpp` 5214/5384 段新增约 90 行，其后行号（如 `[prof]`、`PS2X_SCHED`）整体下移；报告 §9.3 已声明，引用以函数名为准。
+
+---
+
+## 战区 B2 — Verdict: PASS（入口切分/表索引/COP1 解码静态全部成立；recomp_source 链接与实跑须总控给证据）
+
+审查对象：`_diag\r7_b2_report.md`；`tools/hidden_entries_asia.txt`、`recomp_source/register_functions.cpp`、`recomp_source/sub_00497100_0x497100.cpp`、`PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp`。
+
+### 一、审查清单与逐条结论
+
+| # | 审查项 | 结论 | 证据 |
+|---|---|---|---|
+| 1 | ELF 指令边界：4 个合法入口、其余为延迟槽/函数体中部 | PASS | 我用独立 Python 按 program header 做 vaddr→offset 读取 `SCAJ_201.44`，与 B2 产物 `r7_b2_elf_check.out.txt:22-81` 完全一致：0x49711c=`03e00008` jr（前一条 0x497114 J、0x497118 为其延迟槽）；0x497124/2c/38 均为“前一 jr+延迟槽”之后的新边界；0x497120/28/34/50 是 jr 的延迟槽（`46006006/460c6002/460c601d/46010002`），0x497144/48 位于 0x497138 入口体内（sub/lwc1，且依赖 0x49713c/40 的 lui/addiu 置 `$t7`），不能单独注册。 |
+| 2 | slot=(pc-0x100000)/4 与既有条目自洽；新槽原本为空、无覆盖/重复 | PASS | 独立计算 0x49711c/24/2c/38 → 941127/941129/941131/941134（报告 §3 表格中 0x497134→941133、0x497144→941137、0x497148→941138、0x497150→941140 亦正确）。锚点 `register_functions.cpp:262665` `[941120]=sub_00497100`（0x497100）、`:262666` `[941141]=sub_00497154`（0x497154，**不同函数**，B2 未误并）。备份 `r7_b2_backup\register_functions.cpp` 中 4 槽均 absent；当前文件每槽仅 1 次赋值（grep 计数=1）。 |
+| 3 | 备份对比只增不删；hidden 地址文件追加正确 | PASS | `Compare-Object`：register **+4/-0**（即 425153-425156 四行，行号精确）；sub **+12/-0**（switch 7 行 + 4 label + 闭合括号，对应 22-28 与 57/78/99/123）。`hidden_entries_asia.txt` 原 6 个地址与注释保留，末尾追加 R7-B2 注释 + 4 地址（文件 mtime 09:16:29）。`tools/fix_hidden_entries.py` mtime 12-16 11:23，本轮未改。 |
+| 4 | switch/goto 不破坏 0x497100 正常入口；无跨初始化作用域 | PASS | `sub_00497100_0x497100.cpp:22-28` switch 在函数体顶部，`default: break` 后第 29 行照常 `ctx->pc=0x497100` 走原 prologue；正常路径在 55 行 `sub_00368360...; return;` 结束，56 行起的 label 不可由正常顺序落入。4 个 label 均在函数体外层作用域、位于各自 `{ const uint32_t jumpTarget ... }` 块（60-76/81-97/105-121/141-157）**之前**，goto 不跳入带初始化变量的块，C++ 作用域合法（clang 编译通过旁证）。 |
+| 5 | 入口语义（延迟槽/ACC/常量地址）与 ELF 一致 | PASS | label_49711c：mov.s 延迟槽（66）后 jr；label_497124：mul.s 延迟槽（87）；label_49712c：先 `FPU_SET_ACC(ADD_S(f12,f12))`（102），jr 延迟槽 msub.s=`f_acc - f12*f12`（111），与 0x49712c/30/34 编码 `460c6018/03e00008/460c601d` 一致；label_497138：mul f1（126）→lui/addiu 解析 `$t7=0x67DB58`（129/132）→sub（135）→`FAST_READ32(0x67DB58)` 位拷贝（138）→jr 延迟 mul（147）。`FPU_*` 宏在 `ps2_runtime_macros.h:1091-1100` 定义，`FPU_MOV_S` 为 float 位等价拷贝、`FPU_SET_ACC` 写 `ctx->f_acc`，与生成代码用法一致。 |
+| 6 | COP1 位域解码与 MIPS 规范、插入位置、无重复 case | PASS | 解码在 `ps2_runtime.cpp:5323-5331`：rs=25-21、rt=20-16、rd=15-11、shamt=10-6、funct=5-0、imm 符号扩展。COP1 分支在**主操作码** `switch(i_op)`（5374，SPECIAL 块 5333-5371 已闭合）内：`fmt=i_rs`、`ft=i_rt`、`fs=i_rd`、`fd=i_shamt`（5389-5392）；`fmt!=16` 走原 `reportUnimplementedInterp`（5393-5399）；funct 0x00-07 与 0x18/19/1A/1C/1D 语义正确（adda/suba/mula 写 ACC；madd/msub 用 ACC 且不回写 ACC，与生成代码 102/111 一致）。全文件 `case 0x11` 仅 5388 一处，`0x31/0x39` 各一处（5430/5439），无重复 case。LWC1/SWC1 用 `readGPR32(i_rs)+i_signImm32` 与 `ctx->f[i_rt]`，地址经 `read32/write32`（5266-5283，`rdram+(a&PS2_RAM_MASK)`），与既有 LW/SW 同口径。 |
+| 7 | summary 低频、不按指令刷屏 | PASS（1 条非阻塞口径） | 计数 `s_interpCount` 在函数入口（5213/5225），summary 每 1000 次在 5232-5239 打印一次（cop1/fpuLdSt），非每条指令；入口日志仍受 `newTarget || <=20 || %1000` 门控。 |
+| 8 | 编译证据 | PASS（exit 未落盘；recomp_source 链接由总控整树构建终验） | `r7_b2_v1.obj` 18,297,598B/`r7_b2_v1.pdb` 4,075,520B，09:22:55-56，晚于 ps2_runtime.cpp 09:20:25；log 17B=`ps2_runtime.cpp\r\n` 无 error/warning。exit code 未写入日志（同 B4 N4-4）。register_functions.cpp/sub 文件属 recomp_source，其 clang 编译与链接由总控首轮整合构建完成（总控口头称 unity_105+unity_0+link exit=0、59.5s），**但 C1 未见到构建日志路径**，须总控回传日志与 exe 时间戳。 |
+| 9 | 越界/偷偷改其它逻辑 | PASS | ps2_runtime.cpp 本轮仅 3 处 R7-B2 增量（5214-5216 计数、5231-5239 summary、5384-5446 COP1/LWC1/SWC1）；git diff 中其余 hunk 为前几轮。register/sub/hidden 均为纯追加。未改 fix_hidden_entries.py、未改 SPU2/其它战区文件。 |
+
+### 二、阻塞项
+
+无静态代码阻塞。以下须总控实跑/补证：
+
+- **R2-复测-1（构建证据）**：回传本轮整合构建日志（clang 库 unity_105/unity_0 + 链接）的实际 exit code、`ps2EntryRunner.exe` 时间戳/大小；确认 register_functions.cpp 与 sub_00497100 均参与编译且无 warning/error（尤其 goto 跨作用域、`ctx->f_acc` 类型）。
+- **R2-复测-2（4 入口命中、无 fallback）**：r7 验证档实跑后，日志中**不应再出现** `pc=0x0049711c/24/2c/38` 的 `[guest-fallback-interp] entry` 与 8 条 UNIMPLEMENTED（0x497120/28/2c/34/38/44/48/50）；若仍出现，说明函数表分发未按预期置 `ctx->pc` 或槽位未生效，需回传完整调用栈/日志。
+- **R2-复测-3（行为正确）**：对比 r7_base 与 r7 验证档的画面/操作/音效（该组 FPU 序列疑似影响某角色/特效计算），确认无花屏/数值异常/崩溃；`[guest-fallback-interp] summary` 的 `cop1=`/`fpuLdSt=` 为非负且与实际命中一致（COP1 兜底路径只在其它隐藏 PC 触发时增长）。
+- **R2-复测-4（正常入口不回归）**：0x497100 正常调用路径（prologue→j 0x368360）行为与基线一致；switch default 分支不改变 pc。
+
+### 三、非阻塞建议
+
+- **N2-1（计数口径）**：5225 行 `if (newTarget || ++s_interpCount<=20 || ...)` 因短路，`newTarget=true` 时不自增；summary 的“每 1000 次”实际是“每 1000 次非首次目标调用”。仅影响日志措辞，不影响功能；若要严格按调用次数，可把 `++s_interpCount` 移到条件外。
+- **N2-2（LWC1/SWC1 地址空间）**：`read32/write32` 仅做 `PS2_RAM_MASK`，不支持 IO/uncached 段；与既有 LW/SW 同限制，当前日志无此类访问。若未来 fallback 命中 IO 地址的 LWC1，需另走 MMIO 分发。
+- **N2-3（COP1 未实现格式）**：`fmt!=16` 与未实现 funct 仍走 UNIMPLEMENTED 日志（安全、不写脏状态）；报告已如实声明未实现转换类指令（0x08-0x0F）。
+- **N2-4（报告行号）**：ps2_runtime.cpp 经 B2 自身插入后，报告引用的 5214/5231/5384 等与现状一致（本轮已核）；后续 B1 若再改同文件需刷新。
+
+---
+
+## 战区 B1 — Verdict: FAIL（1 个阻塞：RUNBATCH 的 slotCb 用法违反 D3D11 规则，多批 flush 会静默画错槽位；默认关闭的观测/SKIP_EMPTY/DYNAMIC 静态通过，r7_base 已实跑确认观测字段）
+
+审查对象：`_diag\r7_b1_report.md`；唯一改动 `ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`（2567 行/107458B，mtime 09:27:18；该文件为未跟踪文件，`git diff` 为空，改前 2064 行无 VCS 备份可核，属已知限制）。
+
+### 一、阻塞项（必须修复后才能做 RUNBATCH A/B）
+
+- **B1-B1（致命，RUNBATCH 快路径运行期必错）：slotCb 建成 `D3D11_USAGE_DEFAULT`，却用 `Map(WRITE_DISCARD)` 更新。**
+  - 证据：创建 `ps2_dx11_gs_backend.cpp:1209-1219`（`cbd.Usage = D3D11_USAGE_DEFAULT`，`BindFlags=CONSTANT_BUFFER`，初值 0）；更新 `updateSlotBase()` `:2156-2166` 对同一 buffer 调 `Map(..., D3D11_MAP_WRITE_DISCARD, ...)`，且**仅在 SUCCEEDED 时 memcpy/Unmap，失败被静默吞掉（无日志）**。
+  - D3D11 规则：`D3D11_MAP_WRITE_DISCARD` 仅对 `D3D11_USAGE_DYNAMIC` 资源合法；DEFAULT 常量缓冲 Map 必返回 `E_INVALIDARG`。因此 run 模式下 `flushPending`（`:2224-2230`）每次 `updateSlotBase(batchFirst_)` 都失败，cbuffer 永远停在初值 0。
+  - 后果：run 内第一次 flush 的 `batchFirst_=0` 恰好正确；一旦发生 overlap/full/失败后的第二次及以后 flush（本游戏 overlap 极多，旧日志 ovl≈98 万），着色器 `(iid+g_slotBase)*80`（VS `:280`、PS `:946`）仍从槽 0 取数，**画错图元/花屏**。这不是“性能未验证”，而是功能正确性缺陷。
+  - 报告 §5.1 自称“cbuffer 16 字节、b0 无冲突”“D3D11 规则……”只核对了绑定冲突与 primsBuf，漏掉 slotCb 自身的 Usage/Map 一致性；且 §7.4 计划用 `PS2X_GS_COMPARE=1` 验证 run 快路径，但 COMPARE 下 `SubmitRun` 在 `:1426` 因 `ref_!=nullptr` 自动回退逐图元，**COMPARE 永远不会执行到该快路径**，不能靠它发现此 bug。
+  - 修复方向（只读建议，不改源码）：二选一——① slotCb 改为 `D3D11_USAGE_DYNAMIC + D3D11_CPU_ACCESS_WRITE`，保留 Map DISCARD（常量缓冲标准做法，16B 满足 16B 对齐）；② 保持 DEFAULT，改用 `UpdateSubresource`（与 primsBuf 旧路径 `:2249-2250` 同式）。修复后应在 run 模式下加一次“Map 失败即显式报错/回退逐图元”的保护，避免再次静默。
+  - 复测要求：总控在 `PS2X_DX11_RUNBATCH=1`（**不带 COMPARE**，因 COMPARE 会回退）跑战斗段，截图/VRAM 导出与基线逐帧比对；并确认日志出现 `runCalls>0`、`runPrims>0` 且无花屏；多批 flush 时 `g_slotBase` 实际生效（可临时加计数或用 PIX/调试层确认 Map 成功）。
+
+### 二、其余审查清单（静态通过项）
+
+| # | 审查项 | 结论 | 证据 |
+|---|---|---|---|
+| 1 | 编译证据 | PASS（exit 未落盘；整树链接已由总控完成） | `r7_b1_v2.obj` 1,509,230B/`r7_b1_v2.pdb` 749,568B，09:27:49 晚于源 09:27:18；log 25B=`ps2_dx11_gs_backend.cpp\r\n` 无 error/warning。首次 `r7_b1_v1_compile.log` 4272B 真实保留 C2660/C2065/C2737 等错误，B1 报告 §6 如实记录修复。总控整树构建成功（exe 173,118,976B，09:46:15，SHA256 `067A1C32…B824C5`，与 r7_base_summary 一致）。 |
+| 2 | HLSL cbuffer 无 b0/b1 冲突；SV_InstanceID 语义；Draw 参数 | PASS | 全文件仅 VS `:266`、PS `:299` 两处 `register(b0)`，无其它 cbuffer；`SetConstantBuffers` 仅 `:2136/2144` 绑定 slotCb。`SV_InstanceID` 每次 Draw 从 0 开始、不含 StartInstanceLocation，故用 cbuffer 基址的判断正确；`DrawInstanced(4,count,0,0)`（`:2259`）顶点数 4（TRIANGLESTRIP）、实例数 count，参数正确。 |
+| 3 | slot/stride/上传字节 | PASS | `kRunMaxPrims=512`（`:115`）、`kPrimStride=80`（`:139` 附近枚举/HLSL `:268`）；`runSlots_[512*80]`（`:2480`）；phase1 写 `runSlots_[i*80]`（`:1481`）；上传 `count*80*4`（`:1507`），与 320B/槽一致；`runInfo_[512]`（`:2481`）。 |
+| 4 | 锁/递归死锁 | PASS | `SubmitRun` 整 run 持 `m_`（`:1422`）；`submitOneLocked` 自身**不加锁**（`:1369`，由 `Submit` 在 `:1362` 加锁后调用），run 回退循环 `:1447/1465/1501` 不构成递归加锁；`cpuDraw`（`:1833-1849`）也不加锁，内部 `flushPending/pullGpu/cpu_->Submit` 均在调用者锁内；`ref_->Submit`（`:1371`）为独立 CPU 后端，无回调本类，未见死锁路径。 |
+| 5 | batchFirst_ 维护 / flush 覆盖 | PASS（除 B1-B1 的更新失败外） | 新批首槽在 `accumulateRunSlot:2397-2398`（batchPending 归零后）设置；overlap/full 触发 flush 后由同一条件重置；legacy 路径 `:2321` 固定 0；run 入口 `:1521` 清零。所有 GPU 提交都经 `flushPending`（run 分支 `:2224` 调 updateSlotBase，legacy 分支 `:2231-2252` 上传）。 |
+| 6 | bbox 不相交才合批约束未被破坏 | PASS | `bboxOverlapsBatch`（`:2183-2194`）仍为两两相交判定；`gpuDraw:2313-2319` 与 `accumulateRunSlot:2390-2396` 均在 overlap/full 时 flush；未引入“同 Draw 内重叠像素并行”的 UAV 原子合批（方案 3 明确未做，符合 HD4400 无 ROV 约束）。 |
+| 7 | runBegin 一次 / CLUT 副作用 / 失败图元回读时 runSlots 有效性 | PASS（含 1 条非阻塞） | run 快路径 `runBegin` 仅在 `:1453` 调一次；其 CLUT 上传前会 `flushPending`（`:2100`），与逐图元路径一致；phase2 失败图元先 `flushPending(2)`（`:1532`）再 `cpuDraw`（`:1542`），此时本批已绘制、runSlots_ 不被覆盖（整 run 只上传一次），pullGpu 读的是已提交 VRAM，顺序正确。非阻塞：`runMode_` 在 `:1519` 置 true、`:1549` 复位，无 RAII 守卫，若 phase2 抛异常会残留 true（D3D 调用通常不抛，但 vector/分配可能），建议用作用域守卫。 |
+| 8 | SKIP_EMPTY 四分支零像素证明（DX11+CPU 双侧） | PASS（默认关，仍须 COMPARE 终验） | DX11 四分支与 failWhy：sprite 全在外 `:1953-1957`、clamp 后空 `:1962-1966`、tri denom `:2021-2025`、tri clamp 后空 `:2030-2034`，均在 memcpy 槽位前 return false；`gpuDraw` 失败先 `flushPending` 再 `noteFillFail` 后 return 9（`:2301-2305`），故 reason=9 时 `lastFillWhy_∈1..4`，`1u<<(why-1)` 无移位越界。CPU 侧同条件核实：sprite `gs_cpu_backend.cpp:2553-2555`（像素循环前 return）、tri denom `:4171-4173`、clamp `:4166-4169` + 空区间 for 零次（`:4195`）。跳过 `cpu_->Submit` 少计 `g_profPrims/probe/epoch` 属诊断口径（报告 §4 已披露），不影响 VRAM；但**纹理 epoch/缓存是否有跨图元消费者**仍建议 COMPARE 实跑确认（默认关，风险可控）。 |
+| 9 | DYNAMIC_RING 用法 | PASS | primsBuf 在 `dynamicPrims` 时为 `DYNAMIC+CPU_ACCESS_WRITE`（`:1200-1203`）；legacy flush `:2234-2246` 与 run 上传 `:2367-2376` 均 Map WRITE_DISCARD，未对 DYNAMIC 资源用 UpdateSubresource；DEFAULT 模式才用 UpdateSubresource（`:2249-2250/2379-2380`）。 |
+| 10 | 析构 dumpStats 设备释放后安全；TSC 单位 | PASS | `dumpStats:2493-2560` 只读计数器/`__rdtsc`/`ps2xSafeLog`，无 D3D 调用，析构 try/catch（`:1309`）；TSC 校准 `:1234-1249`（QPC+Sleep15ms），ms=ticks*1000/tscHz、rate=区间 ticks 差折算 ms/s，单位正确。 |
+| 11 | 运行期观测（r7_base 90s 实跑） | PASS | `r7_base_err.log` 末两条 `[dx11]`（presents=20/30）含 `avgBatch/cycMs/cycRate/fb9out..bbox/pushSkip/bindSkip/runCalls/dynMap`；默认全关时 `runCalls=0 dynMap=0 skipEmpty=0 fb9=0`，`cycRate` 首区间为 0、第二区间非零（符合“首行建基线”）。无崩溃。 |
+
+### 三、非阻塞建议
+
+- **N1-1**：`SubmitRun` 用 RAII 守卫复位 `runMode_`，避免异常路径污染后续 legacy flush。
+- **N1-2**：`PS2X_DX11_SKIP_EMPTY` 跳过 CPU 提交时，建议在 COMPARE 之外额外确认 `t_texelEpoch`/纹理缓存与 `[stall:diag]`/kicks 无依赖（报告 §4 已列探针，未证明全部消费者）。
+- **N1-3**：`r7_b1_v2_compile.log` 仅源文件名，exit code 未落盘（同 B4 N4-4）；整树构建已由总控完成，建议后续脚本统一写 exit。
+- **N1-4**：本文件未跟踪、无改前备份，“2064→2567 行/+503”无法用 VCS 复核；建议总控对这类新文件纳入 git 或留快照。
+
+---
+
+## 战区 B3 — Verdict: PASS（诊断门控只写死诊断数组，默认零行为差异；auto/replay 语义正确）
+
+审查对象：`_diag\r7_b3_report.md`；`PS2Recomp/ps2xRuntime/src/lib/vu/vu1_func.inc`（git diff 21+/1-，2 个 hunk；报告称“3 处 hunk”为逻辑改动数，git 实际 2 个 `@@`，不影响结论）。
+
+| # | 审查项 | 结论 | 证据 |
+|---|---|---|---|
+| 1 | 只改诊断写入，不动 VU 语义 | PASS | 唯一执行点 `vu1_func.inc:5389` 由无条件写改为 `if(seqTraceOn && t_seqN<64u)`；`h` 仍在 `:5377-5388` 正常计算并供 imgMask/vx/hprof 使用，门控仅包裹 `t_seq` 存储。未触碰浮点、handler 分派、undo log、MAC/status、fallback 计数。 |
+| 2 | t_seq 唯一消费端在 replay 内，默认关闭零差异 | PASS | 全树 grep：`traceSeqLen/traceSeq` 仅 `ps2_vu1_core.cpp:5117-5118` 引用，外层 `if(vu1func::replayFuncOn())`（`:5111`）；`replayFuncOn()` 仅 `PS2X_VU1_REPLAY_FUNC=1` 为真（`vu1_func.inc:6305-6309`）。正常游戏无读取者，关闭写入不影响任何输出。 |
+| 3 | auto 语义：replay=1 时仍记录，避免失配报告退化 | PASS | `seqTraceActive():5334-5347`：显式 SEQTRACE=1/0 优先；未设时回退读 `PS2X_VU1_REPLAY_FUNC`，=1 返回 1。故 replay 场景 auto 自动开，记录内容（同一 `h`、上限 64、每 run `t_seqN=0` 重置于 `:5353`）与旧版一致。显式 =0 强制关是用户选择，报告已声明。 |
+| 4 | 热路径无 getenv、每 run 只缓存一次 | PASS | env 在函数内 `static const int s_mode`（`:5336-5345`）一次性读取；`seqTraceOn` 每 run 在 `:5354` 缓存，微步循环内无 getenv。 |
+| 5 | 与上一轮不重复、未改其它文件 | PASS | git diff 仅 vu1_func.inc 一个文件、21+/1-；`ps2_vu1_core.cpp/upper.cpp/vif1_interpreter.cpp` 本轮未改（其 M 状态为前几轮）。报告 §1 明确列出上一轮已做的 VIF/VU FAST 等，未重复实施。 |
+| 6 | 编译证据 | PASS（exit 未落盘；整树已链接） | `r7_b3_v1.obj` 9,804,272B/`r7_b3_v1.pdb` 3,575,808B，09:44:10-11；log 18B=`ps2_vu1_core.cpp\r\n` 无 error/warning。`vu1_func.inc` 仅由 `ps2_vu1_core.cpp:3582` 包含，单 TU 编译覆盖。整树构建成功（见 B1 行）。 |
+
+非阻塞：
+- **N3-1**：`seqTraceActive` 的 static 初始化在首次 VU run，若进程运行中才改 `PS2X_VU1_REPLAY_FUNC` 不会生效；env 本就进程启动设定，可接受。
+- **N3-2**：报告“3 个 hunk”与 git 实际 2 个 hunk 措辞不一，建议按 git `@@` 计数。
+- **复测要求（总控）**：① 长时战斗段确认 `[vfunc] fallback=0`、taken 量级与基线一致；② `PS2X_VU1_REPLAY_FUNC=1` 跑失配样本，确认 `BG ... seq=` 仍输出（auto 生效）；③ `PS2X_VU1_SEQTRACE=0` 时 seq 为空、`=1` 恢复。
+
+---
+
+## 附：首轮实跑 `r7_base`（90.5s，角色选择段）对 B2/B4/B5 的复核
+
+日志 `_diag\r7_base_err.log`（36194B）、`r7_base_summary.json`、exe SHA `067A1C32…B824C5`（09:46:15）。
+
+- **B2（初步正向，未完全闭环）**：`guest-fallback-interp` 计数=0、`UNIMPLEMENTED`=0（旧基线同路线有 37 行/8 个 UNIMPLEMENTED）。但 90s 仅到角色选择、且日志不打印“成功命中表项”，不能证明 0x49711c/24/2c/38 在本段被实际调用；需 240s 战斗段（旧 UNIMPLEMENTED 多在战斗/特效）确认仍为 0，并核对画面无异常。B2 代码级 PASS 维持。
+- **B4（尚未被运行期验证）**：本段 `[wait]`=0、`[gsq2]`=0（fence 未到 4096 checkpoint，与 B4 推导一致）。首窗口径（vif1_fence≤window、busy+idle≈window、首行不再是生命周期累计）必须等进入战斗、出现首个 `[wait]` 窗口后才能判。**要求总控 240s 战斗段回传第一条及后续 `[wait]/[gsq]/[gsq2]/[fsite]` 行。**
+- **B5（脚本进程清理/summary 已实测）**：summary 字段真实（Pid 1996、DurationMs 90460、ExitCode -1、NaturalExit=false、StoppedByScript=true、Out/ErrBytes、ExeSha256、BaselineEnv 10 键、EnvOverride={}、EffectiveEnv 含 PATH）；90s 到时脚本按自己启动的 PID 停止，无残留证据需总控再确认进程列表。capture_game.ps1 未改。B5 代码级 PASS 维持；SKIP_VK 实验路径仍未实跑（需 `PS2X_DX11_SKIP_VK=1` 专项）。
+- **B1 观测字段**：见 B1 表第 11 项，默认全关、无崩溃，cycRate 首区间为 0 属正常。
+
+---
+
+## 战区 B1 — 复审记录（第 1 轮，修复轮 1）Verdict
+
+> 触发：总控转 B1 修复轮 1（报告 `r7_b1_report.md:320-398`，源码 114256B/10:02:14，`r7_b1_v3.obj` 1,513,855B/10:02:57，`r7_b1_v3_compile.log` 25B 仅文件名、无 error/warning；**exit code 仍未落盘**）。本节只追加，不覆盖首版结论。
+
+### 一、总判定
+
+- **原阻塞 B1-B1（slotCb 用法非法）已正确修复**：slotCb 改为 `D3D11_USAGE_DYNAMIC + D3D11_CPU_ACCESS_WRITE`（`:1215-1226`），16B 对齐、初始 zero 数据合法；`updateSlotBase` 改 bool、Map 失败计数/首条 HRESULT 日志/粘性 `slotCbBroken_`（`:2224-2247`）；run 分支 flush 失败绝不 Draw、清脏页并置 `runSlotFail_/runFailFirst_`（`:2305-2322`）；入口粘性回退基类（`:1424-1430`）；phase1 上传失败整 run 逐图元重提（`:1518-1534`）；dynamic primsBuf Map 失败不 Draw（`:2326-2354`）；统计新增 `slotFail/dynMapFail/slotBroken`（格式 `:2654-2655`、实参 `:2685-2687`）。报告 F3 的六资源用法表经逐行核对**无遗漏、无错误**（tables `:1190`+IMMUTABLE `:1042`；clut `:1197` DEFAULT+Update `:2169`；prims `:1202` DEFAULT/DYNAMIC 互斥；slotCb `:1215`；vram `:1152` DEFAULT UAV，Update 前 `unbindGpuState()` `:1822`/`:1830`；staging `:1160-1164` STAGING READ，CopyResource `:1870`+Map READ `:1872`）。
+- **但错误回退后缀有 1 个真实索引 bug（B1-R1-1）和 1 个残留 base 缺陷（B1-R1-2）**，均位于“slotCb Map 失败”这一在健康 DYNAMIC 设备上不可达（≈设备移除/重置）的路径，**不阻塞默认关闭的健康设备 RUNBATCH A/B**；但在修复（或显式接受设备移除语义）之前，**不得翻默认/合并**，且报告 F2.4“abortAt 即首个未绘制批起点、已绘制批不重放”的说法对 fill-fail 分支不成立。
+- **放行结论**：v3 二进制可做健康设备 RUNBATCH/DYNAMIC_RING 实跑 A/B（条件见第四节）；但当前磁盘 exe 为 09:56:52（v2，日志无 slotFail 字段可证），**需总控重新整合构建+链接后才能测到 v3 改动**。
+
+### 二、新发现缺陷
+
+#### B1-R1-1（中，错误回退路径漏画一批；fill-fail 分支 abort 索引错误）
+
+`SubmitRun` phase2 中，fill 失败图元分支（`:1556-1579`）先 `flushPending(2)` 刷出此前累积批；若该 flush 的 slotCb Map 失败，`flushPending` 已把 `runFailFirst_=batchFirst_`（失败批首槽，`:2317`）、`batchPending_` 清零（`:2289`）、清空 `batchColor_/batchZ_`（`:2318-2319`）并 return。但随后代码写的是：
+
+```cpp
+if (runSlotFail_) {
+    abortAt = static_cast<uint32_t>(i);   // :1564
+    break;
+}
+```
+
+此时失败批包含 `[batchFirst_, i)` 的多个 OK 图元（fill-fail 图元 i 之前可能已累积任意多个不相交图元，这正是合批常态）。后缀重提从 `i` 开始（`:1606`），**`[runFailFirst_, i)` 这批图元既没有 GPU Draw（Map 失败被跳过），也没有 CPU 回读/重提（run 模式 phase1 只填槽、不调 cpuDraw；break 发生在 `:1576` 的 cpuDraw 之前），脏页又被清空**——整批丢失。注释“which also redoes the failed batch”与代码不符：从 i 重提不会重做 i 之前的批。
+
+对照：正常累积分支（`:1580-1589`）用的是 `abortAt = runFailFirst_`，收尾 flush（`:1591-1596`）也是，唯独 fill-fail 分支用了 i。**正确写法**：fill-fail 分支失败时同样 `abortAt = runFailFirst_;`（`runFailFirst_` 必 ≤ i；空批时 flush 在 `:2283` 早退、不会置 `runSlotFail_`，故不存在“无失败批却取到陈旧值”）。修复后后缀从失败批首槽逐图元重提，i 本身也会被 `submitOneLocked` 正确走 fill-fail→cpuDraw/skip。
+
+补充：该路径在健康设备不可达（DYNAMIC+WRITE_DISCARD 的合法 Map 仅在设备移除/重置时失败），故不影响正常 A/B；但报告 F2.4“精确 legacy 后缀、无重复无遗漏”的自证在该分支上是错的，需修正报告措辞与代码。
+
+#### B1-R1-2（低-中，legacy 后缀/粘性回退不重置 g_slotBase）
+
+`updateSlotBase` 全文件仅在 run 分支 flush 调用一次（`:2310`），**没有任何地方把 b0 归零**：
+
+1. 一次 run 内若已有成功 flush（slotCb 被写成非零 base，如 12/480），随后某批 Map 失败 → `runMode_=false`（`:1597`）→ 后缀 `submitOneLocked` 走 legacy 打包槽（primsBuf 从槽 0 上传、SV_InstanceID=0..count-1），但 VS 仍绑定并读取残留的非零 `g_slotBase`（`bindGpuState` `:2198-2202`，HLSL 无条件加 base），会索引到错误槽位。
+2. `slotCbBroken_=true` 后，后续 `SubmitRun` 入口直接走基类逐图元（`:1424-1430`），但 b0 同样永不归零，整个会话的 legacy GPU 绘制都可能用旧 base。
+
+实际影响被设备移除语义大幅稀释：Map 失败基本等同设备移除，此时 Draw/Update 均为 no-op，`Present` 才 `latchDeviceRemoved()`（`:1690`）把 `dxReady_=false`，下一帧起走 CPU；移除当帧的后缀因 `gpuDraw` 仍返回 0（flush 内吞掉失败、`gpuDraw` 不感知）不会触发 `cpuDraw`，与“纯 legacy 在设备移除当帧也会丢图”的既有行为一致，并非 B1 新增的更差结果。但“粘性后 legacy 路径完全等价”的说法不成立。建议（任选其一并注释）：① slotCb Map 失败时直接 `latchDeviceRemoved()`，若 `GetDeviceRemovedReason()` 仍 S_OK（理论上的非移除失败）也对本次后缀强制 CPU（如置 `dxReady_=false` 或给 `submitOneLocked` 加 forceCpu）；② 为 legacy 路径准备一个恒 0 的独立 cbuffer 并在退出 run/粘性时绑定（DYNAMIC 资源无法用 UpdateSubresource 写，故不能靠“再 Map 一次”归零）。
+
+#### 非阻塞项
+
+- **B1-R1-3**：legacy dynamic primsBuf Map 失败（`:2333-2350`）只清 `batchColor_/batchZ_` 后 return，`gpuDraw` 仍返回 0，`submitOneLocked` 不会补 `cpuDraw`，该批在设备移除当帧丢失；与既有移除语义一致，建议至少加 `cpuDraw` 兜底或在日志中明确“本批丢弃、等 Present latch”。
+- **B1-R1-4**：run 中途失败走后缀时，`gpuPrims_` 已在 `accumulateRunSlot`（`:2532`）自增，后缀重提不回退该计数，诊断口径偏大；报告 F2 末尾已自认，仅影响统计。
+- **B1-R1-5**：`runFailFirst_` 在 fill-fail 成功路径不参与（正确），但 phase1 上传失败整 run 回退（`:1521-1534`）时 `runMode_` 尚未置 true，若上一 run 成功留下非零 b0，同样命中 B1-R1-2 的残留 base 问题（同样仅设备移除场景）。
+
+### 三、其他逐条核对（均通过）
+
+- 锁：`SubmitRun` 仅在入口早退之后取 `m_`（`:1431`）；早退路径未持锁、直接调基类，无递归加锁；`submitOneLocked/cpuDraw/flushPending/updateSlotBase` 均不重复加锁。
+- COMPARE：`ref_!=nullptr` → `needPerPrim`（`:1435`），COMPARE 下 run 快路径不执行，故 COMPARE 不能验证 RUNBATCH（报告 F5 已正确说明）；但 **SKIP_EMPTY 不受 COMPARE 回退影响**（skip 判定在 `submitOneLocked :1403-1407`，与 `ref_` 无关），SKIP_EMPTY 可且应在 COMPARE=1 下验证。
+- 槽位/stride：`kPrimStride=80`（`:110`）、`kRunMaxPrims=512`（`:115`）、`kSlotCbBytes=16`（`:116`）；phase1 写入 `runSlots_[i*80]`（`:1490`），上传 `count*80*4`（`:1516`），与 `kPrimStride*4` 一致；SRV 结构化元素 stride=4、NumElements=bytes/4（`:1045-1055`），80 uint 元素布局匹配。
+- `batchFirst_` 维护：新批在 `accumulateRunSlot :2517-2518` 置为当前 slot；flush 后 `batchPending_=0` 但保留旧值直到下一批开始，失败路径读取的正是失败批首槽；正常 run 结束后下一 run 首次 flush 会以 0 起算，连续 run 无残留问题（除 B1-R1-2 的失败后缀）。
+- bbox 合批约束：`bboxOverlapsBatch`（`:2264-2275`）与“不相交才合批”逻辑未被破坏，run 路径同样先判 overlap/full 再累积（`:2510-2516`）。
+- runBegin 一次：同 state run 内 CLUT 仅在入口 `runBegin`（`:1462`）上传一次；前端 SubmitRun 按同状态分组（首版已核），CLUT 中途变化会结束/刷新 run；后缀逐图元重提时 `runBegin` 每图元执行，CLUT 回退正确。
+- 析构：`~GSDx11Backend` 仅 `dumpStats("exit")`（`:1312-1317`），不调用任何 D3D 释放/Map；设备释放顺序由 `g_dx` 析构（`:995` 等）处理，无“设备已释放后 Map”风险。
+- TSC：`calibrateTscHz`（`:1241-1256`）QPC+Sleep15ms 校准；`cycMs=cycles*1000/tscHz`、rate 按区间 dt 换算（`:2630-2644`），单位正确；首区间 `hasLastDump_=false` 时 rate=0 属预期。
+- 编译：v3 日志 25B（仅源文件名），无 warning/error；obj 时间戳/大小与报告一致。**exit code 仍只在脚本 stdout、未落盘**，建议总控把 `$LASTEXITCODE` 写入日志。
+
+### 四、要求总控复测（B1 相关）
+
+1. **先重链**：v3 TU 10:02:57 编译后需重新链接 exe（当前 09:56:52 exe 的日志无 `slotFail` 字段，证明 long240/skipdegen 都不是 v3 二进制）。
+2. **RUNBATCH 健康 A/B（可放行）**：`PS2X_DX11_RUNBATCH=1`、**不设** `PS2X_GS_COMPARE`，同场景同输入 240s 进战斗，与默认基线同时间点截图/VRAM 逐张比对；日志要求 `runCalls>0/runPrims>0`、`slotFail=0 dynMapFail=0 slotBroken=0`、`avgBatch` 明显 >1、`cpuPrims` 不异常上涨（fb9 除外）、无错槽/花屏/闪烁。若 `slotBroken=1`，记录首个 HRESULT 并确认画面回退正确（此时 B1-R1-1/R1-2 才可能被触发，健康设备预期不可见）。
+3. **DYNAMIC_RING**：可与 RUNBATCH 叠加；该开关不被 COMPARE 回退，建议先 `PS2X_GS_COMPARE=1 PS2X_DX11_DYNAMIC_RING=1` 跑等价性，再做性能 A/B；期望 `dynMap` 增长、`dynMapFail=0`。
+4. **SKIP_EMPTY**：性能 A/B 已有初步数据（见下节），但**必须补 `PS2X_GS_COMPARE=1 PS2X_DX11_SKIP_EMPTY=4`**（COMPARE 不回退 skip）或同场景截图比对，确认退化三角形跳过后像素/VRAM 一致；再谈翻默认。
+5. B1-R1-1/R1-2 建议在翻默认前由 Builder 修复（fill-fail 改 `abortAt=runFailFirst_`；slotCb 失败时 latch/强制 CPU 或显式注释设备移除假设），并补一条可触发的失败注入（如 `PS2X_GS_FAIL_TEST` 扩展到 slotCb Map）验证后缀无漏画、无错槽。
+
+---
+
+## 附：第 2 轮实跑复核（240s 战斗段 long240 + SKIP_EMPTY A/B）
+
+日志：`_diag\r7_long240_err.log`（177,896B，10:01:16；exe 09:56:52，**v2 二进制、全默认关**）、`_diag\r7_skipdegen_err.log`（123,182B，10:05:05；`PS2X_DX11_SKIP_EMPTY=4`，同为 v2 exe）。以下数字均由 C1 独立 grep/计算，与总控通报一致。
+
+### B4：运行期口径实测成立（PASS 升级为“代码+首窗实测通过”）
+
+- 首条 `[wait] window_ms=23094 vif1_fence=7038(n=15) gs_backpressure=6947 | busy=7188 idle=15880`：fence(7038)≤window(23094)；busy+idle=23068，与 window 差 26ms（0.11%）。首窗偏大是因为前 4096 个 fence 跨越启动/菜单加载，属预期，不是生命周期累计 bug。
+- 后续窗口：15484/fence15220/busy15291+idle193=15484；19208/18931/19046+162=19208；18134/17801/17917+218=18135；末窗 16029/15787/15857+167=16024。**fence 均≤window、busy+idle≈window、idle 仅百余 ms**，B4 修复在战斗段成立。
+- `[gsq2]` 窗口 submit_ms：7165/147337 draws、14975/308763、18533/287426，末窗 15467/293818（约 52.6–64.5µs/prim，随场景波动）。
+
+### B2：战斗段仍 0 fallback，但“4 个原生入口被命中”仍无直接证据
+
+- `guest-fallback-interp`=0；`[vfunc]` 31 行全部 `fallback=0`，末行 `taken=560384`。
+- 唯一 `UNIMPLEMENTED` 是 `[cid1] UNIMPLEMENTED cmd=0x00 flags=0x0`（日志 :545，GS 命令 0/NOP 子系统），**不是 COP1/解释器未实现**，与 B2 无关；是否旧基线也有需另查，但不影响 B2 判定。
+- **缺口**：B2 的 `s_cop1Handled` 与 summary 只在 fallback 解释器内自增/每 1000 次 fallback 打印（`ps2_runtime.cpp:5214-5236`）；guest=0 时 summary 不输出，4 个注册原生函数（0x49711c/24/2c/38）也没有命中计数。因此“0 fallback”同时兼容“入口被原生函数正确命中”和“战斗段根本没调用这些入口”。建议在 4 个注册函数入口加一次性 hit 日志/原子计数（或总控提供定向调用证据），否则 B2 只能维持“静态 PASS + 无反例”，不能宣称战斗段已验证命中。
+
+### B1 默认观测（long240，v2）
+
+末行 `presents=150 gpuPrims=2631289 gpuDraws=2517428 avgBatch=1.045 cpuPrims=7374 fb9=7374 fb9degen=7374 ovl=2455613 ext=61815 cycMs{push=37222.0 upd=60310.4 bind=123.4 draw=18965.9} cycRate{push=245.8 upd=382.6 bind=0.8 draw=113.3}ms/s runCalls=0 runPrims=0 dynMap=0`。RUNBATCH/DYNAMIC 关闭符合预期；因 v2 无 slotFail 字段，v3 修复点尚未被任何实跑覆盖。
+
+### SKIP_EMPTY=4 A/B（性能正向，正确性仍待 COMPARE/截图）
+
+- 180s：`presents=140 cpuPrims=0 skipEmpty=5672 fb9=5672 fb9degen=5672`（基线同口径 cpuPrims=7374=fb9degen，即退化三角形原本全部走 cpuDraw/pullGpu）；`cycMs{push=781.9 upd=51073.7 bind=77.9 draw=17285.4}`、`cycRate{push=7.0 upd=698.4 bind=0.6 draw=215.9}`。
+- 末个 `[gsq2]` 窗口 268964 draws/submit 6971ms = **25.92µs/prim**（按窗口墙钟 7416ms 为 27.57µs）；基线末两窗 52.64/64.48µs，约为一半。`[wait]` 末窗 7416/fence7214/busy7274+idle130=7404，口径仍自洽。
+- 注意：两跑时长（240s vs 180s）、场景进度（vsyncTick 末 643）不同，绝对 cycMs/gpuPrims 不可直接比；µs/prim 也受场景复杂度影响，**需同场景同输入的配对 A/B**（r7_ab_run.ps1 已支持）。
+- 静态等价性：退化三角形零面积、不写任何 VRAM 页；cpuDraw 的额外副作用是 pullGpu 与按整 scissor 标记 hostNewer（`:1905-1910`）。前者延迟到下一次 cpuDraw/Present/Sync 仍有序（显式读回路径会 Sync+pullGpu），后者对“无像素写入”的图元属过度标记、跳过不丢数据。结论倾向安全，但**必须以 `PS2X_GS_COMPARE=1 PS2X_DX11_SKIP_EMPTY=4` 或同帧截图比对闭环**（COMPARE 不回退 skip，与 RUNBATCH 不同）。
+- 性能仍受停滞主导：`[fps] FPS:4-5 kicks=343-345`，`[stall:diag]` 200–230s 仍 Same scene、FPS3-4、Last fns `0x3b2c00 0x3b2ef8 0x3b2ce8 0x3ac9d8 0x3b14f0`，与旧基线相同。这是独立于 B1/B2 的另一根因（总控已另派调查），B1 的提交墙优化不解决逻辑停摆；建议在该根因定位前，不要把 SKIP_EMPTY 的提速外推为整体帧率提升。
+
+---
+
+===== END FILE =====

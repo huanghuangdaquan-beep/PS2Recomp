@@ -1,0 +1,437 @@
+﻿===== FILE: r11_b1r_g1-p0_report.md | Size=56134 | Hash=F654FD1984BC =====
+# 第11轮 · B1R · G1-P0 证据刷新与 G1.5 探针设计包（只读）
+
+- 代理：B1R（DX11 GS 后端战区）；阶段：G1 只读设计；时间：2026-12-18（UTC+8）。
+- 纪律：未改任何源码/CMake/配置/测试/默认开关，未编译、未运行 exe/脚本、未做 git 写操作；只写本报告文件。
+- 证据等级：【源码实证】=本步 Read 当前磁盘源码（行号+原文摘录）；【日志实证】=本步读取 `_diag` 原始日志；【规范引用】=沿用前轮 MS Learn 引用；【待验证/未证明】=未编译未实跑。
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp`。下称 `cpp` = `ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp`（5,916 行，272,023 B，SHA256 `4e68912da082ea6cfdf2364fa93645875d678de2477f849316c7ebd0855d667c`）；`present.cpp` = `ps2xRuntime\src\lib\platform\ps2_dx11_present.cpp`（769 行，30,637 B，SHA256 `b1b30bcea03d56fe3aad6d9b79fbbf3b7e14e3e55b0d1353f9cfcf0316d2afa4`）。当前 HEAD=`4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`（与第10轮 `cb0e586` 不同）。
+
+## 0. 结论速览
+
+1. `ovl≈97.1%` 的源码含义已锁定：`bboxOverlapsBatch()` 以**钳制到 scissor 的包围盒（含边界）相交**为唯一判据，相交即 `flushPending(0)`；它不看三角形真实覆盖、不看状态、不看目标、不看纹理反馈。日志恒等式 `ovl + full + ext == gpuDraws`（r9：8,615,977+0+255,666=8,871,643）证明三类 flush 计数无遗漏。
+2. r9 基线并非“默认开关”：`r9_g1_obs3_out.log:3` 记录 `skipEmptyMask=0x4 dynRing=0 runBatch=1 ... hwSurvey=1 updDiag=1`，故 `runCalls=234,752` 且 `stDiff=0` 是 **run 路径未更新 `stDiff_` 的盲区**，不是“无状态变化”；r7 冒烟为 `runBatch=0 skipEmptyMask=0x0`（`runCalls=0`，`stDiff=10484`）。G1.5 洁净基线必须冻结开关集，不得把 r7/r9 当同一配置。
+3. `avgBatch` 提升的唯一安全地基是“同一 Draw 内每个像素/VRAM 字最多被一个图元写”的现行不变量；**“无混合/只读深度”本身不足以让重叠像素合法合批**（同像素后写覆盖前写仍依赖提交序）。可行方向：像素级覆盖不交证明（三角形精确边函数/覆盖位集，且补“纹理反馈页不交”条件）、页集不交（含目标页）、跨 run 合批（消 run 尾结构性 flush，次之）；纯状态条件只能消屏障/反馈，不能消颜色重叠顺序依赖。
+4. P2（`PS2X_DX11_NULL_PS=1` ≡ `PS2X_DX11_PERF_PROBE=1`）与 P3（`PS2X_DX11_PERF_PROBE=2`）**在现有 cpp 中已实现且默认 OFF**，本包给出精确插桩点、判定表与补丁设计（补齐 `[dx11:probe]` 的 upd/draw/push/bind 窗口拆分）。P4 的 `D3D11_QUERY_TIMESTAMP` 与 `ovl` 直方图**当前源码完全不存在**（gs 目录无 `ID3D11Query|D3D11_QUERY|MapNoOverwriteOnDynamicBufferSRV` 命中），需新增默认 OFF 的 `PS2X_DX11_GPU_TS` 与 `PS2X_DX11_OVL_HIST`。
+
+## 1. 刷新 ovl / 拆批证据包
+
+### 1.1 口径数字对照（全部来自原始日志本步核对）
+
+| 口径 | r9_g1_obs3（`r9_g1_obs3_err.log:3039`） | r7_duo_fix_sync2（`r7_duo_fix_sync2_err.log:861`） |
+|---|---|---|
+| presents（=Present 调用次数，含 empty） | 270（empty=10） | 130（empty=10） |
+| 每 present 平均 | gpuPrims 34,299.4 / gpuDraws 32,857.9 / ovl 31,911.0 | gpuPrims 3,501.5 / gpuDraws 3,347.4 / ovl 3,266.2 |
+| gpuPrims | 9,260,834（= tr 9,257,432 + sp 3,402，恒等） | 455,194（tr 454,042 + sp 1,152） |
+| gpuDraws（`gpuBatches_`） | 8,871,643 | 435,164 |
+| avgBatch（打印值） | 1.044（9,260,834/8,871,643=1.0439） | 1.046（455,194/435,164=1.0460） |
+| ovl（`fOverlap_`） | 8,615,977 = 97.12% gpuDraws（93.04% gpuPrims） | 424,611 = 97.57% gpuDraws |
+| ext（`fExt_`） | 255,666 = 2.88% | 10,553 = 2.43% |
+| full（`fFull_`） | 0 | 0 |
+| runCalls / runPrims | 234,752（869.45/present）/ 9,288,486（39.57 prims/run；比 gpuPrims 多 27,652） | 0 / 0 |
+| stDiff | 0（盲区，见 §1.3④） | 10,484 |
+| cpuPrims / skipEmpty / fb9degen | 0 / 28,244 / 28,244 | 1,092 / 0 / 1,092 |
+| 源码恒等 | ovl+full+ext = 8,871,643 = gpuDraws；tr+sp = gpuPrims | ovl+full+ext = 435,164 = gpuDraws |
+
+原日志摘录（r9，`r9_g1_obs3_err.log:3039`）：
+```
+[dx11] presents=270 empty=10 gpuPrims=9260834 gpuDraws=8871643 avgBatch=1.044 cpuPrims=0 skipEmpty=28244 fb1=0 fb2=0 fb3=0 fb4=0 fb5=0 fb6=0 fb8=0 fb9=28244 fb9out=0 fb9empty=0 fb9degen=28244 fb9bbox=0 ovl=8615977 full=0 ext=255666 stDiff=0 push=4546 ppages=74744 pushSkip=17738741 binds=4674 bindSkip=8866969 unbinds=4674 cycMs{push=3270.6 upd=19649.4 bind=286.5 draw=70947.6} cycRate{push=20.9 upd=143.6 bind=2.0 draw=461.3}ms/s sp=3402 tr=9257432 area=2256024090 runCalls=234752 runPrims=9288486 dynMap=0 slotFail=0 dynMapFail=0 slotBroken=0 why=periodic
+```
+原日志摘录（r7，`r7_duo_fix_sync2_err.log:861`）：
+```
+[dx11] presents=130 empty=10 gpuPrims=455194 gpuDraws=435164 avgBatch=1.046 cpuPrims=1092 skipEmpty=0 ... fb9=1092 fb9out=0 fb9empty=0 fb9degen=1092 fb9bbox=0 ovl=424611 full=0 ext=10553 stDiff=10484 ... cycMs{push=4586.7 upd=8879.9 bind=25.4 draw=2451.3} cycRate{push=207.9 upd=412.5 bind=1.1 draw=113.8}ms/s sp=1152 tr=454042 area=372406094 runCalls=0 runPrims=0 dynMap=0 slotFail=0 dynMapFail=0 slotBroken=0 why=periodic
+```
+开关实证（`r9_g1_obs3_out.log:3`）：
+```
+[dx11] GS raster backend created (batch=on max=256 statEvery=10 skipEmptyMask=0x4 dynRing=0 runBatch=1 tscHz=3699993579) probe=0(frameDiag=0 primDiag=0 covPx=0 instSlot=0 hwRt=0 hwSurvey=1 surveyEvery=60 updDiag=1 updEvery=60)
+```
+开关实证（`r7_duo_fix_sync2_out.log:3`）：
+```
+[dx11] GS raster backend created (batch=on max=256 statEvery=10 skipEmptyMask=0x0 dynRing=0 runBatch=0 tscHz=3699993496)
+```
+注：任务书引用的旧口径 9,260,834/8,871,643 等与本步核对一致；`presents` 是 `Present()` 调用序号 `callNo = ++s_calls`（cpp:2666–2673，传入 `dumpStats` cpp:2746），`empty` 是其中无帧调用数（`s_empty`）；270 中 10 次为空呈现。
+
+### 1.2 源码定位（原文 + 行号）
+
+**(a) bbox 生成（拆批判据的输入）** — `fillPrimFields()`，cpp:3213–3373：
+- sprite：钳制矩形，cpp:3246–3249
+```
+3246  bminX = clampInt(x0, ctx.scissor.x0, ctx.scissor.x1);
+3247  bminY = clampInt(y0, ctx.scissor.y0, ctx.scissor.y1);
+3248  bmaxX = clampInt(ux1, ctx.scissor.x0, ctx.scissor.x1);
+3249  bmaxY = clampInt(uy1, ctx.scissor.y0, ctx.scissor.y1);
+```
+- 三角形：顶点最小/最大 `floor/ceil` 后钳到 scissor，cpp:3307–3314（注意 `denom` 退化判定在 3315–3320，先钳 bbox 后判退化）：
+```
+3307  int minX = static_cast<int>(std::floor(mnX));
+3308  int maxX = static_cast<int>(std::ceil(mxX));
+3309  int minY = static_cast<int>(std::floor(mnY));
+3310  int maxY = static_cast<int>(std::ceil(mxY));
+3311  minX = clampInt(minX, ctx.scissor.x0, ctx.scissor.x1);
+...
+3316  if (std::fabs(denom) < 0.001f) { failWhy = FILL_TRI_DEGEN; return false; }
+```
+- 写入槽位 cpp:3368–3371：`p[BBOX + 0..3] = bminX/bmaxX/bminY/bmaxY`。
+
+**(b) 相交判定（唯一的拆批判据）** — `bboxOverlapsBatch()`，cpp:3922–3933：
+```
+3922  bool bboxOverlapsBatch(int bx0, int bx1, int by0, int by1) const
+3923  {
+3924      for (uint32_t i = 0; i < batchPending_; ++i)
+3925      {
+3926          const int ox0 = batchBBox_[i][0], ox1 = batchBBox_[i][1];
+3927          const int oy0 = batchBBox_[i][2], oy1 = batchBBox_[i][3];
+3928          // inclusive integer pixel boxes intersect?
+3929          if (bx0 <= ox1 && ox0 <= bx1 && by0 <= oy1 && oy0 <= by1)
+3930              return true;
+3931      }
+3932      return false;
+3933  }
+```
+**两个调用点（两条路径都触发）**：
+- legacy/逐 Submit 路径 `gpuDraw()`，cpp:4214–4220：
+```
+4214  if (batchPending_ > 0)
+4215  {
+4216      if (bboxOverlapsBatch(bx0, bx1, by0, by1))
+4217          flushPending(0u);
+4218      else if (batchPending_ >= maxBatch_)
+4219          flushPending(1u);
+4220  }
+```
+- RUNBATCH 路径 `accumulateRunSlot()`，cpp:4399–4405：
+```
+4399  if (batchPending_ > 0)
+4400  {
+4401      if (bboxOverlapsBatch(bx0, bx1, by0, by1))
+4402          flushPending(0u);
+4403      else if (batchPending_ >= maxBatch_)
+4404          flushPending(1u);
+4405  }
+```
+之后新图元入槽，cpp:4429–4430 / 4249–4250：`if (batchPending_ >= maxBatch_) flushPending(1u);`。`maxBatch_` 默认 `kMaxBatchPrims=256`（cpp:168、2025–2029）。
+
+**(c) `flushPending()` 计数与 Draw 落点** — cpp:3939–4174：
+```
+3939  void flushPending(uint32_t cause = 2u) const
+3940  {
+3941      if (batchPending_ == 0)
+3942          return;
+3943      if (cause == 0u) ++fOverlap_;
+3944      else if (cause == 1u) ++fFull_;
+3945      else ++fExt_;
+```
+- 只有 `flushPending(0)` 计入 `ovl`；`full`=批次满；`ext`=其它（run 尾、fill 失败、runBegin/CLUT、宿主/VRAM 调用、Present 等）。
+- Draw 调用点 cpp:4130–4149：
+```
+4130  if (!s_noDraw && probeMode_ != 2u)
+4131  {
+...
+4139      const bool useInstancedDraw =
+4140          batchEnabled_ || (instSlotActive_ && runMode_);
+4141      if (useInstancedDraw)
+4142          c->DrawInstanced(4, count, 0, startInstanceLocation);
+4143      else
+4144          c->Draw(4, 0); // SV_VertexID indexes corner[0..3]; the second argument is not an instance count.
+4145  }
+4146  else if (probeMode_ == 2u)
+4147  {
+4148      ++probeDrawsSkipped_;
+4149  }
+```
+- 批次计数 cpp:4173：`++gpuBatches_;`（在 HW/UAV 分支之后、draw 之后，无 `dxReady` 失败早退均不会到此处）。
+- `full` 从未出现（r9/r7 均 `full=0`）：`maxBatch_=256` 远大于几乎恒为 1 的待批长度（`batchPending_`）。
+
+**(d) 计数器定义与递增点全表**
+
+| 日志字段 | 变量（声明行） | 递增点（行） | 语义/分母注意 |
+|---|---|---|---|
+| `ovl` | `fOverlap_`（cpp:4467） | cpp:3943，由 `flushPending(0u)` 触发（cpp:4217、4402） | bbox 相交 flush 次数 = 因 bbox 相交产生的 Draw 次数 |
+| `full` | `fFull_`（cpp:4467） | cpp:3944（cpp:4219、4404、4250、4430） | 批次达 `maxBatch_` flush 次数 |
+| `ext` | `fExt_`（cpp:4467） | cpp:3945（默认 cause=2 的所有 flush） | 含 run 尾 cpp:2553、run 内 fill 失败 cpp:2515、runBegin 返回非 0 cpp:4195、CLUT 变更 cpp:3403、`cpuDraw` cpp:2934、Present cpp:2679、VRAM/Transfer 各入口等 |
+| `gpuDraws` | `gpuBatches_`（cpp:4475） | cpp:4173 | 到达 Draw 阶段的批次总数；正常等于驱动 Draw 调用数；`probe=2`/`NODRAW` 时 Draw 被跳过但仍递增（cpp:4128 注释） |
+| `gpuPrims` | `gpuPrims_`（cpp:4474） | cpp:4245（gpuDraw）、cpp:4426（accumulateRunSlot） | 成功填充并入批的图元数（不含 fill 失败） |
+| `avgBatch` | 派生（cpp:5823） | `gpuPrims_/gpuBatches_` | 分母是 flush 批次，不是驱动 API 调用（异常探针模式除外） |
+| `runCalls` | `dRunCalls_`（cpp:4516） | cpp:2492 | 仅 RUNBATCH 快路径成功上传的 run 数；默认 RUNBATCH=0 恒 0 |
+| `runPrims` | `dRunPrims_`（cpp:4516） | cpp:2493（`+= count`） | 整 run 计数，含后续失败重提，故可大于 `gpuPrims` |
+| `cpuPrims` | `cpuPrims_`（cpp:4474） | cpp:2943 | 走 `cpuDraw` 回退的图元 |
+| `fb9degen` 等 | `fb9Out_/fb9Empty_/fb9Degen_/fb9Bbox_`（cpp:4514） | cpp:4264–4270 | `fillPrimFields` 失败原因分解 |
+| `skipEmpty` | `skipEmpty_`（cpp:4513） | cpp:2334、2532 | `SKIP_EMPTY` 位开启时省略的零像素回退 |
+| `stDiff` | `stDiff_`（cpp:4467） | **仅** cpp:4209–4212（gpuDraw 路径） | `accumulateRunSlot`（cpp:4395–4431）不更新 → r9 runBatch=1 下恒 0（盲区） |
+| `cycMs{...}/cycRate{...}` | `dCycPush_/dCycUpd_/dCycBind_/dCycDraw_`（cpp:4469） | flushPending cpp:4150–4154：`push=t1-t0`（pushGpu）、`upd=t2-t1`（slotCb+primsBuf 上传）、`bind=t3-t2`（bind/解绑等）、`draw=t4-t3`（仅 `Draw*` 调用）；另有 SubmitRun 整 run 上传计入 `dCycUpd_` cpp:2477 | `cycMs` 是进程累计，`cycRate` 是窗口增量/秒（cpp:5804–5822） |
+
+**(e) 打印语句** — `dumpStats()` cpp:5800–5909：
+```
+5823  const double avgBatch = gpuBatches_ ? static_cast<double>(gpuPrims_) / static_cast<double>(gpuBatches_) : 0.0;
+...
+5834  ps2xSafeLog(
+5835      "[dx11] presents=%u empty=%u gpuPrims=%llu gpuDraws=%llu avgBatch=%.3f cpuPrims=%llu skipEmpty=%llu "
+5836      ... "ovl=%llu full=%llu ext=%llu stDiff=%llu push=%llu ppages=%llu pushSkip=%llu "
+...
+5842      "sp=%llu tr=%llu area=%llu runCalls=%llu runPrims=%llu dynMap=%llu "
+5843      "slotFail=%llu dynMapFail=%llu slotBroken=%u why=%s%s\n",
+```
+打印周期：`statEvery_` 默认 10（cpp:2032–2034），Present 内 `(callNo % statEvery_)==0` 调 `dumpStats("periodic",...)`（cpp:2739–2746），析构时 `"exit"`（cpp:2213）。`cycRate` 只在两次 dump 之间按 `dtSec` 折算（cpp:5808–5816），`presents=` 参数是调用序号 `callNo`（cpp:5844、2673）。
+
+### 1.3 `ovl≈97.1%` 归因分类：源码依据、现有可区分性、最小计数器拆分
+
+先给两条硬事实：
+- **r9 图元几乎全是三角形**：`tr=9,257,432 / sp=3,402`（sprite 仅 0.037%），r7 同样 `sp=1,152 / tr=454,042`（0.25%）。因此 `ovl` 主体是“三角形 vs 三角形（或三角形 vs 包围盒）”的相交，不是 2D sprite 叠层。
+- **`ovl` 的判定完全不看状态/混合/深度/目标/纹理**：cpp:3922–3933 只做 4 个整数比较；状态是否切换不影响是否拆批（每个槽自带完整状态，见 cpp:4176–4185 注释与 `fillPrimFields` 拷贝 tmpl）；状态相关 flush 走 `ext`（CLUT cpp:3399–3403 等），不混入 `ovl`。
+
+| 假说类别 | 源码依据 | 现有计数器能否区分 | 判断 |
+|---|---|---|---|
+| ① 粗糙 bbox 相交误拆（非混合/只读深度等本可合批） | bbox 是三角形顶点 `floor/ceil` 外包矩形（cpp:3307–3314），不是真实覆盖；两个三角形 bbox 相交但像素覆盖可能不交（如共享对角线的双三角、斜边外接矩形角落）。但“非混合/只读深度”**单独不足以**合法合批：同像素后写覆盖前写仍依赖顺序（`rmw` cpp:1146–1189；`ABE=0` 仍写颜色，`zmask=1` 仅表示不写深度，不消颜色重叠）。真正可合批的是像素覆盖不交（或页集/字集不交） | **不能**。只有 `ovl` 总数（fOverlap_）；`stDiff_` 是状态差不是覆盖差；无像素级/页级分类计数 | 很可能占主体（三角形包围盒 vs 覆盖差），但需 P4 直方图量化；修正口径应是“覆盖不交误拆”，不能把“无混合/只读深度”当合批条件 |
+| ② 图元条带/网格相邻真实重叠（自重叠） | 条带相邻三角形共享边/顶点，bbox 必相交（`bx0<=ox1 && ...` 含边界；cpp:3929）。r9/r7 图元几乎全为三角形 → 这是 bbox 相交的结构性高频来源。真实像素是否相交取决于顶左规则/共享边归属（见 `shade()` 边函数与 `estimateTriCoveredPx` cpp:4806–4849 的像素中心+顶左规则参考实现） | **不能**。`dTri_`（cpp:4240、4420）把 TRIANGLE/TRISTRIP/TRIFAN 合并统计；无图元类型细分、无“同 run 相邻槽/共享顶点”计数；P4 需在 `bboxOverlapsBatch` 处额外记录当前图元类型与相邻性 | 极可能为主因之一；严格说共享边在顶左规则下像素可归一方，但当前 bbox 判定根本不区分，故全被计为 ovl |
+| ③ 保守屏障（状态切换/纹理反馈） | 状态切换本身不拆批（cpp:4176–4185 注释：每槽完整状态）；CLUT/runBegin 等屏障走 `ext`（cpp:3399–3403、4195、4204、2515、2553 等，默认 cause=2）。但 **UAV 批处理对纹理反馈无检查**：`bboxOverlapsBatch` 只比 bbox；`gpuDraw`/`accumulateRunSlot` 只把写页并入 `batchColor_/batchZ_`（cpp:4242–4244、4423–4425），从未检查“当前图元采样纹理页是否与批内已写页相交”。HW_RT 路径有该检查（cpp:3639–3659），UAV 路径无。avgBatch≈1 时同批最多 1 图元掩盖了该风险；提升 avgBatch 时必须补 | **不能**（ovl 无屏障维度）；仅能从 `ext` 总数（255,666）与 `runCalls`（234,752）推断 `ext` 大多为 run 尾/结构性 flush，但未细分。纹理反馈在 ovl 中无任何计数或判定 | 状态/CLUT 屏障主要是 `ext`（2.88%）而非 ovl；纹理反馈是潜在正确性缺口（【待验证】是否已实际命中），不是 97% 的来源 |
+| ④ 状态抖动 | `stDiff_` 仅在 `gpuDraw` 的 cpp:4209–4212 计算；`accumulateRunSlot` 无对应逻辑，且状态变化不触发 `flushPending`（每槽全状态）。r9 `runBatch=1` 且 `stDiff=0` 只能说明 run 路径没有该统计，不能说明状态不变；r7 `runBatch=0` 下 `stDiff=10484/455194≈2.3%` 亦远不足以解释 97% ovl | **不能**（r9 盲区；即使 r7 也仅全局计数，无法与 ovl 事件关联） | 不是 ovl 直接成因（源码上状态不拆批）；但需补 run 路径计数证实 |
+
+**最小计数器拆分方案（默认 ON 低成本 / 重判定放诊断开关）**：
+1. 轻量（可常开，整数/位集，热路径 2–3 次比较）：
+   - `ovlRun_` / `ovlLegacy_`：在 cpp:4217 与 cpp:4402 两个调用点分别计数，区分路径约束（RUNBATCH 0/1）。
+   - `ovlBbox_[type]` 或 `ovlAdjStrip_`：记录触发 ovl 的当前图元类型（TRI/TRISTRIP/TRIFAN/SPRITE）及“是否同 run 紧邻上一槽/同类型”（需 `batchLastSlot_`/`batchLastType_`，仅诊断开时存）。
+   - `ovlDiffTarget_` / `ovlPageDisjoint_`：在 flush 前用 `pagesForRect` 生成当前图元 `curColor/curZ`（同 cpp:4242–4244 规则，zmask=0 才计 Z），与 `batchColor_/batchZ_` 做 `&` 判定；记录目标键（FBP/FBW/PSM/ZBP/ZPSM）是否与待批不同、写页是否不交。
+   - `ovlTexFeedback_`：当前 `st.prim.tme` 时用 `pagesForRect` 算纹理页，与 `batchColor_|batchZ_` 求交（这是 G2 合批前必须闭环的冒险项）。
+   - `ovlStDiff_` + `stDiffRun_`：把 `prevTmpl_/batchLastTmpl_` 比较同时用于 `accumulateRunSlot`，并单独计“ovl 事件中状态模板不同”的次数。
+   - `extKind_[4]`：给 `flushPending` 增加可选 tag（不改 cause 语义），把 `ext` 拆为 `runEnd`（cpp:2553）、`fillFail`（cpp:2515、4204）、`runBeginClut`（cpp:3403、4195）、`hostOrOther`（其余）。
+2. 重判定（仅 `PS2X_DX11_OVL_HIST=1`，默认 0）：对 ovl 事件做“真实像素覆盖是否相交”的 CPU 参考判定/采样，得到 4 类主归因 `k0..k3`（格式见 §2.3）。这样 G2 A/B 用轻量计数，G1.5 定性用重探针，两套口径不互相污染。
+
+### 1.4 把 `avgBatch` 从 1.044 提到 ≥5–20 的可行方向与等价前提（严格保序、画质零退化、禁删重叠保护）
+
+先算静态上限：当前 `gpuDraws = ovl + ext + full`；r9 中 `ovl=8,615,977`、`ext=255,666`、`full=0`。若所有 `ovl` 消除且 `ext` 不变，批次≈255,666，`avgBatch` 上限≈9,260,834/255,666≈36.2（与 `runPrims/runCalls`≈39.57 吻合：RUNBATCH 路径每 run 末尾必 `flushPending(2)`, cpp:2553，批不能跨 run，单批≤run 图元数；`maxBatch_=256` 未触顶）。因此 ≥5–20 目标在“消掉大部分误拆/真重叠误判”前提下可行，但需要把 `ovl` 大量转为可合批对；若 ② 真重叠占比过高，单靠布局不变的 bbox 改判收益有限，需进一步评估。
+
+| 方向 | 内容/源码落点 | 等价性前提（缺一不可） | 预期/风险 |
+|---|---|---|---|
+| **D1 像素覆盖不交证明（主方向）** | 把 `bboxOverlapsBatch` 的纯 AABB 相交，升级为“bbox 相交时再做覆盖不交证明”：① 三角形 vs 三角形/矩形：CPU 精确边函数 + 顶左规则/像素中心（可复用 `estimateTriCoveredPx` cpp:4806–4849 的像素中心+顶左模型）生成覆盖位集，或保守 SAT（含边界处理）；② 仅当“当前图元覆盖像素”与“待批已占像素并集”不交才允许入批；不交仍不成立 → 保持 `flushPending(0)`；③ 仅在 bbox 面积/位集容量阈值内做精确判定，超阈值保守拆批 | ① CPU 覆盖集必须是 GPU 实际写入像素的**超集**（保守）：必须与 `fillPrimFields` 的钳制与 HLSL `shade()` 的边测试/顶左规则/浮点舍入一致（PS 是否可能写 bbox 内边测试外像素→看 cpp:1383–1391 与 shade；本步未逐行证明，列入待验证）；② 同一 Draw 内“每像素/每 VRAM 字至多一个图元写”不变量保持；③ 必须同时做纹理反馈判定（见 D2 的读-写条件）；④ 不改变图元提交序（只是延后 flush），flush 时仍按原槽序绘制 | 预期最大杠杆（三角形占 99.96%）；零像素退化可期（合法合批后每个像素唯一写者）。成本：逐图元位集/边测试的 CPU 开销须量化，不能抵消省下的 Draw；共享边依赖顶左规则证明，未证明前按“重叠”保守拆 |
+| **D2 页集不交（补方向，含目标与纹理反馈）** | 复用 `pagesForRect`/`PageSet`（cpp:221–300），为批内维护“已写页集 `batchColor_|batchZ_`”与“已读纹理页集”；当前图元计算写页 `Wc` 与读页 `Rc`；安全条件为三类冲突全部为空：`Wp∩Wc`（写写）、`Rc∩Wp`（后读前写）、`Rp∩Wc`（前读后写）；任一非空 → 保持拆批，全空 → 可入批 | 页集必须是实际读写 VRAM 字节的超集（`pagesForRect` 本身是保守页集，超 4096 格 `setAll` 见 cpp:292–295）；`batchZ_` 仅在 `!ctx.zbuf.zmask` 时并入（cpp:4243–4244），与深度写语义一致；`tme=0` 时 `Rc=∅`；纹理采样 PSM/尺寸/pages 计算需与 `sampleTexture` 实际地址一致（待核验）。页集规则下无需知道精确像素，CPU 便宜 | 页粒度 8KB（64×32 像素）对小图元同页非常保守，典型全屏/连续网格收益有限；主要价值：①不同 FBP/ZBP 目标/远距页的误拆；②把**纹理反馈冒险**闭环，防止 D1 合批后新引入；③跨目标切换 |
+| **D3 跨 run 合批（消 run 尾结构性 flush，次方向）** | 现状 `SubmitRun` 末尾 `flushPending(2)`（cpp:2553）且每 run 全量上传 run 本地槽（`uploadRunSlots` cpp:2475、4429–4454）；RING 激活时槽位为绝对 ring 偏移（`ringRunBaseSlot_` cpp:4348、`ringFirst=ringRunBaseSlot_+batchFirst_` cpp:3979），理论上相邻 run 的槽在 ring 中连续且已上传，可延后 flush 并用绝对槽基址/StartInstanceLocation 连续绘制 | ① 必须以“该批跨 run 后绝对槽连续、buffer 未回绕覆盖、未被 CLUT/状态操作依赖”为前提；② 需处理 RING 关闭/`ringDiscardPending_`/`INST_SLOT` 模式下 identity VB（仅 512 槽）与 `batchFirst_` 语义；③ 需保留每 run 上传失败/重提的保序回退（cpp:2478–2490、2516–2525）；④ 需在 Present/CLUT/Transfer 等屏障处强制 flush。改动面大、回归面广 | 仅削 `ext`（r9 为 2.88%，约 948 Draw/present），不直接解决 ovl；且会把“跨 run 槽上传一致性”引入新风险。建议排在 D1/D2 验证后，非本轮 P0 首选 |
+| **D4 状态/混合/深度条件合批（被否/仅限屏障）** | 设想：`ABE=0`（无混合）、`zmask=1`（只读深度）、相同 FBP 等就允许重叠合批 | **不成立**：同一 DrawInstanced 内无图元间像素序，重叠像素“后写覆盖前写”的结果无法保证；PS2 语义要求按提交序。`ABE=0` 只是不做混合，不等于结果与顺序无关；`zmask=1` 只是不写深度，颜色仍重叠。只有“证明重叠像素写入值完全相同/只写不重叠页集”才可能，但那过强/需比较整图元像素值，不具可行性 | 列为禁止方向：不得以“无混合/只读深度/状态相同”为理由删重叠保护；状态相同只可省状态切换开销（现状已由每槽全状态承载，无需拆批） |
+
+**候选筛选建议（供总指挥）**：优先做 D1+D2 的组合判定（像素不交是主判据，纹理反馈/页集条件是必带的安全补丁），保留 `flushPending(0)` 作为不可证明时的回退；D3 单独立项；D4 不做。另：在放开 avgBatch 前必须先用 P4 直方图确认 ①/② 的真实比例，并确认 §2 的纹理反馈是否已在现网触发（若触发，当前 avgBatch≈1 时也可能存在“单批 1 图元叶节点”以外的风险，需先修）。
+
+### 1.5 关键旁证与陷阱（必须带进 G1.5 冻结记录）
+
+- **r9 不是默认基线**：`runBatch=1`、`skipEmptyMask=0x4`、`hwSurvey=1`、`updDiag=1` 都在开启（`r9_g1_obs3_out.log:3`）；r7 冒烟为 `runBatch=0, skipEmptyMask=0`。r9 的 `runCalls=234,752` 与 `stDiff=0` 主要由 RUNBATCH 路径决定。G1.5 P1 洁净基线必须逐项冻结开关（`PS2X_DX11_*`、`PS2X_GS_*`）。
+- **`stDiff` 盲区**：cpp:4209–4212 只在 `gpuDraw`；`accumulateRunSlot`（cpp:4395–4431）无更新。想用 `stDiff` 归因必须先在 run 路径补计数（`stDiffRun_`）。
+- **纹理反馈未在 UAV 路径建模**：【源码实证】`hwEvaluate` 的 `HW_R_TEX_OVERLAP` 只属 HW_RT（cpp:3639–3659）；`bboxOverlapsBatch`/`gpuDraw`/`accumulateRunSlot` 无纹理页 vs 批写页判定。r9 中 `tme` 图元占比未直接打印（需 P4/诊断）；avgBatch≈1 时同批最多 1 个图元不会发生跨图元读后写，但合批后必须补该条件【待验证是否已命中】。
+- **`full=0` 的结构含义**：`maxBatch_=256` 从未达；`avgBatch` 低完全由即时相交 flush 造成，不是容量限制。
+- **`fb9degen` 全部退化剔除**：r9 `fb9degen=28,244`、`fb9out/empty/bbox=0`，`skipEmptyMask=0x4` 跳过，不进 `gpuPrims`；r7 `fb9degen=1,092` 走 `cpuPrims`（`skipEmpty=0`）。与 ovl 无关，但占 `ext` 一部分。
+
+## 2. G1.5 探针设计（P2 / P3 / P4；全部默认 OFF、仅诊断，不编码于本步）
+
+### 2.0 现状总览（先讲清已有实现，避免重复造轮子）
+
+cpp 已内置 `PERF_PROBE` 系列（第 8 轮 R8-1 遗留，默认 0）：
+- 解析 cpp:2121–2134：
+```
+2123  probeMode_ = 0;
+2124  probeEnvSet_ = false;
+2125  if (const char *pp = std::getenv("PS2X_DX11_PERF_PROBE"); pp && pp[0])
+2126  {
+2127      probeEnvSet_ = true;
+2128      probeMode_ = std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(pp, nullptr, 10)), 0u, 2u);
+2129  }
+2130  else if (const char *np = std::getenv("PS2X_DX11_NULL_PS"); np && np[0] == '1')
+2131  {
+2132      probeMode_ = 1;
+2133  }
+2134  probeTimingOn_ = probeEnvSet_ || probeMode_ != 0u;
+```
+- 写入 cbuffer b0：初始 `const uint32_t initCb[4] = {0u, probeMode, instSlotSupported ? 1u : 0u, 0u};`（cpp:1861）；每次实际 Map 写 `slotData = {first, probeMode_, instWord, 0u}`（cpp:3517）。
+- HLSL 早退：VS cpp:700–706 `if (g_probeMode != 0u) { o.pos = float4(0,0,0,0); return o; }`；PS cpp:1381–1384 `if (g_probeMode != 0u) return;`（在 `shade()`/`rmw()` 之前）。
+- 帧计时与打印：`frameTimingOn_ = frameDiag_ || probeTimingOn_`（cpp:2170）；`probeFrameMsSum_/probeFrameMsMax_/probeWinFrames_/probeWinMsSum_` 累加 cpp:4888–4896；`[dx11:probe]` 打印 cpp:5013–5032（周期 `statEvery_` 默认 10）：
+```
+5021  ps2xSafeLog(
+5022      "[dx11:probe] mode=%u frames=%llu avgFrameMs=%.3f maxFrameMs=%.3f "
+5023      "winFrames=%llu winAvgFrameMs=%.3f skippedDraws=%llu\n",
+```
+- `frameWallMs` 计算 cpp:2692–2698（`lastPresentQpc_` 在 `pullGpu` 之后戳记，cpp:2674–2698 注释解释修正）；`[ft]` 由运行时（B4R 区）另行输出。
+- 启动行后缀仅当 `probeEnvSet_ || frameDiag_ || primDiag_ || coverPx_ || instSlotWanted_ || hwRtWanted_ || hwSurvey_ || updDiag_` 时追加（cpp:2173–2189）→ **注意：只设 `NULL_PS=1` 时 `probeEnvSet_` 仍为 false，启动行不带 `probe=` 后缀**（记录配置时须靠环境清单）。
+
+### 2.1 P2 Null-PS（空像素/UAV 探针）
+
+- **开关与默认值**：`PS2X_DX11_NULL_PS=1`（默认未设/0）≡ `probeMode_=1`；或显式 `PS2X_DX11_PERF_PROBE=1`（同义）。显式 `PERF_PROBE` 优先：`PERF_PROBE=0` 会压过 `NULL_PS=1`（cpp:2125–2133）；`NULL_PS` 仅匹配首字符 `'1'`。**现状已实现，无需新增代码即可跑**。
+- **语义核对（源码实证）**：保留全部 CPU 提交/Draw 调用/上传/绑定；VS 早退（不再展开 bbox 四角，cpp:700–706）、PS 早退（不采样纹理、不 `Interlocked` UAV RMW，cpp:1381–1384），Draw 仍按 cpp:4130–4144 发出。严格讲它同时切掉了 VS 顶点展开与光栅几何，不只是 PS 算术；作为“GPU 像素/UAV 工作是否主因”的隔离仍然有效（若需“仅空 PS、VS 正常”的严格版本，可另加 `probeMode_=3`：VS 不早退、仅 PS `if (g_probeMode!=0u) return;`，需改 shader 字符串/编译，属可选设计，待总指挥定）。
+- **插桩点（源码）**：解析 cpp:2121–2134；cbuffer 写 cpp:1861、3517；VS cpp:700–706；PS cpp:1383–1384；计时与打印 cpp:4888–4896、5013–5032。
+- **采集字段（现有 + 建议补齐）**：现有 `[dx11:probe] mode=1 ... avgFrameMs/maxFrameMs/winAvgFrameMs/skippedDraws=0` 与周期 `[dx11]` 行的 `cycMs/cycRate{push,upd,bind,draw}`、`runCalls/gpuDraws/avgBatch`、`[ft]` p50/p95/p99/max、运行时新帧吞吐。**缺口**：`[dx11:probe]` 未直接输出本窗口 `updMs/drawMs/pushMs/bindMs`；但 `finalizeFrame` 已有 `dUpdCyc/dDrawCyc`（cpp:4863–4885 计算）可加进 probe 行（同一 TU，设计见 §2.4）。
+- **对照判定表（设计准则草案，阈值待总指挥批准）**：
+
+| 观测（P2 vs 同配置基线 `PERF_PROBE=0`） | 判定 |
+|---|---|
+| `[dx11] cycRate.draw`（以及每帧 `dCycDraw_`）基本不降（例如 ≥80% 基线）且新帧吞吐/帧间隔无实质改善（≤1.2×） | `Draw*` 调用的 CPU/UMD 提交成本是墙（3.3 万次/帧 × 逐次驱动开销）；GPU 像素/UAV 不是当前主因；配合 P3 拆 `upd`/前端 |
+| `cycRate.draw` 大幅下降（例如 ≥50%）且帧时间/吞吐显著改善（例如 ≥1.5×） | `Draw` 调用内耗时主要来自 GPU 像素/UAV 执行或驱动对 GPU 的同步/反压；需结合 P4 `GPU busy%` 定性 |
+| 居中/部分降 | 记录实际分解，不做单因结论；由 P3+P4 组合判定 |
+
+  说明：`dCycDraw_` 只包住 `Draw*` 调用（cpp:4150–4154 的 `t4-t3`），因此“P2 后 `draw` 是否降”直接回答“Draw 调用是否在等 GPU 像素/UAV”；`[dx11]` 的 `cycRate` 是窗口值（每 dump 区间），`cycMs` 是进程累计。历史第 8 轮观测（`r8_acceptance_summary.md:62–63`：`NULL_PS` 使 presents 160→460、`cycRate.draw 608→375`）仅作参考，**不得当本轮 G1.5 证据**（代码/日志口径已变化）。
+- **运行样例（仅给样例，本步不执行；由副总控官串行调度）**：
+```powershell
+$env:PS2X_GS_DX11='1'; $env:PS2X_DX11='1'
+$env:PS2X_DX11_PERF_PROBE='1'      # P2；NULL_PS=1 等价但启动行无后缀
+$env:PS2X_DX11_STAT_EVERY='10'
+& 'C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe'
+# 基线对照：同命令改 PS2X_DX11_PERF_PROBE='0'（显式 0 才会打开 [dx11:probe] 与 frameTiming，渲染仍正常）
+```
+  实际启动方式以 `_diag/capture_game.ps1` 冻结的存档/轨迹/参数为准（本步未读该脚本的运行参数，列为待确认）。
+- **回滚**：取消环境变量即可（`probeMode_=0` 恢复渲染；无持久化状态、无磁盘写入；`PS2X_DX11_PERF_PROBE=0` 仍会输出 probe=0 计时行，属诊断模式非回滚问题）。
+- **编译边界**：现状完全单 TU（`cpp` 内嵌 HLSL 运行时 `D3DCompile`，cpp:1618–1627），P2 无需改代码；如需“仅 PS 早退”的 `probeMode_=3` 也只改本 TU 的 shader 字符串与解析上界。与 G2 性能优化边界：P2 是**诊断探针，不是交付**；画面不写入属预期（不得与 `PS2X_GS_COMPARE=1` 同跑当画质证据）。
+
+### 2.2 P3 Skip-Draw（跳过 `Draw*` 调用）
+
+- **开关与默认值**：`PS2X_DX11_PERF_PROBE=2`（默认未设=0；范围 clamp 0..2，cpp:2125–2128）。**现状已实现，无需新增代码**。注意：另一个既有 `PS2X_DX11_NODRAW=1`（cpp:3955–3958）也会跳 Draw，但不计 `probeDrawsSkipped_`、不联动 probe 计时，**P3 统一用 `PERF_PROBE=2`，不用 `NODRAW`**。
+- **语义核对（源码实证）**：保留前端、`SubmitRun`/`Submit`、`fillPrimFields`、上传（`uploadRunSlots`/legacy 上传）、`slotCb`、`pushGpu`、`bindGpuState`、`Present`/`pullGpu`；仅 cpp:4130 条件为假，跳过 `DrawInstanced/Draw`，并在 cpp:4146–4149 `++probeDrawsSkipped_`；`gpuBatches_` 仍在 cpp:4173 递增，故 `gpuDraws` 与 avgBatch 口径不变。**注意 HW_RT**：`hwCandidate = hwRtWanted_ && hwRtReady_ && hwBatchOk_ && !s_noDraw && probeMode_ == 0u;`（cpp:4092–4094）→ probe=2 时 `hwCandidate=false`，HW_RT 批走 UAV 分支（若同时开 `PS2X_DX11_HW_RT=1`，P3 的耗时不代表 HW_RT 路径）；P2 同理。G1.5 冻结应固定 `HW_RT=0`（现状默认）。
+- **插桩点**：跳过点 cpp:4130–4149；计数 `probeDrawsSkipped_`（声明 cpp:4703）；窗口打印同 `[dx11:probe]` cpp:5013–5032（`skippedDraws` 为进程累计，不窗口重置；设计可加窗口值）。
+- **预期拆分表（设计）**：
+
+| 指标 | 基线（PERF_PROBE=0） | P3（PERF_PROBE=2） | 差值归属 |
+|---|---|---|---|
+| `cycRate.draw` / 每帧 `dCycDraw_` | 约数百 ms/present（r9 进程均 70,947.6ms/270≈262.8ms；cycRate.draw 末窗 461.3 ms/s） | 应≈0（仅 `t3→t4` 空白分支） | `Draw*`/UMD/GPU 提交与 `Draw` 内阻塞 |
+| `cycRate.upd` / `dCycUpd_` | 含 run 上传+slotCb+legacy 上传（r9 进程均 19,649.4ms/270≈72.8ms） | 基本不变（仍上传） | 上传成本不由 Draw 引起 |
+| `push/bind` | 见日志 | 基本不变 | 同步/绑定成本 |
+| 帧墙/`[ft]`/新帧吞吐 | 基线 | 剩余墙 = 前端/仲裁/上传/运行时/显示 | P3 后仍卡的部分与 Draw 无关 |
+| `skippedDraws` vs `gpuDraws` | — | `skippedDraws` 增量应≈`gpuDraws` 增量（自探针启用到结束，除启用前累计） | 探针完整性校验；否则有路径未覆盖/未画 |
+
+- **运行样例**：同 §2.1，将 `$env:PS2X_DX11_PERF_PROBE='2'`；建议 `STAT_EVERY=10` 对齐 `[dx11:probe]`。`PERF_PROBE=2` 时不写显存画面（Draw 未发），不要做画质对比。
+- **回滚**：取消环境变量（`probeMode_=0`）。
+- **编译边界**：零代码（现状单 TU 已支持）。**与 G2 边界**：仅诊断，不作为交付；不得把 `PERF_PROBE=2` 的“高帧率”当作优化成果。
+
+### 2.3 P4 GPU Timestamp + `ovl` 原因直方图（当前无实现，需新增默认 OFF 诊断代码）
+
+**A. GPU Timestamp（新开关 `PS2X_DX11_GPU_TS`，默认 0；取值 `1` 帧级、`2` 采样每次 flush，可选）**
+
+- 现状查证：【源码实证】gs 目录内无 `ID3D11Query` / `D3D11_QUERY_TIMESTAMP` / `ID3D11Fence` 命中（本步 Grep gs 目录 0 命中）；`Dx11Ctx`（cpp:1396–1429）无查询对象；`releaseDx11Ctx`（cpp:1436–1471）无查询释放。属全新插桩。
+- **对象分配**：
+  - 在 `Dx11Ctx` 增加 `ID3D11Query *tsDisjoint[2]`、`tsBegin[2]`、`tsEnd[2]`（或三缓冲）；在 `releaseDx11Ctx()` 对应释放（放在 `rel(g_dx.ctx)` 之前，COM 对象顺序，cpp:1445–1470 风格）。
+  - 创建位置：`initDx11Ctx()` 设备创建成功后、`g_dx.ok = true`（cpp:1984）之前，仅当 `static const bool s_ts = getenv("PS2X_DX11_GPU_TS")` 为 1/2 时执行：`CreateQuery` 三个 `D3D11_QUERY_DESC`：`Query = D3D11_QUERY_TIMESTAMP_DISJOINT`、`D3D11_QUERY_TIMESTAMP`；失败非致命（释放并置 `g_dx.tsReady=false`，一次性 `ps2xSafeLog` 提示），不影响渲染。
+- **落点（帧级，`GPU_TS=1`）**：
+  - **帧起点**：`Present()` 在 `pullGpu()` 之后、`cpu_->Present()` 前后（cpp:2674–2707）选择在 `lastPresentQpc_ = qAfterPull;`（cpp:2698）之后：`g_dx.ctx->Begin(tsDisjoint[slot]);` 再 `End(tsBegin[slot])`（`slot` 双/三缓冲轮转，记录 `tsSlot_`）。
+  - **帧终点**：下一次 `Present()` 的 `flushPending()` 之后、`pullGpu()` 之前（cpp:2679–2686 之间）：`End(tsEnd[slot]); End(tsDisjoint[slot]);`（这样把本帧全部 Draw（已由 `flushPending` 冲刷）纳入区间，不含随后的 `CopyResource/Map` 读回）。
+  - **读回**：每次 `Present` 在 `pullGpu()` 之后轮询**已完成且未被覆盖**的槽（至少滞后 1 帧）：`GetData(tsDisjoint, &d, sizeof(D3D11_QUERY_DATA_TIMESTAMP_DISJOINT), 0)`（`d.Frequency`/`d.Disjoint`），`S_OK` 时读 `Begin/End` 两个 `UINT64`；`S_FALSE` 则留着下次；若 `Disjoint==TRUE` 丢弃该帧并 `++gpuTsDisjoint_`；若 `Frequency==0` 视为不支持并禁用。**严禁自旋等待/阻塞式 GetData**：D3D11 `GetData(..., 0)` 非阻塞返回 `S_FALSE` 即可；不要调用 `Flush`/`Wait`。`pullGpu` 中的 `Map(READ)`（cpp:2903）本身提供完成同步，使滞后槽通常已就绪；若 `gpuColor_/gpuZ_` 空早退（cpp:2896–2897）导致无读回同步，则仍按 `S_FALSE` 跳过即可，不等待。
+  - **量纲**：`gpuMs = (tsEnd - tsBegin) * 1000.0 / Frequency`；窗口累加 `gpuTsMsSum_`、`gpuTsFrames_`、`gpuTsMsMax_`，并同时累加同帧 `frameWallMs` 用于 `gpuPct = ΣgpuMs / ΣframeWallMs`。注意帧级时间戳测的是“GPU 可见跨度”（命令流从起点到末次 Draw 完成的时间，包含主机提交间隔/空闲），是 GPU 反压的上界指标；不能当纯执行忙时。
+- **可选采样级（`GPU_TS=2`）**：在 `flushPending` 的 Draw 前后（cpp:4130 前与 4145 后）对每 N 次 flush（如 N=256）`End(tsBeforeQ)`/`End(tsAfterQ)`；用有界查询池（如 64 对）循环复用，Present 时轮询回收（`S_OK` 才释放槽位，`S_FALSE` 跳过本样本），累加 `sampleBusyMs`、`sampleCount`、折算 `sampleBusyPct = (mean busy per sampled draw × total draws) / window`。只在探针下采样，避免 3.3 万次 Draw 的查询注入开销与队列膨胀。
+- **采集字段/日志格式（设计草案）**：
+```
+[dx11:gpu_ts] present=%u mode=%u freq=%llu frames=%llu disjoint=%llu noData=%llu
+              gpuMsAvg=%.3f gpuMsMax=%.3f gpuPct=%.2f
+              sampleN=%llu sampleBusyMsAvg=%.3f sampleBusyPct=%.2f
+```
+  原始样本（前 N 条或 1/1000 采样）：`[dx11:gpu_ts_sample] present=%u slot=%u t0=%llu t1=%llu freq=%llu ms=%.3f disjoint=%u`。
+- **性能/正确性注意**：默认 OFF 时零查询对象、零 `End/GetData` 调用；开启时每帧最多 4 个 `End`+若干非阻塞 `GetData`，开销小但可能对极慢帧有轻微扰动，**不得与 3× A/B 同时跑**；`D3D11_QUERY_TIMESTAMP_DISJOINT` 必须在同帧 `Disjoint` 为 false 时才计样本；`Frequency` 来自 disjoint 结构而非 QPC。
+
+**B. `ovl` 原因直方图（新开关 `PS2X_DX11_OVL_HIST`，默认 0）**
+
+- 现状：`ovl` 仅 `fOverlap_`（cpp:3943）；`ext` 仅 `fExt_`（cpp:3945），无细分；`stDiff_` 仅 cpp:4209–4212（run 路径盲区）。
+- **插桩点**：
+  1. `bboxOverlapsBatch()`（cpp:3922–3933）改为可返回命中下标（或新增 `bboxOverlapInfo(...)`），两个调用点 cpp:4216–4217 与 cpp:4401–4402 在 `flushPending(0u)` **之前**做分类并更新 histogram。
+  2. 为分类需在批状态中增加（仅 `ovlHist_` 时写入）：待批目标键 `batchTgtKey_`（`fbp|fbw<<…|fbpsm|zbp|zpsm`，同 `SurveyFeat::targetKey` 思路）、待批最后图元模板副本 `batchLastTmpl_`（或与 `prevTmpl_` 比较）、待批图元类型/槽号、以及覆盖位集（见下）。现有 `batchColor_/batchZ_`（cpp:4242–4244、4423–4425）已是待批写页并集，可直接用。
+  3. `flushPending()`（cpp:3939–3945）增加可选 `tag` 形参（或成员 `lastFlushTag_`），不改 0/1/2 语义，用于 `extKind_[4]`：`0=runEnd(2553)`、`1=fillFail(2515/4204)`、`2=runBegin/Clut(3403/4195)`、`3=host/other(其余)`。
+  4. 窗口打印：`diagPresentTick`（cpp:5773–5787）与 `diagExitFlush`（cpp:5789–5795）挂接新窗口打印；计数用窗口化（同 `updDiag_/hwSurvey_` 模式）。
+- **4 类主归因字段（每事件恰好计 1 个主类，优先级 k0→k2→k3→k1）**：
+  - `k0_bboxFalse`（① 粗糙 bbox 误拆）：**仅当** CPU 参考覆盖判定证明当前图元覆盖像素与待批已占像素不交。实现放诊断开关内：对 bbox∩bbox 区域按 `estimateTriCoveredPx`（cpp:4806–4849）同款像素中心/顶左规则生成覆盖位运算（或三角形/矩形保守 SAT）；面积超阈值（如 bbox 面积 > 4096 px 或位集超上限）记 `unknown`→不判 k0，保持保守。**必须注明**：CPU 覆盖参考与 HLSL `shade()` 的等价性未证明前，该历史字段仅诊断，不得作 G2 放行依据。
+  - `k1_pixelShared`（② 条带/真实像素重叠）：不能证明像素不交（含 strip 相邻共享边、网格交叠、sprite 叠层、unknown）。另设标志 `ovlAdjStrip_`（当前与待批最后图元同 run 相邻槽、双方均为三角形族）与 `ovlType_[4]`（TRIANGLE/TRISTRIP/TRIFAN/SPRITE），直接量化“条带自重叠”扣占 k1 的份额。
+  - `k2_barrier`（③ 保守屏障/纹理反馈）：满足任一：当前图元写页/目标键与待批不交（`ovlDiffTarget_`/`ovlPageDisjoint_`）；或 `tme=1` 且纹理页与待批写页相交（`ovlTexFeedback_`，这是真实 hazard，不可合批）；或任一图元 `zmask`/`FBMSK` 语义导致写入页面集合与 bbox 不一致（仅计数，不放宽）。同时另报 `extKind_[]`：状态/CLUT 类屏障实际落在 `ext`，不应期待在 `ovl` 里出现。
+  - `k3_stateJitter`（④ 状态抖动）：像素不能证明不交、非 k2，但当前 tmpl 与待批最后图元 tmpl 的 `memcmp` 不等；并新增 `stDiffRun_`（在 `accumulateRunSlot` 比较，与 gpuDraw 对齐）用于确认状态抖动是否只是统计盲区。预期 k3 在 ovl 中接近 0（状态不触发 flush），直方图用于证伪而非预设。
+- **日志格式（窗口打印 + 原始样本）**：
+```
+[dx11:ovl_hist] present=%u win=%llu ovlTotal=%llu k0_bboxFalse=%llu k1_pixelShared=%llu
+                k2_barrier=%llu k3_stateJitter=%llu unknown=%llu
+                ovlRun=%llu ovlLegacy=%llu ovlAdjStrip=%llu ovlDiffTarget=%llu
+                ovlPageDisjoint=%llu ovlTexFeedback=%llu ovlStateDiff=%llu
+                extTotal=%llu extRunEnd=%llu extFillFail=%llu extRunBeginClut=%llu extOther=%llu
+                type={tri=%llu strip=%llu fan=%llu sprt=%llu}
+```
+  原始样本（仅前 N=32 条或每 M 条）：`[dx11:ovl_sample] present=%u site=%s primType=%u bx=%d,%d,%d,%d pend=%u kind=%u tgtDiff=%u texFb=%u stDiff=%u`。字段均按窗口复位（复用 `statEvery_` 或新 `OVL_HIST_EVERY`，默认 60）。
+- **性能注意**：`ovl` 事件数巨大（r9 8,615,977 次/270 presents≈3.2 万次/present），重判定（像素位集/纹理页）必须**采样**（例如每 256 个事件取 1 个，`ovlSampN_` 记样本数，主类直方图要么仅样本、要么用轻量字段全量+重判定采样；报告明确“全量轻量字段 + 采样重判定”），否则探针自身 CPU 成本会淹没测量。轻量字段（目标键、写页交集、tmpl memcmp、类型/相邻）可用位集整数运算，代价小。
+- **模式/编译边界**：全部改动在 `cpp` 单 TU（`Dx11Ctx` 加查询、`GSDx11Backend` 加 mutable 计数/成员、`flushPending/bboxOverlapsBatch` 改内部函数签名）；无需改共享头/CMake/其它 TU；HLSL 不改（GPU_TS 不含着色器改动）。可在单 TU 编译通过（本步未编译，【待验证】）。
+- **运行样例**：
+```powershell
+$env:PS2X_GS_DX11='1'; $env:PS2X_DX11='1'
+$env:PS2X_DX11_GPU_TS='1'          # 或 '2' 采样
+$env:PS2X_DX11_OVL_HIST='1'
+$env:PS2X_DX11_STAT_EVERY='10'
+& 'C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe'
+```
+  与 P2/P3 组合时记录完整开关矩阵（例如 `PERF_PROBE=1 + GPU_TS=1` 观察空 PS 时 GPU busy 是否归零；`PERF_PROBE=2 + OVL_HIST=1` 不应改变 ovl 分布但需记录）。
+- **预期判定**：
+  - `GPU_TS=1`：基线若 `gpuPct` 高（GPU 可见跨度占帧墙大部分）且 P2 下显著下降 → GPU 像素/UAV 反压为主；若基线 `gpuPct` 低且 P2 `draw` 不降 → CPU 提交/UMD 为主。`GPU_TS=2` 的 `sampleBusyPct` 用于排除帧级“主机分段提交”对跨度的放大。
+  - `ovl_hist`：k0 高 → D1（像素覆盖判定）收益大；k1/ovlAdjStrip 高 → 真重叠/条带为主，需先评估 D1 边界/其它结构，不宜期待 bbox 小改；k2 或 `ovlTexFeedback` 或 `extRunBeginClut` 高 → 屏障/反馈；k3/stDiffRun 低 → 证伪“状态抖动主因”；`ovlRun` vs `ovlLegacy` 决定 G2 优先改哪条路径；`ext` 拆分确认 run 尾结构性 flush 底噪。
+- **回滚**：取消 `PS2X_DX11_GPU_TS`/`PS2X_DX11_OVL_HIST`；两个开关默认 0 时不创建 Query、不额外比较、不打印新行，启动行与基线保持一致（按 cpp:2173–2205 的 suffix 门控模式新增条件，确保默认日志字节不变）。
+- **与 G2 边界**：P4 只产诊断结论与直方图，不是性能优化；P4 结果用于筛选 D1/D2/D3 与确认反馈风险，禁止把探针数据当交付跑分。
+
+### 2.4 建议的 G1.5 编码补充（如总指挥批准；仍默认 OFF、单 TU）
+
+1. `[dx11:probe]` 行增加本窗口 `updMs/drawMs/pushMs/bindMs`（数据源 `finalizeFrame` cpp:4863–4885 已有 `dUpdCyc/dDrawCyc`，另取 `dCycPush_/dCycBind_` 窗口差；在 cpp:5021–5032 格式串追加；仅在 probeTimingOn_ 下打印）。
+2. 把 `probeDrawsSkipped_` 输出同时给窗口增量（当前为进程累计，cpp:4703、5029）；`[dx11:probe]` 基线对照统一使用显式 `PS2X_DX11_PERF_PROBE=0`（`probeEnvSet_=true` → `frameTimingOn_=true`，cpp:2134、2170），保证基线/探针计时开销一致。
+3. §2.3 的 `GPU_TS`/`OVL_HIST` 新增实现（默认 0）。
+4. 在 G1.5 报告模板强制记录：启动行原始文本（含 `probe=` 后缀或 `NULL_PS` 环境清单）、完整 `PS2X_*` 环境、exe SHA256、存档/输入轨迹、分辨率/VSync、每项探针的 `[dx11]` 末行 + `[dx11:probe]` 全部行 + `[ft]` + 新帧吞吐。
+
+## 3. RING 闭环要点复核（精简；源码事实与待验证）
+
+源码路径：`cpp`（本步重读确认行号与第10轮一致）。
+
+- **`CreateBuffer` Desc（规范冲突）**：`makeStructured()` cpp:1500–1525：
+```
+1503  D3D11_BUFFER_DESC bd{};
+1504  bd.ByteWidth = bytes;
+1506  // An init payload forces IMMUTABLE; otherwise honor the caller's usage
+1507  // (DYNAMIC + CPU_ACCESS_WRITE for the Map(WRITE_DISCARD) ring path).
+1507  bd.Usage = init ? D3D11_USAGE_IMMUTABLE : usage;
+1508  bd.BindFlags = bind;
+1509  bd.CPUAccessFlags = init ? 0u : cpuAccess;
+1510  bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+1511  bd.StructureByteStride = 4;
+1514  if (dev->CreateBuffer(&bd, init ? &sd : nullptr, buf) != S_OK)
+1515      return false;
+```
+  RING 调用 cpp:1832–1840：
+```
+1832  const bool primDynamic = dynamicPrims || ringActive;
+1833  const D3D11_USAGE primUsage = primDynamic ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT;
+1834  const UINT primCpu = primDynamic ? D3D11_CPU_ACCESS_WRITE : 0u;
+1836  const UINT primBufBytes = ringActive ? ringCapacityBytes : static_cast<UINT>(kRunMaxPrims * kPrimBytes);
+1838  if (!makeStructured(g_dx.dev, primBufBytes, D3D11_BIND_SHADER_RESOURCE, nullptr,
+1839                      &g_dx.primsBuf, &g_dx.primsSrv, primUsage, primCpu))
+1840      return false;
+```
+  【规范引用·沿用 r10】`D3D11_RESOURCE_MISC_FLAG` Remarks：MISC 标志不可与 `D3D11_CPU_ACCESS` 标志并用。`ringActive` 时同 Desc 含 `D3D11_RESOURCE_MISC_BUFFER_STRUCTURED` + `CPU_ACCESS_WRITE`（+ `DYNAMIC` + `BIND_SHADER_RESOURCE`）；实际 `CreateBuffer` 返回值/ Debug Layer 级别/目标 HD 4400 表现【未实测·待验证】。失败链：`makeStructured` false → `initDx11Ctx` false（cpp:1838–1840；外层 cpp:2232、2251–2259 置 `dxFailed_=true` + `ps2xRendererFailureNotice`，无“换 Desc 重建”运行时回退；`Submit`/`SubmitRun` 由 `dxReady_` 门控回退 CPU/逐图元，cpp:2319–2322、2392–2393）。
+- **`WRITE_NO_OVERWRITE` 生命周期/回绕**：`uploadRunSlots()` cpp:4279–4391：
+  - 帧起点/回绕/遗留 fallback 触发 DISCARD：`newFrame = (ringFrameId_ != frameId)`；`overflow = (ringWriteBytes_ + bytes > ringCapacityBytes_)`；`doDiscard = newFrame || ringDiscardPending_ || overflow`（cpp:4292–4297）；单 run 超过容量直接 `++ringAllocFail_; return -1;`（cpp:4298–4304）；帧内溢出另计 `ringMidFrameDiscard_`（cpp:4305–4311）；帧内追加用 `D3D11_MAP_WRITE_NO_OVERWRITE`，否则 `WRITE_DISCARD`（cpp:4321–4324）。
+  - `ringDiscardPending_` 只在 Map/Unmap 成功后清零（cpp:4342–4344）；`ringRunBaseSlot_ = baseBytes / kPrimBytes`（cpp:4348）；`ringWriteBytes_ += bytes`（cpp:4345）。
+  - 失败回退：Map 失败 `++ringMapFail_; ++dDynMapFail_; return -1`（cpp:4325–4337）；SubmitRun 收到 `<0` 整 run 回退 legacy 逐图元重提（cpp:2478–2490）；legacy fallback 的 `Map(WRITE_DISCARD)` 分支同步置 `ringWriteBytes_=0; ringDiscardPending_=true; ++ringLegacyDiscard_`（cpp:4061–4070），避免 NO_OVERWRITE 覆盖 legacy draw 仍可能读的旧分配。
+  - 生命周期依据（注释）：帧首 DISCARD 目前依赖上一帧 `Present` 已 `flushPending`+`pullGpu`（cpp:4286–4291 注释；Present cpp:2679–2691；`pullGpu` 的 `CopyResource`+同步 `Map(READ)` cpp:2901–2903 作为完成点）。`pullGpu` 若因 `!gpuColor_.any() && !gpuZ_.any()` 早退（cpp:2896–2897）则无该同步；此外无 fence/Query 证明在途完成（本步 Grep gs 目录无 `ID3D11Query/ID3D11Fence`）。
+- **`MapNoOverwriteOnDynamicBufferSRV` 探测缺失**：`CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS,&opt,...)` 仅 cpp:1592–1607，用于 `INST_SLOT` 门控并只打印 `ConstantBufferOffsetting`（cpp:1598–1606）；全目录 Grep `MapNoOverwriteOnDynamicBufferSRV` 0 命中。
+- **`Draw(4,0)` 与三模式槽位（关联复核）**：Draw 条件 cpp:4139–4144（`batchEnabled_ || (instSlotActive_ && runMode_)`，否则 `Draw(4,0)`）；`ringFirst = ringRunBaseSlot_ + batchFirst_` 与 `forceLegacyInst=true` cpp:3979–3980；INST_SLOT 只设 `startInstanceLocation`（cpp:3989–3994）；`updateSlotBase` 中 `instWord=(forceLegacyInst||!instSlotActive_)?0:1`（cpp:3481–3482），Map 写入 `slotData={first,probeMode_,instWord,0}`（cpp:3517）。三模式混切残留仍维持第10轮观察（`runBegin` 强制 inst=0 后 INST_SLOT 批次未显式恢复 `instWord=1`；非 run 复位在 `instSlotActive_` 时跳过 `updateSlotBase(0)`，cpp:4016–4025），【待验证·未证明】。
+- **仍待验证项**：① HD 4400 上该 Desc `CreateBuffer` 实际返回/ Debug 层报错/ WARP 对照；② `MapNoOverwriteOnDynamicBufferSRV` 设备支持性及 NO_OVERWRITE 实际合法性；③ 回绕/帧内 DISCARD/NO_OVERWRITE 是否波及在途槽（建议 CMP_DETAIL 逐帧 pixdiff + 长帧/多 run 回绕压测）；④ 三模式同帧混切的 cbuffer 残留与像素影响；⑤ `pullGpu` 无脏页早退时帧首 DISCARD 的在途安全性（无 fence 证据）；⑥ 跨 TU 后端实例重建/设备移除后的恢复链（本 TU 只见 `latchDeviceRemoved` 置 `dxReady_=false; dxFailed_=true`，cpp:2867–2886）。
+
+## 4. 工作区只读复核（2026-12-18 20:25:30 快照）
+
+- 命令：`git -C C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp status --porcelain`。
+- 结果：**33 行 = 30 `M` + 3 `??`**（首次快照约 1 分钟前为 28 行 = 24 M + 4 ??，其中含 `?? vc140.pdb`；本步期间其他子代理正在并发修改 G0-0 相关 CMake/.gitignore 等，工区在变化，本摘要仅代表 20:25:30 快照）。三未跟踪核心文件（本步哈希前后一致）：
+  | 文件（相对 `ApeEscape3_Recomp/PS2Recomp`） | 大小(B) | 行数 | SHA256 |
+  |---|---|---|---|
+  | `ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp` | 272,023 | 5,916 | `4e68912da082ea6cfdf2364fa93645875d678de2477f849316c7ebd0855d667c` |
+  | `ps2xRuntime/src/lib/platform/ps2_dx11_present.cpp` | 30,637 | 769 | `b1b30bcea03d56fe3aad6d9b79fbbf3b7e14e3e55b0d1353f9cfcf0316d2afa4` |
+  | `ps2xRuntime/src/lib/ae3_version_map.h` | 3,260 | 73 | `28628d2d1ef4d8a865563bcc6dc9572f341188e45354a77d662d433293181c9f` |
+- 三文件仍为 `??`（未纳管）；后端 cpp 哈希与第10轮报告前缀 `4E68912DA082` 一致（内容未变）。`vc140.pdb` 在 20:25:30 快照中已不在未跟踪列表（`??` 只剩三文件），但 `.gitignore` 修改内容本步未读取，需 B5/副总控官在 G0-0 证据中确认。HEAD=`4a2cbbb98bcaba1cc3e288fb264cc1cf34965857`。本步未做任何 git 写操作、未编译、未运行。
+- 注意：当前 exe 与源码是否一致、G1.5 洁净基线是否重编，均不在本步范围；P2/P3 已存在于源码，但尚未核对现网 `ps2EntryRunner.exe` 是否由本份源码构建（【待验证】）。
+
+## 5. 未验证 / 待核验清单（不得写成已证）
+
+1. CPU 覆盖判定（像素位集/顶左规则）与 HLSL `shade()` 实际写入像素的一致性（含浮点舍入、scissor、退化边）；决定 D1 是否可作 G2 实现依据。
+2. UAV 路径“同一 DrawInstanced 内纹理采样 vs 其它实例写入”的实际冒险是否已在现网触发；现 `bboxOverlapsBatch` 无纹理页检查（仅 HW_RT `hwEvaluate` 有）。合批前必须闭环。
+3. `ovl` 4 类真实占比（需 P4 `OVL_HIST` 实测）；目前只有“97.1% bbox 相交、三角形占 99.96%、状态不出现在判据”的源码与日志事实，不能断言 ①/②/③/④ 各占多少。
+4. `GPU_TS`/`OVL_HIST` 新探针未编码未编译；其渲染零影响、默认 OFF 日志字节不变性待实现后验证。
+5. 目标 HD 4400 上 `CreateBuffer`（MISC+CPU_ACCESS 冲突 Desc）、`MapNoOverwriteOnDynamicBufferSRV`、timestamp query 支持性与表现均未实测。
+6. r9/r7 历史日志的 exe 构建不一致（源码与现 exe 脱节，本步未核验），G1.5 只能以重编洁净基线为准；启动行 `probe=` 后缀在仅设 `NULL_PS=1` 时缺失，需在冻结记录里以环境清单补足。
+
+## 6. 证据索引
+
+- 拆批判据/调用：`cpp:3227–3372`（bbox 生成）、`cpp:3922–3933`（bboxOverlapsBatch）、`cpp:4214–4220`（gpuDraw）、`cpp:4399–4405`（accumulateRunSlot）、`cpp:4429–4430`/`4249–4250`（满批）。
+- flush/计数：`cpp:3939–3947`、`cpp:4130–4149`、`cpp:4173`、`cpp:4245`、`cpp:4426`、`cpp:2943`、`cpp:2492–2493`、`cpp:4467`、`cpp:4474–4477`、`cpp:4513–4516`、`cpp:5823–5877`。
+- run 路径/回退：`cpp:2350–2575`（SubmitRun）、`cpp:2474–2493`（run 上传与计数）、`cpp:2505–2556`（Phase2/回退）、`cpp:4061–4070`、`cpp:4279–4391`（uploadRunSlots）。
+- 探针现状：`cpp:58–63`（注释契约）、`cpp:700–706`（VS）、`cpp:1381–1392`（PS）、`cpp:1861`、`cpp:2121–2134`、`cpp:2170–2205`、`cpp:3517`、`cpp:4092–4094`、`cpp:4127–4149`、`cpp:4863–4896`、`cpp:5013–5032`。
+- RING/Desc：`cpp:1500–1525`、`cpp:1832–1840`、`cpp:1592–1607`、`cpp:4279–4355`、`cpp:2867–2886`（设备移除粘性）。
+- 日志：`_diag/r9_g1_obs3_err.log:3039`（270 presents 统计）、`_diag/r9_g1_obs3_out.log:3`（r9 开关）、`_diag/r7_duo_fix_sync2_err.log:861`（130 presents 冒烟）、`_diag/r7_duo_fix_sync2_out.log:3`（r7 开关）、`_diag/r8_acceptance_summary.md:62–63`（第8轮历史探针，仅参考）。
+- 前轮底稿：`_diag/r10_b1r_g2-0_report.md`、`_diag/r10_b1r_g2-0-hw_report.md`、`_diag/r10_b1r_g2-1_report.md`、`_diag/r10_issue_ledger.md`（本报告按当前源码与日志重新核对，行号/数值以本报告为准）。
+
+（B1R · G1-P0 只读证据与设计包 · 2026-12-18）
+
+===== END FILE =====

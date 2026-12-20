@@ -1,0 +1,533 @@
+﻿===== FILE: r8_full_part13.md | Size=9375 | Hash=0A0354710C51 =====
+---
+
+## 30. 交付物清单与验收对照
+
+### 30.1 交付物清单
+
+| 类别 | 交付物（绝对路径） | 生产者 | 说明 |
+|---|---|---|---|
+| 角色报告 | `C:\Users\nb\Desktop\zhz3\_diag\r8_b1_report.md`（57,954 B） | B1 | DX11 后端三阶段底稿，含 §10.12 首跑失败与修复 |
+| 角色报告 | `...\_diag\r8_b2_gs_audit_report.md`（26,737 B） | B2 | GS 前端审计设计与实测解读 |
+| 角色报告 | `...\_diag\r8_b3_vu1_report.md`（34,028 B） | B3 | VU1 审计、`repeatKick` 证伪、LAZY_UNDO 骨架 |
+| 角色报告 | `...\_diag\r8_b4_dma_report.md`（36,022 B） | B4 | native-hit、热点、VIF1、STALL_DIAG |
+| 角色报告 | `...\_diag\r8_b5_report.md`（40,639 B） | B5 | 压测/解析脚本与两次现场修复 |
+| 设计文档 | `...\_diag\r8_hwrt_m1_design.md`（13,046 B） | B1 | HW_RT M1 设计（资源、页映射、屏障、拒绝码） |
+| 红队报告 | `...\_diag\r8_critic_report.md`（73,096 B） | C1 | 四轮门禁（§10/§11/§12） |
+| 总控汇总 | `...\_diag\r8_acceptance_summary.md`（15,202 B） | 总控 | 验收一页纸 |
+| 本报告 | `C:\Users\nb\Desktop\zhz3\第8轮蜂群性能优化完整报告.md` | 总控 | 完整档案（本文件） |
+| 脚本 | `...\_diag\capture_game.ps1`、`r8_ab_matrix.ps1`、`r8_parse_summary.ps1`、`r8_build_1.bat`、`r8_extract_hw_hlsl.py` | B5/总控 | 复现链 |
+| 日志/截图 | `...\_diag\r8_*_{out,err}.log`、`r8_*_summary.json`、`shot_r8_*.png` | 总控实跑 | 原始证据 |
+| 源码 | `ps2_dx11_gs_backend.cpp`、`gs_frontend.cpp`、`vu1_func.inc`、`ps2_memory.cpp`、`ps2_runtime.cpp`、`recomp_source\sub_00497100_0x497100.cpp` | B1–B4 | 已编入 `ps2EntryRunner.exe` |
+
+### 30.2 验收项对照（任务要求 → 证据 → 结论）
+
+| # | 要求 | 证据 | 结论 |
+|---|---|---|---|
+| 1 | 查清性能慢的源码原因 | §12 根因建模 + §24 实跑；B2 `GS_AUDIT`、B3 VU1、B4 DMA/native-hit、B5 数据；`NULL_PS`/`PERF_PROBE=2` 三档探针 | 达成：三层墙（GPU 像素/UAV 原子 ~60%、每 run 上传、EE/下游）；排除 VU1/DMA/回退/重复放大 |
+| 2 | 诊断开关落地，默认关不改行为 | §26 审计表、§27 R-01；C1 四轮复核；`BASELINE CHECK PASSED` | 达成 |
+| 3 | 优化落地（骨架 + 可开关） | 2A `INST_SLOT`（探针净收益 +30% presents、ft p50 −60%）；2B `HW_RT` M1（enabled、安全回落、0 收益） | 达成（可开关；默认 0） |
+| 4 | 实跑 A/B 数据 | §24.11 汇总表 10+ tag | 达成；已注明跨 run 场景不可比 |
+| 5 | 红队门禁 | C1 四轮：第三轮 3 阻断 → B1 v7 全修 → 第四轮静态 PASS；实跑回填 enabled | 达成 |
+| 6 | 不改默认行为 | 所有开关默认 0；`[dx11]` 主行与基线一致；u1 空操作 | 达成 |
+| 7 | 不新装 MCP/Skill、不动无关文件 | 无新依赖；源码只改 6 文件；C1 未改源码 | 达成 |
+| 8 | 全量构建/实跑仅总控串行 | §25.1 约束 + 实跑记录 | 达成 |
+| 9 | 验收报告 | `r8_acceptance_summary.md` + 本完整报告 | 达成 |
+
+### 30.3 未达成/未验证项（如实清单）
+
+- 游戏内 `D3DCompile` 的通过只由 `r8_hwrt2` 的 `HW_RT M1 enabled` 行为佐证；离线 fxc 产物与 v7 最终源码一致（C1 核对），但 fxc exit=0 无日志文件。
+- HD4400 上 RTV + u1 UAV 同绑的 debug 层/hazard 未在调试层下验证（release 运行无报错）。
+- HW→UAV 切换帧、`GS_COMPARE=1` 像素一致性未做（M1 本场景 0 个 HW draw，无切换发生）。
+- 性能：M1 0 收益；`INST_SLOT` 常规模式收益未在同场景下证实。
+- C1 的非阻断建议“`!hwRtReady_` 早退补 `hwReject_[DISABLED]`”未实现。
+
+---
+
+## 31. 下一轮（第 9 轮）详细设计草案：从“找到墙”到“推倒第一墙”
+
+### 31.1 目标重述
+
+第 8 轮结论：要提速必须先降 GPU 像素/UAV 原子（第一墙），并同时降每 run 上传（第二墙）。第 9 轮的目标应是**可交付的提效**：默认路径或“同场景 A/B 证实的默认开关”把 `presents` 从约 1.3–4.7/s 提升到 ≥8–10/s（对应可玩的 8–10 FPS 以上）。
+
+### 31.2 工作包 W1：每 run 上传优化（CPU 侧，低风险，先做）
+
+**问题**：`uploadRunSlots`（L1722）`UpdateSubresource` 平均 63µs/run，probe2 下 `upd=350–370ms/s`。
+
+**候选方案（按风险从低到高）**：
+1. **合并上传**：在 `SubmitRun` 层设一个小队列，把相邻 N 个 run（N=4/8）的槽拼到 `primsBuf` 的连续区域，一次 `UpdateSubresource` 上传，然后再依次提交各 run 的 `DrawInstanced`。风险：槽索引/`batchFirst_` 偏移要维护；`primsBuf` 要扩到 N 倍（或环形复用）；GPU 读的是上传后的区域，不能在同一块上传前被覆盖。
+2. **常驻槽 + 部分更新**：`primsBuf` 做大（如 4096 槽），用一个 CPU 端“已上传槽位”位图，只对本次 run 使用的槽段做 `UpdateSubresource`（已是分段上传，收益不大）或 `Map(WRITE_NO_OVERWRITE)` 子区域（避开 WRITE_DISCARD 的重命名）。
+3. **NO_OVERWRITE 子区域环**：验证“WRITE_DISCARD 的惩罚来自重命名整块”这一假设；如果成立，子区域 NO_OVERWRITE 可能比 UpdateSubresource 便宜。需要 GPU 侧 fence/Query 判断“该子区域已被 GPU 读完”，否则会覆盖正在读的槽——这是最复杂的一点，需要 `ID3D11Query`（EVENT）或按帧双/三缓冲。
+4. **减少 run 数量本身**：`runCalls=664,749/120s`（inst_probe2）意味着平均每 6ms 一次 SubmitRun；为什么会这么多次？如果是前端把每次 GIF 包都当 run，可以合并“状态相同且无屏障”的连续 run。这需要 B2/B1 联合看 `gs_frontend.cpp` 的 `runBegin` 触发点。
+
+**验收**：`r8_probe2` 同场景下 `upd` 下降 ≥30%，`steady` 上升；`INST_SLOT=1` 打开后常规 A/B 的 `ft p50` 有方向性改善。
+
+### 31.3 工作包 W2：HW_RT M2 深度映射（直指 zWrite 3.18M）
+
+**设计要点**：
+- **Z 页映射**：为 `ZBUF(ZBP/ZBW)` 建立与 FB 同样的 64×32 页所有权表；D32F DSV 大小覆盖当前 ZBP 页块；`ZTST` 8 种比较用 `D3D11_DEPTH_STENCIL_DESC::DepthFunc` 映射（`LESS/EQUAL/LEQUAL/GREATER/NOTEQUAL/GEQUAL/ALWAYS/NEVER`），`ZMSK` 用 `DepthWriteMask`。
+- **`shade()` 的改动**：白名单放开 zWrite 后，PS 不再手工读 Z、算比较；Z 测试交给 OM。PS 只保留“颜色输出 + alpha test（若有）”。注意 PS2 的深度格式是 Z32/Z24/Z16 的 swizzle，必须在 resolve 时把 D32F 的深度按 PS2 格式写回 VRAM（或反向），否则同帧后续 UAV 读 Z 会错。
+- **白名单扩展顺序**：① `zWrite`（3.18M，最大头）→ ② 能支持的纹理（`TEX0` 的 PSMT32 等）→ ③ alpha 混合 → ④ sprite → ⑤ 16-bit 写。每放一类都加独立拒绝码/计数，并用 `GS_COMPARE=1` 做像素比对。
+- **显存**：M1 的 2048² RTV/DSV/staging ≈48MB；M2 可把 RTV 缩到实际需要的尺寸（如 1024×512 覆盖当前 FBP），并只对脏页 resolve。
+- **验收**：`[dx11:hwrt]` 的 `prims/draws/resolve` 非 0；`zWrite` 拒绝码计数显著下降；`GS_COMPARE=1` 像素一致；同场景 A/B `draw` 下降、`presents` 上升。
+
+### 31.4 工作包 W3：同场景 A/B 与像素回归工具
+
+- `capture_game.ps1` 支持“从固定存档点开始计时”（或至少支持“按场景段分桶输出 `cycRate`”），否则跨 run 不可比的结论无法避免。
+- `r8_parse_summary.ps1` 增加“按 presents 归一的表”与“分桶 cycRate 表”。
+- `GS_COMPARE=1` 的像素比对：采集同一帧的 UAV 路径与 HW 路径输出，逐像素 diff 并给出差异率/最大差值/差异像素坐标样例。
+
+### 31.5 工作包 W4：低风险开关的同场景复测
+
+- `INST_SLOT=1` 在 W1/W2 之后复测；`SKIP_EMPTY=4` 的收益量化；`NULL_PS` 不需再开。
+- `STALL_DIAG_FIX` 的默认值建议：在确认无副作用后可考虑默认开（但需红队核）。
+
+### 31.6 建议的蜂群编成（第 9 轮）
+
+- **B1（DX11 后端主攻）**：W2 深度映射 + W1 的 API 选型（可能有大量 `ps2_dx11_gs_backend.cpp` 编辑，仍独占）。
+- **B2（前端/run 归并）**：W1 的“减少 run 数量”分支 + `gs_frontend.cpp` 的 run 边界分析。
+- **B5（脚本）**：W3 全部 + 维持 W4 的矩阵。
+- **C1（红队）**：W2 的静态门禁（深度映射正确性/双绑 hazard/单位）、W3 工具的正确性。
+- 总控：串行构建 + 实跑 + 汇总。并发上限 5。
+
+### 31.7 估时（相对，不承诺绝对）
+
+- W1 方案 1/2/3 的选型与实跑：中；W2 深度映射：大（本轮 M1 的一半代码量，但白名单与 resolve 更复杂）；W3：小中；W4：小。整体与第 8 轮相当或略大，建议分两波推进：第一波 W1+W3（CPU 侧立竿见影），第二波 W2（GPU 侧主攻）。
+
+### 31.8 风险预判
+
+- W2 最大的坑是 **深度格式的 swizzle 与 ZTST 语义**（PS2 的 NOTEQUAL/GEQUAL 与 D3D 的 `GREATER_EQUAL` 在浮点/整数截断时可能不同），必须在 `GS_COMPARE` 下逐格式验证。
+- W1 的最大的坑是 **GPU 读完之前的槽覆盖**（需要 fence/Query），不要重蹈 `DYNAMIC_RING` 的覆辙。
+- W3 的最大的坑是 **固定进度点**：AE3 的存档/读盘是否稳定到同帧，需要实测；否则退而求其次用分桶。
+===== END FILE =====
+===== FILE: r8_full_part14.md | Size=5810 | Hash=EB05F62547B0 =====
+---
+
+## 附录 E：定量性能模型（基于本轮实测的估算）
+
+> 说明：以下全部是由 §24 的实测速率做四则运算得到的**推算值**，口径是“每呈现一帧（per present）”，用于把 `cycRate`（ms/s）翻译成“每帧毫秒”以便与 `ft p50`/`steady` 对照。不同 run 的场景不同，所以这些数字只在“同一 run 内部”自洽，不能跨 run 横比绝对值。
+
+### E.1 三档探针的每帧时间分解
+
+| run | presents | 每秒呈现 | 平均每帧墙钟 | draw/帧 | upd/帧 | push/帧 | 其他/帧 |
+|---|---|---|---|---|---|---|---|
+| r8_base | 160/120s | 1.33 | ≈750 ms | 608.1/1.33 ≈ 456 ms | 107.6/1.33 ≈ 81 ms | 21.7/1.33 ≈ 16 ms | ≈197 ms |
+| r8_nullps | 460/120s | 3.83 | ≈261 ms | 374.9/3.83 ≈ 98 ms | 206.4/3.83 ≈ 54 ms | 62.9/3.83 ≈ 16 ms | ≈93 ms |
+| r8_probe2 | 570/120s | 4.75 | ≈210 ms | 2.5/4.75 ≈ 0.5 ms | 369.6/4.75 ≈ 78 ms | 111.8/4.75 ≈ 24 ms | ≈108 ms |
+| r8_inst_probe2 | 740/120s | 6.17 | ≈162 ms | 2.1/6.17 ≈ 0.3 ms | 350.6/6.17 ≈ 57 ms | 107.5/6.17 ≈ 17 ms | ≈88 ms |
+
+这张表的读法：
+
+1. **r8_base 到 r8_nullps**：draw 从 ≈456 ms/帧 掉到 ≈98 ms/帧，省掉约 358 ms/帧，正好对应“PS 的像素着色 + UAV 原子写”。这与 `[dx11:present]` 给的 689 万覆盖像素/帧、平均 24 次过绘的量级一致——每覆盖像素的 shader 代价约 358ms ÷ 689 万 ≈ 52 纳秒，按 HD4400 的吞吐（20 EU，共享内存带宽有限，且每个像素至少 1 次原子写）这个数字合理。
+2. **r8_nullps 里剩下的 ≈98 ms/帧 draw**：空 PS 的 DrawInstanced（4.89 万图元/帧却折算成 ~4.9 万实例）加上驱动提交。到了 r8_probe2 把 Draw 也跳过，draw 只剩 0.5 ms/帧，presents 从 3.83 涨到 4.75——说明这 98ms 里大部分**不是** API 调用本身（API 侧不到 1ms/帧），而是“空片元/顶点调度”在 GPU 上的实际执行时间。
+3. **r8_probe2**：每帧 ≈210ms，其中 upd ≈78ms（37%）、push ≈24ms（11%）、其他 ≈108ms（51%）。这里的“其他”包括 `bindGpuState`、`fillPrimFields`、`flushPending` 的 CPU 逻辑、前端 `gs_frontend` 的 GIF 解析、EE 线程等待等。`[wait]` 在 probe2 下若仍大，则说明其他里还有互斥/同步等待。
+4. **r8_inst_probe2**：每帧 ≈162ms，upd 从 78ms 降到 57ms（每帧省 ~21ms，即去 slotCb Map 的收益），presents 6.17、`ft p50=17.7ms`。
+   - 注意 `ft p50=17.7ms` 与“平均 162ms”差 9 倍，说明帧时分布**极度不均**：中位数帧很快（轻载段、菜单/空转段），而均值被重载战斗段的大帧拉高。这也是为什么总控坚持用 `presents` 与 `steady` 两个数一起看：`steady`（r8_inst_probe2 为 6.857）接近“重的那些帧”对应的帧率。
+
+### E.2 Amdahl 估算：三条路各能带来多少
+
+以 r8_base 的 ≈750 ms/帧 为 1.00：
+
+- **只改 GPU 像素路径（若 HW_RT 能把 PS 代价全部换成固定功能）**：理想情况下每帧省掉 ≈358ms，剩余 ≈392ms → 约 1.9× presents（≈2.5/s）。若 HW_RT 还能把空 PS 调度那 98ms 也省掉一部分，理论上限 ≈2.0×。
+- **只改 upd（若合并上传把 81ms/帧 砍到 20ms/帧）**：每帧省 ≈61ms → 1.09×。**单独做 upd 收益小**，但它是 probe2 下的最大项，是“GPU 墙倒了之后的下一道墙”。
+- **叠加**：1.9× × 1.09× ≈ 2.07×，presents 从 1.33/s 到约 2.8/s，离 10 FPS 仍远。
+
+这说明：**本轮看到的“750ms/帧”里还有约 197ms 的“其他”没有拆开**。要想到 10 FPS（100ms/帧），必须把“其他”也拆掉。下一轮在 W1/W2 之外，应增加一个专门的“CPU 其他项剖析”工作包：把 `fillPrimFields`、`flushPending` 逻辑、`gs_frontend` 解析、EE 线程等待（`[wait]` 里的 fence/usleep/事件）分别计时。特别地：
+- 如果“其他”里包含 `gsq2` 的 `submit_ms` 等待（EE 等 GS 线程消费队列），那么这是**第一墙的投影**，会随 GPU 墙消失而同步缩小；
+- 如果“其他”里是 `fillPrimFields`/槽填充的纯 CPU 计算，那它才是真正独立的第三道 CPU 墙。
+
+### E.3 从本轮数据反推“可玩帧率”的路径
+
+目标 10 FPS = 100ms/帧。以 probe2 的“零 GPU 世界”≈210ms/帧 为下限起点：
+1. W1 合并上传：upd 78ms → 30ms（估计 −48ms/帧），→ ≈162ms；
+2. 减少 run 调用（若可行）：其他里的 `SubmitRun`/`flushPending`/前端开销 → 估计再 −20ms，→ ≈142ms；
+3. 那 108ms 的其他需要继续拆；按经验其中相当部分是 EE 侧的同步等待（`[wait] vif1_fence` 在 base 里 83% 的墙钟），如果它随 GPU 墙一起降，则 probe2 的真实“CPU 独有成本”可能远小于 210ms；
+4. 因此合理推测：**先 W2（GPU/RTV 深度映射，把 draw 从 456ms 压到 <100ms），再 W1（upd 78→30ms），再拆其他**，三步叠加后有望把每帧从 750ms 压到 150–250ms（4–6 FPS），再进一步才是 10 FPS。**本轮不承诺 10 FPS，下一轮目标定为 4–6 FPS 更现实。**
+
+### E.4 误差与口径提醒
+
+- 上表的“每帧墙钟”= 1/(presents/时长)，是**平均**而非稳态；`steady` 是过滤 <=10 后的均值；`ft p50` 是中位。三者差异大（见 E.1 第 4 条）是正常现象，不要互相替换。
+- `cycRate` 的计时点是代码里 `QueryPerformanceCounter` 的区间，可能包含“等待 GPU 完成”的时间（例如 `UpdateSubresource` 驱动内部等待），所以它不是纯 CPU 时间。
+- 不同 run 的 presents 对应不同场景段落；E.1 的分解只在表内每一行成立，跨行比较仅用于“量级指导”。
+- 本附录不做新测量，全部可回溯到 §24 与附录 B 的原行。
+===== END FILE =====
+===== FILE: r8_full_part15.md | Size=6188 | Hash=793DC3FAB0F9 =====
+---
+
+## 附录 F：复现指南（从零到拿到本轮任意一个数据）
+
+### F.1 环境前提
+
+- 操作系统：Windows（本机为 Windows 10/11 桌面），PowerShell 7 用于开发，但实跑脚本必须兼容 Windows PowerShell 5.1（用 `powershell.exe -ExecutionPolicy Bypass -File ...` 调用）。
+- 工程根：`C:\Users\nb\Desktop\zhz3`，其下 `ApeEscape3_Recomp` 是代码仓，`_diag` 是诊断与脚本目录。
+- 编译器：Visual Studio 的 MSVC（通过 `vcvars64` 进入环境）与 clang（仅用于重建 `recomp_source_clang.lib`）。
+- 图形：HD4400 级别核显即可，DX11 特性级别 11.1（`featureLevel=11.1`）。若机子不支持 11.1，`INST_SLOT` 会自动禁用（行为回到 legacy）。
+- 不能同时跑两个 `ps2EntryRunner.exe`。
+
+### F.2 构建：改了 C++ 之后
+
+**情况 A：只改了 `ps2xRuntime`/`PS2Recomp` 的 C++（本轮 B1–B4 的绝大部分改动）**
+
+1. 直接运行 `C:\Users\nb\Desktop\zhz3\_diag\r8_build_1.bat`。
+2. 这个 bat 做的事：`call "<VS 安装目录>\vcvars64.bat"` → `cmake --build "C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build" --target ps2EntryRunner`。
+3. 为什么需要它：直接在 PowerShell 里 `cmake --build` 会因为当前 shell 没有 MSVC 环境变量（INCLUDE/LIB/PATH）而报错；`vcvars64` 必须在**同一个进程**里先 call，再 cmake。
+4. 产物：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\build\PS2Recomp\ps2xRuntime\ps2EntryRunner.exe`。验证时间戳已更新、日志 exit 0（`_diag\r8_build_1..5.log`）。
+5. 只想验证一个 TU 的语法（更快、不碰 exe）：`powershell -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 -Src <cpp 路径> -Tag r8bX_vN`，产物 `_diag\r7_<tag>_compile.log` 与 obj 副本。
+
+**情况 B：改了 `recomp_source\` 下的重编译源码（本轮 B4 动过 `sub_00497100_0x497100.cpp`）**
+
+1. 必须先重建 clang 库：`powershell -File C:\Users\nb\Desktop\zhz3\_diag\r7_integ_build.ps1 -Stage clang`（或 `cmake --build build_clang --target recomp_source_clang`），日志 `r7_build_clang_2.log` / `r8_build_clang_3.log`。
+2. 再跑 `r8_build_1.bat` 重链 exe。
+3. 为什么：recomp 源码是预编译进 `build_clang\recomp_source_clang.lib` 的；只 build exe 不会重新编译它，exe 里就没有新的 native-hit 字符串/计数（本轮 B4 用“exe 含字符串 + clang lib 11:29、exe 11:39”核验过这一点）。
+4. 验证：`rg -a "nativeHit" ps2EntryRunner.exe` 能搜到新字符串，且 clang lib 时间戳早于 exe。
+
+**情况 C：没改代码，只是复跑**
+
+跳过构建，直接 F.3。
+
+### F.3 实跑：一次 120s 的 run
+
+标准命令（在 `C:\Users\nb\Desktop\zhz3` 下）：
+
+```
+powershell -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\capture_game.ps1 `
+  -Root C:\Users\nb\Desktop\zhz3 -Seconds 120 -Tag r8_xxx -NoRunPrefix `
+  -ExtraEnvJson '{"PS2X_DX11_SKIP_EMPTY":"4","PS2X_DX11_RUNBATCH":"1","PS2X_DX11_PERF_PROBE":"2"}'
+```
+
+要点：
+- `-Tag` 决定输出文件：`_diag\r8_<tag>_out.log`、`r8_<tag>_err.log`、`r8_<tag>_summary.json`，截图 `shot_r8_<tag>_<秒>s.png`。
+- `-ExtraEnvJson` 只对本次子进程生效（脚本设置环境变量后启动 exe），不会污染你的 shell。
+- `-NoRunPrefix` 表示 tag 已是完整前缀（不再自动加 `r8_`）。
+- 开关取值：
+  - 基线：`SKIP_EMPTY=4`、`RUNBATCH=1`；
+  - 探针 1：加 `PERF_PROBE=1`（PS 入口 return，画面无效）；
+  - 探针 2：`PERF_PROBE=2`（连 Draw 一起跳过）；
+  - NULL_PS：`NULL_PS=1`；
+  - INST_SLOT：`INST_SLOT=1`；
+  - HW_RT：`HW_RT=1`；
+  - DYNAMIC_RING：`DYNAMIC_RING=1`（已知反优化，仅作实验）；
+  - observer：`GS_AUDIT=1`（可加 `GS_AUDIT_EVERY=60`）、`VU1_AUDIT=1`、`VIF1_AUDIT=1`、`COVERED_PX=1`、`PRIM_DIAG=1`、`FRAME_DIAG=1`、`STALL_DIAG_FIX=1`、`GS_COMPARE=1`。
+- 批量跑矩阵：`powershell -ExecutionPolicy Bypass -File _diag\r8_ab_matrix.ps1 -Tags r8_base,r8_nullps,... -Seconds 120`（矩阵内 `cpuraster` 单独设 30s）。
+
+### F.4 解析与验收断言
+
+```
+powershell -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r8_parse_summary.ps1 `
+  -DiagDir C:\Users\nb\Desktop\zhz3\_diag -Tags @('r8_base','r8_nullps','r8_probe2')
+```
+
+- 输出每 tag 一行：`presents`、`cycRate`、`steady`、`ft p50`、`runCalls`、`gpuPrims`、`avgBatch`、`ovl` 等；
+- 末尾应有 `BASELINE CHECK PASSED`——它检查的是“默认开关下关键字段是否落在基线范围内”，若出现 FAIL，先怀疑构建/环境，不要急着读性能数字。
+- 若解析脚本在 `powershell.exe`（5.1）下报错，请看 §25.6 的两个已知修复点是否被回退（`-AsHashtable`、`@($shots)`、`Add-Type System.Drawing`）。
+
+### F.5 看日志时最常用的几条 grep
+
+- `rg "\[dx11\]" _diag\r8_xxx_err.log` → 后端横幅、`INST_SLOT capability`、`HW_RT M1 enabled`、周期 `[dx11]` 行、`[dx11:hwrt]` 行、`[dx11:present]` 行；
+- `rg "\[fps\]|steady|ft p50" ...` → 帧率；
+- `rg "\[wait\]|submit_ms" ...` → EE 等 GS 队列；
+- `rg "\[gs:audit\]|\[vu1:audit\]|\[vif1audit\]|\[stall:diag\]" ...` → observer 行；
+- `rg "error X|HW_RT|disabled" ...` → HW_RT 失败原因。
+
+### F.6 常见失败与处理
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `cmake --build` 报找不到 `cl.exe`/INCLUDE | 没进 vcvars 环境 | 用 `r8_build_1.bat` |
+| 改了 recomp 源码但 exe 里搜不到新字符串 | 没重建 clang 库 | `r7_integ_build.ps1 -Stage clang` 后重链 |
+| `capture_game.ps1` 截到全黑图 | 窗口类名枚举到了控制台 | 确认脚本是 B5 修复后的 983 行版本 |
+| 脚本在 PS5.1 下抛 `-AsHashtable` 参数错误 | 混用了 pwsh7 语法 | 用修复后的脚本；或改 `powershell.exe` 兼容写法 |
+| 两个 run 日志串了 | 上一进程未退出 | `Get-Process ps2EntryRunner` 确认无残留再跑 |
+| `HW_RT` 周期行 `reject{none}` 但 `batches=0` | 可能 `!hwRtReady_` 早退（DISABLED 未计数）或白名单全拒 | 看 `HW_RT M1 enabled` 是否出现；看 `reject{...}` 的具体码 |
+| `[fps]` 与 presents 差很多 | 见 §20.7，口径不同 | 两者都看，不互相替换 |
+===== END FILE =====
+===== FILE: r8_full_part16.md | Size=10184 | Hash=6797660B8AD4 =====
+---
+
+## 附录 G：第 8 轮全过程记录（按阶段）
+
+> 本附录按“发生了什么 → 为什么这样决定 → 留下了什么”的顺序记录第 8 轮的实际推进过程。不写具体钟点（避免与日志时间戳冲突），只保留阶段顺序与决策逻辑。
+
+### G.1 阶段 0：立题与分工
+
+- 起点：第 7 轮的基线日志（`_diag\run_r7b_run_err.log`）显示默认路径下 presents=270、`gpuPrims=8,326,506`、`gpuDraws=7,974,279`、`avgBatch=1.044`、`ovl=7,744,867`、`cycRate{push=23.9 upd=119.0 draw=659.0}`、`runCalls=210,971`、FPS 分布 `2x1 3x36 4x66 5x24 7x1 10x1 15x1 35x1 38x2`——绝大多数时间 3–4 FPS，偶尔跳到 35/38（加载/菜单/空转段）。
+- 任务书 `C:\Users\nb\Desktop\zhz3\第8轮蜂群优化任务书.md` 给出三件事：① R8-1 诊断（把“慢在哪”用数据钉死）；② R8-3（原阶段 2A）去 slotCb 实例化；③ R8-2（原阶段 2B）HW_RT M1 骨架。分工规则：5 Builder + 1 Critic，并发 ≤5；全量构建与实跑只能总控串行；单 TU 编译用 `r7_compile_tu.ps1`；不新装 MCP/Skill；红队无实测证据即 FAIL。
+- 参考材料：`_diag\agx_reply_round9_code_final.md`、`_diag\agx_reply_round8_neon_final.md` 是外部对代码结构的分析，用于设计 `PS2X_DX11_*` 开关命名与落点。一张 r7b 的战斗画面截图仅作对证，未进入最终交付。
+
+### G.2 阶段 1：并行 R8-1（B1–B5 + C1）
+
+**并行派发**：
+- B1 在 `ps2_dx11_gs_backend.cpp` 加 `PERF_PROBE/NULL_PS/FRAME_DIAG/PRIM_DIAG/COVERED_PX`，统一 `area`/`fb9` 口径；
+- B2 在 `gs_frontend.cpp` 加 `GS_AUDIT` 单帧指纹；
+- B3 在 `vu1_func.inc` 加 `VU1_AUDIT`、`entryPc` 直方图、`LAZY_UNDO` 骨架；
+- B4 在 `ps2_memory.cpp`/`ps2_runtime.cpp`/`recomp_source\sub_00497100_0x497100.cpp` 加 native-hit 计数、VIF1 审计、`STALL_DIAG_FIX`；
+- B5 写 `capture_game.ps1`、`r8_ab_matrix.ps1`、`r8_parse_summary.ps1`。
+
+**插曲 1：构建链**。第一次直接用 `cmake --build` 缺 MSVC 环境失败 → 写 `_diag\r8_build_1.bat`（`call vcvars64` + `cmake --build ... --target ps2EntryRunner`），此后所有主构建走它，日志 `r8_build_1..5.log` 全部 exit 0。
+
+**插曲 2：recomp 源码的重建顺序**。B4 改了 `recomp_source` 之后，最初只 build 了 exe，随后意识到 recomp 代码是预编译 clang 库 `build_clang\recomp_source_clang.lib` → 用 `r7_integ_build.ps1 -Stage clang` 重建 clang 库（日志 `r7_build_clang_2.log`/`r8_build_clang_3.log`）再重链 exe。事后用“exe 里能搜到 native-hit 字符串 + clang lib 11:29、exe 11:39”确认构建顺序正确，从而排除了“0 命中是没编进去”的可能。
+
+**插曲 3：B5 的两次现场修复**。见 §25.6：PS5.1 兼容（`-AsHashtable` 等）与截图抓到控制台黑屏。修复后 `r8_capfix` 验证 1600×900 非黑截图；矩阵里 `opt/hwrt` 的截图也恢复正常。
+
+**总控串行实跑（阶段 1 数据）**：
+1. `r8_base`（120s）→ 160 presents、`cycRate{draw=608.1}`；
+2. `r8_nullps`（120s）→ 460 presents，2.9×；
+3. `r8_probe2`（120s）→ 570 presents、draw=2.5、upd=369.6、steady=5.85、ft p50=44.3；
+4. `r8_obs`（150s，全 observer）→ `[gs:audit] queued=2,686,280 dup=0.45% off640=6.45% offScissor=8.92% zeroTri=0.28% wind 49.6/50.4 prev64hit=2.83% gifPkt n=32210 zeroPkt=29987`；`[dx11:present] avgCoveredPx=6,894,982.7 avgArea=13,359,589.6 比值0.516 avgPrims=48916.6`；`[vu1:audit] win=51392 idle=33.3% prims/kick=9.04 repeatKick=99.27% entryPc 0008:94.1% handlerTop 1EE0=13.1% 00A8=4.1%`；`[vif1audit] call=ret=19800 callRetBal=0 cum_open=0 ≈5.71MB/s`；
+5. `r8_cpuraster`（30s）→ `[prof] prims 26,994–86,114、pixels 8.3M–41.6M/窗`，与 4 互相印证。
+
+**阶段 1 结论（写进 §12 根因建模）**：
+- 不是代码放大：重复 0.45%、屏外 <10%、退化 0.28%、VU1/DMA 正常、无 COP1 回退；
+- 三层墙：GPU 像素/UAV 原子（≈60%）、每 run `uploadRunSlots`（probe2 下 upd≈370ms/s）、EE/VU1/VIF 下游（最小）；
+- `r8_base` 的 `submit_ms/window_ms=4190/5018`（83%）说明 EE 被 GS 队列反压，是墙的投影。
+
+**B4 审计细节**：4 个原生入口（`0x49711c/24/2c/38`，`sub_00497100_0x497100.cpp:154/176/198/223`）实跑 0 命中；`0x4e6e2c` 是普通 `bnel`；`0x3b2c00` 是 16B 清零；无 COP1 回退；`PS2X_STALL_DIAG_FIX=1` 修正 `cur=0` 误报（`r8_obs` 中默认关仍是 7 行误报，开了只有 1 行纠正）。历史 `run_opt_after_err.log:569-587` 里出现过 IndirectCall，提示原生入口历史上被走到过，但本轮 6 个源 PC 的日志未出现。
+
+**C1 第一/二轮**：核对 R8-1 开关“默认关、不改默认行为”——通过。
+
+### G.3 阶段 2A：R8-3 INST_SLOT（B1 实现 → C1 → 总控实跑）
+
+- B1 实现了 `PS2X_DX11_INST_SLOT=0|1`：能力检测（`featureLevel=11.1 optionsHr=0x00000000 constantBufferOffsetting=1 -> enabled`）、静态 identity VB（512×uint）、`StartInstanceLocation`、VS `g_instMode`、`updateSlotBase` 早退、`flushPending` 判定。
+- C1 在第一轮核对时抓出一个组合 FAIL：`BATCH=0 + INST_SLOT=1` 下 `gpuDraw` 走 `Draw(4,count)`（非实例化），`SV_InstanceID` 恒 0 → 所有图元画槽 0。B1 修复：`batchEnabled_ || (instSlotActive_ && runMode_)`（L3319–3324）走 `DrawInstanced` 路径。
+- 总控实跑：`r8_opt0`（T0）220 presents、`cycRate{16.7, 116.9, 0.6, 669.1}`、steady 4.1、ft p50 27；`r8_opt1`（T1）190 presents、`{163.4, 475.9, 1.2, 55.2}`、steady 4.289、ft p50 50.2 —— 两次场景不同，**常规 A/B 不能直接下结论**。
+- 追加 `r8_inst_probe2`（`PROBE=2 + INST_SLOT=1`）740 presents、`{107.5, 350.6, 3.6, 2.1}`、steady 6.857、ft p50 17.7（vs `r8_probe2` 5.85 / 44.3）→ **探针净收益证实**。
+- 追加 `r8_dynring`（`DYNAMIC_RING=1`）→ 120 presents、upd=773.3、steady 4.0 → **反优化，放弃**。
+- 定位 `upd` 大头：`uploadRunSlots`（L1722）每 run 一次 `UpdateSubresource`，≈63µs/run（350.6 ms/s ÷ 5539 runs/s）；slotCb Map 只占 ~19ms/s。→ 结论：`INST_SLOT` 默认保持 0，下一轮先整 `upd`。
+
+### G.4 阶段 2B：R8-2 HW_RT M1（B1 两版 → C1 三轮 → 实跑）
+
+- B1 先写 `r8_hwrt_m1_design.md`，再实现 v6：RTV 2048² R8G8B8A8 + D32F DSV + staging + opaque blend（~48MB）、运行时字符串手术生成 HW VS/PS（复用 `shade()`）、18 拒绝码白名单 + `mixedState`、64×32 页 swizzle init/resolve（`ReadVram/WriteVram` base=`hwFbp_<<5`）、六处 resolve 屏障、`[dx11:hwrt]` 周期行（L4187）、`PS2X_DX11_HW_RT=0|1`。
+- 总控首跑 `r8_hwrt`：D3DCompile 报 `gs_hw_ps.hlsl(670,5-16): error X3079: 'main': void functions cannot return a value` → HW_RT 安全回落 UAV（`batches=0 reject{none}`），presents=210。这证明回落逻辑是通的。
+- C1 第三轮：抓出三个阻断项（fbp 缺 `<<5`、u1 UAV 与 RTV 冲突/fxc X4509、PS 签名），另有若干建议。
+- B1 v7 修复：PS 签名 `float4 main(...) : SV_Target0`（L1359）；u0→u1 替换串与 L346 逐字匹配，`bindHwState:3148-3149` 绑 `{nullptr, vramUav}`、`unbindGpuState:2799-2800` 解绑 u0+u1；`ReadVram:3046`/`WriteVram:3095` 改 `hwFbp_ << 5u`；`activateHwTarget:3002-3003` resolve 后补 `pushGpu`；Map 失败分支 `hostNewer_.orWith(hwOwned_)` 移入成功分支（`:3107`）、`hwResolve_` 仅成功自增。另用 `r8_extract_hw_hlsl.py` 离线提取 HLSL 做 fxc 验证（exit=0，无日志文件）。
+- C1 第四轮（销项复审）：五项修复逐条通过；CPU 独立验证 fbp 坐标互逆（`PageId(fbp<<5)` 得页 fbp，`x0/y0` 定位 64×32 页块，`&511` 覆盖回绕）；确认默认 `HW_RT=0` 时 u1 从未绑定、多传 null 是空操作、默认 UAV 路径仍走 u0（`:2716`）零副作用；离线 HLSL 与 v7 源码一致；`r8_hwrt_out.log:5` 的 X3079 原行与报告 §10.12 一致。结论：**静态 PASS，`HW_RT=1` 可进入总控实跑**。
+- 总控实跑 `r8_hwrt2`：`HW_RT M1 enabled`，`[dx11:hwrt] batches=0 prims=0 draws=0 resolve=0 ... reject{notTri=1860 zWrite=3178412}`，presents=170，draw=653.8，steady 3–5。→ M1 本场景 0 收益（zWrite 拒 99.9%），但骨架正确、无崩溃、无 hazard、回落全通。实跑回填了 C1 的 UNVERIFIED 项（游戏内 D3DCompile 通过、无报错）。
+
+### G.5 阶段 3：总控验收汇总
+
+- 写 `_diag\r8_acceptance_summary.md`（15,202 B）：根因结论、三层墙、各开关表、各 run 数据表、C1 四轮结果、下一轮路线（`upd` 合并上传 + HW_RT M2 深度映射 + 同场景 A/B）。
+- 向 MainAgent 汇报：第 8 轮工作全部完成，代码/实跑/红队门禁/验收汇总齐备，所有新开关默认 0。
+- 随后收到“写完整的md4万字”的要求 → 开始分片撰写本完整报告：先写 `r8_full_part1..6.md`（封面、目录、§0–§19），再合并为 `第8轮蜂群性能优化完整报告.md` 并统计字数；发现中文汉字数不足 4 万，于是追加 §20–§31 与附录 E–I（深度剖析、方法详解、数据精读、协作复盘、变更审计、风险手册、术语、FAQ、验收对照、第 9 轮设计、定量模型、复现指南、过程记录、源码解读、结语），合并后重新统计，确保全文达到 4 万字规模。
+
+### G.6 从过程里提炼的 5 条“本轮学到的”
+
+1. **先证伪再优化**：三个“不是 bug”的排查（B2/B3/B4）比任何优化都先落地，因为它们把候选墙从 6 个压到 2 个。
+2. **每个开关都要有“不设时的对照”**：所有 `getenv` 分支都是默认关 + 默认路径零分支变化；C1 逐条核对。
+3. **“探针下有效”不等于“常规下有效”**：`INST_SLOT` 是典型案例；只有把 GPU 墙拿掉（`PROBE=2`）才看见它的价值。
+4. **“换了 API 就会更快”是错的**：`DYNAMIC_RING` 的 `WRITE_DISCARD` 在 HD4400 上把 `upd` 变成 7 倍。
+5. **实跑工具的坑和图形 bug 一样重要**：PS5.1 的 `-AsHashtable`、截图抓到控制台、recomp 库的构建顺序，任何一个没处理好都会让整轮数据失真。
+===== END FILE =====
+===== FILE: r8_full_part17.md | Size=8357 | Hash=4D5531BB9B88 =====
+---
+
+## 附录 H：关键源码逻辑逐段讲解（逻辑示意，非逐字原文）
+
+> 本附录用伪代码/流程说明本轮触及的几段核心逻辑，目的是让读者不看 C++ 也能理解“新开关在哪里、为什么这样改”。真实代码以 `ps2_dx11_gs_backend.cpp` 行号（§26）为准。
+
+### H.1 run 路径总览：`SubmitRun` → `uploadRunSlots` → 子批循环 → `flushPending`
+
+```
+SubmitRun(batch):                      // 一次 GSPrimitiveBatch
+    upT0 = now()
+    count = 0
+    for prim in batch.prims:
+        if !gpuEligible(prim):          // 纹理/PSM/scissor 等不支持 → 不走 GPU
+            continue
+        fillPrimFields(runSlots_[count], prim)   // 状态模板 + 顶点，定长槽
+        count++
+    if count == 0: return
+    uploadRunSlots(runSlots_, count)    // ★L1722：每 run 一次 UpdateSubresource（upd 大头）
+    upT1 = now(); cyc.upd += upT1 - upT0
+
+    batchFirst_ = 0
+    for i in 0..count-1:
+        // 按槽 i 的 bbox 与当前子批的“累积 bbox”判断
+        if bboxOverlap(i, 当前子批) || 子批满 || 其他原因:
+            flushPending(cause = ovl / full / ext)   // ★L2575–2704
+        // 把槽 i 放进当前子批（记录 batchFirst_/batchCount_）
+    flushPending(ext)
+```
+
+关键点：
+- “槽”是 `primsBuf` 里定长 `kPrimStride` 的记录，先写到 CPU 暂存区 `runSlots_`，**整段上传**后再让 GPU 从 `primsBuf`（SRV）按槽号读；
+- `ovl` 用 bbox 闭区间相交判定：屏幕空间相邻三角形几乎总要 flush → `avgBatch≈1.04`；
+- `cause` 统计：`ovl`（原因0）、`full`（原因1）、`ext`（其他）。
+
+### H.2 `flushPending`：本轮改了两个地方
+
+```
+flushPending(cause):
+    if batchCount_ == 0: return
+    cyc.ovl/full/ext++ 对应 cause
+
+    t1 = now()
+    updateSlotBase(batchFirst_)        // ★L2498
+        └─ if instSlotActive_:
+               startInstanceLocation = batchFirst_
+               return                  // ← 2A：不再 Map slotCb
+           else:
+               Map(slotCb); 写入 slotBase; Unmap;   // legacy
+    // legacy 下可能还要一次 UpdateSubresource 上传 slotCb
+    t2 = now(); cyc.upd += t2 - t1
+
+    if batchEnabled_ || (instSlotActive_ && runMode_):   // ★L3319–3324（C1 抓出的修复）
+        DrawInstanced(4, batchCount_, 0, startInstanceLocation)
+    else:
+        Draw(4, batchCount_)            // legacy 非实例化（slotCb 决定槽号）
+    cyc.draw += ...
+
+    batchCount_ = 0; batchFirst_ = 下一个起始槽
+```
+
+**为什么 `DrawInstanced(4, count)` 的 4 是顶点数**：VS 跑 4 个顶点对应屏幕 quad 的四个角，`SV_InstanceID` 把这个 quad 对应到某个槽，即“一个实例 = 一个图元 = 4 个顶点”的典型实例化技巧。
+
+**`INST_SLOT` 的 VS 取槽**：
+
+```
+// 静态 identity VB: 512 个 uint, 内容 0..511
+uint corner = identity[SV_VertexID]         // 0..3：quad 四角
+uint slotIdx = g_instMode ? SV_InstanceID : slotBaseCb
+槽 = primsBuf[slotIdx]
+// 用槽里的 bbox/顶点构造出屏幕空间四角的位置 → SV_Position
+// PS 用插值得到“像素在屏幕空间的位置”，再按槽里的图元信息做边函数/shade()
+```
+
+**为什么 identity VB 也要进 VS 输入**：D3D11 要求 VS 至少有一个输入布局才能出 `SV_VertexID`？——实际 `SV_VertexID` 不需要输入布局即可用；identity VB 的真正作用是给“四角索引”一个稳定的、永不上传的顶点源，避免每子批建/绑/切 VB（那本身也是驱动开销）。这是一个“用小静态缓冲换零 VB 切换”的工程选择。
+
+### H.3 HW 路径的绑定/解绑与所有权
+
+```
+bindHwState():                          // ★L3148–3150
+    bind RTV + DSV
+    PS 设 u0 = nullptr, u1 = vramUav    // start=0, n=2：u1 为 HW PS 声明的 UAV（当前只写不读/或未用）
+    // 注意：HW_RT=0 时从不在 UAV 路径绑定 u1 → 多传的 null 是空操作
+
+unbindGpuState():                       // ★L2799–2801
+    unbind u0 + u1（一次调用，n=2）
+    OM 解绑 RTV/DSV
+
+activateHwTarget():                     // ★L3002–3003
+    resolve(): 若当前 HW 所有且需要，回读 staging → 写回 VRAM 镜像
+        └─ 先 unbind（避免 UpdateSubresource 与残留 UAV 冲突）
+    pushGpu(): 把 CPU 侧脏页上传到 GPU 侧
+    bindHwState()
+
+ReadVram(addr):                         // ★L3046
+    if hw 拥有该页: resolve(HW→UAV)
+    base = hwFbp_ << 5u                 // ★v7 修复：FBP 单位是 32 像素块
+    ... 读回 ...
+
+WriteVram(addr):                        // ★L3095
+    base = hwFbp_ << 5u
+    ... 写入 VRAM 镜像，并标记脏页 ...
+```
+
+### H.4 `hwEvaluate`：为什么拒绝（逻辑示意）
+
+```
+hwEvaluate(prim, state):
+    if !hwRtReady_: return DISABLED                 // C1 建议：这里也应 hwReject_[DISABLED]++
+    if prim.type 不是三角形: return notTri
+    if state.zmsk == 0（不写深度）: return zWrite   // M1 白名单要求写深度
+    if state.ztst not in {ALWAYS, ...}: return ZTST
+    if state.tex0 启用: return texture
+    if state.alpha 混合/半透明: return alpha
+    if state.帧PSM 非 32-bit: return psm
+    if state.ZPSM 非 Z32: return zpsm
+    if state.fbp != hwFbp_: return fbpSwitch
+    if scissor 复杂: return scissor
+    if 同批状态不一致: return mixedState
+    ...（共 18 码）
+    return OK
+```
+
+- 拒绝码在 `[dx11:hwrt]` 周期行里只打印非零项：`reject{notTri=1860 zWrite=3178412}`；
+- 设计原则：**拒绝码要能指导下一轮**。`zWrite` 3.18M 直接告诉团队：M1 白名单里“要求写深度”这一条是最大的门，M2 先做深度映射。
+
+### H.5 `ReadVram/WriteVram` 的 `<< 5` 为什么必须是 5
+
+- PS2 的 FBP 寄存器：步进单位是 2048 像素（一“块”= 64 像素宽 × 32 行 = 2048 像素 × 4 字节 = 8192 字节）。以“32 像素（=128 字节）为一个 word 单位”编码，所以 FBP 值 × 32 像素 = 像素偏移 → 乘 4 字节 = ×128 字节；在工程内部用“字节基址 = fbp << 5”（因为 32 像素 × 4 字节 = 128 = 1<<7？）。
+  - 注意这里的换算依赖于工程内部 `hwFbp_` 的存储单位：v7 的修复是 `hwFbp_ << 5u` 作“页号 → 字节/元素偏移”的换算（`hwFbp_` 是“32-bit 字为单位的页号”或“32 像素块的索引”），CPU 验证的方式是**往返**：`PageId(hwFbp_<<5) == hwFbp_`，且 `x0/y0` 恰好落进该 64×32 页块。只要往返成立，中间用 `<<5` 还是别的位移就是该单位的函数，不必死记“5 是什么”。本报告把“验证方法”写在 §22.5，把“具体值”留在代码注释里。
+- 真正要记住的教训：**凡是寄存器值的“单位换算”，必须有一个纯 CPU 的往返测试脚本/断言**；只靠眼睛看“<<5”很容易错。
+
+### H.6 字符串手术的 HLSL 替换（逻辑示意）
+
+```
+uavPsSrc = <已编译 UAV 版 PS 的 HLSL 源码>
+hwPsSrc  = uavPsSrc
+   .replace("void main(...)", "float4 main(...) : SV_Target0")
+   .replace(<把 UAV 原子写 VRAM 的语句块> , <return 颜色>)
+   .replace(<u0 声明>, <u1 声明>)
+if 任一替换未命中: hwRtReady_ = false; 打印回退原因; return
+D3DCompile(hwPsSrc) → 失败: hwRtReady_ = false; 打印编译器错误（首跑 X3079 就在这里）; return
+```
+
+- 风险：替换串与原文逐字匹配（C1 第四轮逐字核对了 `:346` 的声明与替换串）；
+- 离线验证：`r8_extract_hw_hlsl.py` 把生成的 HLSL 导出，用 `fxc` 离线编（exit=0，无日志文件），确保“即便游戏内编译器行为不同，源码也是合法 HLSL”。
+
+### H.7 为什么“拒绝 99.9%”不是失败而是必要步骤
+
+M1 的哲学是“**宁可拒绝，也不画错**”。如果 M1 硬把不满足条件的图元塞进 HW 路径，会出现：深度不写、纹理不采、alpha 混合丢失、FBP 切换页错位——画面会明显坏掉，而且因为没有 `GS_COMPARE=1` 的回归工具，很难判断是哪一类出错。用 18 个拒绝码把所有不支持的情况显式拒掉、回落 UAV，结果是“开 HW_RT 后画面和关掉一样好”，同时用一个 `reject{zWrite=3178412}` 得到下一轮的需求清单。**这是工程上正确的第一步：先证明骨架不破坏，再逐类放开。**
+===== END FILE =====
+===== FILE: r8_full_part18.md | Size=7490 | Hash=958749415260 =====
+---
+
+## 附录 I：结语、阅读路线与给下一轮的交接信
+
+### I.1 一页纸复述本轮结论
+
+第 8 轮蜂群性能优化围绕《Ape Escape 3》静态重编译版展开。这一轮没有把游戏变快，但把“为什么慢”从猜测变成了可以复核的数字。团队并行排查了几种最常见的“模拟器变慢”假设：前端是否把同一个图元反复入队、是否把屏幕外的图元也送去光栅化、VU1 是否被重复踢出或走了标量回退、VIF1 通道是否存在重复消费、EE 是否因为未实现指令静默回退成解释执行、重编译出来的原生入口是否被异常命中。所有排查的结论都是否定的：图元重复率只有百分之零点四五，屏外比例不到一成，退化三角形只有千分之二点八，绕序正负几乎对半，相邻帧头部图元的重复只有百分之二点八三；VU1 没有丢图元也没有走回退；DMA 收发配平、没有未闭合调用；COP1 没有任何回退日志；四个原生入口命中数为零。也就是说，后端面对的是游戏真实提交的高负载：每帧大约两万到四万五千个图元，去重后覆盖约六百九十多万像素，相当于屏幕上每个像素平均被覆盖二十多次。
+
+在这个事实基础上，三档探针把耗时拆开了。关掉像素着色的像素逻辑后，呈现次数从一百六十次涨到四百六十次，接近三倍，说明像素着色和无序访问缓冲上的原子写占了帧时的大头。再把绘制调用本身也跳过，呈现次数只涨到五百七十次，而每 run 一次的上传耗时成了最大的单项，说明去掉图形卡的光栅负担之后，中央处理器一侧每提交一批就要上传一次的固定开销立刻浮上来，成为第二道墙。而向量单元、数据传输通道和主处理器下游都不是主要矛盾。于是本轮的主线结论可以压缩成一句话：先推倒图形卡的像素原子墙，再降低每次提交的上传成本，其余方向暂时不用花力气。
+
+针对第一道墙，团队搭起了硬件渲染目标的第一个骨架版本。它把原本全部靠着色器写显存的方式，改成了只对极窄的一批图元使用真正的渲染目标视图与深度模板视图，其余图元一律安全回落到原有路径。这个骨架在首跑时因为着色器函数签名错误而失败，红队又连续抓出帧缓冲基址单位漏移位、第二个无序访问视图与渲染目标冲突两个阻断问题；修复之后红队给出静态通过结论。实际开启后骨架成功启用，但在真实战斗场景里，几乎全部图元都是“要写深度”的三角形，而第一版白名单只放行极少数不写深度的图元，因此实际进入硬件路径的图元数为零，性能与基线持平。这个零不是失败，而是把下一版最优先要补的“深度映射”用三百一十八万次拒绝计数钉了出来。
+
+针对第二道墙，团队实现了去掉每子批常量缓冲上传的实例化方案，它在探针条件下被证实有净收益：呈现次数提高三成，帧时间中位数下降六成。但在常规模式下，图形卡的耗时仍占大头，这点中央处理器的节省被排队吸收，因此默认保持关闭。团队还试了一种环形动态上传方案，结果上传耗时反而涨了七倍，被判定为反向优化并放弃。所有新增开关的默认值都是零，默认路径没有任何分支变化，红队四轮复核确认不改默认行为。
+
+### I.2 阅读路线建议
+
+- **只有五分钟**：读 §1 执行摘要、§12 根因建模、§31 下一轮设计草案，再看附录 E 的每帧分解表。
+- **只有半小时**：加读 §4 诊断体系、§13 与 §14 两个阶段的实测解读、§24 逐条数据精读、附录 A 开关总表。
+- **要接手开发**：按 §26 变更审计清单逐文件对行号，再读附录 H 的关键逻辑讲解与附录 F 的复现指南，最后读 §27 风险与回滚手册。
+- **要复核结论真伪**：读 §24、附录 B 日志原行、附录 E 的误差提醒，并自行打开 `_diag` 下对应的错误日志与摘要文件核对。
+- **要写下一轮任务书**：读 §31、附录 I.3 交接信、附录 J 开工清单与附录 K 数字速查。
+
+### I.3 给下一轮负责人的交接信
+
+接手的朋友你好。这一轮留下的不是一个更快的版本，而是一张标好刻度的地图。请先接受三个前提。第一，游戏场景是动态的，两次不同时间的实跑覆盖的段落可能完全不同，因此任何横向比较都要么在同一次运行内部按呈现次数归一，要么先把进度固定到同一个存档点，否则会得出完全相反的结论。本轮就吃过这个亏：两次都叫基线的运行，一次一百六十次呈现，一次二百二十次呈现，差别只在于跑到的战斗段落长度不同。第二，诊断开关会拖慢帧率，凡是观测类运行给出的图元数、像素数只能外推结构比例，绝对值不能与常规运行混用。第三，任何新的开关都必须默认关闭并且用解析脚本的基线断言守门，红队四轮里有两轮专门在做这件事。
+
+下一轮请按两个波次推进。第一波做中央处理器一侧的上传优化与场景对照工具，因为这一块改动小、风险低、而且探针数据已经证明它是第二道墙：每次提交一次的整段上传平均耗时六十三微秒，在探针条件下每秒三百五十毫秒，占了去掉图形卡之后每帧时间的一大块。请优先考虑把相邻若干次提交合并成一次上传，或者让缓冲常驻并按脏区局部更新，千万不要重蹈环形动态上传的覆辙，那种整块丢弃式的映射在本机上会把上传耗时放大七倍。第二波做硬件渲染目标的第二个版本，核心只有一件事：深度映射。把深度缓冲的页归属、八种深度比较、写屏蔽映射到固定功能管线，并在解析时按原有格式把深度写回显存，才能把那三百一十八万个被拒绝的图元放进硬件路径。放开白名单要一类一类来，每放一类都加独立的拒绝计数，并务必配合像素比对开关做回归。
+
+另外请安排一个专门的剖析包，把“其他”那一块拆开。按本轮估算，一帧七百五十毫秒里，图形像素约四百五十六毫秒、每批上传约八十一毫秒，剩下约一百九十七毫秒既不是绘制也不是上传。它可能是主处理器在等图形队列的投影，会随着图形墙消失而自动缩小，也可能是槽填充与前端解析的真实计算成本，会一直留在那里。不把它拆开，就无法判断三步叠加之后能不能到十帧每秒。本轮的建议是不承诺十帧，把下一轮的目标定在四到六帧更现实。
+
+最后请保留本轮的全部如实记录：首跑失败的错误行、反向优化的数字、误报的诊断开关、两次不可比的基线。它们和成功项一样有价值。祝顺利。上一轮总控敬上。
+
+### I.4 结语
+
+一轮性能攻坚真正的产出往往不是速度，而是“下一步知道该改哪里”。第 8 轮用并行分工在两天量级的协作里完成了五项诊断开关、一项实例化优化、一项硬件渲染目标骨架和四轮红队门禁，把原本模糊的“重编译版很慢”拆成了三层有数字支撑的墙，并如实报告了每一个失败与未验证项。本报告即为这一轮的完整档案。
+===== END FILE =====
+===== FILE: r8_full_part19.md | Size=5666 | Hash=502D3BA249A0 =====
+---
+
+## 附录 J：第 9 轮开工清单与头三天行动表
+
+### J.1 开工前必须确认的五件事
+
+第一件，确认工作区干净并且可回滚。本轮新增与修改的六个源码文件全部是未纳入版本跟踪的新文件或局部修改，接手时请先用版本控制工具查看状态，确认没有遗留的调试打印、没有临时把某开关改成默认打开、没有把诊断用的环境变量写进启动脚本。第二件，确认可执行文件是最新构建的产物。判断方法很简单：比较可执行文件的修改时间与最近一次构建日志的时间，再确认编译静态库的时间早于可执行文件的时间，否则改了重编译源码也不会生效，本轮就曾经因为只重新链接可执行文件而没有重建静态库，差点把“原生入口计数为零”误判成代码路径没走到。第三件，确认没有残留的游戏进程在后台运行，否则新启动的实例会与前一个实例争抢图形设备、互相污染日志。第四件，确认诊断目录里同名的旧日志已经被覆盖或归档，避免解析脚本把旧数据算进来。第五件，确认解析脚本能在当前系统的命令行解释器里跑通，并且基线断言返回通过。这五件事都花不了几分钟，但每一件出问题都会让一整天的数据作废。
+
+### J.2 头三天行动表
+
+第一天上午，由后端负责人把每次提交一次上传的那段逻辑重新读一遍，重点是槽的暂存区、整段上传调用以及子批提交之间的索引关系，然后写一份不超过两页的合并上传设计：一次合并多少次提交、暂存区要扩大多少、每段槽的起始位置如何维护、图形设备读完之前如何防止被覆盖。同时由前端负责人分析提交边界的触发点，统计每秒几百到几千次提交里有多少是状态相同、没有屏障、可以合并的连续提交。下午由测试负责人做一个最小可用版的分桶解析：把每秒计时按场景段拆开打印，并在解析脚本的输出里增加一张按呈现次数归一的表。当天收工时要求有三份可评审的文字产物，不要求任何代码。
+
+第二天上午，后端负责人实现合并上传的第一个版本，建议先做最保守的方案：只合并相邻提交的槽到同一段缓冲，仍然使用原本的整段上传接口，只是把原本每秒数千次调用降到每秒几百次，暂存区按倍数扩大，先不做环形复用也不做局部的无覆盖映射。前端负责人在同一时间把可合并提交的判定写成开关并默认关闭。下午由总指挥串行构建，并跑一次短的探针测试，确认呈现次数与每秒上传耗时的变化方向正确，同时确认默认关闭时基线断言仍然通过。如果第一版合并上传的收益符合预期，晚上再跑一次常规模式的对照，记录每帧时间中位数与稳态帧率。
+
+第三天上午，测试负责人把固定存档点的尝试做出来：如果能稳定读到同一进度的存档，就把计时起点固定在读盘完成后的第一帧，否则退而求其次，在解析时按每秒帧数分布自动切分出“重载段、轻载段”并分别统计。下午，后端负责人开始深度映射的准备工作，只做阅读与笔记：把深度缓冲的基址、宽度、写入屏蔽、比较模式这四个寄存器在代码里所有出现的位置列出来，把显存里深度格式的排布与调色板页面的排布作对比，写一份深度页映射的设计草稿。红队负责人同时开始审阅前两天的三份文字产物与第一版合并上传的代码，重点看三点：索引维护是否可能越界、默认关闭路径是否真的没有分支变化、基线与观测两类数据有没有被混在一起比较。
+
+### J.3 三天后应当拿到的阶段性判定
+
+如果第一天和第二天的推进顺利，到第三天结束时应当能回答三个是非题。第一个是非题：合并上传是否让探针条件下的每秒上传耗时明显下降，并且常规模式下的帧时间中位数有同向变化。如果是，就把合并上传作为低风险开关保留并考虑下一步是否默认打开；如果否，就说明上传耗时的大头可能不在接口调用而在驱动内部的隐式同步，需要改用查询对象判断图形设备何时读完缓冲，再决定是否做局部无覆盖更新。第二个是非题：提交次数本身能否显著减少。如果前端分析发现大量可以合并的连续提交，那么把每秒几千次降到几百次之后，不仅上传变少，绘制调用数也会下降，第二道墙可能比预期更快推倒。第三个是非题：场景对照工具是否已经把“两次运行不可比”这个老问题解决掉。如果还没有，就不要急着对任何常规模式数据下结论，只报告探针数据与同一次运行内部的比例。
+
+### J.4 明确不要做的事
+
+不要在第三轮之前动硬件渲染目标的白名单。深度映射没有写对之前，放开任何一类图元都只会得到画面错误而得不到可信的性能数字。不要开启环形动态上传开关做常规测试，它在上一轮已经被证明会把上传耗时放大七倍。不要把观测类运行给出的图元数和像素数当成常规运行的负载数字，观测本身会拖慢帧率。不要在同一个时间段里并行运行两个游戏实例，哪怕只是为了省时间。不要在没有红队核对的情况下把任何一个新开关的默认值改成打开。不要在报告里省略失败的数字，失败的数字往往比成功的数字更能告诉下一轮该往哪里走。
+===== END FILE =====

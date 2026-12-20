@@ -1,0 +1,806 @@
+﻿===== FILE: DX11渲染后端技术文档.md | Size=11180 | Hash=9A22ED909AFC =====
+# DX11 渲染后端技术文档（PS2X_GS_DX11）
+
+> 项目：ApeEscape3_Recomp（PS2 运行时重编译）｜平台：Windows x64（MSVC / clang-cl 混合管线）
+> 目标硬件：Intel HD 4400（Haswell Gen7.5，**无 Vulkan 驱动**、完整 DX11.1）
+> 本文覆盖：`ps2_dx11_gs_backend.cpp`（DX11 GS 光栅后端）的设计、移植差异、接线方式、实测记录与后续（交换链 DX11 化）路线图。
+
+---
+
+## 1. 背景与动机
+
+原项目的 GPU 栈全部是 Vulkan：平台交换链（ps2_sdl_platform.cpp）、GS 光栅后端（ps2_vk_gs_backend.cpp）、新渲染器（rd_gfx_vk.cpp）、FSR 帧生成（rd_fsr_vk.cpp）等。
+
+Intel HD 4400 官方从未提供 Vulkan ICD（Intel Vulkan 驱动从 Gen9 起步），因此：
+
+- 现状：软件 Vulkan（Mesa lavapipe/llvmpipe）出帧，实测 **3-4 FPS @1600x900**；
+- 本机 GPU 实际具备完整 **Direct3D 11.1** 能力（Feature Level 11.1 实测确认）；
+- 解决方案：新增 **D3D11 GS 光栅后端**，把 GS 三角形/精灵的光栅化搬到真 GPU（HD 4400），其余流程照旧。
+
+## 2. 总体架构（照抄 GSVulkanBackend 的包装模式）
+
+```
+GS (gs_frontend.cpp)
+ └─ GSRasterBackend 抽象接口（gs_backend.h，17 个虚方法）
+     └─ GSDx11Backend（ps2_dx11_gs_backend.cpp）        ← 新增
+         ├─ 包装 GSCpuBackend（cpu_）：传输/CLUT/线点/不支持格式全部回落 CPU
+         ├─ 可选 ref_（PS2X_GS_COMPARE=1）：CPU 参考后端逐帧比对
+         └─ DX11 设备（进程级单例 Dx11Ctx）
+             ├─ vramBuf   ：4MB GS local memory（structured UAV，精确 PS2 swizzle）
+             ├─ tablesBuf ：8 张页表（GSMem::ExportPageTable 导出，共 1,441,792 u16）
+             ├─ clutBuf   ：CLUT 环形槽（每槽 1024B = 512×u16）
+             ├─ primsBuf  ：单图元 80×u32 块（与 GLSL 版字段布局逐字段一致）
+             └─ vs/ps     ：gs_draw.vert / gs_draw.frag 的 HLSL SM5.0 移植（D3DCompile 运行时编译）
+```
+
+**接线点**：`gs_frontend.cpp` `makeDefaultRasterBackend()`——新增 `PS2X_GS_DX11=1` 分支（优先级高于 `PS2X_GS_VULKAN`），调用 `ps2x_dx11_make_backend()`。
+
+**VRAM 双副本同步**（与 VK 后端相同的 PageSet 8KB 页粒度设计）：
+
+| 集合 | 含义 | 触发 |
+|---|---|---|
+| `gpuColor_/gpuZ_` | GPU 写过、待下载到 host | 每次 GPU 光栅后按 bbox 记页 |
+| `hostNewer_` | CPU 写过、待上传到 GPU | 传输上传/回退光栅/WriteVram 等后记页 |
+
+- `pushGpu()`：GPU 光栅前把 hostNewer 页 `UpdateSubresource` 上传；
+- `pullGpu()`：CPU 访问（回退绘制/Present/ReadVram/Snapshot）前 `CopyResource` 到 staging，只拷脏页回 host_。
+- D3D11 只有一条图形时间线：**Draw 之间的 UAV 写有序可见**，无需显式 barrier（VK 版的 fragmentBarrier 在 D3D11 下不需要）。
+
+## 3. 与 Vulkan 版的三个关键差异（移植核心）
+
+### 3.1 无 fragment shader interlock → 一图元一 Draw
+
+GLSL 版依赖 `GL_ARB_fragment_shader_interlock`（`pixel_interlock_ordered`）保证像素 RMW 顺序（批量图元一次 draw 时不同图元会命中同一像素）。DX11 没有任何对应机制。解法：
+
+- **每次 `Draw(4,1)` 只画一个图元**（bbox 四边形，TRIANGLESTRIP）：单个图元的光栅化对每个像素至多产出一个 fragment，普通 32-bit 读改写天然无竞争；
+- 16-bit PSM 继续用 GLSL 原有的 **原子半字 RMW**（`InterlockedAnd/Or`，两像素共享一个 u32 时安全）；
+- 跨 Draw 的顺序由 D3D11 单队列串行语义保证（Draw N 的 UAV 写对 Draw N+1 可见）。
+
+代价：每图元一次 Draw 调用（千级图元/帧 ≈ 数 ms 驱动开销）。后续优化方向：按不相交 bbox 批量 instance 化。
+
+### 3.2 SM5 无 fp64 → Z 插值用 double-single
+
+GLSL 的 Z 重心插值用 double（`packDouble2x32` 解码 64-bit Z 值）。Haswell 无 shader double 硬件（fxc 的 double 会生成真 double 指令，FL11.0 无 DoublePrecisionFloatShaderOps 会拒绝创建 shader）。移植为 **double-single（双 float）算法**：
+
+- `dsFromDoubleBits`：IEEE double 位段 → 24+24 bit 双 float（48-bit 尾数）；
+- Knuth two-sum / Dekker two-product 做 ds 加法、ds×f32 乘法；
+- `zd = z0 + (z1−z0)·w1 + (z2−z0)·w2`，`zv = uint(float(zd + 0.5))`（与 GLSL 的 `uint(zr)` 语义一致）。
+
+精度：48-bit 尾数 vs double 53-bit；PS2 Z 幅度 < 2^32 时结果精确到整数边界，与 CPU 参考的逐帧比对验证了等价性（见 §5）。
+
+### 3.3 HLSL 语法移植要点（踩坑记录）
+
+| GLSL | HLSL | 备注 |
+|---|---|---|
+| `layout(std430) buffer Vram` | `RWStructuredBuffer<uint> vram : register(u0)` | |
+| `atomicAnd/atomicOr` | `InterlockedAnd/InterlockedOr`（带 out 原值参数） | |
+| `gl_FragCoord` | `main(float4 pos : SV_Position)` 的 `pos.xy` | 两者都是像素中心坐标 |
+| `gl_VertexIndex` | `SV_VertexID` | Draw(4,1) triangle strip |
+| 顶点 Y：NDC=y/1024−1 | **NDC=1−y/1024** | GL 靠负视口翻转；D3D11 视口本身 y 向下 |
+| `ivec4/int[3](...)` | `int4/int cs[3]; ...` | HLSL 无构造式数组初始化 |
+| `double` | double-single | 见 §3.2 |
+| **`linear` 是保留字** | 改名 `linF` | HLSL 插值修饰符关键字，`const bool linear` 直接 X3000 语法错 |
+| **`pass` 是保留字** | 改名 `okPass` | technique/pass 状态块关键字 |
+| 全局 `const uint X=..` | 必须 `static const uint` | 否则 X3207：按外部常量处理、值不生效 |
+| 单条字符串字面量 >24KB | 拆 3 段运行时拼接 | MSVC C2026 "string too big"（本机实测 24,081 字符即触发） |
+| `windows.h` min/max 宏 | `#define NOMINMAX` | 否则 `std::max(...)` 全炸 C2589 |
+
+## 4. 源码清单与编译
+
+| 文件 | 内容 |
+|---|---|
+| `PS2Recomp\ps2xRuntime\src\lib\gs\ps2_dx11_gs_backend.cpp` | **全部新代码**（~1,650 行）：HLSL 源（VS+PS 三段拼接）、Dx11Ctx 设备单例、GSDx11Backend 类、`ps2x_dx11_make_backend()` |
+| `PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp` | `makeDefaultRasterBackend()` 加 `PS2X_GS_DX11` 分支 |
+| `PS2Recomp\ps2xRuntime\CMakeLists.txt` | 源列表加入 `ps2_dx11_gs_backend.cpp` |
+| `启动游戏_DX11.bat` | 启动脚本（`rd`=RD 接管模式 / `cmp`=比对模式 / 默认=真 GPU 光栅） |
+
+链接依赖走 `#pragma comment(lib, "d3d11.lib/dxgi.lib/d3dcompiler.lib")`（系统自带，无需 SDK）。
+编译验证：单 TU `cl /std:c++17 /EHsc /MD /O2` 0 错误；`cmake --build build --target ps2EntryRunner` 增量 2 TU + 链接成功（165MB exe）。
+
+## 5. 实测记录（Windows 10 / Intel HD 4400 / 亚洲版 SCAJ_201.44）
+
+| 测试 | 配置 | 结果 |
+|---|---|---|
+| 冒烟 1 | `PS2X_GS_DX11=1 PS2X_SDL_RD=1`，75s | `[dx11] GS raster backend created` + `device ready (feature level 11.1)`；HLSL 运行时编译通过；游戏正常装载（`Loading segment: 0x100000 - 0x721080`，亚版段布局）、audio started、无崩溃 |
+| 冒烟 2 | `PS2X_GS_DX11=1 PS2X_SDL_RD=0 PS2X_GS_COMPARE=1`，100s | 同上稳定；RD 关闭走真 GPU 光栅路径无崩溃 |
+| 长跑比对 | 同上，280s | 见 §5.1 |
+
+首次运行 HLSL 编译三连错（已修复，全部收录 §3.3）：`linear`/`pass` 保留字、`gl_FragCoordDummy` 未声明、全局 `const` 非字面量。修复后 D3DCompile 0 错误 0 警告。
+
+### 5.1 与 CPU 参考后端的逐帧比对（验证机制 + 实测发现）
+
+`PS2X_GS_COMPARE=1` 时每帧 Present 同时跑 CPU 参考后端（ref_）并逐字节 diff（`[dx11cmp]`，输出到 stderr）。判定标准：**无 `[dx11cmp] N differing bytes` 输出 = DX11 GPU 光栅与 CPU 参考逐帧一致**；空帧/失配/周期统计（gpuPrims/cpuPrims）都有独立打印。
+
+**实测发现（重要）**：本作开机/播片阶段的显示根本不走 GS 后端。280 秒长跑实测：
+
+- `[fxc] classicFrames=895 rgbaOk=895` —— 开机 FMV/厂商 logo 由 **ps2_runtime.cpp 的 FXC 经典帧捕获路径**（PROBE-FXC2）直接捕获 RGBA 帧呈现，完全绕过 `GSRasterBackend::Present`；
+- `[fps] kicks=0`、`[prof] prims=0 pixels=0` —— 播片阶段 guest 从不发 GS 几何 kick（FMV 是 EE 直写帧缓冲），`gpuDraw` 一次都没被触发；
+- Present 心跳探针（每 100 次打印 `[dx11] Present call #N`）0 次命中 —— 证实 GS 后端的 `Present` 在播片阶段不被调用，是**架构性旁路**而非 bug；
+- `[prof] ee_ms≈505 / present_ms≈51 / fps=3` —— 瓶颈依然是 EE 侧。
+
+结论：**DX11 后端的像素级验证（gpuDraw 光栅 + 比对）要进入实际游玩（GS 几何 kick 出现、GS 显示通路接管）才能触发**。验证工具链已就位：`启动游戏_DX11.bat cmp` 模式 + stderr 的 `[dx11cmp]` 输出，游玩时若出现 `differing bytes` 即为 HLSL 移植的定位线索。心跳探针（Present 调用计数）保留在代码中，便于确认通路切换。
+
+## 6. 性能说明（重要）
+
+实测本作的瓶颈目前在 **EE 模拟侧**（`ee_ms≈484` vs `gs_ms≈0`，prof 数据），DX11 光栅替换 CPU/软件 Vulkan 光栅主要砍掉 GS 光栅与 lavapipe 呈现开销；EE 侧的提速（如把美版 ee_gfx_decomp 级优化移植到亚版地址）是下一步主要空间。DX11 后端已把 GPU 光栅路径铺好：`gpuPrims_/cpuPrims_` 计数可在 `[dx11cmp]` 周期打印中观察 GPU 接管比例。
+
+## 7. 后续路线图（未做部分，接线点已定位）
+
+1. **DX11 交换链 / 呈现**（消灭 lavapipe 45ms/帧的 present 开销）：
+   - 平台层 `ps2_sdl_platform.cpp` 的 Vulkan 硬编码点：`SDL_Vulkan_GetInstanceExtensions`（1272）、`SDL_Vulkan_CreateSurface`（1363）、`SDL_Vulkan_DestroySurface`（2720）——DX11 模式改为拿 SDL 窗口 HWND → `D3D11CreateDevice + CreateSwapChainForHwnd`；
+   - 最终帧出口：`gs_frontend.cpp` `m_hostPresentationFrame`（行 3007 写入 / 4458-4506 读出）与 `ps2x_cpu_present_from_local`（gs_cpu_backend.cpp 5450）产出的 `PresentationFrame` RGBA → DX11 动态纹理 + 全屏三角 blit；
+   - 注意 rd_gfx_vk/rd_enhance_vk/rd_fsr_vk/rd_water_vk 各自还有 Vulkan 用法（TAKEOVER/水效/FSR），DX11 呈现先覆盖经典帧路径即可。
+2. **图元批量**：按 bbox 不相交分组、一次 Draw 多 instance（需要等价 interlock 语义的分组证明）。
+3. **亚版 ee_gfx_decomp**：美版硬编码地址 + elfName 门控，需做亚版地址映射后移植。
+4. **PS2X_DX11_MAXCLUT**（默认 2048 槽）可调 CLUT 环大小。
+
+## 8. 运行方法
+
+```bat
+启动游戏_DX11.bat        rem DX11 真 GPU 光栅（PS2X_SDL_RD=0）
+启动游戏_DX11.bat rd     rem RD 接管模式（与旧配置一致，DX11 待命）
+启动游戏_DX11.bat cmp    rem + PS2X_GS_COMPARE=1 逐帧比对
+```
+
+环境变量一览：`PS2X_GS_DX11=1`（启用本后端，优先于 PS2X_GS_VULKAN）、`PS2X_GS_COMPARE=1`（CPU 参考比对）、`PS2X_DX11_MAXCLUT=N`（CLUT 槽数）。显示交换链当前仍需 Vulkan（lavapipe）——见 §7.1。
+
+---
+
+*生成时间：2026-12-16｜配套：《亚洲版适配与构建技术文档.md》（主线：亚版适配 + 2 小时编译）*
+
+===== END FILE =====
+===== FILE: ee_modstudio_architecture.md | Size=15676 | Hash=10848BC45B7B =====
+# EE-ModStudio：面向 PS2 静态重编译 Mod 制作人的逆向与热重载开发工作台架构骨架
+
+## 1. 定位与核心视角切换
+
+与底层移植者关注“如何让游戏启动”不同，**Mod 制作人**的核心诉求是：**最快摸清游戏玩法逻辑（角色、动作、摄像机、刷怪、多玩家输入、UI、贴图）、以秒级周期编写并热测试 Mod、且无需等待数小时全量重编译 `runner/*.cpp`**。
+
+**EE-ModStudio** 采用 **“桌面逆向工作台 + 进程内轻量 Mod Loader + 热重载 Mod SDK”** 三位一体架构，同时支持两种实战场景：
+
+| 接入模式 | 适用场景 | 核心能力 |
+| :--- | :--- | :--- |
+| **源码联动模式 (PS2Recomp Workspace)** | 手头有完整 PS2Recomp 工程（ELF + Ghidra CSV + `runner/*.cpp` + PDB） | 内存监视点命中后直接跳转 `runner/*.cpp` 对应行 + MIPS R5900 反汇编，一键导出 `PS2_REGISTER_GAME_OVERRIDE` 或 Mod Hook |
+| **成品 `.exe` 黑盒 Mod 模式 (Binary-Only)** | 只有已编译好的重编译 `.exe` 游戏本体（无源码或仅社区发行版） | 通过特征码/指针链自动定位 32MB RDRAM 与 `R5900Context`，注入 `eemod_loader.dll` 实现内存逆向、函数 Hook 与分发级 Mod 加载 |
+
+## 2. 总体分层架构
+
+```mermaid
+flowchart TB
+    subgraph GameProc["目标重编译游戏进程 (GamePort.exe)"]
+        RecompCode["重编译代码与 ps2xRuntime (32MB RDRAM / R5900Context / GS)"]
+        Loader["eemod_loader.dll (注入或代理 DLL)"]
+        HookMgr["双模式 Hook 引擎 (Guest 函数表替换 + MinHook 原生跳板)"]
+        HotReloader["Mod DLL 热重载器 (Shadow-Copy 加载 / 卸载 / 状态保持)"]
+        VfsTex["资源重定向层 (VFS 文件替换 / GS VRAM 纹理哈希热换)"]
+        Overlay["游戏内 ImGui 叠加层 (实体框 / 坐标 / 调试菜单)"]
+        ModDll["用户 Mod 插件 (my_mod.dll / Lua 脚本)"]
+    end
+
+    subgraph Studio["EE-ModStudio 桌面逆向与制作台 (C++20 + ImGui Docking)"]
+        EntityDiff["实体结构体探索器 (扫描 / 指针链 / P1 vs P2 并排 Diff)"]
+        CodeSync["代码溯源视图 (Watchpoint 命中 -> runner/*.cpp & R5900)"]
+        Sandbox["玩法沙盒控制器 (虚拟 P1-P4 手柄注入 / 0.1x 慢放 / 单帧步进)"]
+        AssetLab["资产实验室 (GS VRAM 纹理抓取导出 / 音频事件监听)"]
+        SdkGen["一键 Mod SDK 生成器 (GuestPtr<T> 头文件 / Hook 模板 / mod.toml)"]
+    end
+
+    subgraph IPC["微秒级本地通信"]
+        Shm["共享内存 SPSC RingBuffer + Named Pipe 控制通道"]
+    end
+
+    ModDll --> HookMgr
+    ModDll --> VfsTex
+    ModDll --> Overlay
+    Loader --> HookMgr
+    Loader --> HotReloader
+    Loader --> VfsTex
+    Loader --> Overlay
+    HookMgr --> RecompCode
+    Loader <--> Shm
+    Shm <--> Studio
+```
+
+## 3. Mod 制作人专属五大核心武器
+
+| 核心模块 | 解决的 Mod 开发痛点 | 关键机制 |
+| :--- | :--- | :--- |
+| **1. 实体探索与并排结构体 Diff** | 找 P1/P2 坐标、血量、动作 ID、无敌帧、状态机偏移耗时极长 | 支持 32MB RDRAM 数值/变化/浮点范围扫描；可将**两个实体基址（如 P1 与 P2/敌人）并排实时 Diff**，高亮变化字节并直接拖拽定义 C 结构体字段 |
+| **2. Watchpoint → 重编译代码秒级溯源** | 找到内存地址后，不知道哪个函数在改它、何时触发 | 对目标 Guest 地址下读写监视点，命中后自动解析调用栈，有源码时直接高亮 `runner/*.cpp` 与 R5900 指令，无源码时定位宿主函数 RVA 并提取特征码 |
+| **3. 1 秒热重载 Mod 引擎** | 改一行代码就要重编重编译工程，或者反复开关游戏进关卡 | `eemod_loader` 监控 `mods/*/bin/*.dll` 文件变更，通过 **Shadow-Copy（影子拷贝）** 加载新 DLL，自动调用 `on_unload` 清理旧 Hook、`on_load` 重挂新 Hook，**不关游戏、不断关卡即可生效** |
+| **4. 玩法沙盒（多手柄注入 / 帧步进 / 3D 调试）** | 测试双人/多人 Co-Op、动作帧判定或摄像机逻辑极其麻烦 | 内置虚拟 P2/P3/P4 手柄模拟器（直接注入 `scePadRead` / RDRAM 手柄缓冲）；支持热键暂停、单帧步进（Frame Step）与 0.1x–2.0x 变速；支持 Mod 通过 `overlay_draw_box3d` 绘制判定框与实体朝向 |
+| **5. 一键导出 SDK 与 Mod 分发包** | 逆向出来的偏移、结构体、Hook 还要手动抄写，极易写错偏移 | 右键结构体导出带越界检查的 `GuestPtr<T>` C++ 头文件；右键函数生成完整 Hook 模板与特征码；一键打包带 `mod.toml` 的玩家即装即用压缩包 |
+
+## 4. 完整仓库目录骨架
+
+```text
+ee-modstudio/
+├── CMakeLists.txt                       # 顶层构建配置 (C++20, MSVC / clang-cl + Ninja)
+├── vcpkg.json                           # 依赖声明 (sdl3, imgui, sqlite3, nlohmann-json, tomlplusplus, minhook)
+├── mod_sdk/                             # 给 Mod 制作人引用的极简 Header-Only SDK
+│   ├── include/
+│   │   ├── eemod_api.hpp                # IModHostApi 接口（Hook、RDRAM、VFS、输入注入、Overlay 绘制）
+│   │   ├── guest_ptr.hpp                # 类型安全 GuestPtr<T> / GuestArray<T>（自动校验 RDRAM 边界）
+│   │   └── eemod_macros.hpp             # EEMOD_EXPORT 入口导出宏与热重载状态持久化辅助
+│   └── templates/
+│       ├── mod_skeleton_cpp/            # 一键新建 C++ 热重载 Mod 工程模板 (CMake + <1s 增量编译)
+│       └── mod_skeleton_lua/            # 轻量 Lua 脚本 Mod 模板（免编译改数值/刷怪/测试）
+├── mod_loader/                          # 注入或代理加载到目标游戏进程的轻量运行时 (eemod_loader.dll)
+│   ├── src/
+│   │   ├── dll_main.cpp                 # 代理导出 (dinput8.dll / version.dll) 或外部注入入口
+│   │   ├── rdram_locator.cpp            # 自动发现 RDRAM / Scratchpad / R5900Context（支持探针与特征码回退）
+│   │   ├── hook_manager.cpp             # 双模式 Hook（Guest 函数表劫持 + MinHook 原生函数跳板）
+│   │   ├── hot_reloader.cpp             # 文件监听 + Shadow-Copy 安全热加载/热卸载 Mod DLL
+│   │   ├── vfs_redirector.cpp           # 拦截文件/ISO/CDVD 读取，实现 mods/<id>/files/ 免封包覆盖
+│   │   ├── texture_replacer.cpp         # GS VRAM 纹理哈希匹配与 HD PNG 热替换
+│   │   ├── input_injector.cpp           # 虚拟多手柄注入与按键录制回放
+│   │   ├── overlay_renderer.cpp         # DX11/DX12/Vulkan 游戏内 ImGui 叠加层与 3D 线框绘制
+│   │   └── ipc_bridge.cpp               # 与桌面端 EE-ModStudio 通信的共享内存与命令管线
+├── studio/                              # 桌面端逆向与 Mod 制作工作台 (ee_modstudio.exe)
+│   ├── core/
+│   │   ├── r5900_decoder.hpp/.cpp       # MIPS III + PS2 MMI + VU0 Macro 反汇编
+│   │   ├── recomp_workspace.hpp/.cpp    # 可选加载 PS2Recomp 工程 (ELF / Ghidra CSV / runner/*.cpp / PDB)
+│   │   ├── memory_scanner.hpp/.cpp      # 32MB RDRAM 多线程数值扫描、变化追踪与多级指针链搜索
+│   │   ├── struct_schema.hpp/.cpp       # 结构体模板管理、实体并排 Diff 与 C++ SDK 代码生成器
+│   │   ├── sig_maker.hpp/.cpp           # 为黑盒 .exe 目标生成跨版本稳定的二进制特征码 (AOB Signature)
+│   │   └── project_db.hpp/.cpp          # SQLite 保存已发现的实体偏移、结构体、函数签名与笔记
+│   ├── ui/
+│   │   ├── studio_shell.hpp/.cpp        # SDL3 + ImGui Docking 主窗口与面板联动总线
+│   │   └── views/
+│   │       ├── scanner_view.cpp         # 内存扫描 + 指针链 + 读写热力图
+│   │       ├── entity_diff_view.cpp     # 多实体（P1 vs P2/NPC）结构体并排实时对比面板
+│   │       ├── code_trace_view.cpp      # Watchpoint 命中历史 + R5900 反汇编 + 只读 runner/*.cpp
+│   │       ├── hook_manager_view.cpp    # 已挂载 Mod 列表、一键热重载按钮、Hook 开关与耗时统计
+│   │       ├── sandbox_view.cpp         # 虚拟 P1-P4 手柄、时间缩放、单帧步进与状态快照
+│   │       └── asset_lab_view.cpp       # GS VRAM 纹理实时抓取、哈希标注与热替换预览
+│   └── main.cpp
+├── mods/
+│   └── example_coop_camera_mod/         # 完整示例 Mod（演示 Hook + GuestPtr + P2 虚拟输入 + 热重载）
+│       ├── mod.toml
+│       ├── CMakeLists.txt
+│       └── src/mod_entry.cpp
+└── tests/
+    ├── test_guest_ptr.cpp
+    ├── test_memory_scanner.cpp
+    └── test_struct_codegen.cpp
+```
+
+## 5. 核心 Mod SDK 契约设计
+
+### 5.1 玩家分发清单 (`mod.toml`)
+
+```toml
+[mod]
+id = "coop_story_mode"
+name = "2P Co-Op Story Mode"
+version = "0.4.0"
+author = "ModderName"
+entry_dll = "bin/coop_story_mode.dll"
+hot_reload = true
+
+[target]
+game_exe = "GamePort.exe"
+elf_serial = "SLUS-21503"
+min_loader_version = "1.0.0"
+
+[assets]
+vfs_root = "files"          # 覆盖游戏内部文件读取
+textures_root = "textures"  # 按 VRAM 哈希热替换高清贴图
+```
+
+### 5.2 类型安全 RDRAM 访问模板 (`mod_sdk/include/guest_ptr.hpp`)
+
+```cpp
+#pragma once
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <type_traits>
+
+namespace eemod {
+
+inline constexpr uint32_t kPs2RdramSize = 32u * 1024u * 1024u;
+
+inline constexpr uint32_t normalize_rdram_offset(uint32_t guest_addr) noexcept {
+    return guest_addr & 0x01FFFFFFu;
+}
+
+template <typename T>
+class GuestPtr {
+    static_assert(std::is_trivially_copyable_v<T>, "GuestPtr<T> requires trivially copyable type");
+public:
+    constexpr GuestPtr() noexcept = default;
+    constexpr explicit GuestPtr(uint32_t guest_addr) noexcept : addr_(guest_addr) {}
+
+    constexpr uint32_t raw() const noexcept { return addr_; }
+    constexpr bool is_null() const noexcept { return addr_ == 0u; }
+
+    bool is_valid(uint32_t extra_bytes = 0) const noexcept {
+        if (addr_ == 0u) return false;
+        const uint32_t off = normalize_rdram_offset(addr_);
+        return (static_cast<uint64_t>(off) + sizeof(T) + extra_bytes) <= kPs2RdramSize;
+    }
+
+    std::optional<T> read(const uint8_t* rdram_base) const noexcept {
+        if (!rdram_base || !is_valid()) return std::nullopt;
+        T value{};
+        std::memcpy(&value, rdram_base + normalize_rdram_offset(addr_), sizeof(T));
+        return value;
+    }
+
+    bool write(uint8_t* rdram_base, const T& value) const noexcept {
+        if (!rdram_base || !is_valid()) return false;
+        std::memcpy(rdram_base + normalize_rdram_offset(addr_), &value, sizeof(T));
+        return true;
+    }
+
+    constexpr GuestPtr<T> offset(int32_t byte_delta) const noexcept {
+        return GuestPtr<T>(static_cast<uint32_t>(static_cast<int64_t>(addr_) + byte_delta));
+    }
+
+private:
+    uint32_t addr_ = 0;
+};
+
+} // namespace eemod
+```
+
+### 5.3 热重载 Mod 主机接口 (`mod_sdk/include/eemod_api.hpp`)
+
+```cpp
+#pragma once
+#include <cstdint>
+#include <cstddef>
+
+namespace eemod {
+
+struct PadState {
+    uint16_t buttons = 0xFFFF; // PS2 低电平有效按键位掩码
+    uint8_t rx = 128, ry = 128;
+    uint8_t lx = 128, ly = 128;
+};
+
+using GuestFuncThunk = void(*)(uint8_t* rdram, void* r5900_ctx, void* runtime);
+using HookHandle = uint32_t;
+
+struct IModHostApi {
+    uint32_t api_version;
+
+    // 内存基址访问
+    uint8_t* (*get_rdram_base)();
+    uint8_t* (*get_scratchpad_base)();
+    void* (*get_r5900_context)();
+
+    // 双模式 Hook（自动记录归属，热卸载时全部安全回滚）
+    HookHandle (*hook_guest_func)(uint32_t guest_pc, GuestFuncThunk replacement, GuestFuncThunk* out_original);
+    HookHandle (*hook_native_rva)(uint64_t host_rva, void* detour, void** out_trampoline);
+    HookHandle (*hook_native_pattern)(const char* aob_pattern, void* detour, void** out_trampoline);
+    bool (*unhook)(HookHandle handle);
+
+    // 输入与沙盒控制
+    bool (*set_virtual_pad)(uint8_t port_index, const PadState* state, bool override_hardware);
+    void (*set_time_scale)(float scale);
+
+    // 游戏内调试绘制与日志
+    void (*draw_overlay_text)(float x, float y, uint32_t rgba, const char* text);
+    void (*draw_overlay_box3d)(const float world_min[3], const float world_max[3], uint32_t rgba);
+    void (*log_info)(const char* mod_id, const char* msg);
+
+    // 跨热重载持久状态槽（让 Mod 在热重载后保留实体指针、开关状态等）
+    void* (*get_or_alloc_persistent_state)(const char* mod_id, std::size_t bytes);
+};
+
+// 每个 Mod DLL 只需导出以下生命周期函数
+struct ModDescriptor {
+    const char* id;
+    const char* version;
+    bool (*on_load)(const IModHostApi* api);
+    void (*on_unload)(const IModHostApi* api);
+    void (*on_frame)(const IModHostApi* api, float dt_sec);
+};
+
+} // namespace eemod
+```
+
+## 6. 典型 Mod 开发闭环（10 分钟定位 + 1 秒热改）
+
+```mermaid
+sequenceDiagram
+    participant Modder as Mod 制作人
+    participant Studio as EE-ModStudio 桌面端
+    participant Loader as eemod_loader.dll (游戏内)
+    participant Mod as my_mod.dll (独立小工程)
+
+    Modder->>Studio: 启动游戏，扫描血量/坐标找到 P1 基址与 P2 基址
+    Studio->>Studio: 在 Entity Diff 面板并排对比 P1 与 P2 结构体，标注未知字段
+    Modder->>Studio: 对“动作状态/视角目标”字段下 Write Watchpoint
+    Loader-->>Studio: 命中后回报调用栈与触发函数 (Guest PC + Host RVA)
+    Modder->>Studio: 右键一键导出 entity_structs.hpp 与 hook_guest_func 模板
+    Modder->>Mod: 编写逻辑并 1 秒增量编译 my_mod.dll
+    Loader->>Mod: 检测 DLL 更新 -> Shadow-Copy 热卸载旧钩子并加载新逻辑
+    Mod-->>Loader: 游戏内立刻生效，叠加层实时画出调试框与状态数值
+```
+
+## 7. 务实落地路线图（优先让 Mod 制作人第一周就能用上）
+
+### Phase 1：进程内热重载底座 + RDRAM 监视（第 1–2 周）
+- 实现 `eemod_loader.dll`（支持 `dinput8.dll`/`version.dll` 代理加载与外部注入）、RDRAM 基址定位、MinHook 原生跳板封装与 Shadow-Copy 热重载。
+- 实现 `mod_sdk`（`GuestPtr<T>` + `IModHostApi`）及一个最小示例 Mod。
+- **直接收益**：立刻摆脱“改一行 Mod 逻辑就要重启游戏或重编整个重编译工程”的折磨。
+
+### Phase 2：实体逆向与一键代码生成（第 3–4 周）
+- 实现 `EE-ModStudio` 桌面端核心：**32MB RDRAM 多线程扫描器、多级指针链查找、多实体并排实时 Diff 面板**。
+- 实现 **Watchpoint 溯源**（联动 `runner/*.cpp` 或宿主 RVA）与 **一键生成 `structs.hpp` / Hook 样板 / AOB 特征码**。
+- **直接收益**：找结构体偏移和写 Hook 的效率提升一个数量级。
+
+### Phase 3：玩法沙盒与叠加调试层（第 5–6 周）
+- 上线 **虚拟 P1–P4 手柄注入**、**单帧步进与慢动作变速**、**游戏内 ImGui 叠加层（3D 碰撞框/坐标/实时参数调节条）**。
+- **直接收益**：双人/多人 Co-Op、动作/镜头/AI 类 Mod 调试不再需要频繁切换窗口或外接多手柄。
+
+### Phase 4：资源热替换与玩家一键分发（第 7–8 周）
+- 上线 **VFS 文件覆盖** 与 **GS VRAM 纹理抓取/哈希热替换**。
+- 上线 **`mod.toml` 一键打包器** 与面向普通玩家的轻量 Mod 管理器界面。
+
+===== END FILE =====
+===== FILE: ee_sight_ps2_recomp_architecture.md | Size=18584 | Hash=C857918B76D2 =====
+# EE-Sight v2：面向 PS2Recomp 生态的代码查看与动态逆向工作台架构骨架
+
+## 1. 定位与真实 PS2Recomp 工作流对齐
+
+本架构面向以 **PS2Recomp (`ran-j/PS2Recomp`)** 为代表的真实 PlayStation 2 静态重编译生态设计。与通用反汇编器不同，**EE-Sight** 深度适配 `ps2xAnalyzer` → `ps2xRecomp` → `ps2xRuntime` / `ps2xIOP` 四层管线，解决零售 Stripped ELF 移植中最高频的真实痛点：
+
+| PS2Recomp 真实移植痛点 | EE-Sight 原生解法 |
+| :--- | :--- |
+| 生成的 `ps2xRuntime/src/runner/*.cpp` 与 `register_functions.cpp` 体积庞大且严禁手改（重编译即覆盖） | 提供只读三向视图（**MIPS R5900 反汇编 ↔ `runner/*.cpp` ↔ 实时 `R5900Context`**），所有修复一键导出为 **TOML 规则**或 **`game_overrides.h` 钩子** |
+| Stripped ELF 频繁触发 `lookupFunction(0x...)` 找不到函数、`ps2_stubs::TODO_NAMED(...)` 与 `handleSyscall` 缺失 | 内置 **Runtime Blocker Triage 面板**，实时捕获未注册函数地址、Stub 命中频次、未实现 Syscall ID 及 `ret0/ret1/reta0` 临时桩债务清单 |
+| 需在 Ghidra (`ExportPS2Functions.java` CSV)、`game.toml`（`stubs`/`untracked_stubs`/`entry_points`/`[patches]`）与 C++ 运行时之间来回切换 | 原生读写 **PS2Recomp TOML + Ghidra CSV 映射 + `.recomp.json`**，点击任意 `sub_XXXXXXXX` 即可一键绑定 `handler@0xADDR` 或生成 `PS2_REGISTER_GAME_OVERRIDE` 模板 |
+| 重编译语义偏差（MMI 128 位指令、VU0 Macro、延迟槽）或 `ps2xIOP` (R3000A IRX / SIF RPC) 通信卡死难以定位 | 集成 **PCSX2 PINE 锁步差分追踪（Diff-Trace）** 与 **IOP/SIF RPC + DMA/VIF/GIF + GS VRAM** 全链路实时监视器 |
+
+## 2. 总体分层架构
+
+系统划分为 **PS2Recomp 工程适配层**、**无头核心引擎 (`ee_core`)**、**双端动态调试与硬件层 (`ee_dyn`)**、**桌面端交互层 (`ee_ui`)** 与 **外部自动化 / MCP 层 (`ee_ext`)**。
+
+```mermaid
+flowchart TB
+    subgraph Workspace["PS2Recomp 工程资产 (只读导入 / 规则回写)"]
+        ElfFile["PS2 ELF (SLUS / SLES / SLPM)"]
+        GhidraCsv["Ghidra CSV (ExportPS2Functions.java)"]
+        RecompToml["PS2Recomp TOML (stubs / skip / patches)"]
+        RunnerCpp["生成源码 (ps2xRuntime/src/runner/*.cpp)"]
+        Overrides["Game Overrides (game_overrides.cpp)"]
+    end
+
+    subgraph Core["无头核心引擎 (ee_core)"]
+        ProjectIdx["PS2Recomp 工程索引器 (ELF + CSV + TOML + Runner AST)"]
+        R5900Dec["MIPS R5900 / MMI / VU0 解码器"]
+        FixGen["修复生成器 (TOML Patch / handler@0xADDR / Override 模板)"]
+        SymDB["SQLite 符号、结构体、Stub 债务与交叉引用库"]
+        DiffEngine["双端锁步差分引擎 (Recomp vs PCSX2)"]
+    end
+
+    subgraph Dyn["动态插桩与硬件监视层 (ee_dyn)"]
+        ShmHook["ps2xRuntime 遥测接入 (共享内存 SPSC RingBuffer)"]
+        WinDbg["Windows 宿主调试与 PDB 映射 (DbgHelp)"]
+        PineClient["PCSX2 PINE IPC 参考后端"]
+        HwMon["子系统监视器 (DMA / VIF / GIF / GS VRAM / ps2xIOP SIF)"]
+    end
+
+    subgraph UI["桌面端工作台 (C++20 + Dear ImGui Docking + SDL3)"]
+        TriSync["三向同步视图 (R5900 / runner/*.cpp / 实时寄存器)"]
+        TriageView["Blocker 诊断台 (lookupFunction 缺失 / TODO_NAMED / Syscall)"]
+        MemStruct["32MB RDRAM & 16KB Scratchpad 热力图 + 结构体覆盖"]
+        HwPanels["DMA-GIF 时间线 / GS VRAM 反 Swizzle / IOP IRX 监视"]
+        DiffPanel["Recomp vs PCSX2 分歧时间轴"]
+    end
+
+    subgraph Ext["脚本与 AI 协作层 (ee_ext)"]
+        McpRpc["本地 JSON-RPC / MCP Server (联动 GhydraMCP 与本地 AI 助手)"]
+        StateSync["PS2_PROJECT_STATE.md 状态同步器"]
+    end
+
+    Workspace --> ProjectIdx
+    ProjectIdx --> Core
+    UI --> Core
+    UI --> Dyn
+    Ext --> Core
+    Ext --> Dyn
+    Core --> ShmHook
+    Core --> WinDbg
+    Core --> PineClient
+    ShmHook --> HwMon
+```
+
+## 3. 核心设计原则（贴合 PS2Recomp 工程规范）
+
+1. **严格隔离生成代码与人工修复**：`ps2xRuntime/src/runner/*.cpp` 在 EE-Sight 内强制标记为**只读视图**。用户在界面中执行“跳过函数”“绑定 Stub”“NOP 指令”“替换函数实现”时，系统按 PS2Recomp 四级修复分类自动落盘：
+   - **Level 1 — TOML 声明式修复**：写入 `game.toml` 的 `general.stubs`（如 `sceCdRead@0x00123456`、`ret0@0xADDR`）、`general.skip` 或 `[patches]`。
+   - **Level 2 — Game Override 修复**：生成带 ELF 文件名、入口点与 CRC32 校验的 `PS2_REGISTER_GAME_OVERRIDE(name, elfName, entry, crc32, applyFn)` 及 `ps2_game_overrides::bindAddressHandler(...)` 代码片段。
+   - **Level 3 — Runtime 硬件实现**：快速跳转至 `ps2xRuntime/src/lib/*.cpp` 对应 Syscall / Stub 处理函数。
+   - **Level 4 — 重编译触发**：直接调用项目配置的 `ps2_recomp` CLI 与增量 `cmake --build`（严禁自动触发全量 clean 导致数小时重编）。
+2. **以地址而非符号名为真值**：对于零售 Stripped ELF，所有映射均以 `(ELF_CRC32, Guest_VA)` 为主键，防止跨区域（SLUS/SLES/SLPM）或跨版本错误复用地址映射。
+3. **非侵入低开销遥测**：在 `ps2xRuntime` 中仅挂载极轻量的共享内存遥测头（SPSC RingBuffer），在 `lookupFunction` 失败、`TODO_NAMED` 命中、`handleSyscall` 调用、`DMA/SIF` 提交及帧末上报事件，确保 60 FPS 游戏运行损耗 `< 2%`。
+
+## 4. 完整仓库目录骨架
+
+```text
+ee-sight/
+├── CMakeLists.txt                       # C++20 顶层构建配置 (MSVC / clang-cl + Ninja)
+├── vcpkg.json                           # 依赖清单 (sdl3, imgui, sqlite3, nlohmann-json, tomlplusplus)
+├── runtime_probe/                       # 可选嵌入 ps2xRuntime 的轻量遥测探针库
+│   ├── include/
+│   │   └── eesight_ps2x_probe.hpp       # 挂钩 lookupFunction / handleSyscall / TODO_NAMED / DMA / IOP SIF
+│   └── src/
+│       └── eesight_ps2x_probe.cpp       # 跨进程共享内存 Header + 无锁 SPSC RingBuffer 实现
+├── src/
+│   ├── core/                            # 无头核心引擎 (ee_core)
+│   │   ├── arch/
+│   │   │   ├── r5900_regs.hpp           # 128-bit GPR, FPR, COP0, VU0 VF/VI, HI/LO/SA
+│   │   │   ├── r5900_decoder.hpp/.cpp   # MIPS III + PS2 MMI + COP1 FPU + COP2 VU0 Macro 解码
+│   │   │   └── ps2_memmap.hpp           # 32MB RDRAM (Cached/Uncached), 16KB Scratchpad, HW/GS/VU 区域
+│   │   ├── ps2recomp/
+│   │   │   ├── workspace_loader.hpp/.cpp # 自动发现 SYSTEM.CNF, SL*S ELF, *.toml, Ghidra CSV, .recomp.json
+│   │   │   ├── toml_rule_store.hpp/.cpp  # 解析与无损回写 general.stubs / untracked_stubs / entry_points / [patches]
+│   │   │   ├── ghidra_csv_loader.hpp/.cpp# 解析 ExportPS2Functions.java 导出的函数边界与名称表
+│   │   │   ├── runner_indexer.hpp/.cpp   # 扫描 runner/*.cpp 与 register_functions.cpp，建立 Guest PC <-> C++ Line 索引
+│   │   │   └── fix_generator.hpp/.cpp    # 一键生成 handler@0xADDR、PS2_REGISTER_GAME_OVERRIDE 与指令 Patch
+│   │   ├── loader/
+│   │   │   └── elf_loader.hpp/.cpp      # PS2 ELF 段加载、CRC32 计算、JAL Scanner 函数发现
+│   │   ├── db/
+│   │   │   └── project_db.hpp/.cpp      # SQLite WAL 项目库（符号、注释、结构体、Stub 债务状态）
+│   │   └── analysis/
+│   │       ├── xref_analyzer.hpp/.cpp   # 静态 JAL/J/分支调用图与间接跳转分析
+│   │       ├── struct_overlay.hpp/.cpp  # C 结构体解析与 RDRAM 实时字段渲染
+│   │       └── diff_engine.hpp/.cpp     # 原生 ps2xRuntime vs PCSX2 PINE 锁步分歧检测
+│   ├── dynamic/                         # 动态调试与硬件解析层 (ee_dyn)
+│   │   ├── debug_backend.hpp            # IDebugBackend 统一调试接口
+│   │   ├── native_backend/
+│   │   │   ├── shm_probe_client.hpp/.cpp # 读取 runtime_probe 共享内存与事件流
+│   │   │   ├── win_pdb_adapter.hpp/.cpp  # DbgHelp PDB 解析（runner 函数 Host RVA <-> Guest PC）
+│   │   │   └── watchpoint_mgr.hpp/.cpp   # Guest RDRAM 读写监视点管理
+│   │   ├── pcsx2_backend/
+│   │   │   └── pine_client.hpp/.cpp     # PCSX2 PINE IPC 客户端（内存读取、帧步进、状态同步）
+│   │   └── hardware/
+│   │       ├── dma_vif_gif_parser.hpp/.cpp # DMAC 链表、VIFcode、GIFtag (PACKED/REGLIST/IMAGE) 解码
+│   │       ├── gs_vram_decoder.hpp/.cpp    # GS 4MB VRAM 反 Swizzle (PSMCT32/PSMT8/PSMT4) 与 CLUT
+│   │       └── iop_sif_inspector.hpp/.cpp  # ps2xIOP IRX 加载列表、SIF RPC 调用与 IOP DMA 追踪
+│   ├── ui/                              # Dear ImGui Docking 桌面端 (ee_ui)
+│   │   ├── app_shell.hpp/.cpp           # SDL3 + OpenGL3/Vulkan 主循环与布局持久化
+│   │   ├── sync_bus.hpp                 # 全局地址联动总线 (Guest PC / C++ Line / RDRAM Addr)
+│   │   └── views/
+│   │       ├── disasm_view.cpp          # R5900 反汇编（延迟槽标记、TOML Patch 覆盖提示、Ghidra 边界）
+│   │       ├── runner_cpp_view.cpp      # 只读 runner/*.cpp 查看器（标出 TODO_NAMED / lookupFunction / handleSyscall）
+│   │       ├── blocker_triage_view.cpp  # 运行时 Blocker 聚合台（缺失函数、未实现 Stub、临时 ret0/ret1 债务）
+│   │       ├── toml_override_view.cpp   # 可视化编辑 stubs/patches 与预览生成的 Game Override 代码
+│   │       ├── memory_hex_view.cpp      # 32MB RDRAM 虚拟滚动 Hex + 读写热力图 + 指针链扫描
+│   │       ├── struct_view.cpp          # 游戏实体结构体实时监视与热改
+│   │       ├── register_view.cpp        # 128-bit GPR (u32/u64/f32x4) / FPR / VU0 视图
+│   │       ├── hw_dma_gs_view.cpp       # DMA/VIF/GIF 数据包树 + GS VRAM 纹理画布 + IOP SIF 面板
+│   │       └── diff_trace_view.cpp      # Recomp vs PCSX2 锁步寄存器/内存差异面板
+│   ├── ext/                             # 外部协作与自动化层 (ee_ext)
+│   │   ├── rpc_mcp_server.hpp/.cpp      # 本地 JSON-RPC / MCP 服务（供外部 AI Agent 与 CLI 取证）
+│   │   └── state_md_exporter.hpp/.cpp   # 自动读写 PS2_PROJECT_STATE.md 进度与 Stub 解决表
+│   └── main.cpp                         # 入口（支持 --workspace <dir> 与 --headless RPC 模式）
+└── tests/
+    ├── test_r5900_decoder.cpp
+    ├── test_ps2recomp_indexer.cpp
+    ├── test_toml_rule_store.cpp
+    └── test_gs_swizzle.cpp
+```
+
+## 5. 核心数据结构与 PS2Recomp 专属契约
+
+### 5.1 PS2Recomp 工程发现与模型 (`src/core/ps2recomp/workspace_loader.hpp`)
+
+```cpp
+#pragma once
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace ee::ps2recomp {
+
+enum class FuncBindingKind : uint8_t {
+    Recompiled = 0,     // 正常重编译于 runner/*.cpp
+    EntryWrapper,       // 内部静态入口包装 entry_XXXXXXXX
+    StubBound,          // TOML stubs: handler@0xADDR
+    TempStub,           // 临时桩: ret0@ / ret1@ / reta0@
+    SkippedTodo,        // TOML skip -> ps2_stubs::TODO_NAMED(...)
+    GameOverride,       // PS2_REGISTER_GAME_OVERRIDE 覆盖
+    UntrackedStub,      // ps2xAnalyzer 标记为 untracked_stubs
+    Unresolved          // 运行时 lookupFunction 报告缺失
+};
+
+struct RecompFunctionInfo {
+    uint32_t guest_addr = 0;
+    uint32_t size = 0;
+    std::string name;               // Ghidra 符号或 sub_XXXXXXXX
+    std::string bound_handler;      // 如 "sceCdRead" / "ret0"
+    FuncBindingKind kind = FuncBindingKind::Recompiled;
+    std::filesystem::path runner_file;
+    uint32_t line_start = 0;
+    uint32_t line_end = 0;
+    uint64_t runtime_hit_count = 0;
+};
+
+struct Ps2RecompWorkspace {
+    std::filesystem::path root_dir;
+    std::filesystem::path elf_path;
+    std::string elf_basename;       // 如 SLUS_203.12
+    uint32_t elf_entry = 0;
+    uint32_t elf_crc32 = 0;
+    std::filesystem::path toml_path;
+    std::filesystem::path ghidra_csv_path;
+    std::filesystem::path runner_dir;           // ps2xRuntime/src/runner
+    std::filesystem::path game_overrides_path;  // ps2xRuntime/src/lib/game_overrides.cpp
+    std::filesystem::path build_dir;            // 自动从 CMakeCache.txt 识别
+};
+
+} // namespace ee::ps2recomp
+```
+
+### 5.2 `ps2xRuntime` 轻量遥测探针协议 (`runtime_probe/include/eesight_ps2x_probe.hpp`)
+
+探针直接挂接在 `ps2xRuntime` 的核心分发点上，零锁上报运行时阻塞事件，使 EE-Sight 能够实时定位启动卡死、黑屏或崩溃的精确 Guest PC：
+
+```cpp
+#pragma once
+#include <atomic>
+#include <cstdint>
+
+namespace ee::probe {
+
+inline constexpr uint32_t kProbeMagic = 0x32534545u; // "EES2"
+inline constexpr uint32_t kProbeVersion = 2u;
+
+enum class ProbeEventKind : uint16_t {
+    LookupFunctionMiss = 1, // runtime->lookupFunction(addr) 未找到目标
+    TodoStubHit = 2,        // 命中 ps2_stubs::TODO_NAMED(...)
+    TempStubHit = 3,        // 命中 ret0 / ret1 / reta0 临时桩
+    SyscallInvoke = 4,      // runtime->handleSyscall(id)
+    SyscallUnhandled = 5,   // 遇到未实现的 EE Kernel Syscall ID
+    DmaTransfer = 6,        // DMAC 通道提交 (arg0=channel, arg1=tag_addr)
+    IopSifRpc = 7,          // ps2xIOP SIF RPC 调用 (arg0=sid, arg1=rpc_num)
+    MemWatchHit = 8,        // 命中 Guest RDRAM 读写监视点
+    FrameEnd = 9            // GS VSync / 帧结束
+};
+
+struct alignas(8) ProbeEvent {
+    uint64_t timestamp_us;
+    uint32_t guest_pc;
+    uint32_t target_addr;   // 缺失函数地址 / 内存监视地址 / DMA 地址
+    uint32_t arg0;          // Syscall ID / DMA 通道 / SIF SID
+    uint32_t arg1;          // 参数或传输长度
+    uint16_t kind;          // ProbeEventKind
+    uint16_t flags;
+};
+
+struct alignas(64) ProbeSharedHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t elf_crc32;
+    uint32_t reserved0;
+    uint64_t host_pid;
+    uint64_t rdram_ptr;             // 32MB Guest RDRAM 宿主基址
+    uint64_t scratchpad_ptr;        // 16KB Scratchpad 宿主基址
+    uint64_t gs_vram_ptr;           // 4MB GS VRAM 宿主基址
+    uint64_t r5900_ctx_ptr;         // 主线程 R5900Context 指针
+    std::atomic<uint64_t> frame_count;
+    std::atomic<uint32_t> pause_req;
+    std::atomic<uint32_t> pause_ack;
+    std::atomic<uint32_t> step_frame_req;
+    uint32_t ring_capacity;         // 2 的幂（默认 65536）
+    std::atomic<uint64_t> write_idx;
+    std::atomic<uint64_t> read_idx;
+    std::atomic<uint64_t> dropped;
+};
+
+} // namespace ee::probe
+```
+
+### 5.3 本地 MCP / JSON-RPC 取证接口（供外部 AI 助手或脚本调用）
+
+| RPC 方法 | 输入参数 | 返回数据与用途 |
+| :--- | :--- | :--- |
+| `workspace.summary` | 无 | 返回 ELF CRC32、已注册函数数、`untracked_stubs` 数、临时桩数量与构建目录 |
+| `code.get_synced_view` | `guest_pc`, `context_lines` | 同时返回对应地址的 MIPS R5900 反汇编、只读 `runner/*.cpp` 片段、TOML 规则与符号注释 |
+| `runtime.get_blockers` | `limit` | 返回按频次聚合的 `LookupFunctionMiss`、`TodoStubHit`、`SyscallUnhandled` 与 `IopSifRpc` 阻塞列表 |
+| `runtime.read_rdram` | `guest_addr`, `size`, `struct_name?` | 读取实时 32MB RDRAM / Scratchpad 字节，若指定结构体名则直接返回解析后的 JSON 字段树 |
+| `runtime.diff_pcsx2` | `start_pc`, `max_steps` | 驱动双端锁步比对，返回首个分歧点的 Guest PC、差异 128-bit 寄存器与内存页偏移 |
+| `fix.propose_override` | `guest_addr`, `handler_or_mode` | 根据当前 ELF 元数据生成可直接粘贴的 `handler@0xADDR` TOML 行或 `PS2_REGISTER_GAME_OVERRIDE` 模板 |
+
+## 6. 核心逆向排障闭环
+
+```mermaid
+sequenceDiagram
+    participant Dev as 移植开发者
+    participant UI as EE-Sight Blocker 诊断台
+    participant Probe as ps2xRuntime 遥测探针
+    participant Fix as TOML / Override 修复生成器
+    participant Build as 增量构建 (ps2_recomp / cmake)
+
+    Probe-->>UI: 实时上报 LookupFunctionMiss / TodoStubHit / SyscallUnhandled
+    Dev->>UI: 点击热榜首个阻塞地址 (如 0x00123456)
+    UI->>UI: 三向联动定位 R5900 反汇编 + runner/*.cpp + 实时寄存器/RDRAM
+    Dev->>Fix: 选择修复策略 (绑定 sceCdRead@0x00123456 或生成 Game Override)
+    Fix-->>Build: 写入 game.toml 或 game_overrides.cpp（绝不修改 runner/*.cpp）
+    Build-->>Probe: 增量编译并冷启动复测，验证阻塞计数归零
+```
+
+## 7. 分阶段实施路线图
+
+### Phase 1：PS2Recomp 工程三向阅读器 (MVP，2 周)
+- 完成 `workspace_loader`（自动解析 `SYSTEM.CNF`、PS2 ELF、Ghidra `ExportPS2Functions.java` CSV、`game.toml` 与 `register_functions.cpp`）。
+- 完成 `r5900_decoder`（MIPS III + MMI + VU0 Macro）与 `runner_indexer`（按 `// 0xXXXXXXXX:` 注释及函数头建立 `Guest PC ↔ runner/*.cpp` 毫秒级索引）。
+- 上线 Dear ImGui **反汇编 + 只读 `runner/*.cpp` + TOML 规则侧边栏**三栏同步界面。
+
+### Phase 2：`ps2xRuntime` 探针与 Blocker 诊断台 (3 周)
+- 实现 `runtime_probe` 共享内存无锁遥测库，提供 3 行代码接入 `ps2xRuntime`。
+- 上线 **Blocker Triage 面板**（实时统计缺失函数、未实现 Syscall、`TODO_NAMED`、临时 `ret0/ret1` 债务）与 **RDRAM 实时 Hex/热力图/结构体监视器**。
+- 上线 **一键修复生成器**（无损写入 `game.toml` 的 `stubs`/`[patches]` 或导出 `PS2_REGISTER_GAME_OVERRIDE` 片段）。
+
+### Phase 3：PCSX2 PINE 锁步差分与硬件监视器 (4–5 周)
+- 接入 PCSX2 PINE IPC 客户端，实现逐帧/逐检查点的 128-bit 寄存器与 RDRAM 分页校验和差分比对。
+- 上线 **DMA/VIF/GIF 数据包解析器**、**GS 4MB VRAM 反 Swizzle 纹理预览**与 **`ps2xIOP` SIF RPC 监视面板**。
+
+### Phase 4：MCP / JSON-RPC 服务与状态同步 (2 周)
+- 上线 `--headless` 本地 JSON-RPC / MCP 服务，支持与 GhydraMCP、本地 AI 编程助手联动自动取证。
+- 支持自动导出/刷新 `PS2_PROJECT_STATE.md` 中的已解决 Stub 表与移植进度。
+
+===== END FILE =====
+===== FILE: elf-and-recompilation.md | Size=4356 | Hash=72F9C89292C5 =====
+# ELF and recompilation
+
+## SCES_531.33
+- Entry 0x100008. One PT_LOAD, RWX, vaddr 0x100000, filesz 0x1C9078, memsz 0x25F080. File offset = vaddr − 0xFF000.
+- No symbols. Sections: `.text` 0x100000–0x29C7E4 (~1.6 MB, flags AX), `.data` 0x29C800 size 0x16900 (flags **WAX**:
+  marked executable!), `.rodata` 0x2B3100, `.bss` 0x2C9080 size 0x95328 (ends 0x35E3A8).
+- 24 `.DVP.overlay.*` sections = VU microcode (VU1 rendering), named overlays; not EE code.
+- SDK 3.0 libraries: libkernl, libcdvd (only init/sync/mmode/dualinfo/poweroff), libdma, libipu+libmpeg (FMV),
+  libpad2 + libdbc (controller), libmc2, libscf, libgraph; Sony 989snd (EE side) talks to IOP 989snd.
+- `.data` contains kernel patch blobs that run at 0x8007xxxx (TLB handlers, from libkernl) — not game code.
+- `.data` 0x2A5410 (857 bytes) is an embedded IRX "ck01" (see game-internals.md, sceChk01).
+
+## Config: port/gow.toml
+- Generated once by ps2_analyzer (82 SDK functions bound to runtime handlers by signature), then edited:
+  - `ghidra_output = "port/functions.csv"` (our function map).
+  - `skip = [...]` 6 kernel blobs in .data (no longer needed with the map, kept harmless).
+  - **`patches.instructions` emptied.** The analyzer had added 73 "Potential self-modifying code" patches that
+    turn instructions into NOPs. All 73 were ordinary `sw` stores into `.data` (flagged because `.data` is WAX).
+    One of them (0x26C808, sets 989snd's pending-batch pointer 0x2A30C8) broke loading. Never re-add such patches.
+  - `patch_cop0 = true`, `patch_cache = true` left as generated.
+
+## Function discovery (tools/find_functions.py → port/functions.csv)
+The stripped analyzer misses functions reached only indirectly. The map = union of:
+1. starts already known to the recompiler (port/output file names),
+2. all JAL targets,
+3. J targets, data words in .data/.rodata pointing into .text, and code-built addresses (`lui`+`addiu`/`ori`
+   within 8 instructions) — each only if it sits on a function boundary (right after `jr $ra` or a tail-call `j`
+   plus its delay slot, optionally followed by nop padding),
+4. minus pointer runs that look like switch jump tables (≥3 adjacent text pointers spanning < 4 KB).
+Ends = next start (clamped to .text end). Current count **6482**.
+Missing functions show at runtime as `[guest-branch:missing-target] … target=0x…`. Found so far: 0x29C7B8/0x29C7D0
+(static ctor/dtor stubs from the ctor table at 0x2A7F2C), 0x1D4EA8 (indirect call target, address built in code).
+Fix = improve find_functions.py, regenerate, full rebuild.
+
+## Recompiler facts
+- Generated calls go through `runtime->dispatchGuestBranch` / the function table, so
+  `PS2Runtime::replaceFunction`/`bindAddressHandler` reliably intercept them.
+- Entry points inside a function get `case` labels in a `switch(ctx->pc)` at the top of the generated function.
+- MFC0/MTC0 Count now emit `runtime->readCop0Count()`/`writeCop0Count()` (our change; see runtime-changes.md).
+- Game has only 2 `mfc0 Count`, 18 `mfc0 Status`, a few mtc0 (Status/EPC/ErrorEPC/Wired); no performance counters.
+
+## Recompiler translation bugs fixed (2026-10-09; verified against PCSX2 FPU.cpp / VUops.cpp)
+- COP1 `SQRT.S fd, ft`: operand is ft (fs unused on the R5900); was translated with fs. Now fd = sqrt(|ft|).
+- COP1 `RSQRT.S fd, fs, ft`: fd = fs / sqrt(|ft|); was 1/sqrt(fs). Zero/denormal ft → sign(ft)|FLT_MAX.
+- COP1 `DIV.S`: zero/denormal divisor → sign(fs^ft)|FLT_MAX (was ±INF); overflow clamps to ±FLT_MAX.
+- VU0 macro `VDIV`/`VSQRT`/`VRSQRT`: |ft|, fs used by VRSQRT, divide-by-zero → ±FLT_MAX.
+- Runtime macros (ps2xRuntime/include/ps2_runtime_macros.h, PCH → full rebuild): `FPU_CVT_W_S` used nearbyintf
+  (round to nearest) — R5900 CVT.W.S truncates and saturates (ps2_fcvt_w). FPU add/sub/mul and VU0 PS2_VADD/VSUB/VMUL
+  now clamp to ±FLT_MAX (no Inf/NaN on PS2). Host rounding is still round-to-nearest (PS2: toward zero) — **open**.
+- **BLEZ/BGTZ/BLTZ/BGEZ (+L, +AL, +ALL) tested only the low 32 bits** (GPR_S32) — the R5900 tests the full
+  64-bit register. Broke 64-bit code, e.g. the soft-float double library (`dsubu` then `bltz` in 0x285328 negated
+  results). Fixed in control_flow_emitter.cpp (GPR_S64). Found with the EE differential tester.
+- Disassembly comments show unnamed COP1 ops as `c1 0x4` (sqrt.s) — the generated C++ is what counts.
+
+===== END FILE =====

@@ -1,0 +1,137 @@
+// File: ps2xRuntime/src/lib/gs/dx11/gs_dx11_config.cpp
+// 来源：reply_05（r_3feae65422dedc5e/rc_c0616bb33dbe25d3，4 Neon）基础解析
+//       + reply_21（补读同步追加上游别名与新项，r_fb9772423daa866e/rc_7ad6b01671118d6a，4 Neon）
+#include "runtime/gs/dx11/gs_dx11_config.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <limits>
+#include <string>
+
+namespace
+{
+std::string ReadEnvRaw(const char *name)
+{
+    if (name == nullptr) return {};
+#if defined(_MSC_VER)
+    char *buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) return {};
+    std::string out(buf);
+    std::free(buf);
+    return out;
+#else
+    const char *val = std::getenv(name);
+    return val != nullptr ? std::string(val) : std::string{};
+#endif
+}
+
+std::string NormalizeToken(std::string s)
+{
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) s.erase(s.begin());
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())) != 0) s.pop_back();
+    for (char &ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+}
+
+bool ParseBoolEnv(const char *name, bool defaultVal)
+{
+    const std::string t = NormalizeToken(ReadEnvRaw(name));
+    if (t.empty()) return defaultVal;
+    if (t == "1" || t == "true" || t == "yes" || t == "on") return true;
+    if (t == "0" || t == "false" || t == "no" || t == "off") return false;
+    return defaultVal;
+}
+
+uint32_t ParseUintClampedEnv(const char *name, uint32_t defaultVal, uint32_t minVal, uint32_t maxVal)
+{
+    const std::string t = NormalizeToken(ReadEnvRaw(name));
+    if (t.empty() || t[0] == '-' || t[0] == '+') return defaultVal;
+    char *endPtr = nullptr;
+    const unsigned long parsed = std::strtoul(t.c_str(), &endPtr, 10);
+    if (endPtr == t.c_str() || *endPtr != '\0') return defaultVal;
+    const uint32_t val = static_cast<uint32_t>(
+        std::min<unsigned long>(parsed, std::numeric_limits<uint32_t>::max()));
+    return std::clamp(val, minVal, maxVal);
+}
+
+uint32_t RoundUpPow2(uint32_t v) noexcept
+{
+    if (v <= 1u) return 1u;
+    --v;
+    v |= v >> 1;
+    v |= v >> 2;
+    v |= v >> 4;
+    v |= v >> 8;
+    v |= v >> 16;
+    return v + 1u;
+}
+
+GSDx11Config ParseAllConfigFromEnv()
+{
+    GSDx11Config cfg{};
+    const std::string backendTok = NormalizeToken(ReadEnvRaw("PS2X_GS_BACKEND"));
+    if (backendTok == "dx11") cfg.backend = GSDx11BackendChoice::Dx11;
+    else if (backendTok == "cpu") cfg.backend = GSDx11BackendChoice::Cpu;
+
+    cfg.enableCompare = ParseBoolEnv("PS2X_GS_COMPARE", false);
+    cfg.compareTolerance = ParseUintClampedEnv("PS2X_GS_COMPARE_TOLERANCE", 0u, 0u, 255u);
+
+    const std::string failTok = NormalizeToken(ReadEnvRaw("PS2X_GS_FAIL_TEST"));
+    if (failTok == "context") cfg.failTest = GSDx11FailTestMode::Context;
+    else if (failTok == "shaders") cfg.failTest = GSDx11FailTestMode::Shaders;
+
+    cfg.enableHwRt = ParseBoolEnv("PS2X_GS_DX11_HW_RT", false);
+    cfg.enableBatching = ParseBoolEnv("PS2X_GS_DX11_BATCH", false);
+    cfg.enableRingReuse = ParseBoolEnv("PS2X_GS_DX11_RING_REUSE", false);
+    cfg.enableD1D2 = ParseBoolEnv("PS2X_GS_DX11_D1D2", false);
+    cfg.enableGpuTiming = ParseBoolEnv("PS2X_GS_DX11_GPU_TIMING", false);
+
+    const uint32_t rawClut = ParseUintClampedEnv("PS2X_GS_DX11_CLUT_SLOTS", 64u, 8u, 256u);
+    cfg.clutSlots = std::clamp(RoundUpPow2(rawClut), 8u, 256u);
+
+    cfg.enablePerfProbe = ParseBoolEnv("PS2X_GS_DX11_PERF_PROBE", false);
+    cfg.diagIntervalFrames = ParseUintClampedEnv("PS2X_GS_DX11_DIAG_INTERVAL", 60u, 1u, 3600u);
+    cfg.errCheckBudget = ParseUintClampedEnv("PS2X_GS_DX11_ERR_CHECK_BUDGET", 64u, 1u, 4096u);
+    cfg.enablePerfLadder = ParseBoolEnv("PS2X_GS_DX11_PERF_LADDER", false);
+    cfg.targetFps = ParseUintClampedEnv("PS2X_GS_DX11_TARGET_FPS", 60u, 15u, 240u);
+    cfg.enableCpuAsync = ParseBoolEnv("PS2X_GS_DX11_CPU_ASYNC", false);
+    cfg.useWarpAdapter = ParseBoolEnv("PS2X_GS_DX11_WARP", false);
+
+    // ---- 补读同步追加（reply_21）：上游别名 + 新诊断项 ----
+    // 别名：PS2X_GS_DX11=1（GS 后端）与 PS2X_DX11=1（present 路径口径，sec_4.2）同义启用 DX11
+    if (ParseBoolEnv("PS2X_GS_DX11", false) || ParseBoolEnv("PS2X_DX11", false))
+        cfg.backend = GSDx11BackendChoice::Dx11;
+    if (!ReadEnvRaw("PS2X_DX11_BATCH").empty())
+        cfg.enableBatching = ParseBoolEnv("PS2X_DX11_BATCH", cfg.enableBatching);
+    cfg.batchMaxPrims = ParseUintClampedEnv("PS2X_DX11_BATCH_MAX", 256u, 1u, 256u);
+    if (!ReadEnvRaw("PS2X_DX11_STAT_EVERY").empty())
+    {
+        const uint32_t statN = ParseUintClampedEnv("PS2X_DX11_STAT_EVERY", 10u, 0u, 3600u);
+        cfg.diagIntervalFrames = (statN == 0u) ? 1u : statN;
+    }
+    cfg.skipEmptyMask = ParseUintClampedEnv("PS2X_DX11_SKIP_EMPTY", 0u, 0u, 15u);
+    cfg.enableDynamicRing = ParseBoolEnv("PS2X_DX11_DYNAMIC_RING", false);
+
+    uint32_t probe = ParseUintClampedEnv("PS2X_DX11_PERF_PROBE", cfg.enablePerfProbe ? 1u : 0u, 0u, 2u);
+    if (probe == 0u && ParseBoolEnv("PS2X_DX11_NULL_PS", false)) probe = 1u;
+    cfg.perfProbeMode = static_cast<uint8_t>(probe);
+    cfg.enablePerfProbe = (cfg.perfProbeMode > 0u);
+
+    cfg.enableFrameDiag = ParseBoolEnv("PS2X_DX11_FRAME_DIAG", false);
+    cfg.enablePrimDiag = ParseBoolEnv("PS2X_DX11_PRIM_DIAG", false);
+    cfg.enableCoveredPx = ParseBoolEnv("PS2X_DX11_COVERED_PX", false);
+    cfg.enableHwRtSurvey = ParseBoolEnv("PS2X_DX11_HW_RT_SURVEY", false);
+    cfg.surveyEvery = ParseUintClampedEnv("PS2X_DX11_SURVEY_EVERY", 60u, 1u, 3600u);
+    cfg.enableUpdDiag = ParseBoolEnv("PS2X_DX11_UPD_DIAG", false);
+    cfg.updEvery = ParseUintClampedEnv("PS2X_DX11_UPD_EVERY", 60u, 1u, 3600u);
+    return cfg;
+}
+} // namespace
+
+const GSDx11Config &LoadGSDx11ConfigFromEnv()
+{
+    static const GSDx11Config s_cached = ParseAllConfigFromEnv();
+    return s_cached;
+}

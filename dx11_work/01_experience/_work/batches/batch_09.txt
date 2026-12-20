@@ -1,0 +1,437 @@
+﻿===== FILE: agx_reply_round7.md | Size=12387 | Hash=7FA8A43D3F6D =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=http | Agent=FEATURE_MODE_REMY
+[Agent 状态] 分析重编译项目性能瓶颈并制定工程优化方案
+[Agent 状态] 评估 EE 与 VU1 解释器执行效率
+[思考] 梳理您的PS2静态重编译方案
+模型输出:
+无法直接读取你本机 `C:\Users\nb\Desktop\` 下的参考文档和 `ApeEscape3_Recomp` 源码，因此以下判断严格基于你贴出的日志数字、硬件规格和 PS2 静态重编译/DX11 底层规律；**不虚构**《战神》文档原文原句或仓库内未提供的具体行号，涉及需要对照原文 §6/§7/§8/§13/§14 或源码确认的口径，会明确标出“需验证”。
+
+## 1. 当前 3–4 FPS 根因排序与指标互解
+
+从两组日志看，你现在大概率同时踩中了**“异步管道假异步 / 双墙饱和”**和**“测量口径/启动阶段错位”**两个问题：
+
+1. **最可能第一根因：GS 提交墙 / DX11 Draw 粒度过细（每图元 ~61.7µs）**  
+   旧基线 `[gsq2] draws=288573 submit_ms=17796` 折合 **~61.7µs/draw**，占满 18s 窗口的 **98.9%**。在 HD4400 + Win10 DX11 驱动下，单次 `Draw` / 状态切换 + 常量缓冲更新的 CPU 驱动开销就在几十微秒量级。同时 `vif1_worker_busy=17.9s`、`vif1_fence=17819ms` 也都卡在 ~18s，说明**整条 EE → VIF1 → GS 管线被锁在 99% 背压级联里**，不是单点慢，而是下游堵死拖住上游。
+2. **第二根因（与第一根因并列排查）：`vfunc` (`d6b2281a`) 114,624 次高热执行或派发开销**  
+   最新日志里 `taken=114624 fallback=0`，说明 **100% 命中同一个微码镜像 `d6b2281a`**。按 `kicks=267` 算平均 **~429 次/kick**。虽然 `fallback=0`，但如果 `vfunc` 内部走的是带寄存器解释/分支查表的路径（而非纯原生展开的 AOT 代码），在 i3-4170 弱单核上会把 `vif1_worker` 直接打满。
+3. **第三根因：2C4T 上开双异步 (`GS_ASYNC=1` + `VIF1_ASYNC=1`) 造成核间争抢与自旋**  
+   i3-4170 只有 **2 个物理核**。当 EE、VIF1 worker、GS worker（外加 SPU2、SDL、以及仍被初始化的 Vulkan/lavapipe 线程）同时处于忙等/自旋或满载状态时，超线程争用、L1/L2 抖动和上下文切换会放大 `vif1_fence` 等待和 `present_ms`。
+4. **第四根因（务必先确认）：最新这次运行是否卡在片头/黑屏空帧**  
+   最新日志 `[prof] ee_ms=2157.43 gs_ms=0.25 xfer_ms=0.33 present_ms=29.64 prims=42 pixels=0` 与旧基线差异极大：
+   - **`gs_ms=0.25`、`xfer_ms=0.33`**：要么是 `PS2X_GS_ASYNC=1` 把真正的 GS 耗时剥离到了后台线程（`[prof]` 只测了 EE 侧投递开销），要么就是 `new_dolby_pl2.str` 片头根本没提交多少图元（`prims=42, pixels=0`）。
+   - **`ee_ms=2157.43`**：需验证 `[prof]` 的统计窗口和单位。如果是 **1 秒窗口内的累计/多帧墙钟**，或 **4 帧累计**（≈539ms/帧），则说明 EE 侧本身存在阻塞（比如在 `vif1_fence` 上死等、在 `sg2/CID1` 音频/光盘流里同步等、或 `vfunc` 同步执行）。
+   - **`present_ms=29.64`**：在 `pixels=0` 下若这是**单帧**耗时就极异常，大概率卡在 DX11 `Present(1, 0)` VSync、SwapChain 阻塞，或驱动内部同步；若为窗口累计（≈7.4ms/帧）则属正常。
+
+**需要立即验证的 3 个口径**：
+- `[prof]` 打印周期和 `ee_ms / present_ms` 是“单帧平均”还是“窗口累计”。
+- 最新日志对应的 `_diag` 里有没有 `[gsq2]` 和 `[wait] vif1_fence=...`；若 `vif1_fence` 仍接近窗口总时长，根因就是 **VIF1/GS**；若 `vif1_fence` 很小而 `ee_ms` 很大，则瓶颈已转移到 **EE 自身或片头流/RPC 同步**。
+- `new_dolby_pl2.str` 阶段是否有 IPU/MPEG 解码死循环或 RPC 等待（`sg2lle rpc=467 keyOns=0`）。
+
+## 2. 按《战神》方法论映射的 Top 6 改造点（收益/风险/工作量排序）
+
+按你列出的 §6（EE 重编译）、§7（VU1 三档与 19ms 墙）、§8（GS 提交与双墙）、§13（方法论）、§14（已知限制），映射到本项目最值得做的 6 项：
+
+| 优先级 | 改造点（对应章节） | 目标位置线索 | 判据（如何证效） | 风险 |
+| --- | --- | --- | --- | --- |
+| 1 | **GS 动态顶点环缓冲 + 真正合并 Draw（§8）** | DX11 GS backend / draw submitter | `[gsq2]` 中 `draws` 降 5–20×，`submit_ms/draw` 或总 `submit_ms` 明显下降 | 低-中（需保证 alpha/z 顺序正确） |
+| 2 | **把热点 VU1 微码 `d6b2281a` 落成原生 AOT（§7）** | VU1 `vfunc` 表 / `vuusage_u1_*` 生成链路 | `vif1_worker_busy` 占比显著下降，且日志明确命中 AOT 而非解释路径 | 中（浮点舍入/标志位偏差会导致顶点撕裂） |
+| 3 | **消灭 2C4T 忙等与冗余线程（§13/§14）** | VIF1/GS 队列 fence、Vulkan/lavapipe 初始化 | `vif1_fence` 降低，CPU 总占用从 100% 抖动回到稳定可调度区间，帧时间方差下降 | 低 |
+| 4 | **编译选项 + PGO/LTCG（§6/§13）** | CMake / MSVC 编译与链接参数 | 相同场景下 `ee_ms` 与 `vif1_worker_busy` 直接降 15%–35%（Haswell 对 AVX2/PGO 敏感） | 低（PGO 采集流程稍繁琐） |
+| 5 | **EE 分发与热点函数调用快路径（§6）** | 重编译器生成物、函数表单槽缓存、pc 写回延迟 | `ee_ms` 下降；开启 pc 延迟写回后无异常崩溃 | 中（需确认异常/中断点不会用到过期 pc） |
+| 6 | **GS 状态 prelude / dirty bitmask 取代 `memcmp`（§8）** | DX11 状态模板比较与 ConstantBuffer 更新 | 合批命中的 CPU 开销下降，每图元提交 µs 数下降 | 低 |
+
+## 3. 已合入 DX11 batching 方案评估与替代设计
+
+结论：**按旧基线 `draws=288573, submit_ms=17796` 看，当前这套“状态模板 `memcmp` + bbox 不相交 + `DrawInstanced`”大概率存在命中率低或负优化风险，必须先量化再决定去留。**
+
+为什么容易踩坑：
+- **bbox 不相交条件太苛刻**：PS2 UI、半透明叠加、2D/粒子、3D 角色同框三角面 bbox 重叠极多，只要相邻图元 bbox 相交就立刻 flush，平均批大小可能只有 1–2，甚至退化为 **1**。
+- **`memcmp` 整个状态模板成本高**：如果状态结构未紧凑打包或含 padding 字节，不仅比较慢，还可能因为未清零字节导致**伪不相等**，命中率归零。
+- **用 `DrawInstanced` 做通用图元合批在 HD4400 上通常不是最优**：对于小批次（比如 batch=2~4）的动态非实例化图元，把顶点写入 `D3D11_MAP_WRITE_NO_OVERWRITE` 动态顶点环后用普通 `Draw()`（或 `DrawIndexed()`）发包，驱动开销往往低于 `DrawInstanced` 的实例属性绑定成本。
+
+**验证方法（加 3 个最小计数器，跑 18s 即可下结论）**：
+1. `batches`、`total_prims` → 算 **平均批大小 `avg_batch = total_prims / batches`**。若 `< 8`，说明合批基本没生效。
+2. 拆分 **flush 原因计数**：`flush_state_diff` / `flush_bbox_overlap` / `flush_cap_256` / `flush_barrier`。
+3. 单独打点 `batch_overhead_us`（`memcmp` + bbox 检查耗时）vs `draw_call_us`。
+
+**替代设计**：
+- 把状态模板改为**整型状态 key / dirty bitmask**（只在状态真正变化时置位），杜绝 `memcmp`。
+- 对同状态、无读写冲突（无同 RT 纹理反馈、非混叠覆盖敏感）的图元直接合并进**动态顶点环**，默认按“写顺序正确”发普通 `Draw`；仅在真正重复几何体/精灵时才走 `DrawInstanced`。
+- 大批上传统一用 `MAP_WRITE_NO_OVERWRITE`（满环再 `MAP_DISCARD`），尽量减少 `UpdateSubresource`。
+
+## 4. 为什么 `vfunc taken=114624` 仍只有 3–4 FPS，及 VU1 AOT 路线
+
+`taken=114624 fallback=0` 只证明**查表命中了 `d6b2281a`**，**不等于跑的是高速原生 AOT**。需核实 3 件事：
+
+1. **查 `d6b2281a:114624/114624/0/8` 四个字段的源码定义**：确认它是“AOT native 命中数 / 解释器变体命中数 / 回退数 / 寄存器或槽位计数”。
+2. **用 `vuusage_u1_*.txt` + `logs/vucode_u1_*.bin` + `[probe] vu1 variant image ...` 交叉判定**：
+   - 看 `d6b2281a` 对应的 `.bin` 在编译产物里有没有生成对应的 C++/AOT 函数符号（`grep` 哈希 `d6b2281a`）。
+   - 如果只在运行时被识别为“variant image”然后进了通用解释循环，那就是**伪快路径**。
+   - 同时检查 `vuusage_u1_*.txt` 里该微码的热点 PC 段——确认是不是有 **wait/loop 死等**导致单帧重复触发 400+ 次。
+3. **落到原生 AOT 的最小路线**：
+   - 先只针对 **Top 1~2 热点 hash（如 `d6b2281a`）** 做离线翻译生成 C++ 函数，不追求一次性全量 AOT。
+   - 编译时单独给 VU1 AOT 文件开 `/O2 /arch:AVX2 /fp:fast`（或局部允许 FMA，先用逐帧 dump 对比顶点结果确保没破面）。
+   - 保留 `fallback=0` 的运行时 hash 校验，把“指令计数 + 分支/微码耗时”打在退出汇总里，用 `vif1_worker_busy` 变化验证真实收益。
+
+## 5. i3-4170 (2C4T) + HD4400 专项优化顺序
+
+按见效快慢排序执行：
+
+1. **先关冗余诊断与冗余图形后端**：
+   - 彻底关掉不必要的 Vulkan / lavapipe 初始化（当前已走 DX11.1，HD4400 无 Vulkan，拉起 lavapipe 只白吃内存与线程）。
+   - 确认测试性能时关掉逐帧 `vucode` dump、详细 `[sg2]` / `[probe]` 文件日志（同步 I/O 在 2C4T 上非常伤帧时间）。
+2. **编译选项一步到位**：
+   - Release 下确认 `/O2 /Oi /Ot /arch:AVX2 /GL` + 链接 `/LTCG`（Haswell 原生支持 AVX2/FMA3，对 VU1/矩阵运算收益明显）。
+   - **第二步再上 PGO**（`/GENPROFILE` 跑 1–2 分钟典型场景 → `/USEPROFILE`），对重编译生成的大量间接跳转和热循环收益通常最稳。
+3. **2C4T 线程策略**：
+   - **实测对比 `VIF1_ASYNC=0` vs `1`**：在只有 2 个物理核且下游满载时，减少一个忙等 worker 有时反而更快、更稳。
+   - 如果保留异步，必须把忙等 spinlock 改成短自旋（如 `_mm_pause` 几十次）后立刻 `yield` / 条件变量挂起；不要让任何后台线程空转烧 1 个逻辑核。
+   - 建议先不要盲目死绑核；若要试，把 EE 和最重 worker（VIF1 或 GS）尽量分散到**不同物理核**（通常为逻辑核 0 和 2，而非同核 HT 的 0 和 1）。
+4. **HD4400 渲染预算控制**：
+   - 默认锁 1× 原生分辨率（禁止任何多余放大/后处理/compositing pass），测试时关闭 VSync（避免 `Present` 直接把 30ms 级别等待放大成 3–4 FPS 档位坠落）。
+   - 确保 DX11 仅在真正有新帧时做 `Present`，不要空转 `Present`。
+
+## 6. 支持 6 个子代理协作所需的最小工具集
+
+不要堆凑数工具，只配这 4 类就够 6 个子代理闭环：
+
+1. **Windows CPU/GPU 采样分析（最重要）**：`ETW` / **Windows Performance Recorder (WPR) + Analyzer (WPA)**，或 **Superluminal / Tracy**（二选一；**Tracy** 集成轻量，最适合给 EE/VIF1/GS/DX11 打帧级时间线，一眼看穿双墙和空转）。
+2. **DX11 抓帧与 Draw 审计**：**RenderDoc** 或 **PIX on Windows**（抓 1 帧即可直接验证平均 batch 大小、HD4400 冗余状态切换、`Present` 到底卡在哪）。
+3. **代码索引与精确检索**：**ripgrep (`rg`) + ctags/clangd**（或者本地 code-index MCP），避免 6 个子代理重复全仓扫大文件浪费上下文。
+4. **PS2 微码/反汇编辅助**：本地 **objdump / ghidra**（或现有 PS2Recomp 自带的 VU1 反汇编工具），专门用于子代理核对 `d6b2281a` 这类热点 `.bin` 的循环结构与标志位。
+
+如果你愿意把 `_diag\run_opt_diag2_err.log` 里含 `[wait]` / `[gsq2]` 的完整片段，以及 `vfunc` 打印那一行附近的 C++ 源码贴出来，我可以直接帮你判定当前卡点是 **EE 同步、VU1 解释器、还是 DX11 合批未命中**，并把改造点收窄到具体函数。
+HTTP 状态: 200
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Hydrogen
+会话坐标: conversationId=c_503c6a5de9c43968 requestId=r_43e687acfa6a05a8 responseId=rc_00d17928dd9e8b00
+生成遥测: 出 3.2K tok · 解码 87.8 t/s (峰值 228) · 端到端 48.6 t/s · 首字 21.9s · 总 60.7s
+
+===== END FILE =====
+===== FILE: agx_reply_round7b.md | Size=8951 | Hash=0BE00C213C01 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=http | Agent=FEATURE_MODE_REMY
+[Agent 状态] 分析项目运行瓶颈并规划优化方案
+[Agent 状态] 分析DX11渲染路径及提交机制性能
+[Agent 状态] 评估合批逻辑重构风险与技术限制
+[Agent 状态] 分析解释器回退对执行效率的影响
+[Agent 状态] 制定项目性能改造实施清单
+[Agent 状态] 整理最终优化结论与验证指标
+[思考] 分析关于您的PS2项目的测量数据
+模型输出:
+### A) 能否确认第一优先级是 DX11 提交墙且合批形同虚设？
+
+**可以确认第一优先级是 DX11 提交墙；合批大概率形同虚设（`B ≈ 1–2`），但需补打一个 `gpuBatches` 计数器做最终实锤。**
+
+核心量化证据：
+- **主线程完全被后端背压锁死**：`window_ms=17854` 内，`vif1_fence=17830`（**99.87%**）、`gs_backpressure=17781`（**99.59%**），说明 EE 几乎全程在等 GS 消费。
+- **worker 耗时 1:1 等于提交耗时**：`submit_ms=24095` 占 `vif1_worker_busy=24411` 的 **98.7%**，而前端 `build_ms=0`，VU1 功能引擎 `[vfunc] taken=114624 fallback=0` 命中率 100%——**瓶颈不在 VU1 解释，也不在 GS 前端构批，就在 `backend->SubmitRun(m_runPrims)` 内部**。
+- **反推合批率**：`24095ms / 432980 prims = 55.65us/prim`。若平均每批 `B` 个图元，则单批开销为 `55.65us * B`。在 HD4400 上，若 `B=20` 则单批高达 1.1ms，若 `B=100` 则 5.5ms，远超正常 `UpdateSubresource + DrawInstanced` 耗时；因此真实 `B` 大概率只有 **1–2**。相邻三角形/strip 共享边，当前的 `inclusive` 包围盒判定（`bx0<=ox1 && ox0<=bx1`）必判相交，导致几乎逐图元 flush。
+- **附注口径异常**：`[prof]` 里的 `prims=42, pixels=0` 与 `[gsq2] draws=432980`（18s 内约 7,200 prims/帧）差两个数量级，排查时别被 `[prof]` 的采样字段误导。
+
+---
+
+### B) 改为“同 run 展开为连续顶点+索引、一次 DrawIndexed 提交”有无致命陷阱？
+
+**有，是否致命取决于当前 DX11 后端写入帧缓冲的方式：**
+
+1. **最大致命陷阱：UAV 手动 RMW / 软混合（像素序竞争）**
+   - 如果 Pixel Shader 是通过 **UAV（`RWTexture2D`/`RWByteAddressBuffer`）自己读旧像素再写回**（用来模拟 GS 混合、DATE、目标 Alpha 等），DX11 硬件**不保证**同一 `DrawIndexed` 内重叠像素的片段执行顺序严格按图元顺序。一旦去掉 bbox 不相交约束，重叠三角形会出现闪烁、混合错序和脏 Alpha。
+   - Intel HD4400（DX11.1）**不支持** DX11.3 的 ROV（Rasterizer Order Views），因此**不能靠 ROV 兜底**。
+   - **反之**，如果走的是**标准硬件 OM 管线（RTV + DSV + 固定 BlendState/DepthStencilState）**，DX11 规范**严格保证**同一 `DrawIndexed` 内按索引顺序执行深度测试与混合，重叠图元完全安全。
+2. **纹理反馈 / Render-to-Texture 冒险（必防）**
+   - 若 run 内后一个图元采样了前一个图元刚写入的 VRAM 页面（FBP 与 TBP/CLUT 重叠），不能合并进同一 draw，必须在**写后读依赖边界**强制 flush。
+3. **同 run 状态切换与 `pushGpu()` 粒度**
+   - 去掉 bbox 检测后，仍须按状态变更（混合/纹理/裁剪/深度规则）或 `pushGpu()` dirty-page 同步边界切分；否则需将 `pushGpu()` 提到 run 外或仅在纹理/CLUT 真正依赖 dirty VRAM page 时触发。
+4. **半整数边界/覆盖一致性**
+   - 即使短期保留 bbox 检测，若使用顶左规则（top-left rule），共享边本身不重叠像素，改为 **strict 相交（`bx0 < ox1 && ox0 < bx1`）** 已能避免大量误 flush。
+
+---
+
+### C) `0x49711c` 等未注册函数回退解释器 + COP1 指令未实现，是否同时导致 4fps 和逻辑错误？
+
+- **逻辑错误与卡死（高度可能，必须修）**：`mov.s`、`mul.s` 等 8 种 COP1 指令直接跳过执行，等于函数指针调用后的浮点返回值、变换矩阵、动画计时和状态判定全为垃圾值。这完全可能直接导致 `[stall:diag]` 中场景停在 `cur=0`、`kicks` 长时间只涨 5。
+- **4fps 的直接原因（不是，但可能间接放大）**：从 `[wait]` 看 EE 99.6% 卡在 `gs_backpressure`，worker 98.7% 卡在 `SubmitRun`，当前帧率墙明确在 DX11 提交层；不过垃圾浮点值可能引发异常或退化图元，间接拉高了 `draws=432980`。
+- **结论**：必须与 DX11 提交墙**双线并行修复**——只修解释器提不了 4fps，只修 DX11 则修不好 `cur=0` 卡死和错乱画面。
+
+---
+
+### D) 留给 6 个子代理的 Top 5 精准改造清单（第 6 个专责基线/回归采集）
+
+1. **补齐 DX11 提交观测与合批分解（Agent 1）**
+   - **目标**：DX11 后端 `SubmitRun` / flush 路径与 `gs_frontend.cpp:7152-7155` 日志处。
+   - **改法**：在 `[dx11]`/`[gsq2]` 同周期（每 18s 或每秒）无条件输出：`batches`、`avgBatchSize = prims/batches`、`pushGpu_ms`、`updateSubresource_ms`、`draw_ms`、以及 flush 原因分布（`bbox` / `state` / `feedback` / `full`）。
+   - **验证指标**：一次 18s 采样即可确认 `avgBatchSize` 是否 ≈1–2，以及 `pushGpu()` 到底占 24s 的多少。
+   - **风险**：极低（纯只读埋点，注意用整数累加避免热路径开销）。
+
+2. **将 `inclusive` bbox 检测与 `pushGpu()` 从逐批 flush 中解耦（Agent 2）**
+   - **目标**：DX11 后端 `SubmitRun` 的合批判定与 `pushGpu()` 调用点。
+   - **改法**：① 将 `pushGpu()` 从内层 flush 移出，仅在当前批次真正存在未同步 dirty VRAM 依赖（FBP/TBP/CLUT 重叠）时调用；② 核实渲染路径是否为纯 OM；若仍是 UAV RMW，先将 bbox 判定由 `<=` 改为严格 `<`（若像素坐标已按半开区间对齐），并对比 `avgBatchSize` 变化。
+   - **验证指标**：`batches` 下降 ≥5×、`submit_ms` 明显低于 24s、`vif1_fence` 占比下降。
+   - **风险**：若像素坐标含 inclusive 右下角覆盖且仍走 UAV RMW，`<` 会引发偶发 1px 竞争闪烁，需截图对照验证。
+
+3. **动态 Vertex/Index 流式合批（消除逐批 `UpdateSubresource`）（Agent 3）**
+   - **目标**：DX11 后端 `primsBuf` 上传与 `DrawInstanced(4, count)` 路径。
+   - **改法**：改为大环形/双缓冲 Dynamic Buffer，使用 **`Map(DISCARD / NO_OVERWRITE)`** 一次性写入整个 run 的连续图元槽位（或展开后的顶点+索引）替代每次 flush 的 `UpdateSubresource`；若确认走标准硬件 OM 管线，直接去掉 bbox 判定，同一无反馈依赖 run 一次 `DrawIndexed` 提交。
+   - **验证指标**：`submit_ms` 从 24s 降至 <2–3s，`us/prim` 从 `55.6us` 降至 `<5–8us`，fps 突破 3–4 墙。
+   - **风险**：若后端含 UAV 手动 RMW 且直接去 bbox 检测，必然破坏重叠混合序（必须先由 Agent 2 确认 OM/UAV 路径）。
+
+4. **补注册 `0x0049711c` 等隐藏函数指针入口（Agent 4）**
+   - **目标**：静态重编译函数注册表 / 入口发现脚本及调用者 `0x00166618` / `0x0016bed0` / `0x00496168`。
+   - **改法**：汇总 `[guest-fallback-interp]` 命中的全部隐藏入口地址（`0x0049711c/24/2c/38` 等），将其加入函数表并重新生成/注册静态重编译入口；排查是否存在同类被间接跳转/函数指针表引用的小函数遗漏。
+   - **验证指标**：复跑相同场景时 `[guest-fallback-interp]` 对上述地址归零，检查 `cur=0` 与 `kicks` 是否恢复推进。
+   - **风险**：中（入口切分若破坏栈帧或返回路径会触发新崩溃，须保留地址级回退日志）。
+
+5. **补齐 MIPS 解释器缺失的 8 种 COP1 指令（Agent 5）**
+   - **目标**：MIPS 解释器 COP1 分发函数。
+   - **改法**：按 IEEE-754 单精度（并对照 PS2 FPU 约定）实现日志中报错的全部 8 条未实现 COP1 指令（含 `0x46006006 mov.s`、`0x460c6002 mul.s` 等），并在 `UNIMPLEMENTED` 分支保留严格告警。
+   - **验证指标**：运行时 `COP1 UNIMPLEMENTED` 计数归零，即便未来再遇到未注册入口也不会静默跳过浮点运算。
+   - **风险**：低（需注意 PS2 单精度 NaN/非规格化数/舍入与标准 IEEE-754 的细微差异）。
+
+*（Agent 6 负责冻结同一 18s 复现存档/脚本，在 Agent 1–5 每批合入后对比 `fps`、`vif1_fence`、`submit_ms`、`batches`、`[guest-fallback-interp]` 和 `[stall:diag]` `cur/kicks`，严防“帧率涨了但画面错序”。）*
+HTTP 状态: 200
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Hydrogen
+会话坐标: conversationId=c_b541d302375149b8 requestId=r_37517a1146f0f3b7 responseId=rc_d5c65296af31a389
+生成遥测: 出 2.2K tok · 解码 238.4 t/s (峰值 316) · 端到端 82.9 t/s · 首字 13.6s · 总 26.5s
+
+===== END FILE =====
+===== FILE: agx_reply_round8_neon_final.md | Size=13293 | Hash=94EEFB967986 =====
+# Gemini 4 Neon 完整回复（webchannel，实际响应模型: 4 Neon，conversationId=c_c1382c99a12ea545）
+
+## 第一段
+
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 分析渲染提交瓶颈与重编译执行逻辑
+[Agent 状态] 核实渲染提交成本与指令瓶颈
+[Agent 状态] 排查重编译逻辑与游戏运行状态
+[Agent 状态] 制定第八轮渲染后端优化清单
+[思考] 读取你的技术日记
+WebChannel 会话已建立并关闭 (SID=63xnna...MY9g)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_bfaf3cdc53787ca6 responseId=rc_7257d1da091b2ee0
+模型输出:
+### 一句话结论
+
+**当前 2–5 FPS 的直接死因是 DX11 GS 后端的“每图元一次 `DrawInstanced(4,1)` + Pixel Shader 内 UAV 原子 RMW 软件光栅”提交/执行墙（占帧时间 ~88%，~260 ms/帧），而不是 EE 重编译死循环；但日志里“每帧 ~2.3–3.1 万图元、~5,940 次 VU1 调用、27× 屏幕面积”偏高，仍存在“重编译/VU1 裁剪或 DMA 链重复提交把真实负载放大 2–3×”的嫌疑，第 8 轮必须先用 10 分钟 A/B 诊断把它和硬件光栅快路径一起钉死。**
+
+---
+
+### 一、诊断证据与算术核对
+
+#### 1. 算术核对：第一瓶颈已完全锁死在 `SubmitRun`（GS DX11 后端）
+用末 3 条 `[wait]` 与 `[gsq2]` 稳态窗口交叉核对（每窗口约 3.3–3.6 s，对应 11–12 次 `vif1_fence`，即 **3.3–3.4 FPS**）：
+
+| 耗时归属 | 实测窗口数据 | 折合单帧耗时 | 占比 / 结论 |
+| :--- | :--- | :--- | :--- |
+| **EE 自身逻辑** | `window_ms - vif1_fence` ≈ 158–170 ms / 11–12 帧 | **~13–15 ms/帧** | 仅占墙钟 ~4.5%，EE 没卡死，只是 95% 时间睡在 `vif1_fence` 上 |
+| **VIF1/VU1 非 GS 工作** | `vif1_worker_busy - submit_ms` ≈ 300–341 ms / 11–12 帧 | **~25–31 ms/帧** | 占墙钟 ~9%，含 VIF1 解包 + `vfunc` 执行 + `RunPrim` 组装（**这是第 2 堵墙**） |
+| **GS `SubmitRun`（DX11）** | `submit_ms` = 2816–3298 ms / 11–12 帧 | **~256–275 ms/帧** | 占墙钟 **86–93%**，单图元 11.0–11.9 µs（2.3–2.5 万图元/帧） |
+
+再看 `[dx11]` 累计账本（`presents=270`，`gpuPrims=8,326,506`，`gpuDraws=7,974,279`）：
+- **`draw` 占 DX11 内部 82.9%**（`78,009.3 ms / 7,974,279 = 9.78 µs/draw`，`cycRate=659 ms/s`）。
+- **`upd` 占 14.3%**（`13,462.6 ms`，`cycRate=119 ms/s`）。注意：`RUNBATCH=1` 虽然把 `primsBuf` 降成了每 run 上传一次（`210,971` 次），但因为 `avgBatch=1.044`，**`slotCb` 的 `Map(WRITE_DISCARD)/Unmap` 仍被调用了 ~797 万次**（合 `1.69 µs/draw`）。
+- **必须警惕的一个隐蔽分支**：`draw = 9.78 µs/draw` **未必全是 CPU 驱动提交税**。HD4400 只有 20 EU，当前每帧 `area ≈ 775 万像素`，每个像素在 PS 里对同一块 4MB `RWByteAddressBuffer` 做 Z/Color 读写（2–4 次 `InterlockedAnd/Or` ≈ **2,000–3,000 万次 atomics/帧**），且 D3D11 对连续写同一 UAV 的 Draw 往往会插管线/L3 flush（`PIPE_CONTROL`）。一旦 GPU 命令队列被原子风暴顶满，`DrawInstanced` 会在驱动层阻塞等 ring buffer，**把 GPU 耗时算进 `cycMs.draw`**。这必须用下面的 `NULL_PS` 开关实测拆开。
+
+#### 2. “代码重编译问题”辨析：区分已修复 bug、误报与真嫌疑
+1. **之前已确认的重编译 bug（B2）已清零**：`0x49711c/24/2c/38` 漏注册导致掉进解释器且 COP1 `UNIMPLEMENTED`，新日志已全部归零，不再是当前 3 FPS 的原因。
+2. **`[stall:diag]` 是误报 + 正常阻塞采样，不是 EE 死循环**：
+   - `cur=0x00000000 (vtable=0x00000000)` 读到恒 0，极可能是沿用了《捉猴啦 3》（工程目录 `ApeEscape3_Recomp`）的场景指针探测地址，在《奥特曼格斗进化 3》里该地址本身就是 0，导致误报“Same scene for 50–60s”。
+   - `eePc=0x004e6e2c`（`sub_004E6E10`）反复被采到，是因为 EE 95% 时间阻塞在 VIF1/DMA 同步等待函数（`sceGsSyncPath` 或轮询 `D1_CHCR`/`VIF1_STAT`），采样器 95% 概率自然落在等待点。
+   - `[stall:intc] cause3(#3)=549 cause3(#4)=442` 持续递增，证明中断与主循环都在正常推进。
+3. **但有两个数据异常，足以怀疑存在“重编译/VU1 放大负载
+生成遥测: 出 1.1K tok · 端到端 8.5 t/s · 首字 127.5s · 总 56.3s
+
+## 续段（同一会话续问）
+
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[思考] 续写未完成部分分析异常数据负载
+模型输出:
+- **异常 A（图元与 VU1 密度偏高）**：《奥特曼格斗进化 3》是 2004 年 60 FPS 1v1 格斗游戏。2.3–3.1 万三角形/帧按 60 FPS 折算达 140–186 万 tris/s，已逼近 PS2 实机极限；且 `1,603,648 vfunc / 270 ≈ 5,940 次 VU1 调用/帧`，平均每次仅出 **5.19 个图元**。需排查是否存在 DMA 链重复提交或 `XGKICK`/`ITOP` 双缓冲翻转异常。
+- **异常 B（27× 屏幕面积）**：`area ≈ 775 万 px/present`（640×448 的 27 倍）。可能原因：① `area` 累加的是 bbox 面积而非三角形真实面积（斜长三角形会放大 2–5×）；② 全屏清屏/后处理/粒子（`sp=3162` ≈ 11.7 sprite/帧）；③ **EE 视锥剔除或 VU1 `CLIP`/`MAC` 裁剪标志有重编译/AVX2 符号错误**，导致未剔除的背面或城市场景全送进 GS。
+- **判别金标准**：用 **PCSX2 在同盘 `SCAJ_201.44` 同战斗场景抓 1 帧 GS Dump**，对照 `Primitives/frame`、`VU1 MSCAL/MSCNT 次数`。偏差 <20% 则坐实真实负载；若本工程高出 ≥1.5×，则确诊重编译/VU1/DMA 放大 bug。
+
+#### 3. 为什么出现唯一一次 `FPS: 2`（`kicks=489, vsyncTick=763`）？
+- **与 `[fxc]` 无关**：`classicFrames=553 fxFlag=0 prevOk=0 rgbaOk=553 composited=0` 表示 553/553 帧全走标准 RGBA 直出，未触发兜底合成，只是周期性日志相邻。
+- **本质是稳态 3 FPS 的窗口边界抖动**：异步 DX11 下 `[prof]` 的 `gs_ms=0.00`，`ee_ms` 实际包含了 `vif1_fence` 等待。稳态 3 FPS 时 `ee_ms=931~1406 ms`（单帧 310–470 ms）；`fps=2` 时 `ee_ms=651.08 ms`（单帧 ~325 ms × 2 帧落入该 1 秒统计窗，或单帧因特效/Win10 2C4T 调度抖动略超 500 ms），整数 FPS 读数自然从 3 掉到 2。
+
+---
+
+### 二、第 8 轮任务书（按 ROI 排序，可直接粘贴）
+
+#### R8-1（P0，先跑 30 分钟定性）：重编译负载真伪 + CPU/GPU 墙拆分
+- **目标文件/函数**：`ps2_dx11_gs_backend.cpp`（`SubmitRun`/PS/`draw` 计时）、`gs_frontend.cpp`（`SubmitRun`）、PCSX2 同场景对照。
+- **改法要点**：
+  1. 加 `PS2X_DX11_NULL_PS=1`（默认 0）：绑定首行直接 `discard;` 的空 PS（零 UAV 读写），保持完全相同的 `DrawInstanced` 与 `slotCb` 提交次数。
+  2. 加 `PS2X_DX11_PRIM_DIAG=1`（默认 0）：每 60 present 输出当帧 `prims`、`vfuncCalls`、按 `(primType, fb, zbuf, tex)` 聚合 Top-3，以及**相邻两帧 prim 顶点哈希重复率**。
+  3. 核对 `area` 是 bbox 还是真实面积，及 `fb9out/empty/bbox` 是否因 `skipEmptyMask=0x4` 未开启而恒 0。
+  4. PCSX2 抓同战斗首帧 GS 统计做基准比对。
+- **验收指标**：`NULL_PS=1` 若让 `cycRate.draw` 从 659 ms/s 掉到 <200 ms/s → **GPU UAV 原子/屏障墙占主**；仍 >450 ms/s → **CPU 驱动提交墙占主**。PCSX2 图元数偏差决定是否触发重编译排查。
+- **风险/回退开关**：纯观测开关默认关闭，零侵入。
+
+#### R8-2（P0，最高 ROI 核心改造）：DX11 硬件光栅 RTV+DSV 快路径（保留 4MB VRAM SRV 采样）
+> **路线理由**：`TRISTRIP` 相邻三角形共边，bbox 必重叠（`avgBatch` 锁死 ~1.04）；HD4400 无 ROV 且 SIMD lockstep 下 PS spinlock 必 TDR 死锁；CPU 精确像素覆盖在 i3-4170 上算力倒挂；2-pass `InterlockedMax` 仍付 2× UAV 原子税。**硬件 RTV+DSV 由 DX11 Output Merger 原生保证单次 `Draw` 内严格保序深度/混合**，直接把整 run（~40 图元）合成 **1 次 Draw（Draw 降 38×，UAV 原子降 95%+）**；同时保留原 4MB VRAM SRV 纹理采样，首版绕开纹理 swizzle/CLUT 缓存坑。
+- **目标文件/函数**：`ps2_dx11_gs_backend.cpp`（新增 `TrySubmitRunHwFastPath`、`SyncVramToRt`、`FlushRtToVram`、硬件 VS/PS 与状态对象缓存）。
+- **改法要点**：
+  1. **快路径准入**：标准色深/深度（`PSMCT32/24/16`、`PSMZ32/24/16`）、无 DATE、纹理区间 `[texBase, texEnd)` 不与当前 `fb` 重叠、Alpha 混合可映射到 D3D11 `BlendState`。
+  2. **懒同步脏标记**：维护 `rtDirty` 与 `vramFbDirty`。连续快路径 run 零回拷，直接画在 `R8G8B8A8_UNORM` RTV + `D32_FLOAT` DSV（无损覆盖 24-bit 整型 Z）；仅当回退 UAV、后处理自采样 FB 或 CPU 读回时，才将 RTV/DSV 刷回 4MB VRAM；Present 时若 `rtDirty` 直接由 RTV 输出。
+  3. **整 run 单 Draw**：沿用 `primsBuf` + `DrawInstanced(3, runCount, 0, 0)`（Sprite 用 4 顶点），硬件 `RSSetScissorRects`，PS 保留原 `sampleTexPsm` 与 `clip()`，直接输出 `SV_Target0`（不写 `SV_Depth` 以保 Early-Z）。
+- **验收指标**：战斗稳态 `avgBatch ≥ 25`、`gpuDraws/帧 ≤ 1,000`、`gsq2 submit_ms ≤ 300 ms/窗`（单帧 GS ≤ 15 ms）、战斗 FPS 提升至 **≥ 18–30 FPS**（触达 VU1 第 2 墙）；`PS2X_GS_COMPARE=1` 关键帧比对通过。
+- **风险/回退开关**：`PS2X_DX11_HW_RT=1`（先默认 0 过 COMPARE 后默认 1）。重点防 `PSMZ32` 低 8 位精度截断与 FB/Tex 地址区间重叠漏判。
+
+#### R8-3（P1，1–2 小时止血）：消除 UAV 回退路径的 `slotCb` 浪费与遗留项
+- **目标文件/函数**：`ps2_dx11_gs_backend.cpp`
+- **改法要点**：
+  1. **干掉 `slotCb` 每 Draw 的 `Map(DISCARD)/Unmap`（当前 `upd=119 ms/s`）**：初始化建 512 项静态 `uint` 实例缓冲（`0..511`，`D3D11_INPUT_PER_INSTANCE_DATA`），用 `DrawInstanced(4, count, 0, slotBase)` 的 `StartInstanceLocation` 传槽位基址（或 DX11.1 `VSSetConstantBuffers1`），彻底移除每批 `slotCb` 更新。
+  2. 修 Critic 遗留的 2 处小缺陷（fill-fail 的 `abortAt` 改 `runFailFirst_`；legacy 路径归零 `g_slotBase`）。
+  3. 补完 `PS2X_DX11_SKIP_EMPTY` 全位掩码（out-of-scissor/empty/degen）+ `DYNAMIC_RING=1` + `SKIP_VK=1` 配对 A/B 与 `COMPARE` 验证。
+- **验收指标**：UAV 模式下 `cycRate.upd` 从 119 ms/s 降至 **≤ 25 ms/s**，`slotFail=0`。
+- **风险/回退开关**：保留各环境变量开关，空图元跳过以 `COMPARE` 无丢面为准。
+
+#### R8-4（P2，条件触发）：清理误报 + 仅按证据排查重编译或 VU1 第 2 墙
+- **目标文件/函数**：`[stall:diag]` 监控模块；条件触发 `sub_003B2C00_0x3b2c00.cpp`、`sub_004E6E10_0x4e6e10.cpp` 及 VU1 `vfunc`（`1ee0/2440/2900/00a8`）。
+- **改法要点**：
+  1. 禁用或适配原《捉猴啦 3》的 `cur=0` 场景指针探测，消除 `[stall:diag]` 误报。
+  2. **仅当 R8-1 证实图元数高于 PCSX2 ≥1.5×**：审计 `0x3b2c00`/`0x4e6e10` 及 `vfunc` 裁剪与 DMA 链，修重复提交可同时砍 GS 和 VU1。
+  3. **仅当 R8-2 落地后撞上第 2 墙（`vif1_worker_busy - submit_ms ≈ 25–30 ms/帧`）**：再做 B3 候选的 VU1 undo log 延迟拷贝与 `vfunc` 热点合并。
+- **验收指标**：误报清零；若触发 VU1 优化，VIF1 非 GS 耗时降至 **≤ 12 ms/帧**。
+- **风险/回退开关**：VU1 undo log 加 `PS2X_VU1_LAZY_UNDO` 开关。
+
+#### 明确不做（避坑）
+- **不做 D3D11 Deferred Contexts**（Intel HD4400 驱动为软件模拟，2C4T 上负收益）。
+- **不做 PS spinlock**（HD4400 SIMD 必 TDR）。
+- **不做 CPU 像素级覆盖合批 / 不以 CPU 光栅为主路线**（i3-4170 2 核算力倒挂；CPU 光栅仅可跑 30 秒核对真实 `prims/pixels`）。
+
+---
+
+### 三、不确定项与验证步骤
+
+1. **2.3–3.1 万图元/帧与 5,940 次 VU1/帧是否被重编译/VU1 bug 放大**：用 PCSX2 抓同战斗场景 1 帧 GS 统计，对照 R8-1 `PRIM_DIAG` 的 `prims/frame`、`vfuncCalls/frame` 与相邻帧 prim hash 重复率。
+2. **`draw = 659 ms/s` 中 CPU 驱动税 vs HD4400 UAV 原子阻塞各占几成**：跑 30 秒 `PS2X_DX11_NULL_PS=1` 对比 `cycRate.draw`。
+3. **`area = 775 万 px/present` 口径与 `fb9out=0` 真实性**：查代码确认 `area` 是否为 bbox 面积，并跑 `SKIP_EMPTY` 全位掩码 + `COMPARE`。
+4. **`0x3b2c00` / `0x4e6e2c` 是否有隐蔽逻辑 bug**：仅在第 1 步证实图元/VU1 异常放大时才投入反汇编审计；若与 PCSX2 吻合，第 8 轮全力拿下 **R8-2（硬件 RTV+DSV 快路径）**。
+WebChannel 会话已建立并关闭 (SID=RBrVbs...SCjQ)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_299aaa35a8748580 responseId=rc_2f13f64ec1b07f8b
+生成遥测: 出 2.4K tok · 解码 112.3 t/s (峰值 155) · 端到端 56.4 t/s · 首字 16.7s · 总 42.1s
+
+===== END FILE =====
+===== FILE: agx_reply_round8_neon_true_cont.md | Size=8704 | Hash=3936D85B166A =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[思考] 续写未完成部分分析异常数据负载
+模型输出:
+- **异常 A（图元与 VU1 密度偏高）**：《奥特曼格斗进化 3》是 2004 年 60 FPS 1v1 格斗游戏。2.3–3.1 万三角形/帧按 60 FPS 折算达 140–186 万 tris/s，已逼近 PS2 实机极限；且 `1,603,648 vfunc / 270 ≈ 5,940 次 VU1 调用/帧`，平均每次仅出 **5.19 个图元**。需排查是否存在 DMA 链重复提交或 `XGKICK`/`ITOP` 双缓冲翻转异常。
+- **异常 B（27× 屏幕面积）**：`area ≈ 775 万 px/present`（640×448 的 27 倍）。可能原因：① `area` 累加的是 bbox 面积而非三角形真实面积（斜长三角形会放大 2–5×）；② 全屏清屏/后处理/粒子（`sp=3162` ≈ 11.7 sprite/帧）；③ **EE 视锥剔除或 VU1 `CLIP`/`MAC` 裁剪标志有重编译/AVX2 符号错误**，导致未剔除的背面或城市场景全送进 GS。
+- **判别金标准**：用 **PCSX2 在同盘 `SCAJ_201.44` 同战斗场景抓 1 帧 GS Dump**，对照 `Primitives/frame`、`VU1 MSCAL/MSCNT 次数`。偏差 <20% 则坐实真实负载；若本工程高出 ≥1.5×，则确诊重编译/VU1/DMA 放大 bug。
+
+#### 3. 为什么出现唯一一次 `FPS: 2`（`kicks=489, vsyncTick=763`）？
+- **与 `[fxc]` 无关**：`classicFrames=553 fxFlag=0 prevOk=0 rgbaOk=553 composited=0` 表示 553/553 帧全走标准 RGBA 直出，未触发兜底合成，只是周期性日志相邻。
+- **本质是稳态 3 FPS 的窗口边界抖动**：异步 DX11 下 `[prof]` 的 `gs_ms=0.00`，`ee_ms` 实际包含了 `vif1_fence` 等待。稳态 3 FPS 时 `ee_ms=931~1406 ms`（单帧 310–470 ms）；`fps=2` 时 `ee_ms=651.08 ms`（单帧 ~325 ms × 2 帧落入该 1 秒统计窗，或单帧因特效/Win10 2C4T 调度抖动略超 500 ms），整数 FPS 读数自然从 3 掉到 2。
+
+---
+
+### 二、第 8 轮任务书（按 ROI 排序，可直接粘贴）
+
+#### R8-1（P0，先跑 30 分钟定性）：重编译负载真伪 + CPU/GPU 墙拆分
+- **目标文件/函数**：`ps2_dx11_gs_backend.cpp`（`SubmitRun`/PS/`draw` 计时）、`gs_frontend.cpp`（`SubmitRun`）、PCSX2 同场景对照。
+- **改法要点**：
+  1. 加 `PS2X_DX11_NULL_PS=1`（默认 0）：绑定首行直接 `discard;` 的空 PS（零 UAV 读写），保持完全相同的 `DrawInstanced` 与 `slotCb` 提交次数。
+  2. 加 `PS2X_DX11_PRIM_DIAG=1`（默认 0）：每 60 present 输出当帧 `prims`、`vfuncCalls`、按 `(primType, fb, zbuf, tex)` 聚合 Top-3，以及**相邻两帧 prim 顶点哈希重复率**。
+  3. 核对 `area` 是 bbox 还是真实面积，及 `fb9out/empty/bbox` 是否因 `skipEmptyMask=0x4` 未开启而恒 0。
+  4. PCSX2 抓同战斗首帧 GS 统计做基准比对。
+- **验收指标**：`NULL_PS=1` 若让 `cycRate.draw` 从 659 ms/s 掉到 <200 ms/s → **GPU UAV 原子/屏障墙占主**；仍 >450 ms/s → **CPU 驱动提交墙占主**。PCSX2 图元数偏差决定是否触发重编译排查。
+- **风险/回退开关**：纯观测开关默认关闭，零侵入。
+
+#### R8-2（P0，最高 ROI 核心改造）：DX11 硬件光栅 RTV+DSV 快路径（保留 4MB VRAM SRV 采样）
+> **路线理由**：`TRISTRIP` 相邻三角形共边，bbox 必重叠（`avgBatch` 锁死 ~1.04）；HD4400 无 ROV 且 SIMD lockstep 下 PS spinlock 必 TDR 死锁；CPU 精确像素覆盖在 i3-4170 上算力倒挂；2-pass `InterlockedMax` 仍付 2× UAV 原子税。**硬件 RTV+DSV 由 DX11 Output Merger 原生保证单次 `Draw` 内严格保序深度/混合**，直接把整 run（~40 图元）合成 **1 次 Draw（Draw 降 38×，UAV 原子降 95%+）**；同时保留原 4MB VRAM SRV 纹理采样，首版绕开纹理 swizzle/CLUT 缓存坑。
+- **目标文件/函数**：`ps2_dx11_gs_backend.cpp`（新增 `TrySubmitRunHwFastPath`、`SyncVramToRt`、`FlushRtToVram`、硬件 VS/PS 与状态对象缓存）。
+- **改法要点**：
+  1. **快路径准入**：标准色深/深度（`PSMCT32/24/16`、`PSMZ32/24/16`）、无 DATE、纹理区间 `[texBase, texEnd)` 不与当前 `fb` 重叠、Alpha 混合可映射到 D3D11 `BlendState`。
+  2. **懒同步脏标记**：维护 `rtDirty` 与 `vramFbDirty`。连续快路径 run 零回拷，直接画在 `R8G8B8A8_UNORM` RTV + `D32_FLOAT` DSV（无损覆盖 24-bit 整型 Z）；仅当回退 UAV、后处理自采样 FB 或 CPU 读回时，才将 RTV/DSV 刷回 4MB VRAM；Present 时若 `rtDirty` 直接由 RTV 输出。
+  3. **整 run 单 Draw**：沿用 `primsBuf` + `DrawInstanced(3, runCount, 0, 0)`（Sprite 用 4 顶点），硬件 `RSSetScissorRects`，PS 保留原 `sampleTexPsm` 与 `clip()`，直接输出 `SV_Target0`（不写 `SV_Depth` 以保 Early-Z）。
+- **验收指标**：战斗稳态 `avgBatch ≥ 25`、`gpuDraws/帧 ≤ 1,000`、`gsq2 submit_ms ≤ 300 ms/窗`（单帧 GS ≤ 15 ms）、战斗 FPS 提升至 **≥ 18–30 FPS**（触达 VU1 第 2 墙）；`PS2X_GS_COMPARE=1` 关键帧比对通过。
+- **风险/回退开关**：`PS2X_DX11_HW_RT=1`（先默认 0 过 COMPARE 后默认 1）。重点防 `PSMZ32` 低 8 位精度截断与 FB/Tex 地址区间重叠漏判。
+
+#### R8-3（P1，1–2 小时止血）：消除 UAV 回退路径的 `slotCb` 浪费与遗留项
+- **目标文件/函数**：`ps2_dx11_gs_backend.cpp`
+- **改法要点**：
+  1. **干掉 `slotCb` 每 Draw 的 `Map(DISCARD)/Unmap`（当前 `upd=119 ms/s`）**：初始化建 512 项静态 `uint` 实例缓冲（`0..511`，`D3D11_INPUT_PER_INSTANCE_DATA`），用 `DrawInstanced(4, count, 0, slotBase)` 的 `StartInstanceLocation` 传槽位基址（或 DX11.1 `VSSetConstantBuffers1`），彻底移除每批 `slotCb` 更新。
+  2. 修 Critic 遗留的 2 处小缺陷（fill-fail 的 `abortAt` 改 `runFailFirst_`；legacy 路径归零 `g_slotBase`）。
+  3. 补完 `PS2X_DX11_SKIP_EMPTY` 全位掩码（out-of-scissor/empty/degen）+ `DYNAMIC_RING=1` + `SKIP_VK=1` 配对 A/B 与 `COMPARE` 验证。
+- **验收指标**：UAV 模式下 `cycRate.upd` 从 119 ms/s 降至 **≤ 25 ms/s**，`slotFail=0`。
+- **风险/回退开关**：保留各环境变量开关，空图元跳过以 `COMPARE` 无丢面为准。
+
+#### R8-4（P2，条件触发）：清理误报 + 仅按证据排查重编译或 VU1 第 2 墙
+- **目标文件/函数**：`[stall:diag]` 监控模块；条件触发 `sub_003B2C00_0x3b2c00.cpp`、`sub_004E6E10_0x4e6e10.cpp` 及 VU1 `vfunc`（`1ee0/2440/2900/00a8`）。
+- **改法要点**：
+  1. 禁用或适配原《捉猴啦 3》的 `cur=0` 场景指针探测，消除 `[stall:diag]` 误报。
+  2. **仅当 R8-1 证实图元数高于 PCSX2 ≥1.5×**：审计 `0x3b2c00`/`0x4e6e10` 及 `vfunc` 裁剪与 DMA 链，修重复提交可同时砍 GS 和 VU1。
+  3. **仅当 R8-2 落地后撞上第 2 墙（`vif1_worker_busy - submit_ms ≈ 25–30 ms/帧`）**：再做 B3 候选的 VU1 undo log 延迟拷贝与 `vfunc` 热点合并。
+- **验收指标**：误报清零；若触发 VU1 优化，VIF1 非 GS 耗时降至 **≤ 12 ms/帧**。
+- **风险/回退开关**：VU1 undo log 加 `PS2X_VU1_LAZY_UNDO` 开关。
+
+#### 明确不做（避坑）
+- **不做 D3D11 Deferred Contexts**（Intel HD4400 驱动为软件模拟，2C4T 上负收益）。
+- **不做 PS spinlock**（HD4400 SIMD 必 TDR）。
+- **不做 CPU 像素级覆盖合批 / 不以 CPU 光栅为主路线**（i3-4170 2 核算力倒挂；CPU 光栅仅可跑 30 秒核对真实 `prims/pixels`）。
+
+---
+
+### 三、不确定项与验证步骤
+
+1. **2.3–3.1 万图元/帧与 5,940 次 VU1/帧是否被重编译/VU1 bug 放大**：用 PCSX2 抓同战斗场景 1 帧 GS 统计，对照 R8-1 `PRIM_DIAG` 的 `prims/frame`、`vfuncCalls/frame` 与相邻帧 prim hash 重复率。
+2. **`draw = 659 ms/s` 中 CPU 驱动税 vs HD4400 UAV 原子阻塞各占几成**：跑 30 秒 `PS2X_DX11_NULL_PS=1` 对比 `cycRate.draw`。
+3. **`area = 775 万 px/present` 口径与 `fb9out=0` 真实性**：查代码确认 `area` 是否为 bbox 面积，并跑 `SKIP_EMPTY` 全位掩码 + `COMPARE`。
+4. **`0x3b2c00` / `0x4e6e2c` 是否有隐蔽逻辑 bug**：仅在第 1 步证实图元/VU1 异常放大时才投入反汇编审计；若与 PCSX2 吻合，第 8 轮全力拿下 **R8-2（硬件 RTV+DSV 快路径）**。
+WebChannel 会话已建立并关闭 (SID=RBrVbs...SCjQ)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_299aaa35a8748580 responseId=rc_2f13f64ec1b07f8b
+生成遥测: 出 2.4K tok · 解码 112.3 t/s (峰值 155) · 端到端 56.4 t/s · 首字 16.7s · 总 42.1s
+
+===== END FILE =====
+===== FILE: agx_reply_round8_neon_true.md | Size=4421 | Hash=47AD1D87235B =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 分析渲染提交瓶颈与重编译执行逻辑
+[Agent 状态] 核实渲染提交成本与指令瓶颈
+[Agent 状态] 排查重编译逻辑与游戏运行状态
+[Agent 状态] 制定第八轮渲染后端优化清单
+[思考] 读取你的技术日记
+WebChannel 会话已建立并关闭 (SID=63xnna...MY9g)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_bfaf3cdc53787ca6 responseId=rc_7257d1da091b2ee0
+模型输出:
+### 一句话结论
+
+**当前 2–5 FPS 的直接死因是 DX11 GS 后端的“每图元一次 `DrawInstanced(4,1)` + Pixel Shader 内 UAV 原子 RMW 软件光栅”提交/执行墙（占帧时间 ~88%，~260 ms/帧），而不是 EE 重编译死循环；但日志里“每帧 ~2.3–3.1 万图元、~5,940 次 VU1 调用、27× 屏幕面积”偏高，仍存在“重编译/VU1 裁剪或 DMA 链重复提交把真实负载放大 2–3×”的嫌疑，第 8 轮必须先用 10 分钟 A/B 诊断把它和硬件光栅快路径一起钉死。**
+
+---
+
+### 一、诊断证据与算术核对
+
+#### 1. 算术核对：第一瓶颈已完全锁死在 `SubmitRun`（GS DX11 后端）
+用末 3 条 `[wait]` 与 `[gsq2]` 稳态窗口交叉核对（每窗口约 3.3–3.6 s，对应 11–12 次 `vif1_fence`，即 **3.3–3.4 FPS**）：
+
+| 耗时归属 | 实测窗口数据 | 折合单帧耗时 | 占比 / 结论 |
+| :--- | :--- | :--- | :--- |
+| **EE 自身逻辑** | `window_ms - vif1_fence` ≈ 158–170 ms / 11–12 帧 | **~13–15 ms/帧** | 仅占墙钟 ~4.5%，EE 没卡死，只是 95% 时间睡在 `vif1_fence` 上 |
+| **VIF1/VU1 非 GS 工作** | `vif1_worker_busy - submit_ms` ≈ 300–341 ms / 11–12 帧 | **~25–31 ms/帧** | 占墙钟 ~9%，含 VIF1 解包 + `vfunc` 执行 + `RunPrim` 组装（**这是第 2 堵墙**） |
+| **GS `SubmitRun`（DX11）** | `submit_ms` = 2816–3298 ms / 11–12 帧 | **~256–275 ms/帧** | 占墙钟 **86–93%**，单图元 11.0–11.9 µs（2.3–2.5 万图元/帧） |
+
+再看 `[dx11]` 累计账本（`presents=270`，`gpuPrims=8,326,506`，`gpuDraws=7,974,279`）：
+- **`draw` 占 DX11 内部 82.9%**（`78,009.3 ms / 7,974,279 = 9.78 µs/draw`，`cycRate=659 ms/s`）。
+- **`upd` 占 14.3%**（`13,462.6 ms`，`cycRate=119 ms/s`）。注意：`RUNBATCH=1` 虽然把 `primsBuf` 降成了每 run 上传一次（`210,971` 次），但因为 `avgBatch=1.044`，**`slotCb` 的 `Map(WRITE_DISCARD)/Unmap` 仍被调用了 ~797 万次**（合 `1.69 µs/draw`）。
+- **必须警惕的一个隐蔽分支**：`draw = 9.78 µs/draw` **未必全是 CPU 驱动提交税**。HD4400 只有 20 EU，当前每帧 `area ≈ 775 万像素`，每个像素在 PS 里对同一块 4MB `RWByteAddressBuffer` 做 Z/Color 读写（2–4 次 `InterlockedAnd/Or` ≈ **2,000–3,000 万次 atomics/帧**），且 D3D11 对连续写同一 UAV 的 Draw 往往会插管线/L3 flush（`PIPE_CONTROL`）。一旦 GPU 命令队列被原子风暴顶满，`DrawInstanced` 会在驱动层阻塞等 ring buffer，**把 GPU 耗时算进 `cycMs.draw`**。这必须用下面的 `NULL_PS` 开关实测拆开。
+
+#### 2. “代码重编译问题”辨析：区分已修复 bug、误报与真嫌疑
+1. **之前已确认的重编译 bug（B2）已清零**：`0x49711c/24/2c/38` 漏注册导致掉进解释器且 COP1 `UNIMPLEMENTED`，新日志已全部归零，不再是当前 3 FPS 的原因。
+2. **`[stall:diag]` 是误报 + 正常阻塞采样，不是 EE 死循环**：
+   - `cur=0x00000000 (vtable=0x00000000)` 读到恒 0，极可能是沿用了《捉猴啦 3》（工程目录 `ApeEscape3_Recomp`）的场景指针探测地址，在《奥特曼格斗进化 3》里该地址本身就是 0，导致误报“Same scene for 50–60s”。
+   - `eePc=0x004e6e2c`（`sub_004E6E10`）反复被采到，是因为 EE 95% 时间阻塞在 VIF1/DMA 同步等待函数（`sceGsSyncPath` 或轮询 `D1_CHCR`/`VIF1_STAT`），采样器 95% 概率自然落在等待点。
+   - `[stall:intc] cause3(#3)=549 cause3(#4)=442` 持续递增，证明中断与主循环都在正常推进。
+3. **但有两个数据异常，足以怀疑存在“重编译/VU1 放大负载
+生成遥测: 出 1.1K tok · 端到端 8.5 t/s · 首字 127.5s · 总 56.3s
+
+===== END FILE =====

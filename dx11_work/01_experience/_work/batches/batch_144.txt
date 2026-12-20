@@ -1,0 +1,247 @@
+﻿===== FILE: r8_full_part9.md | Size=12765 | Hash=546507AD2202 =====
+---
+
+## 24. 实跑数据精读：逐条 run 的数值含义与对比方法
+
+### 24.1 为什么必须先讲“怎么比”再讲“比出了什么”
+
+本轮的 A/B 实跑不是实验室里的受控实验：游戏是动态场景（标题画面、过场、营地、战斗、菜单、加载），每次 120–150s 的 run 覆盖到的场景段落并不相同。因此“presents 多的 run 一定更快”并不成立——例如 `r8_opt1` 的 120s 内跑到了更重的战斗段落（`gpuPrims` 8.21M、`runCalls` 208k），而 `r8_opt0` 只有 4.47M / 110k。为了让对比可解释，本报告对每个 run 同时看四类数：
+
+1. **绝对次数**：`presents`、`runCalls`、`gpuPrims`、`gpuDraws`、`ovl`；
+2. **每 presents 归一**：`gpuPrims/presents`、`runCalls/presents`、`gpuDraws/presents`，用来判断“单帧工作量”是否可比；
+3. **cyc 速率**：`cycRate{push, upd, draw, ...}` 与别的字段（ms/s），表示“每秒里 CPU/GPU 计时花在哪里”；
+4. **帧时统计**：`steady`、`ft p50`、`avgFrameMs`、`winAvgFrameMs`、`avgCoveredPx`、`avgArea`。
+
+只有 2 相近时，1 的差异才可以归因于性能变化；否则只能比较 3 与 4 的“量级是否与开关的预期作用一致”。
+
+### 24.2 `r8_base`（基线，120s，显式 `SKIP_EMPTY=4` + `RUNBATCH=1`）
+
+- `presents=160`（≈1.33 次/秒），`cycRate{draw=608.1 ...}`，`upd=107.6`、`push=21.7`；`[wait]` 的 `submit_ms/window_ms=4190/5018`（≈83% 的墙钟时间里 EE 线程在等 GS 队列消费）；`steady=3.93`。
+- 解读：120s 里绝大多数时间是 `draw`（GPU 的光栅化/渲染目标写回）占着，EE 线程的 `submit` 等待正好映出“队列满 → EE 被反压”。`upd=107.6` 是第二块，`push=21.7` 较小。对照 r7b 基线（`presents=270`/120s？——r7b 的日志口径不同，`cycRate{push=23.9 upd=119.0 draw=659.0}`、`gpuPrims=8,326,506`、`gpuDraws=7,974,279`、`avgBatch=1.044`），r8_base 的 `push/upd` 量级一致、`draw` 略低，说明本轮的默认路径（`SKIP_EMPTY=4` + `RUNBATCH=1`）没有引入回归，`presents` 的差异主要来自场景/机器抖动。
+- 注意 `[dx11:present] avgCoveredPx` 这一项在默认（非 `COVERED_PX`）下不打印；要它必须开 `PS2X_DX11_COVERED_PX=1`，它带来的额外计数会轻度拖慢帧，因此 `r8_obs` 的 avgCoveredPx 只能当“结构量”，不能当“r8_base 的帧时”。
+
+### 24.3 `r8_nullps`（`NULL_PS=1`，120s）
+
+- `presents=460`（≈3.83 次/秒，**约 2.9 倍于 base**）；`draw=374.9`（base 608.1 的 62%）；`upd=206.4`、`push=62.9`（都比 base 高，因为每秒呈现的帧多了、上传与 push 按帧数线性放大）；`avgFrameMs=142.362`。
+- 解读：
+  - **第一层墙被量化**：PS 早退后每帧的 GPU 光栅时间大幅下降，presents 提升到 2.9×，直接证明“PS 的像素着色/UAV 原子”是最大头；但 `draw` 仍有 374.9ms/s，说明 Draw 调用本身（驱动/命令提交/空 PS 调度）在 HD4400 上也不便宜。用 `PROBE=2` 把 Draw 也跳过（`draw=2.5`）后 presents 到 570，说明这 374.9 里大部分是“DrawInstanced 实际执行（顶点/实例调度 + 空片元）”，少部分是 API 开销。
+  - `upd` 从 107.6 → 206.4 并不是“上传变慢了”，而是每秒呈现的帧数从 1.33 涨到 3.83，`upd` 速率随帧率放大；折算到每 presents：base 80.9ms、nullps 53.9ms（因为 nullps 的场景更轻/帧更多，run 的粒度也不同）。所以**跨 run 比较 cycRate 一定要先除以 presents**，否则会把“帧率上升导致的后台放大”误读为“某开关让 CPU 变慢”。
+  - `avgFrameMs=142.362` 比 `winAvgFrameMs=228.635` 低很多，因为全程均值被早期轻载帧拉低；`avgFrameMs` 在空载/加载帧混入后通常**不能**代表稳态，正式对比用 `steady` 与 `ft p50`。
+
+### 24.4 `r8_probe2`（`PERF_PROBE=2`，120s）
+
+- `presents=570`（≈4.75 次/秒），`draw=2.5`（Draw 被跳过），`upd=369.6`、`push=111.8`；probe `avg~112.913ms`；`steady=5.85`；`ft p50=44.3ms`。
+- 解读：把 GPU 渲染全部拿掉后，剩下的就是“纯 CPU + 上传”的世界：每帧 ≈ 44ms 中位（`ft p50`），而 `upd` 369.6ms/s ÷ 4.75 帧/s ≈ 77.8ms/帧——也就是说在 `PROBE=2` 下 `upd` 本身就是帧时的大头，`push` 111.8÷4.75≈23.5ms/帧，`upd+push` 合计 ≈101ms/帧 > p50 44ms？——这里有一个口径差：`ft p50` 只统计“已有帧时间样本”的中位数（不含被 `ft` 阈值/窗口过滤掉的帧），而 cycRate 是 ms/s 速率，不能直接除以 presents 当每帧毫秒；但两种口径都指向同一个结论：**去掉 GPU 后 CPU 前端与每 run 上传成为新的主瓶颈**，`steady=5.85` 比 base 的 3.93 只高 49%，远不如 nullps 的 2.9×，说明 CPU 侧本身也有天花板（约 6 帧/秒量级）。
+- `PROBE=2` 这个“去掉 Draw 后的上限”很重要：它告诉我们即使把 GPU 墙全部消灭（理论上），仅改 GPU 路径只能到 ~6 FPS；要再往上，必须同时优化 `upd`（每 run 上传）与 `push`。
+
+### 24.5 `r8_obs`（150s，全 observer：GS_AUDIT + VU1_AUDIT + VIF1_AUDIT + COVERED_PX + PRIM_DIAG）
+
+这一组数据回答“负载长什么样”，不回答“快慢”：
+
+- `[gs:audit] queued=2,686,280 dup=0.45% off640=6.45% offScissor=8.92% zeroTri=0.28% wind 49.6/50.4 prev64hit=2.83%`，`gifPkt n=32210 zeroPkt=29987`。
+  - `dup=0.45%`：同一帧内哈希重复的图元只有 0.45%，**没有“同一图元被反复提交”的放大**；
+  - `off640=6.45%`、`offScissor=8.92%`：屏外/剪裁外的占比不到 10%，说明**没有“大量图元画在屏幕外白烧 GPU”**；
+  - `zeroTri=0.28%`：退化三角形极少；
+  - `wind 49.6/50.4`：绕序正负几乎对半，正常；
+  - `prev64hit=2.83%`：相邻帧的头部图元内容几乎都不同（不是静态重复）；
+  - `gifPkt` 的 `zeroPkt=93%`：绝大多数 GIF 包不携带图元（寄存器写/等待），所以“GIF 包数”远大于“图元数”，不能混用。
+  - 结论：**图元是实打实地多，不是 bug 放大**。
+- `[dx11:present] avgCoveredPx=6,894,982.7 avgArea=13,359,589.6 比值0.516 avgPrims=48916.6`：每帧平均 4.89 万个图元、覆盖像素（去重后）约 689 万、面积（不去重）约 1336 万，过绘系数 = 0.516（覆盖/面积）。640×448 的可视区只有 28.7 万像素 → **平均每个像素被不透明覆盖约 24 次**（6.89M / 0.287M）。这是“像素墙”的量化来源。
+- `[vu1:audit] win=51392 idle=33.3% prims/kick=9.04 repeatKick=99.27% entryPc 0008:94.1% handlerTop 1EE0=13.1% 00A8=4.1%`：VU1 是正常的（详见 §20.6、§21.3），`repeatKick` 的饱和是高频窗口的伪影，B3 已用低速率窗口证伪“重复踢出”。
+- `[vif1audit] call=ret=19800 callRetBal=0 cum_open=0 ≈5.71MB/s`：DMA 量级小、配平、无未闭合 call。
+- `r8_cpuraster`（30s，切到 CPU 光栅后端对照）：`[prof] prims 26,994–86,114、pixels 8.3M–41.6M/窗` —— 与 `GS_AUDIT`/`COVERED_PX` 的“每帧数万图元、数百万像素”互相印证，说明这不是 DX11 后端独有的统计假象。
+
+### 24.6 `r8_opt0` / `r8_opt1`（INST_SLOT 常规 A/B，各 120s）
+
+| 项目 | r8_opt0（INST_SLOT=0） | r8_opt1（INST_SLOT=1） |
+|---|---|---|
+| presents | 220 | 190 |
+| cycRate | push 16.7 / upd 116.9 / 其余 0.6 / draw 669.1 | push 163.4 / upd 475.9 / 其余 1.2 / draw 55.2 |
+| steady | 4.1 | 4.289 |
+| ft p50 | 27ms | 50.2ms |
+
+- 表面看 opt1 的 `draw` 从 669.1 掉到 55.2，但 `upd` 从 116.9 涨到 475.9、`push` 也涨到 163.4 —— 这不是 INST_SLOT 的功劳或罪过，而是 `cycRate` 的分段在两次 run 里发生了“归类漂移”：opt1 的场景（或某段窗口）大量时间落在被计入 `upd`/`push` 的路径上。最可能的原因是两次 run 覆盖的**场景段落不同**（数据里 `runCalls`、`gpuPrims` 见 §23.4：opt1 的 120s 跑过更重的战斗）。
+- **不要**拿 r8_opt0/r8_opt1 直接得出“INST_SLOT 收益”的结论；正确做法是看**同场景对照的探针** `r8_probe2` vs `r8_inst_probe2`（下节），它们的场景可比性更高：probe2 是跳过 Draw 的纯 CPU 世界，`ft p50`、`steady`、`presents` 三指标同向，且 `upd` 的下降恰好对应“每子批 slotCb Map 被去掉”。
+- 一条可操作的教训：**A/B 必须在同一场景窗口里做**。下一步应让 B5 的 `capture_game.ps1` 支持“先存档到固定进度点再计时”（当前受限于实机存档状态），或者把 `cycRate` 按“场景段”分桶打印（每个窗口一行小计），这样场景不同导致的漂移可被检测。
+
+### 24.7 `r8_inst_probe2`（`PERF_PROBE=2` + `INST_SLOT=1`，120s）
+
+- `presents=740`（`r8_probe2` 570 的 1.30×），`cycRate{push 107.5, upd 350.6, 3.6, draw 2.1}`，`steady=6.857`（vs 5.85），`ft p50=17.7ms`（vs 44.3）。
+- 解读：在“GPU 墙已经被探针拿掉”的理想条件下，去 slotCb 让帧时中位降了 60%、presents 涨 30%——**这是本轮唯一个“净收益被证明”的 CPU 优化**。但它在常规模式下被 GPU 墙掩盖（§23.4），所以“默认保持 0”是**保守的工程决策**，不是“没效果”：等 M2 HW_RT 把 GPU 墙降下去，或是把每 run 上传优化到 `upd` 不再是主导之后，INST_SLOT 的收益会重新显现（届时可以默认打开）。
+- 同时它暴露了 `upd=350.6ms/s` 仍是 probe 下的最大项 → 下一步必须先做“每 run 上传优化”（批量合并或常驻槽），否则开了 HW_RT 之后帧时会卡在 `upd` 上，到不了 10 FPS。
+
+### 24.8 `r8_dynring`（`DYNAMIC_RING=1`，120s）
+
+- `upd=773.3`、`presents=120`、`steady=4.0`。**比 baseline 更差**。
+- 结论：`WRITE_DISCARD` 环形上传在 HD4400 的高频小上传场景下是反优化（驱动重命名/隐式同步），该开关只保留作实验，不进默认、不建议使用。这条“负面结果”有价值：它排除了“换 API 就免费”的朴素假设，把下一步引向“合并上传/常驻槽”。
+
+### 24.9 `r8_hwrt` / `r8_hwrt2`（HW_RT M1，各 120s）
+
+- `r8_hwrt`（v6，首跑）：D3DCompile 报 `gs_hw_ps.hlsl(670,5-16): error X3079`，HW_RT 不可用 → 回落 UAV，`batches=0 reject{none}`；`presents=210`。
+- `r8_hwrt2`（v7，修复后）：`HW_RT M1 enabled`，`reject{notTri=1860 zWrite=3178412}`，`batches=0 prims=0 draws=0 resolve=0`；`presents=170`，`draw=653.8`，`steady 3–5`。
+- 解读：M1 的骨架（RTV/DSV/staging/混合态/页 resolve/字符串手术着色器/18 码拒绝）**跑起来了且不破坏画面**，但在真实战斗场景（几乎全是写深度而不遮罩的三角形）白名单命中率为 0，因此 0 收益。`zWrite=3,178,412` 是本轮最有信息量的一个数字：下一版 M2 只要把“深度映射”做对，就能把这 99.9% 的图元放进 HW 路径；在那之前 HW_RT 没有任何性能意义。
+
+### 24.10 `r8_capfix` 与 B5 的脚本修复
+
+- 首次截图抓到 960×480 的控制台窗口（`ConsoleWindowClass`）全黑；B5 修 `capture_game.ps1`：排除控制台类、按面积与 `SDL_app` 类名加权、`PrintWindow` 黑帧回退 `CopyFromScreen`。
+- 修复后 `shot_r8_opt0_114s.png` 等 1600×900、190–600KB 的非黑截图，可用于人工确认“画面正常”；截图只用来确认“没崩、画面对”，**不用于性能判定**。
+
+### 24.11 一个汇总表（本轮全部实跑 tag）
+
+| tag | 关键开关 | 时长 | presents | 主要观察 |
+|---|---|---|---|---|
+| r8_base | SKIP_EMPTY=4, RUNBATCH=1 | 120s | 160 | draw=608.1 主导，submit wait≈83% |
+| r8_nullps | +NULL_PS=1 | 120s | 460 | 2.9×；draw 仍 374.9 |
+| r8_probe2 | +PERF_PROBE=2 | 120s | 570 | draw=2.5；upd=369.6 成主项；ft p50=44.3 |
+| r8_obs | 全 observer | 150s | — | 图元 2.69M/150s，dup 0.45%，covered 6.89M/帧 |
+| r8_cpuraster | CPU 光栅 | 30s | — | 印证图元/像素量级 |
+| r8_opt0 | 基线 | 120s | 220 | draw=669.1 |
+| r8_opt1 | INST_SLOT=1 | 120s | 190 | 场景不同，draw 55.2/upd 475.9 |
+| r8_inst_probe2 | PROBE=2+INST_SLOT=1 | 120s | 740 | ft p50 17.7、steady 6.857（净收益） |
+| r8_dynring | DYNAMIC_RING=1 | 120s | 120 | upd=773.3，反优化 |
+| r8_hwrt | HW_RT=1 (v6) | 120s | 210 | X3079 回落 |
+| r8_hwrt2 | HW_RT=1 (v7) | 120s | 170 | enabled，reject zWrite=3.18M，0 收益 |
+| r8_capfix | 截图修复验证 | — | — | 1600×900 非黑 |
+
+（表中 `r8_base` 与 `r8_opt0` 都是“基线”但配置细节略有不同：`r8_base` 为本轮首次基线 run，`r8_opt0` 为 2A A/B 的 T0 对照；两者 presents 160 vs 220 的差异同样来自场景段落不同，不能直接相减。）
+===== END FILE =====
+===== FILE: r8_hwrt_m1_design.md | Size=13046 | Hash=49831807D900 =====
+# R8-2 / 阶段 2B · HW_RT M1 实现设计清单（只读准备，未改源码）
+
+> 状态：**等待总控"开始改 HW_RT"指令**。本文件仅为设计草稿；行号基于阶段 2A r8b1_v3
+> 磁盘版本（2026-12-17），开工时以符号名重新定位（行号会漂移）。
+> 冻结文件：`ps2_dx11_gs_backend.cpp`（总控实跑 A/B 期间勿动）。
+> 任务依据：`第8轮蜂群优化任务书.md` §2 R8-3 路线 A（L125-134）、§3 B1（L164）；
+> Critic `_diag/r8_critic_report.md` §8.1（L266-285）。
+
+## 0. 范围与文件策略
+
+- 总控要求：**全部在 `ps2_dx11_gs_backend.cpp` 内实现**，不新增 .cpp（避免改 CMake）。
+  任务书 L127/L164 允许新增 `ps2_dx11_hw_rt.cpp/.h`，但需总控批准入构建；若单文件
+  膨胀不可接受（预估 600-1000 行：RTV/DSV/状态对象/新 VS+PS/ownership/屏障），
+  **先报告再拆文件**，不擅自改 CMakeLists。
+- 开关 `PS2X_DX11_HW_RT=0|1`，**默认 0**；关时零新增对象、零行为变化。
+- M1 只做"输出 RTV/DSV + 保留 4MB VRAM 手动纹理解码"，不做纹理 swizzle/CLUT 硬件化、
+  不做 Deferred Context、不做 PS UAV spinlock（任务书 L128/L156）。
+
+## 1. 白名单字段 → 现有源码位置（逐条）
+
+GS 寄存器结构定义在只读头
+`ps2xRuntime/include/runtime/gs/gs_types.h`：
+`GSFrameReg` L120-126、`GSScissorReg` L135-141、`GSTex0Reg` L143-157、
+`GSZbufReg` L128-133、`GSContext` L179-193、`GSPrimReg` L195-206、
+`GSDrawState` L233-250（`pabe/dthe/colclamp/fogR/G/B/textureWidth/Height`）。
+
+| 白名单条件 | 字段/来源 | 现有读取/解码位置 | M1 判定建议 |
+|---|---|---|---|
+| 图元类型（仅三角族+Sprite） | `st.prim.type`（`GSPrimType`） | `runBegin` L2401-2405（现仅认 SPRITE/TRI/TRISTRIP/TRIFAN，否则 reason1）；`fillPrimFields` L2238/L2301 | 非这 4 类即回退。注意任务书"整 run 单 Draw、Sprite 4 顶点、三角 3 顶点"，现 VS 恒按 4 角 bbox 展开（见 §4），需新 VS。 |
+| FBP 颜色 PSM | `ctx.frame.psm` / `fbp` / `fbw` / `fbmsk` | `runBegin` L2406 `isFramePsm`；`fillStateTemplate` L2207-2210；`pagesForRect` L2767/L2852 | M1 仅 C32/C24/C16(+C16S)；`fbmsk` 必须全写（0xFFFFFFFF）否则回退（Critic §8.1.5）。 |
+| ZBP 深度 PSM | `ctx.zbuf.psm` / `zbp` / `zmask` | `runBegin` L2408 `isZPsm`；L2211-2212；L2199 `F_ZMASK`；页集 L2768-2769/L2853-2854 | M1 仅 Z32/Z24/Z16；`zmask=false`（深度可写）才走 DSV；Z32 低 8 位精度风险见 §6。 |
+| 纹理基址/范围 | `ctx.tex0.tbp0/tbw/psm/tw/th/cpsm/csm/csa/tcc/tfx` | `fillStateTemplate` L2217-2224；`runBegin` L2410-2418（`isTexPsm`/indexed CLUT 白名单）；CPU 解码 `sampleTexture` L653、`readPsm` L450 | **无现成 texEnd 助手**：`tbp0` 为 256B 块（注意 FBP 入模板时 `<<5`，TBP0 未移位，L2207 vs L2217）。按 `(base,bw,psm,w,h)` 算字节区间（参考 `pageDims/rowsRange/pagesForRect` L237-285），与 FBP/ZBP 做**区间重叠**（Critic §8.1.1：不能只比 base 相等）。`tex1/miptbp1/2`（gs_types L186-188）M1 要求无 mipmap 或第二基址不参与。 |
+| DATE（目标 alpha 测试） | `ctx.test` bit14=DATE、bit15=DATM | CPU 解码 `rmw` L722/L733-745 | M1 要求 DATE=0；否则回退（固定功能无法等价表达，Critic §8.1.3）。 |
+| ABE 混合使能 | `st.prim.abe`（`GSPrimReg` L201） | 打包 `F_ABE` L2196；CPU 混合 `rmw` L764-791 | ABE=0 直出；ABE=1 仅在能映射 `ID3D11BlendState`（标准 SRC/INV-SRC、ONE/ZERO、加法）时放行；特殊饱和/反相回退。 |
+| PABE（alpha 混合时目标 alpha 保留） | `st.pabe`（`GSDrawState` L239） | 打包 `F_PABE`（L2197 附近）；消费 `rmw` L767 | M1 要求 PABE=false（或确认 D3D blend 可表达），否则回退。 |
+| FBA（帧缓冲 alpha 写） | `ctx.fba`（gs_types L192）+ 每 prim 槽 `FBA=77`（L181/L362） | `rmw` L792-793（`FBA&1` 且非 C16 时置 alpha 高位） | M1 要求 FBA 不改变输出 alpha（或在 PS 内等价），否则回退。 |
+| ATST/AFAIL/ATE | `ctx.test`：ATE bit0、ATST bit1-3、AREF bit4-11、AFAIL bit12-13 | HLSL `shade()` L950-968（`atst=(test>>1)&7`、`aref=(test>>4)&0xFF`、`afail=(test>>12)&3`） | M1：ATE=0；或 ATST 为可 `discard` 的简单模式且 AFAIL=KEEP（0）。AFAIL 的 FBONLY/ZBONLY/RGBONLY 半更新（Critic §8.1.3）回退。 |
+| SCISSOR | `ctx.scissor.x0/x1/y0/y1` | 模板 L2203-2206；几何 clamp L2269-2272（sprite）/L2334-2337（tri）；合法性 `runBegin` L2419 | 直接 `RSSetScissorRects`（2048 坐标，注意 y 翻转/裁剪语义）；空 scissor 已由 fb9bbox 处理。 |
+| DTHE（抖动） | `st.dthe`（`GSDrawState` L242，uint64） | **当前未打包进模板、未在 GPU 路径消费**（grep 仅 gs_types 定义） | M1 要求 `dthe==0`；非 0 回退（任务书 L129）。 |
+| COLCLAMP（颜色钳制） | `st.colclamp`（L243） | 同上，未消费 | M1 要求 `colclamp==0`（或确认默认钳制等价），否则回退。 |
+| FOG（雾） | `st.prim.fge`（`GSPrimReg` L200） | 打包 `F_FGE` L2195；HLSL 雾计算 `shade` L938-943 | M1 要求 fge=0（任务书 L129 排除 FOG）；若放行需在新 PS 复刻 `fogR/G/B`（`st.fogR/G/B` L244-246）。 |
+| 深度测试/写 | `ctx.test`：ZTE bit16、ZTST bit17-18、ZUPDATE bit19；`ctx.zbuf.zmask` | `zmethod=(test>>17)&3` L984；比较 `rmw` L747-759；写深度 L806-807 | 映射 D3D11 深度 func；M1 仅放行 NEVER/ALWAYS/LESS/LEQUAL 等可直映组合，ZUPDATE=1 且 zmask=0 才写 DSV；Z32 精度见 §6。 |
+
+> 备注：`st.prim.tme`（纹理使能）、`fst`（原始 UV）、`iip`（平面着色）、`aa1`、`ctxt`、`fix`
+> 也在 `GSPrimReg`；M1 三角族要求 tme 时走 `sampleTexture`，FST/IIP 需在新 VS/PS 确认等价。
+
+## 2. 三个同步屏障 + ownership
+
+现有页粒度：`PageSet` 为 512 bit = **8KB/页 ×512 = 4MB**（L203-235；文件头 L14-15）。
+- `gpuColor_/gpuZ_`：GPU(UAV) 已写、待下载（L2876）；`hostNewer_`：CPU 已写、待上传（L2876）；
+  每批脏页 `batchColor_/batchZ_`（L2880 附近），flush 后并入（L2699-2700）。
+- `pushGpu()` L2054-2074：`unbindGpuState()`（L2064）后按 8KB 页 `UpdateSubresource(vramBuf)`（L2072），
+  清 hostNewer；在每次 flush Draw 前调用（约 L2590）。
+- `pullGpu()` L2103-2138：`unbindGpuState()`（L2110）→ `CopyResource(vramStaging,vramBuf)`（L2112）
+  → Map READ（L2114）→ 按页回写 `host_`，清 gpuColor/gpuZ（L2136-2137）。
+
+HW_RT 新增（建议）：
+1. **屏障① UAV/CPU 回写命中 HW 拥有的 FBP/ZBP**：在 `pushGpu()` 上传前、以及任何 CPU
+   `rmw`/`WriteVram` 写该 FBP/ZBP 区间前，先 `resolveHwRt()`：把 RTV/DSV 内容
+   CopyResource 到 staging→`host_`（或直接回写 vramBuf 对应页），清 `hwDirty_`/owner。
+   现有 `pushGpu` 已先 unbind UAV（L2064），可在同一处插入"RTV→vram"resolve。
+2. **屏障② 纹理自反馈（采样区间 ∩ 当前 FBP/ZBP）**：`runBegin`/`fillPrimFields` 中用
+   §1 区间重叠判定；重叠则先 resolve RTV 到 vram，再让 `sampleTexture` 从 vram SRV 读；
+   无法安全 resolve（如 Z32 当纹理、CLUT 与 FB 重叠）→ 该 run 回退 UAV/CPU（Critic §8.1.1）。
+3. **屏障③ Host 读回 / TRX / 切 FBP/ZBP / Present**：
+   - `ReadVram` L1999-2006、`SnapshotVram` L2020-2027 已 `flushPending()+pullGpu()`；
+     HW 路径需在 pullGpu 前先 resolve RTV/DSV（否则读不到最新像素）。
+   - `BeginTransfer` L1832-1865（hostNewer 置位 L1858/1861）、`WriteVram` L2008-2018
+     （L2013 pull、L2017 标 hostNewer）：TRX/CPU 写前 resolve。
+   - FBP/ZBP 切换：本 TU 无独立寄存器写回调，FBP/ZBP 随每个 `GSDrawState` 到达；
+     在 `runBegin`（L2398）比较 `(fbp,fbw,psm,zbp,zpsm)` 与当前 HW 目标，变化即结束/resolve 上一 RT。
+   - Present：`Present` 内 `flushPending()`+`pullGpu()`（约 L1897-1901）；`rtDirty` 时
+     可直接用 RTV 输出（任务书 L128），但要保证显示缩放/拷贝路径读到 RTV 而非旧 vram。
+
+ownership 建议：新增 `PageSet hwOwned_`（GPU RTV/DSV 拥有的 8KB 页）+ `PageSet hwDirty_`；
+M1 为降低复杂度可**整 FBP/ZBP 区间级** owner（记录 base/bw/psm/尺寸 + dirty bool），
+页级集合作为后续优化。RTV/DSV 资源按最大 2048² 创建（`R8G8B8A8_UNORM` + `D32_FLOAT`），
+或按当前 FB 尺寸（注意 PS2 实际显示 640×448 只是近似，Critic §8.1.5）。
+
+## 3. 可复用资产 / 不可直接复用
+
+可复用：
+- `sampleTexture()` HLSL L653-~715（手动 swizzle/CLUT/TEX0/TexA），由 `shade()` L855/L859/L923 调用。
+- `readPsm/writePsm` L450/L500、`pageDims/rowsRange/pagesForRect` L237-285、
+  `isFramePsm/isZPsm/isTexPsm/isIndexedPsm`（runBegin 已用）。
+- `fillStateTemplate` L2185-2224（状态→槽位）、`fillPrimFields` L2236-2396（几何/bbox/coveredPx）、
+  `runBegin` L2398-2442（白名单/CLUT/合法性）、`SubmitRun` 整 run 上传与阶段 2A 的
+  `primsBuf`/`runSlots_`/instance VB（`DrawInstanced` 第 4 参 StartInstanceLocation）。
+- 统计/回退骨架：`fallback_[reason]`、`runFailFirst_` 重放（L1763-1816）、`slotCbBroken_` sticky。
+
+不可直接复用（需新写）：
+- **现 VS 是 bbox 四角展开**（L301-323，只用 bbox 与 vid，不读 3 个真实顶点）；
+  HW 三角光栅需新 VS 按 `SV_VertexID` 取 X0/Y0/X1/Y1/X2/Y2（定点）输出真实位置与
+  color/uv/fog 插值 varying；Sprite 4 顶点、Tri 3 顶点（任务书 L128）。
+- **现 PS 是软件光栅 + UAV 原子写**：`shade()` L812-996、`rmw()` L717-808、`main` L997-1010
+  经 `Interlocked` 写 `vram`，**没有 `SV_Target`、没有硬件深度/混合状态**。任务书所说
+  "`clip()`" 在本文件**不存在同名函数**；裁剪/深度/alpha 逻辑是 `shade/rmw` 内联。
+  HW PS 需新写：纹理采样（复用 `sampleTexture` 思路，但采样源改为 vram SRV/独立纹理）、
+  alpha discard、fog、输出 `SV_Target0`；深度走 DSV（不写 `SV_Depth` 以保 Early-Z）。
+- `bindGpuState()` L2447-2490 只绑 UAV（`OMSetRenderTargetsAndUnorderedAccessViews(0,nullptr,...,uavs)` L2472-2473），
+  需新增 RTV/DSV、`ID3D11BlendState`/`DepthStencilState`/`RasterizerState`/`RSSetScissorRects`
+  的创建与绑定（M1 可按白名单只建少数几种固定状态）。
+- `vramBuf` 当前**未创建 SRV**（L1262-1264 注释明确 srv 出参传 nullptr，仅 UAV）；
+  HW 纹理采样若走 SRV 需补建 `vramSrv`（注意同一资源 RTV/UAV/SRV 不能同时绑定的 hazard，
+  靠屏障② resolve + unbind 处理）。
+
+## 4. 建议数据流（HW run 状态机）
+
+1. `SubmitRun`（L1623）入口：`HW_RT=1` 且 `runBatch_` 可用、设备正常 → 对整 run 做
+   **白名单预扫描**（逐 prim 的 `st`/`ctx`，或在 `fillPrimFields` 内累积 `hwReject_` 原因码）。
+2. 全通过且无屏障：沿用 `runSlots_` 上传（L2796-2825），标记 `hwRunActive_`；
+   绑定 RTV/DSV/固定状态/scissor，按三角 3 / Sprite 4 顶点 `DrawInstanced`（整 run 单 Draw，
+   或在 bbox 重叠时按现有 `bboxOverlapsBatch` L2558-2567 分批以保混合顺序——Critic §8.1.4）。
+3. 任一屏障/拒绝：先 `resolveHwRt()`（RTV/DSV→vram/host），再走现有 UAV run 路径；
+   run 中途拒绝时复用 `runFailFirst_`/abort 重放机制（L1763-1816），保证不丢 prim。
+4. 帧末：`rtDirty` 时 RTV 直接供显示；需要主机读回时在 Present/pullGpu 前 resolve。
+5. 新增计数（默认关或随 HW_RT 开）：`hwRuns/hwPrims/hwDraws/hwReject[reason]/hwResolve/hwBarrier[3]`，
+   便于总控 A/B 与 COMPARE 定位。
+
+## 5. 回退条件（任一即回 UAV/CPU，且不改变默认关行为）
+
+开关关；非三角/Sprite；FBP/ZBP PSM 不在白名单或 fbmsk/zmask 不满足；纹理区间与 FB/ZB
+重叠且无法 resolve；DATE/ATST 非简单 discard/AFAIL 半更新/ABE 特殊混合/PABE/FBA/FOG/DTHE/
+COLCLAMP/特殊 CLUT/mipmap；scissor 非法；Z 比较/写掩码组合不支持；设备移除/Map/Copy 失败；
+`PS2X_GS_COMPARE=1` 帧 diff 超阈值（建议 M1 先只在 COMPARE 下开，或加独立
+`PS2X_DX11_HW_RT_FORCE` 仅测试用）。
+
+## 6. 未验证 / 待总控决策
+
+- Z32→D32F 舍入与比较边界、Z16/Z24 精度、ZBUF 与 FB 同址、Z 当纹理（Critic §8.1.2）：
+  必须 `PS2X_GS_COMPARE=1` 逐帧 diff；M1 可先只放 Z24/Z16、Z32 回退。
+- 纹理 SRV 方案：是补建 vram SRV（ByteAddressBuffer，手动 swizzle）还是真 Texture2D
+  （需 swizzle/CLUT 解码，任务书要求首版避开）——倾向前者。
+- RTV/DSV 尺寸与显示缩放、DISPLAY1/2 真实分辨率（Critic §8.1.5）。
+- 是否允许新增 `ps2_dx11_hw_rt.cpp/.h`（任务书允许但需批准入 CMake）；否则单文件。
+- 验收（任务书 L130/L164）：`avgBatch≥25`、`gpuDraws/帧≤1000`、`submit_ms≤300ms/窗`、
+  COMPARE 通过、`slotFail=0/dynMapFail=0`、关开关完全回退。
+
+===== END FILE =====

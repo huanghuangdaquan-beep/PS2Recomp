@@ -1,0 +1,305 @@
+﻿===== FILE: r11_g0_prompt_gemini.md | Size=21988 | Hash=78CA14A1CDD2 =====
+# 第11轮 · 阶段1–2：提交《任务书（阶段1草案）》并请总指挥诊断
+
+致 总指挥 Gemini 4 Neon（唯一裁决通道）：
+
+当前阶段/步骤：阶段1–2 — 副总控官提交《第11轮蜂群优化任务书（阶段1草案）》与项目架构、当前状态、实测证据，请求总指挥诊断。
+本步目标：请总指挥基于下列证据回答“为什么只有3帧”、指出当前项目存在什么问题、架构和代码有哪些缺陷、后续优化的重点与红线是什么；并裁定本轮排查模块清单、6个子代理分工与单写者边界、分步计划是否可行。总指挥回复后，副总控官按诊断意见修订任务书为 G0 定稿，才启动 6 个子代理（先审后干）。
+
+改动/分析内容（本轮尚未修改任何业务源码、尚未启动任何子代理）：
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（《捉猴啦3》亚洲版 `SCAJ_201.44` 静态重编译）；目标机 i3-4170（2C/4T）+ Intel HD 4400（DX11.1）+ 12GB + Win10。
+- 仓库：根 HEAD `cb0e586`，子模块 `PS2Recomp` HEAD `4a2cbbb`；未提交：根 6 个改动文件（含 `CMakeLists.txt` 新增 `enable_testing()` 与实验性的 `/O1`、`config.toml`、`tools/*`）+ 13 个未跟踪项；子模块 24 文件已改（+3946/-192）+ 未跟踪 `ps2_dx11_gs_backend.cpp`、`ps2_dx11_present.cpp`、`ae3_version_map.h`、`vc140.pdb`。
+- 当前 exe：`build/PS2Recomp/ps2xRuntime/ps2EntryRunner.exe` 173,209,600B，SHA256 前缀 `f4844031e6bf`，mtime 2026-12-18 00:04:58（源码此后是否有改动未核，未把它当本轮基线）。
+- 第10轮进度（继承）：G1 已通过（B1R/B2/B3/B4R/B5 + C1 红队；17:56 G1 Gate 获 Gemini 4 Neon【通过/附条件放行进入 G2】）；G2-0 门禁未闭：CTest 已落盘注册但根 top-level 配置因 `${CMAKE_SOURCE_DIR}` 路径错位失败（D-B5-01）、PS2Recomp top-level `ctest -N=0`（D-B5-02）、`build-test` 构建卡在 ffmpeg_external 下载（D-B5-04）且 gs_cache 缺 `ps2xIOP/include`（D-B5-05）、Vulkan 无条件 REQUIRED（D-B5-03）；14 单待裁决（B1R 3 / B5 3 / B2 2 / B3 1 / B4R 2 / C1 3）；18:22–19:27 通道 1060 事故无有效裁决，20:19 恢复。
+- 关键实测（第10轮记录，本轮尚未独立复算）：
+  - 新帧口径 `_diag/r7_duo_fix_sync2_err.log`：57 条 `[fps]`（window_ms 合计 57,029ms），35 条 `new_fps=0`，非零 22 条 `{0.998…30.0}`，全段约 2.21 新帧/s；第 613 行起 42 窗（≈42.022s）约 14 新帧 ≈ 0.33 新帧/s；`present_attempts` 中位 4/窗；`[ft]` 8 条（8897.5/2309.4/3443.3/3890.4/4109.8/5832.8ms 等）。
+  - 同日志：`[dx11] presents=130 gpuPrims=455194 gpuDraws=435164 avgBatch=1.046 ovl=424611 full=0 runCalls=0`；`[wait] vif1_fence=13527/13729ms`；`[gsq2] submit_ms=13325/13729`。
+  - 战斗窗 `_diag/r9_g1_obs3_err.log`（240s）：`presents=270`、`gpuPrims=9,260,834`、`gpuDraws=8,871,643`、`avgBatch=1.044`、`ovl=8,615,977`（≈97.1%）、`runCalls=234,752`、`runPrims=9,288,486`；后端计时 draw≈320–340ms/present、upd≈101–106ms、push≈15ms、bind≈1.1–1.5ms；run-slot 上传 58–79ms/present、slotCb 12–15ms。
+  - 等待链（4138ms 窗）：`gs_busy=4119`、`gs_backpressure=3740`、`submit_ms=3571`、`vif1_fence=3867`、`vif1_worker_busy=3944`（95.3%）。
+  - RING 单次 A/B：upd 70.69→15.19ms/present、presents 270→340（仅一次，未 3× 配对）。
+  - 已有修复（报告记录已落盘，待复跑终验）：`ps2_runtime.cpp` 新帧/呈现分计 + `[ft]` 保留长帧；`ps2_dx11_gs_backend.cpp` `Draw(4,0)`；`iop_cpu.cpp` JALR 锁存 rs/零寄存器丢弃 + 测试；`_diag/r9_pixdiff.py` RGBA 四通道。
+- 旧 `[fps]` 的 3–5 含每 250ms 无新帧重呈现，不等于真实新画面率；现有证据不支持单一根因。
+- 本轮新增文件：`C:\Users\nb\Desktop\zhz3\第11轮蜂群优化任务书（阶段1草案·待总指挥诊断）.md`；本请求为阶段1–2第1次提交。
+
+请总指挥裁决（请在回复中逐项明确给出【对/错】及纠偏指令）：
+1. 为什么只有 3 帧？上述证据链是否支持“GS 后端提交粒度过细（avgBatch≈1.04）+ 上传/状态更新成本 + 像素/UAV 路径”为最强嫌疑？还缺哪些决定性证据或隔离实验？是否应以“新帧吞吐”为唯一主基线？
+2. 当前项目存在什么问题？架构与代码有哪些缺陷？哪些是“3 帧”的因、哪些只是症状？未提交的 `/O1` 实验项与未跟踪的 DX11 后端文件如何处置？
+3. 第10轮停摆的 14 个待裁决单与 G2-0 门禁（D-B5-01..05）如何处置：按队列补裁决，还是并入本轮 G1 重新提交？CTest 注册方案是否批准？
+4. 本轮《任务书（阶段1草案）》的排查模块清单、6 子代理分工与单写者边界、G0–G4 分步计划是否正确、有无走偏或遗漏？是否需要调整？
+5. 后续优化的重点与红线是什么？是否放行：待副总控官按诊断意见修订为 G0 定稿并呈报后，启动 6 个子代理？
+
+—— 以下为《第11轮蜂群优化任务书（阶段1草案·待总指挥诊断）》全文（2026-12-18 20:30）——
+
+# 第11轮蜂群全量代码审查与性能优化任务书（阶段1草案·待总指挥诊断）
+
+- 起草：副总控官（MainAgent），2026-12-18 20:30（UTC+8）
+- 版本：**阶段1草案**（未启动任何子代理、未改任何业务源码；待总指挥 Gemini 4 Neon 诊断后修订为 G0 定稿）
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（《捉猴啦3》亚洲版 `SCAJ_201.44` 静态重编译）
+- 目标机器：Intel Core i3-4170（2C/4T）+ Intel HD Graphics 4400（DX11.1）+ 12GB + Windows 10
+- 总指挥通道（唯一对错裁决方）：**Gemini 4 Neon 单通道**
+  - 目录：`C:\Users\nb\Desktop\agx`；启动器：`C:\Users\nb\.local\bin\agx.cmd`
+  - 命令：`agx.cmd chat [-r <convId>] -m neon -e max --mode webchannel --feature-mode remy --output-format text --color never --timeout 1500 --markdown raw --no-stream -`（UTF-8 stdin）
+  - 有效回执判据（缺一无效）：`实际响应模型: 4 Neon`、`执行阶段: ROUTED -> STREAMING -> COMPLETED`、`模型输出:` 非空、`conversationId=c_...`
+  - 2026-12-18 17:25 用户指令已停用 GPT-6.1 Terra 通道；本轮按用户最新指令仍以 Gemini 4 Neon 为唯一裁决通道。
+  - 本轮副总控官会话：`conversationId=c_da88dbd9a9a04c43`（20:19 冒烟有效，`模型输出: OK`）。
+  - 通道事故记录：18:22–19:27 全部调用返回 `code=1060 Precondition check failed` 或无载荷超时（跨模型/传输/特征模式复现，判为账号侧限流）；20:10 无载荷超时一次，20:19 恢复（有效回执）。后续每步仍以回执字段为准，无有效回执即按“未获裁决”停工。
+
+## 0. 核心铁律（本轮继续执行）
+1. **先审后干**：总指挥诊断回复并修订任务书前，不启动 6 个子代理、不改业务源码。
+2. **步步请示**：6 个子代理每完成一步 / 每一轮优化，必须**亲自**调用总指挥校验并逐字读原始回执；总指挥判【对/通过】才进下一步；判【错/走偏】立即停并按意见返工重提。
+3. **单写者**：同一时刻一个文件只有一个写入者；整树构建、`ctest`、游戏实跑由副总控官串行调度，禁止同时运行多个 `ps2EntryRunner.exe`。
+4. **反偷懒/反造假**：禁止省略、占位、假数据、静默降级；禁止删绘制 / 关同步 / 改口径凑数；无实测证据不得写“已通过”；子代理打回 2 次后第 3 次仍不及格即换干净上下文替补。
+5. 禁止 `git checkout/reset/clean`；禁止未经批准修改 `main.cpp`（仅凭退出码 `0xC000013A` 不得加 MiniDump）。
+
+---
+
+## 1. 本轮要回答的核心问题
+
+**“为什么只有 3 帧？”**——截至第 10 轮，真实新帧吞吐（0.33–2.21 新帧/秒）远低于旧日志表面上的 3–5 FPS，且**没有闭合归因**。本轮要求：
+
+- 在冻结版本 + 固定存档/输入轨迹 + 固定场景下，用统一帧 ID 与时间线回答：每一帧的时间花在哪里（EE / VIF1 / VU1 / GIF / GS 前端 / DX11 后端提交 / 驱动 / 像素处理 / 呈现），哪一段是限制吞吐的瓶颈；
+- 把“3 帧”拆成可复测的主指标：新帧吞吐、帧间隔 p50/p95/p99/max、最长无新帧时长，并给出可复现的正式基线与实验基线；
+- 在保住画面/玩法语义的前提下修复瓶颈，目标战斗稳态新帧吞吐 **≥10 FPS（冲刺 15–20）**；不可达须交出逐项实测上限与证据，不得改场景/口径凑数。
+
+---
+
+## 2. 项目架构与代码地图（2026-12-18 复核）
+
+### 2.1 顶层目录
+| 路径 | 角色 |
+|---|---|
+| `ApeEscape3_Recomp/` | 工程根：`CMakeLists.txt`、`config.toml`（亚洲版）、`recomp_source/`、`tools/`、`build*/` |
+| `PS2Recomp/ps2xAnalyzer` | ELF 静态分析、函数/调用识别、生成 config |
+| `PS2Recomp/ps2xRecomp` | MIPS→C++ 重编译生成器 |
+| `recomp_source/` | 23,245 个生成实现（约 370MB），按入口地址命名 |
+| `PS2Recomp/ps2xRuntime` | 运行时（约 248 文件）：EE 调度/内存/DMA、VIF/VIF1、VU0/VU1、GS 前端、DX11/CPU 后端、Kernel、平台、诊断 |
+| `PS2Recomp/ps2xIOP` | IOP 模拟（约 62 文件）：IOP CPU、内核、导入、SPU2、CDVD |
+| `PS2Recomp/ps2xTest`、`ps2xIOP/tests` | 测试源码（G2 前 `ctest -N` 为 0） |
+| `PS2Recomp/ps2xStudio`、`scripts`、`tools`、`build_helpers` | 辅助工具与脚本 |
+| `_diag/`、`审查结果/`、`第7–10轮*.md`、技术文档 | 证据、日志、历史轮次、架构文档 |
+
+### 2.2 运行数据流
+`EE 重编译代码 + ps2xRuntime → VIF1/VU1（ps2_vif1_interpreter.cpp、vu/*）→ GIF 仲裁/异步队列（ps2_gif_arbiter.cpp、gs_frontend.cpp）→ GS 后端（DX11：ps2_dx11_gs_backend.cpp / 呈现 ps2_dx11_present.cpp；或 CPU 回退 gs_cpu_backend.cpp）→ 帧锁存/呈现（ps2_runtime.cpp、platform/*）`
+- 注意：**VIF1 worker 与 GS worker 是两个线程/角色**，不得混称；`启动游戏.bat` 走强制软件 Vulkan 路线，`启动游戏_DX11.bat` 走 DX11 路线，两者不能混算基线。
+
+---
+
+## 3. 第10轮继承状态（截至 2026-12-18 19:41；本轮尚未独立复跑核验）
+
+### 3.1 已通过 / 已落盘
+- **G1（只读证据/复现/设计）**：B1R、B2、B3、B4R、B5 五个子代理 + C1 红队通过；**G1 Gate 于 17:56 获 Gemini 4 Neon【通过 / 附条件放行进入 G2】**（回执 `_diag/r10_deputy_g1-gate_reply_gemini.md`，conv=`c_59dac6f675d8f047`）。
+- **第一轮修复（报告记录已落盘，本轮需复跑终验）**：
+  - `ps2_runtime.cpp`：新帧与呈现尝试分开计数（`[fps]` 增 `new_fps`、`present_attempts`、`window_ms`）；`[ft]` 保留 ≥1s 长帧并丢弃首个无基准样本；
+  - `ps2_dx11_gs_backend.cpp`：无实例绘制路径 `Draw(4,count)` → `Draw(4,0)`；
+  - `ps2xIOP/src/emulator/core/iop_cpu.cpp`：JALR 先锁存旧 `rs` 目标再写 `rd`，零寄存器写入丢弃 + 回归测试；
+  - `_diag/r9_pixdiff.py`：PIL 后备统一 RGBA 四通道最大差/均差，拒绝负阈值。
+- **仓库状态**（20:00 前复核）：
+  - 根 HEAD `cb0e586`，子模块 `PS2Recomp` HEAD `4a2cbbb`；
+  - 根工作区未提交：6 个已修改文件（`CMakeLists.txt`、`config.toml`、`tools/clang_recomp/CMakeLists.txt`、`tools/fix_hidden_entries.py`、`tools/split_returns.txt`、子模块指针）+ 13 个未跟踪项（`SCAJ_201.44`、`_diag/`、`asia_config_raw.toml`、`build-recomp/`、`build-test/`、`build_clang/`、`config_us.toml.bak`、`renderer_failure.txt`、`tools/fix_delay_slots_asia.py`、`tools/hidden_entries_asia.txt`、`tools/opt_recomp_codegen.py`、`vc140.pdb`）；
+  - 子模块未提交：24 文件（+3946/-192），另有未跟踪 `ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`、`platform/ps2_dx11_present.cpp`、`ae3_version_map.h`、`vc140.pdb`；
+  - **待总指挥裁定**：根 `CMakeLists.txt` 含一处非测试改动——`recomp_source` Release 选项加入 `/O1`（实验项，是否保留/复原待批）；以及 `enable_testing()` 已落盘（B5 G2-0A 已批）。
+- **最新可执行**：`build/PS2Recomp/ps2xRuntime/ps2EntryRunner.exe` 173,209,600B，SHA256 前缀 `f4844031e6bf`，mtime 2026-12-18 00:04:58。**源码在此后若有改动则该 exe 与源码不一致**（本轮整树构建前不得作为当前基线）。
+
+### 3.2 关键实测数字（第10轮记录）
+- **新帧口径**（`_diag/r7_duo_fix_sync2_err.log`）：57 条 `[fps]`，`window_ms` 合计 57,029ms；35 条 `new_fps=0`，非零 22 条取值 `{0.998…30.0}`；全段约 2.21 新帧/秒；自第 613 行起 42 个窗口（≈42.022s）仅还原约 14 个新帧 ≈ **0.33 新帧/秒**；`present_attempts` 中位 4 次/窗；`[ft]` 8 条（8897.5、2309.4、3443.3、3890.4、4109.8、5832.8ms 等）。
+- 同日志：`[dx11] presents=130 gpuPrims=455194 gpuDraws=435164 avgBatch=1.046 ovl=424611 full=0 runCalls=0 runPrims=0`；`[wait] vif1_fence=13527/13729ms`；`[gsq2] submit_ms=13325/13729`。
+- **战斗窗**（`_diag/r9_g1_obs3_err.log`，240s）：`presents=270`、`gpuPrims=9,260,834`、`gpuDraws=8,871,643`、`avgBatch=1.044`、`ovl=8,615,977`（≈97.1%）、`runCalls=234,752`、`runPrims=9,288,486`；后端计时 draw≈320–340ms/present、upd≈101–106ms、push≈15ms、bind≈1.1–1.5ms；run-slot 上传 58–79ms/present、slotCb 12–15ms。
+- 等待链（4138ms 窗）：`gs_busy=4119`、`gs_backpressure=3740`、`submit_ms=3571`、`vif1_fence=3867`、`vif1_worker_busy=3944`（95.3%）。跨线程时间不可相加；busy 不证明 GPU 满载。
+- RING 单次 A/B：upd 70.69→15.19ms/present，presents 270→340（仅一次，未做 3× 配对）。
+- 口径纠错：旧 `[fps]` 把每 250ms 无新帧重呈现也计入，“3–5 FPS”不是真实新画面率；现有证据不支持单一根因，**最强嫌疑 = GS 后端提交粒度过细（avgBatch≈1.04，百万级 draw）+ 上传/状态更新成本 + 像素/UAV 路径**。
+
+### 3.3 第10轮停摆处：G2-0 门禁未闭、14 单待裁决
+- **CTest 门禁**（B5 已按 18:18 批准落盘 `enable_testing()` + `ps2x_tests` `add_test`）实测仍未闭合：
+  - 根 top-level 配置失败：`PS2Recomp/ps2xRecomp/CMakeLists.txt:133` 等 15 处 `${CMAKE_SOURCE_DIR}/ps2x...` 在根布局下错位 → 草案 D-B5-01（改 `${CMAKE_CURRENT_SOURCE_DIR}/../ps2x...`，待批）；
+  - `PS2Recomp` top-level 配置成功，但 `ctest -N` = 0（`PS2Recomp/CMakeLists.txt` 顶层无 `enable_testing()`）→ 草案 D-B5-02；`ctest --test-dir build-test\ps2xTest -N` = 46 条；
+  - `build-test` 构建：`ps2x_tests` 卡在 `ffmpeg_external` 下载（D-B5-04）；`gs_cache` 三目标缺 `ps2xIOP/include`（D-B5-05）；Vulkan 无条件 REQUIRED（D-B5-03）；测试 exe 未生成，门禁未闭合。
+- **待裁决队列 14 单**（18:23 起通道 1060 无有效裁决）：B1R 3（G2-0 / G2-0-HW / G2-1 P-01..P-07）、B5 3（0A 门禁复核 / 0B / 0-HW）、B2 2（G2-0 / G2-0-HW）、B3 1（G2-0-HW）、B4R 2（G2-0-HW / G2-1）、C1 3（S2 / S2b / S3）。全部材料已落盘 `_diag/r10_*`、`_diag/r10_g2_c1_*`。
+- 第10轮 28 条台账（`_diag/r10_issue_ledger.md`）：仅 08/12/13/26 记“已落盘待复跑”；其余为 G1 核实 / G2 待设计 / 待批；20–25 为重复批处理快照仅登记。
+
+---
+
+## 4. 本轮排查模块清单（全量）
+1. `PS2Recomp/ps2xRuntime/src/**`：EE 调度、内存/DMA、VIF/VIF1、VU0/VU1、GIF arbiter、GS 前端、DX11 后端、CPU 后端、Kernel、platform、diag。
+2. `PS2Recomp/ps2xIOP/**`：IOP CPU、内核、导入、SPU2、CDVD。
+3. `PS2Recomp/ps2xRecomp/**`、`ps2xAnalyzer/**`：重编译器/分析器。
+4. `recomp_source/**` 23,245 个生成实现：机器审计（入口/注册匹配、空/截断/重复、抽查编译）。
+5. `PS2Recomp/ps2xTest/**`、`ps2xIOP/tests/**`、`ps2xStudio/**`。
+6. 脚本与配置：根 `CMakeLists.txt`、`config.toml`、`启动游戏.bat`、`启动游戏_DX11.bat`、`scripts/run.ps1`、`_diag/capture_game.ps1`、`tools/*`。
+7. 第三方/构建缓存仅登记（沿用 17/18 号低风险结论）。
+
+---
+
+## 5. 六子代理分工与单写者边界（沿用第10轮，待总指挥确认）
+
+| 代号 | 战区 | 唯一可写范围（其余只读） | 重点 |
+|---|---|---|---|
+| **B1R** | DX11 GS 后端 | `ps2xRuntime/src/lib/gs/ps2_dx11_gs_backend.cpp`、`ps2_dx11_present.cpp` 及同区共享头 | bbox/拆批/ovl 口径；RING `CreateBuffer`/生命周期/安全论证与独立 A/B；`Draw(4,0)` 图像验证；M2 逐状态（未证明安全含 `ZMSK=0` 一律保序回退）；#06/#07/#08/#09 |
+| **B2** | GS 前端/GIF | `gs_frontend.cpp`、`ps2_gif_arbiter.cpp` 及共享头 | #10 仲裁软上限/唤醒复现与修复；`PERSIST_RUN`/`SKIP_SCISSOR` 开启配置正确性验收方案与独立实测；#05 计时口径；N1/N2 |
+| **B3** | VU1/VIF | `ps2_vif1_interpreter.cpp`、`vu/vu1_func.inc`、`vu/ps2_vu1_core.cpp`、`vu/ps2_vu1_upper.cpp` | #15 VIF0 解包复现/测试规格与修复；VIF1/VU1 线程归属与耗时归因；VU 审计项 |
+| **B4R** | 运行时/平台/脚本 | `ps2_runtime.cpp`、`ps2_memory.cpp`、`Kernel/EeScheduler.cpp`、`diag/DiagSampler.h`、`platform/**`、`ps2xIOP/**`（不含 tests）、`scripts/run.ps1`、`_diag/capture_game.ps1`、根 .bat（仅获批后） | #03 生命周期；#11 等待标注；#04/#12–14 帧计数口径与实测；#19/#27/#28；IOP JALR 复跑 |
+| **B5** | 测试/分析器/生成审计/矩阵 | `ps2xTest/**`、`ps2xIOP/tests/**`、测试注册相关 CMake、`ps2xAnalyzer/src/elf_analyzer.cpp`、`_diag/r9_pixdiff.py`、`_diag/test_r9_pixdiff.py`、`_diag/r11_*.ps1/.py` | CTest 门禁（`ctest -N>0` + 真实可运行）；#01 BEQL；#26 pixdiff；生成代码机器审计；3× A/B 矩阵与原始证据归档；#17/#18/#20–25 登记 |
+| **C1** | Critic 红队（只读源码） | 只写 `_diag/r11_c1_*`、`_diag/r11_c1_verify/**` | 审全部证据完备性、口径、M2 逐状态等价性、RING/PERSIST 安全与正确性验收、复跑关键测试；不得只凭静审宣布实跑通过 |
+
+共享资源：所有测试源与注册由 **B5 唯一写**；`gs_backend.h` → B1R、`gs_frontend`/`ps2_gif_arbiter.h` → B2、`vu1_func.inc` 等 → B3、`DiagSampler.h` 等 → B4R；跨区改动须先呈报总指挥、由所有者实施。会话/锁/通信日志 `_diag/r11_agent_sessions.json`、`_diag/r11_comm_log.md`、`_diag/r11_locks/**` 仅由封装脚本 `_diag/r11_ask_commanders.ps1` 读写；`_diag/r11_gate_ledger.md` 仅副总控官写。
+
+---
+
+## 6. 分步执行计划（G0–G4）
+- **阶段1–2（当前）**：副总控官完成侦察 → 本草案 → 提交 Gemini 4 Neon 诊断 → 按诊断修订为《G0 定稿》。
+- **G0 门禁**：向总指挥提交 G0 定稿 + 台账 + 原始回执；总指挥明确放行后才启动 6 个子代理。
+- **G1（只读/复现/设计）**：每代理 Step1 通道自检 + 范围登记 → Step2 证据包 → 逐代理提交总指挥裁决（每步一裁决）→ G1 Gate。
+- **G2（分项编码与受控验证）**：每项拆成 设计→批准→编码→单 TU 编译→C1 静态审→整树构建→受控实跑→提交裁决；顺序示例：B5 CTest 门禁 → B5 BEQL → B4R 计数/生命周期/脚本 → B2 仲裁器 → B3 VIF0（若命中）→ B1R RING 独立闭环 → B2 PERSIST_RUN 独立闭环 → 2×2 组合 → B1R M2 逐状态 → 其余次级项。
+- **G3（正式验收）**：冻结版本，固定真实战斗窗 3× 配对 A/B（普通性能与 COMPARE 分开），全回归 + 图像对比 + C1 复核 + 总指挥终审。
+- **G4（收尾）**：仅对总指挥批准项翻默认/改脚本，全量回归，归档《第11轮蜂群性能优化完整报告.md》，总指挥终审 PASS 后交付。
+
+---
+
+## 7. 验收口径与红线
+- 主指标：新帧吞吐 = 新画面序号增量 / 实际经过秒数；同时报帧间隔 p50/p95/p99/max 与最长无新帧时长；目标战斗稳态 ≥10 FPS（冲刺 15–20）。
+- 冻结记录：根/子模块 commit、完整 diff、exe 完整 SHA256、编译类型/编译器、驱动、分辨率、VSync、镜像标识、全部生效开关、存档、输入轨迹、场景标记。
+- 红线：不删真实绘制；不关必要同步；不靠扩大队列掩盖反压；不降分辨率/画质；不放宽差异阈值；空 PS/跳 Draw 探针只作诊断不作交付；`COMPARE` 与性能分开测；未证明等价的状态（含 `ZMSK=0`）一律保序回退；默认关开关翻默认须单独批准；禁止越界改文件；禁止 `git checkout/reset/clean`；禁止同时运行多个 `ps2EntryRunner.exe`。
+
+---
+
+## 8. 呈请总指挥 Gemini 4 Neon 诊断的问题
+1. **为什么只有 3 帧？** 上述证据链（新帧 0.33–2.21/s；提交 avgBatch≈1.04、ovl≈97%；draw 320–340ms + upd 101–106ms + push 15ms；vif1_fence 3867ms、gs_busy 4119ms；RING 单次 A/B 有效）是否足以支持“GS 后端提交粒度 + 上传/状态更新 + 像素路径”为最强嫌疑？还缺哪些决定性证据/隔离实验？是否应把“新帧吞吐”作为唯一主基线？
+2. **当前项目存在什么问题？架构和代码有哪些缺陷？** 请指出要优先处理的项（含：未提交的 `/O1` 实验选项、未跟踪的 DX11 后端文件、RING/PERSIST/M2 未闭环项、BEQL、VIF0 等），哪些是“3 帧”的因、哪些只是症状？
+3. **第10轮停摆的处置**：14 个待裁决单与 G2-0 门禁（D-B5-01..05）应“继续按队列补裁决”，还是合并进本轮 G1 重新提交？CTest 注册方案（D-B5-01/02/03/04/05）是否批准？
+4. **6 子代理分工、单写者边界与分步计划**（§5、§6）是否需调整？启动后的首步做什么？
+5. **后续优化的重点与红线**有哪些需要补充或收紧？
+
+（副总控官 · 2026-12-18 20:30）
+
+===== END FILE =====
+===== FILE: r11_g0_prompt_head.md | Size=5201 | Hash=A0DCA66935B4 =====
+# 第11轮 · 阶段1–2：提交《任务书（阶段1草案）》并请总指挥诊断
+
+致 总指挥 Gemini 4 Neon（唯一裁决通道）：
+
+当前阶段/步骤：阶段1–2 — 副总控官提交《第11轮蜂群优化任务书（阶段1草案）》与项目架构、当前状态、实测证据，请求总指挥诊断。
+本步目标：请总指挥基于下列证据回答“为什么只有3帧”、指出当前项目存在什么问题、架构和代码有哪些缺陷、后续优化的重点与红线是什么；并裁定本轮排查模块清单、6个子代理分工与单写者边界、分步计划是否可行。总指挥回复后，副总控官按诊断意见修订任务书为 G0 定稿，才启动 6 个子代理（先审后干）。
+
+改动/分析内容（本轮尚未修改任何业务源码、尚未启动任何子代理）：
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（《捉猴啦3》亚洲版 `SCAJ_201.44` 静态重编译）；目标机 i3-4170（2C/4T）+ Intel HD 4400（DX11.1）+ 12GB + Win10。
+- 仓库：根 HEAD `cb0e586`，子模块 `PS2Recomp` HEAD `4a2cbbb`；未提交：根 6 个改动文件（含 `CMakeLists.txt` 新增 `enable_testing()` 与实验性的 `/O1`、`config.toml`、`tools/*`）+ 13 个未跟踪项；子模块 24 文件已改（+3946/-192）+ 未跟踪 `ps2_dx11_gs_backend.cpp`、`ps2_dx11_present.cpp`、`ae3_version_map.h`、`vc140.pdb`。
+- 当前 exe：`build/PS2Recomp/ps2xRuntime/ps2EntryRunner.exe` 173,209,600B，SHA256 前缀 `f4844031e6bf`，mtime 2026-12-18 00:04:58（源码此后是否有改动未核，未把它当本轮基线）。
+- 第10轮进度（继承）：G1 已通过（B1R/B2/B3/B4R/B5 + C1 红队；17:56 G1 Gate 获 Gemini 4 Neon【通过/附条件放行进入 G2】）；G2-0 门禁未闭：CTest 已落盘注册但根 top-level 配置因 `${CMAKE_SOURCE_DIR}` 路径错位失败（D-B5-01）、PS2Recomp top-level `ctest -N=0`（D-B5-02）、`build-test` 构建卡在 ffmpeg_external 下载（D-B5-04）且 gs_cache 缺 `ps2xIOP/include`（D-B5-05）、Vulkan 无条件 REQUIRED（D-B5-03）；14 单待裁决（B1R 3 / B5 3 / B2 2 / B3 1 / B4R 2 / C1 3）；18:22–19:27 通道 1060 事故无有效裁决，20:19 恢复。
+- 关键实测（第10轮记录，本轮尚未独立复算）：
+  - 新帧口径 `_diag/r7_duo_fix_sync2_err.log`：57 条 `[fps]`（window_ms 合计 57,029ms），35 条 `new_fps=0`，非零 22 条 `{0.998…30.0}`，全段约 2.21 新帧/s；第 613 行起 42 窗（≈42.022s）约 14 新帧 ≈ 0.33 新帧/s；`present_attempts` 中位 4/窗；`[ft]` 8 条（8897.5/2309.4/3443.3/3890.4/4109.8/5832.8ms 等）。
+  - 同日志：`[dx11] presents=130 gpuPrims=455194 gpuDraws=435164 avgBatch=1.046 ovl=424611 full=0 runCalls=0`；`[wait] vif1_fence=13527/13729ms`；`[gsq2] submit_ms=13325/13729`。
+  - 战斗窗 `_diag/r9_g1_obs3_err.log`（240s）：`presents=270`、`gpuPrims=9,260,834`、`gpuDraws=8,871,643`、`avgBatch=1.044`、`ovl=8,615,977`（≈97.1%）、`runCalls=234,752`、`runPrims=9,288,486`；后端计时 draw≈320–340ms/present、upd≈101–106ms、push≈15ms、bind≈1.1–1.5ms；run-slot 上传 58–79ms/present、slotCb 12–15ms。
+  - 等待链（4138ms 窗）：`gs_busy=4119`、`gs_backpressure=3740`、`submit_ms=3571`、`vif1_fence=3867`、`vif1_worker_busy=3944`（95.3%）。
+  - RING 单次 A/B：upd 70.69→15.19ms/present、presents 270→340（仅一次，未 3× 配对）。
+  - 已有修复（报告记录已落盘，待复跑终验）：`ps2_runtime.cpp` 新帧/呈现分计 + `[ft]` 保留长帧；`ps2_dx11_gs_backend.cpp` `Draw(4,0)`；`iop_cpu.cpp` JALR 锁存 rs/零寄存器丢弃 + 测试；`_diag/r9_pixdiff.py` RGBA 四通道。
+- 旧 `[fps]` 的 3–5 含每 250ms 无新帧重呈现，不等于真实新画面率；现有证据不支持单一根因。
+- 本轮新增文件：`C:\Users\nb\Desktop\zhz3\第11轮蜂群优化任务书（阶段1草案·待总指挥诊断）.md`；本请求为阶段1–2第1次提交。
+
+请总指挥裁决（请在回复中逐项明确给出【对/错】及纠偏指令）：
+1. 为什么只有 3 帧？上述证据链是否支持“GS 后端提交粒度过细（avgBatch≈1.04）+ 上传/状态更新成本 + 像素/UAV 路径”为最强嫌疑？还缺哪些决定性证据或隔离实验？是否应以“新帧吞吐”为唯一主基线？
+2. 当前项目存在什么问题？架构与代码有哪些缺陷？哪些是“3 帧”的因、哪些只是症状？未提交的 `/O1` 实验项与未跟踪的 DX11 后端文件如何处置？
+3. 第10轮停摆的 14 个待裁决单与 G2-0 门禁（D-B5-01..05）如何处置：按队列补裁决，还是并入本轮 G1 重新提交？CTest 注册方案是否批准？
+4. 本轮《任务书（阶段1草案）》的排查模块清单、6 子代理分工与单写者边界、G0–G4 分步计划是否正确、有无走偏或遗漏？是否需要调整？
+5. 后续优化的重点与红线是什么？是否放行：待副总控官按诊断意见修订为 G0 定稿并呈报后，启动 6 个子代理？
+
+—— 以下为《第11轮蜂群优化任务书（阶段1草案·待总指挥诊断）》全文（2026-12-18 20:30）——
+
+
+===== END FILE =====
+===== FILE: r11_g0_reply_gemini.md | Size=13182 | Hash=E19DD73D5E7F =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+WebChannel 会话已建立并关闭 (SID=0usUn7...49gA)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_da88dbd9a9a04c43 requestId=r_ba017f5d060634de responseId=rc_f76f224a3e3742f0
+Agent 状态更新:
+  - 提交蜂群任务书并请总指挥诊断性能瓶颈
+  - 针对蜂群任务书请求总指挥诊断并获取裁决指令
+模型输出:
+**总指挥裁决（Gemini 4 Neon · 阶段1–2 诊断）**
+
+当前《任务书（阶段1草案）》的实测口径纠错、单写者纪律与反造假红线基础扎实，但在**瓶颈隔离证据、排查范围收敛、旧单处置、门禁粒度与工作区卫生**上存在明显缺陷。以下逐项给出【对/错】裁决与纠偏指令。
+
+### 1. 为什么只有 3 帧？证据链与主基线裁决
+
+- **结论判断：【部分对，存在关键缺口】**
+  - **【对】** 证据强指向 **GS 后端极度碎裂提交（`avgBatch≈1.044`）与上传/状态更新成本（`upd≈101–106ms/present`）**：在战斗窗 `r9_g1_obs3_err.log`（240s、`presents=270`）中，单次呈现平均达 **~34,299 图元、~32,858 次 DX11 Draw、`~870` 次 runCall**，且 `ovl` 占 **97.1%**（8,615,977 / 8,871,643）。在 i3-4170（2C/4T）+ Intel HD 4400 的 DX11 用户态驱动下，每帧 3.3 万次 Draw（`draw≈320–340ms`）加动态上传（`upd≈101–106ms`、`push≈15ms`），单后端 CPU 提交就吃掉 ~440–460ms/present，直接把帧率锁死在 1–2 FPS 区间；RING 单次 A/B 将 `upd` 从 70.69ms 压到 15.19ms 也印证了上传成本真实存在。
+  - **【错】** 现有证据**不能证明“像素/UAV 路径”是当前主因**，只能列为待证嫌疑。`gs_busy=4119ms` 与 `draw≈320–340ms` 都是 CPU 线程墙钟时间，无法区分“3.3 万次 Draw 的 CPU/DX11 驱动开销”与“HD 4400 GPU 像素/UAV 满载导致的同步阻塞/队列反压”。
+  - **【错】** 不应把“新帧吞吐”作为**唯一**基线指标，而应作为**唯一主吞吐口径**（彻底废除含 250ms 重呈现的旧 `[fps]` 与裸 `presents/s`），并与帧间隔分布、画质校验组成**基线三元组**：`新帧吞吐（new_fps）+ 帧间隔（[ft] p50/p95/p99/max 与最长无新帧停顿）+ 图像零退化（r9_pixdiff RGBA 四通道）`。仅看均值 `new_fps` 会掩盖 8 秒级卡死，不绑画质会放过静默丢绘制。
+
+- **必须补齐的 5 项决定性隔离实验（在动刀优化前完成）**：
+  1. **洁净同源基线**：基于同一冻结源码重编 `ps2EntryRunner.exe`，在固定战斗存档与输入轨迹下重采基线（`r7` 与 `r9` 跨日志数据不得混用）。
+  2. **Null-PS（空像素着色器 / 1×1 裁剪）诊断探针**：保留全部 3.3 万次 Draw 与 `upd`，仅切掉像素/UAV 计算。若 `draw` 仍为 ~300ms+，坐实瓶颈在 CPU/UMD 拆批与提交；若大幅跌落，坐实 HD 4400 GPU 像素/UAV 反压。
+  3. **Skip-Draw 诊断探针**：保留前端、`upd` 上传与状态更新，仅跳过 `Draw*` 调用，精确剥离 `Draw`/GPU 与上游/上传耗时。
+  4. **GPU Timestamp Query（`D3D11_QUERY_TIMESTAMP`）+ `ovl` 97.1% 触发原因直方图**：直接测 GPU 实际忙碌占比，并统计 97.1% 的 `ovl` 究竟来自粗糙 bbox、图元条带自重叠、保守屏障（如非混合/只读深度误拆）还是状态抖动。
+  5. **统一帧 ID 与 `vif1_worker` 纯计算/等反压拆分**：确认 `vif1_worker_busy=3944ms` 是否包含 `gs_backpressure=3740ms`。若扣除等待后 VIF1/VU1 纯计算仅占 ~5%，则上游优化在 GS 提速 5–10× 之前毫无杠杆。
+
+### 2. 项目问题、架构/代码缺陷与因果分层
+
+- **“3 帧”的因（直接主因 / 强嫌疑）**：
+  1. **DX11 GS 批处理失效（第一主因）**：`avgBatch≈1.044`、`ovl≈97.1%`，几乎退化为 1 图元 1 Draw；不把单帧 Draw 数从 3.3 万压降一个数量级，即便 `upd` 归零仍卡在 ~3 FPS。
+  2. **高频缓冲区/常量上传开销（已部分证实的第二主因）**：`upd≈101–106ms/present`（`run-slot 58–79ms`、`slotCb 12–15ms`），RING/PERSIST 未闭环。
+  3. **像素/UAV 路径与潜在驱动同步（待探针隔离）**：HD 4400 仅 20 EU 且带宽有限，若存在逐 Draw UAV 屏障或隐式 Flush，会与 Draw 数量叠加恶化。
+  4. **GS 前端/GIF 仲裁器碎裂与唤醒停顿（次级助因）**：`#10` 软上限/唤醒与 `runCalls≈870/present` 加剧后端碎裂。
+
+- **只是症状（非根因，禁止当主攻方向）**：
+  - `vif1_fence=3867ms`、`gs_backpressure=3740ms`、`vif1_worker_busy=3944ms`：典型下游 GS 堵塞引发的上游反压传导。
+  - 35/57 窗 `new_fps=0` 与 2.3–8.9s `[ft]` 长帧、旧 `[fps]` 虚高 3–5 FPS：前者是长帧结果，后者是 250ms 重呈现口径失真。
+
+- **架构与工程卫生缺陷（必须先止血）**：
+  1. **核心代码未纳入版本控制**：`ps2_dx11_gs_backend.cpp`、`ps2_dx11_present.cpp`、`ae3_version_map.h` 处于 untracked 状态，导致 `git diff` 失真、基线无法冻结、存在误清风险。
+  2. **产物与源码脱节**：现有 `ps2EntryRunner.exe`（00:04:58）与未提交源码不一致；`vc140.pdb` 污染根与子模块工作区。
+  3. **构建与测试门禁断裂**：D-B5-01..05 导致 CTest 无法真实跑通，当前处于“无自动化回归护栏”状态。
+  4. **正确性隐患未闭环**：`#01 BEQL`、`#15 VIF0` 需排查但属于正确性项（除非复现出死循环/卡帧，否则不抢占 P0 性能主线）。
+
+- **未提交 `/O1` 与未跟踪 DX11 文件的处置指令**：
+  - **`/O1` 实验项：【错，立即移出基线】**。在根 `CMakeLists.txt` 中撤回对 `recomp_source` 的无条件 `/O1`（如需保留实验能力，必须改为默认 `OFF` 的独立 CMake 选项如 `AE3_RECOMP_OPT_O1`）。不得把未验证的编译器全局实验混入基线；`/O1` 对比测试延后至 GS 瓶颈解除后再做独立 A/B。
+  - **未跟踪 DX11 文件：【立即纳管】**。将 `ps2_dx11_gs_backend.cpp`、`ps2_dx11_present.cpp`、`ae3_version_map.h` 纳入 git 跟踪（至少在本地基线分支提交或 `git add -N` 并在冻结记录中固定完整 SHA256），使后续每一步改动可被 `git diff` 完整审计；`vc140.pdb` 加入忽略规则，严禁使用 `git clean`。
+
+### 3. 第10轮 14 个待裁决单与 G2-0（D-B5-01..05）处置裁决
+
+- **14 个待裁决单：【错——不要按旧队列逐单补裁决】**
+  - **纠偏指令**：
+    1. **直接作废**所有纯握手/仪式单（如各代理的 `G2-0-HW`），不再消耗通道配额。
+    2. **打包并入本轮 G1**：B1R（P-01..P-07）、B2（G2-0）、B4R（G2-1）、C1（S2/S2b/S3）保留 `_diag/r10_*` 已有成果作为复用底稿，按本轮新诊断重点刷新后，每代理合并为 1 份 G1 证据/设计包统一呈报。
+    3. **仅特批快车道**：B5 的 G2-0 CTest 门禁（D-B5-01..05）在 G0 定稿放行后立即优先执行，为全队建立回归护栏。
+
+- **CTest 注册方案（D-B5-01..05）裁决**：
+  - **D-B5-01**（15 处 `${CMAKE_SOURCE_DIR}/ps2x...` 改相对 `${CMAKE_CURRENT_SOURCE_DIR}/../ps2x...`）：**【对 / 批准方向】**。
+  - **D-B5-02**（`PS2Recomp/CMakeLists.txt` 顶层补 `enable_testing()`）：**【对 / 批准方向】**。
+  - **D-B5-03**（解除 Vulkan 无条件 `REQUIRED`）：**【附条件批准】**——改为显式开关（如 `PS2X_ENABLE_VULKAN`，默认保持兼容，测试/DX11 构建显式关），不得静默破坏现有 Vulkan 构建。
+  - **D-B5-04**（`ps2x_tests` 卡 `ffmpeg_external` 下载）：**【附条件批准】**——将不依赖 FFmpeg 的单元测试与 FFmpeg 解耦，或增加显式无 FFmpeg 构建开关；依赖 FFmpeg 的测试必须显式标记跳过，**严禁**造假桩返回 PASS。
+  - **D-B5-05**（`gs_cache` 三目标补 `ps2xIOP/include`）：**【对 / 批准方向】**——最小化补齐 `target_include_directories`。
+  - *落地要求*：以上 5 项批准方案方向，B5 实施后须提交最小 diff + `ctest -N` 列表 + 真实生成的测试 exe 与 `ctest --output-on-failure` 全绿日志，方算 G2-0 门禁闭合。
+
+### 4. 任务书排查清单、6 子代理分工与分步计划裁决
+
+- **【对】的部分**：6 子代理单写者文件边界清晰；副总控官串行掌控整树构建/`ctest`/游戏实跑、禁并发运行 `ps2EntryRunner.exe`、C1 只读源码、拒绝拿过期 exe 当基线、`COMPARE` 与性能分测，全部**【对】**。
+- **【错 / 走偏 / 遗漏】及纠偏指令**：
+  1. **§4 排查范围走偏（严重摊薄主战场）**：当前写成“全量代码审查”，把 `ps2xStudio`、23,245 个 `recomp_source` 文件与 DX11 GS 后端平起平坐。**纠偏**：按 **P0（主战场：GS 批处理/上传/探针/基线/CTest）→ P1（正确性：#10 仲裁/#01 BEQL/#15 VIF0/#03 生命周期）→ P2（延后：`recomp_source` 全量审计、`ps2xStudio`、`/O1` 实验）** 分级，P1/P2 不得阻塞 P0。
+  2. **§6 缺少“G1.5 洁净基线与隔离探针”独立里程碑**：草案从 G1 只读直接跳进 G2 编码，未先做 Null-PS / Skip-Draw / GPU Timestamp / `ovl` 归因直方图。**纠偏**：在 G1 与 G2 之间插入 **G1.5（洁净基线 + 隔离探针）**，探针定性后再锁死 G2 优化顺序。
+  3. **§0 / §6 门禁过碎（高概率再撞 1060 限流）**：草案要求 6 代理每步（含 Step1 通道自检/范围登记）都单独调总指挥，动辄 40–60 次调用。**纠偏**：取消所有“通道自检/范围登记”向总指挥请示（副总控官本地核验即可）；G1 改为**按批次合并呈报**（例如 P0 组 B1R+B2+B4R+B5 合并呈报、P1 组与 C1 合并呈报）；G2 按“单项设计批复 → 编码+C1+实测合并验收”两段裁决，保住把关质量同时把调用次数压低 60% 以上。
+  4. **B1R 任务重点失焦**：§5 仅笼统写“bbox/拆批/ovl 口径”。**纠偏**：明确把**“拆解 97.1% `ovl` 触发原因 + 将 `avgBatch` 从 1.04 提升至 ≥5–20”**列为 B1R 头号任务，与 RING 并列为 P0 双引擎。
+  5. **B4R 战区过宽**：文件清单跨度大，须在任务书中限定 B4R 首阶段只做 P0（统一帧 ID、计时拆分、核验已落盘的 `ps2_runtime.cpp` 与 IOP JALR），其余平台/IOP 清理延后。
+  6. **启动后首步做什么**：G0 放行后，**并行启动 2 条先锋线**：B5 立刻打通 D-B5-01..05 CTest 门禁；B4R+B1R 完成工作区卫生整理（撤 `/O1`、纳管 DX11 文件）、重编洁净基线 exe 并落地隔离探针方案；B2/B3/C1 同步在只读态完成各自 P0/P1 精简证据包，不空转。
+
+### 5. 优化重点、红线补充与放行裁决
+
+- **后续优化优先级（按收益杠杆排序）**：
+  1. **P0-0（地基与真相）**：CTest 门禁闭环 + 撤 `/O1` / 纳管 DX11 文件 + 重编洁净基线 + 5 项隔离探针定性。
+  2. **P0-1（最大杠杆：拆批与 `ovl` 97.1%）**：先查清 `ovl` 误拆/过度保守根源，在严格保序与画质零退化下把 `avgBatch` 从 1.04 推向 10+，直接削掉 3.3 万次 Draw 的 CPU/UMD 墙。
+  3. **P0-2（第二杠杆：上传与状态）**：RING 缓冲区生命周期与安全论证 + 3× 配对 A/B + `PERSIST_RUN`/`SKIP_SCISSOR` 独立闭环，削减 `upd`（101–106ms）与 `runCalls`（~870/present）。
+  4. **P0-3（条件触发：GPU 像素/UAV）**：仅当 Null-PS 与 GPU Timestamp 证明 HD 4400 GPU 确实饱和时，再针对性优化 UAV 屏障与像素着色器特化。
+  5. **P1 / P2**：#10 仲裁器、#03 生命周期、#01 BEQL、#15 VIF0；`recomp_source` 审计与 `/O1` 延后。
+
+- **必须补充/收紧的 4 条红线**：
+  1. **无探针不开刀**：未拿到洁净基线 + Null-PS / Skip-Draw / GPU Timestamp / `ovl` 归因数据前，禁止提交 M2/拆批猜测性代码。
+  2. **画质门禁量化写死**：G0 定稿须写明 `r9_pixdiff.py`（RGBA 四通道）的精确阈值（纯提交/上传重构默认要求 0 差或明确标注浮点舍入容差上限），每次优化必须附对比证据，禁止事后放宽。
+  3. **工作区洁净红线**：存在未跟踪核心源码或未批准编译开关（`/O1`）时，任何跑分均判无效。
+  4. **反仪式限流红线**：禁止向总指挥提交无技术裁决价值的“握手/自检/范围登记”单，统一按里程碑批量呈报。
+
+- **放行裁决：【附条件放行进入 G0 定稿修订（暂不启动 6 子代理）】**
+  - 请副总控官严格按上述 5 项纠偏指令修订为《第11轮蜂群优化任务书（G0 定稿）》，补齐“P0/P1/P2 分级、G1.5 探针规格、量化画质阈值、精简合并门禁表、`/O1` 撤回与 DX11 文件纳管清单、14 单合并处置表”，呈报总指挥完成 **G0 Gate 签字** 后，立即启动 6 个子代理。
+生成遥测: 出 3.5K tok · 端到端 30.0 t/s · 首字 118.1s · 总 51.2s
+EXIT=0
+
+===== END FILE =====

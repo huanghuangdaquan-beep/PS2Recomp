@@ -1,0 +1,379 @@
+﻿===== FILE: god_hand_rearmed (1).md | Size=30811 | Hash=CDA75CB8FA53 =====
+# 《God Hand: Rearmed》双人闯关与剧情联机全量技术改造方案（Master Design Document）
+
+> **目标基线**：*God Hand: Rearmed*（`GHR.exe` / `SLUS_215.03` 静态重编译版、`pcsx2gs.dll` 渲染后端、`SDL3.dll` 输入后端）
+> **改造目标**：实现完整的 **2-Player Story Co-op（双人同屏/远程同乐闯关过剧情）**，并预留局域网 UDP 同步扩展接口。
+> **文档性质**：工程级架构设计与实施规范
+
+---
+
+## 第一章：项目背景与 *God Hand: Rearmed* 底层架构剖析
+
+### 1.1 原版《神之手》与 GHR 重编译版的核心差异
+原版 *God Hand*（PS2 美版编号 `SLUS_215.03`）是 Clover Studio 开发的单人第三人称 3D 清版动作游戏。其在 PS2 硬件上的运行高度依赖 Emotion Engine（EE，32MB 主内存）、VU0/VU1 矢量单元以及 Graphics Synthesizer（GS）的固定管线特性。
+
+*God Hand: Rearmed*（GHR）并非传统的模拟器直跑，而是基于静态重编译（Static Recompilation）架构构建的 PC 原生可执行体（`GHR.exe`），其核心运行时由以下几大组件构成：
+1. **重编译逻辑层（`GHR.exe`）**：将 `SLUS_215.03` 的 MIPS 指令静态转译为 x86-64 原生代码，同时在宿主进程中维护一块完整的 32MB PS2 EE 虚拟内存映射区（地址范围 `0x00000000`–`0x01FFFFFF`）。
+2. **图形渲染层（`pcsx2gs.dll` + `resources/shaders/`）**：接管所有 GS 绘图指令，支持 Direct3D 11（SM 5.0）与 Vulkan 后端。GHR 团队在 `tfx.fx` / `tfx.glsl` 中加入了三项关键现代扩展：
+   * **透视着色修正（`VS_PERSP_COLOR` / `PS_PERSP_COLOR`）**
+   * **高精度深度缩放（`cb0.DepthScale`）**
+   * **玩家防遮挡透视椭圆（`PS_SEE_THROUGH`，通过 `SeeThroughA/B/M0-M3/Eye/Map` 常量缓冲溶解镜头与主角之间的墙体）**
+3. **输入与窗口层（`SDL3.dll`）**：统一处理键鼠、Xbox、PlayStation、Nintendo Switch、Steam Deck 手柄输入，并通过 `controls.ini` 映射为虚拟 DualShock 2 按键状态。
+4. **外置资源与数据覆写层（`resources/` 与 `mods/`）**：
+   * `resources/punish_fit.txt`：定义 `Suplex`、`Stinger`、`CobraTwist`、`Spanking`、`GorillaSuplex` 等处决/抓取动作在不同体型敌人（按模型哈希索引）上的骨骼缩放与倾斜微调。
+   * `resources/sprint_traversal.txt`：定义各房间（`r0` 至 `r701`）冲刺翻越/滑铲窗口（`window`）的世界坐标、法线、单向标记（`oneway`）与目标房间。
+   * `resources/characters/xavier/`：展示了 GHR 原生支持的角色模型（`.scr`）、贴图（`.tm3` / `.png`）与头发物理（`character.ini` / `character.json`）替换管线。
+   * `resources/npc_poses.txt` 与 `resources/npc_motions/*.mot`：展示了外置动作覆写能力。
+
+### 1.2 单人游戏改双人闯关的本质挑战
+在单人动作游戏中强行加入第二名可控玩家（P2）并打通完整主线剧情，会直面五个结构性矛盾：
+1. **单主角全局假设（Singleton Player Assumption）**：原版大量 AI 寻路、摄像机跟随、剧情触发器、商店交互和过场动画脚本都写死了指向唯一的 `Player1` 静态指针。
+2. **空间与镜头耦合**：*God Hand* 采用极近距离的过肩/背后锁定视角（坦克式转向 + 右摇杆闪避）。双人同屏时，若沿用原版紧贴 P1 的镜头，P2 会频繁掉出画面外。
+3. **交互互斥与时间冻结冲突**：原版打开轮盘必杀技（Roulette）会完全冻结世界时间；触发处决（Punish）会强制锁定双方骨骼坐标。双人同时操作极易引发骨骼错位、状态机死锁或频繁打断队友节奏。
+4. **地形单向门与过场脚本软锁**：原版房间切换、电梯触发、单向翻越窗口（`sprint_traversal.txt`）以及过场动画（Cutscene）均只校验 P1 状态。若 P2 滞留在门外或闯入过场镜头，会导致剧情卡死或穿模崩溃。
+5. **无源码条件下的稳定性边界**：在仅拥有 `GHR.exe` 二进制与外置资源的情况下，所有逻辑改造必须通过安全、可回滚的 Proxy DLL 注入与 EE 内存桥接实现，不能破坏重编译代码的栈平衡与线程安全。
+
+---
+
+## 第二章：总体改造架构与技术路线选型
+
+### 2.1 三大核心架构决策
+
+| 架构维度 | 最终选型 | 备选方案 | 决策依据 |
+| :--- | :--- | :--- | :--- |
+| **代码注入方式** | **`version.dll` Proxy DLL（C++20）** | 修改 `GHR.exe` 导入表 / Cheat Engine 脚本 | 将编译产出的 `version.dll` 放入 `GHR.exe` 同级目录即可自动加载，零修改原版 EXE，卸载只需删除文件；同时可完整转发系统原版 `version.dll` 导出函数。 |
+| **画面呈现模式** | **单镜头动态共享视野 + `tfx.fx` 透视椭圆扩展** | 上下/左右分屏双渲染 | 分屏需要双倍 GS 绘制调用与双倍显存带宽，对中低配/核显设备压力过大；共享镜头复用单一渲染管线，性能损耗几乎为零，且天然适配原版 UI。 |
+| **联机传输形态** | **一期：本地双人同屏 + Parsec/Remote Play**<br>**二期：内置 Winsock2 非阻塞 UDP Host/Client** | 全量帧同步（Rollback Netcode） | PS2 静态重编译引擎难以实现低开销的全量状态快照回滚；本地同屏配合 Parsec 即可实现极低延迟远程闯关，二期 UDP 协议以 Host 为权威状态机，Client 上报 P2 输入并接收世界快照。 |
+
+### 2.2 系统分层架构图
+
+```text
++-----------------------------------------------------------------------+
+|                       GHR.exe (重编译宿主进程)                         |
+|  [SLUS_215.03 EE 32MB RAM]   [SDL3.dll 输入]   [pcsx2gs.dll D3D11/VK] |
++--------------|---------------------|----------------------|-----------+
+               | (AOB/RVA 读写)       | (运行时动态绑定)      | (Present Hook)
++--------------|---------------------|----------------------|-----------+
+|              v                     v                      v           |
+|  +-----------------------------------------------------------------+  |
+|  |                 version.dll (GHR Co-op Mod 核心)                |  |
+|  |                                                                 |  |
+|  |  [Core 层]     ModContext / IniConfig / AsyncLogger / HotReload |  |
+|  |  [Memory 层]   EeMemoryBridge / PatternDB / x64 InlineHook      |  |
+|  |  [Data 层]     GhrDataLoader (sprint_traversal / punish_fit)    |  |
+|  |  [Input 层]    Sdl3DualInput (P2 手柄隔离 + 键盘回退 + 快捷轮盘) |  |
+|  |  [Coop 逻辑层] P2ActorController / P2MoveList / SharedCamera    |  |
+|  |                CombatDirector / StorySyncManager / BossRules    |  |
+|  |  [HUD 层]      D3D11PresentHook / D3D11HudRenderer (SM 5.0)     |  |
+|  |  [Net 层]      CoopNetTransport (UDP 60Hz Host/Client 可选)     |  |
+|  +-----------------------------------------------------------------+  |
++-----------------------------------------------------------------------+
+```
+
+### 2.3 线程模型与安全边界
+* **主逻辑线程（`WorkerLoop` 60Hz）**：负责配置文件热重载（`F5`）、手柄轮询、EE 内存状态读取、P2 状态机推演、AI 仇恨分流、房间与过场同步、以及生成线程安全的 `HudSnapshot`。
+* **渲染线程（`IDXGISwapChain::Present` Detour）**：仅从双缓冲/互斥锁保护的 `HudSnapshot` 读取只读数据，在 Direct3D 11 渲染管线提交前绘制 P2 血条、能量槽与救援进度条，绝不在渲染线程内执行耗时 IO 或复杂 EE 扫描。
+* **Dry-Run 防崩溃保护机制**：在 `coop_offsets.ini` 中提供 `SafeDryRun=1` 开关。当 `GHR.exe` 升级导致偏移未校准时，Mod 自动降级为只读遥测模式，禁止向未验证的 EE 地址写入任何字节，彻底杜绝野指针闪退。
+
+---
+
+## 第三章：内存模型与 EE 32MB 映射逆向定位规范
+
+### 3.1 EE 内存桥接（`EeMemoryBridge`）设计
+PS2 的主内存为 32MB（`0x00000000`–`0x01FFFFFF`）。在静态重编译架构中，所有原始 MIPS 访存指令都会被翻译为 `ee_ram_base + (guest_addr & 0x01FFFFFF)`。
+
+`EeMemoryBridge` 采用三级定位策略确保不同版本 `GHR.exe`（官方版 `GHR.exe.official` 与自定义编译版 `GHR.exe`）的兼容性：
+1. **显式 RVA 优先**：若 `coop_offsets.ini` 中 `EeRamPtrRva != 0`，直接读取 `moduleBase + EeRamPtrRva` 处的全局指针。
+2. **多特征码 AOB 自动扫描（`PatternDatabase`）**：若 RVA 为 0，则遍历 `GHR.exe` 代码段，匹配 `mov rax, [rip+disp32]` / `lea rcx, [rip+disp32]` 等典型 EE 基址加载指令序列，自动反解 RIP 相对偏移并提取 32MB 基址指针。
+3. **离线仿真缓冲区（`AttachSyntheticBuffer`）**：支持在单元测试环境中挂载一块 32MB `std::vector<uint8_t>`，实现脱离游戏本体的全链路逻辑自动化测试。
+
+### 3.2 核心数据结构映射规范
+所有游戏内对象均通过 `coop_offsets.ini` 中的偏移量动态读取，避免硬编码结构体布局：
+
+```cpp
+struct ActorSnapshot {
+    uint32_t eeAddr;            // 该实体在 EE 32MB 中的虚拟地址
+    Vec3     pos;               // 世界坐标 (X, Y, Z)
+    float    yaw;               // 朝向弧度 [-pi, pi]
+    float    hp;                // 当前生命值
+    float    maxHp;             // 最大生命值
+    float    tension;           // 神之手能量槽 [0, 100]
+    float    maxTension;
+    uint32_t actionId;          // 当前动作状态 ID
+    float    actionFrame;       // 当前动作播放帧
+    ActorFaction faction;       // 阵营：Neutral(0), Player(1), Enemy(2), Boss(3)
+    uint32_t stateFlags;        // 无敌/倒地/受击/霸体等位掩码
+    uint32_t targetActorEeAddr; // AI 当前锁定的目标实体 EE 地址
+    uint32_t punishLockFlag;    // 处决互斥锁标记
+    bool     active;            // 槽位是否激活（含 NaN/Inf 浮点健壮性校验）
+};
+```
+
+### 3.3 内存偏移校准工作流（Calibration Workflow）
+由于不同编译选项会导致 `GHR.exe` 内部符号地址变化，开发者需按以下标准步骤完成一次性校准：
+1. 运行辅助脚本 `python tools/ghr_live_calibrator.py --game-dir "<游戏根目录>"`，提取 `game_data/SLUS_215.03` 中的关键字符串锚点（`r100`、`r503`、`pl00.dat`、`Suplex`）与 `logs/kamite.log` 中的内存地址线索。
+2. 启动游戏并打开 GHR 内置调试菜单（`F2 > Debug`）或附加 Cheat Engine：
+   * **定位 `Player1StructAddr`**：移动 Gene，搜索 `float` 坐标 X/Y/Z 变化，回溯基址。
+   * **定位 `ActorPoolBaseAddr` 与 `ActorSlotStride`**：在战斗房间搜索两名相邻敌人的 HP 地址，计算差值即为 `Stride`，向上回溯至槽位 0。
+   * **定位 `RoomIdAddr`**：在 Stage 1-1（`0x100`）与商店（`0x001`）之间切换，搜索 4 字节整型变化。
+   * **定位 `CutsceneFlagAddr`**：在过场动画播放期间搜索 `1`，正常可控战斗期间搜索 `0`。
+   * **定位 `CameraStructAddr`**：旋转镜头搜索摄像机 Eye/Target 的 3D 浮点向量。
+3. 将上述 EE 地址填入 `coop_offsets.ini`，并将 `SafeDryRun` 改为 `0`，按 `F5` 热重载即可生效。
+
+---
+
+## 第四章：核心模块一 —— P2 角色实体生命周期与双路径实现
+
+### 4.1 两种技术路径的深度对比
+
+#### 路径 A：空闲 Actor 槽位劫持（MVP 与稳定通关首选）
+* **实现机制**：在每个战斗房间初始化完成后，扫描 `ActorPool`（默认最多 32 个槽位），寻找首个 `active == false` 的空闲槽位作为 P2 宿主实体。将其 `faction` 强制设为 `ActorFaction::Player`，加载独立外观（可复用 `resources/characters/xavier/` 的角色覆写配置，或使用换色 Gene / Azel 模型），并屏蔽其原生 AI 决策树。
+* **优点**：
+  * 完全不破坏原版引擎对“全局唯一 `Player1` 指针”的假设。
+  * 原版过场动画、商店菜单、存档系统、关卡结算脚本零崩溃。
+  * 开发周期短，可快速形成可玩闭环。
+* **局限**：P2 的招式判定、连招衔接与能量管理需由 Mod 侧的 `P2ActorController` 与 `P2MoveList` 主动驱动并同步回 EE 内存。
+
+#### 路径 B：双主角结构体克隆与上下文切换（终极完全体）
+* **实现机制**：在 EE 内存高地址空闲区（或重编译层扩展内存）分配第二份完整的 `PlayerStruct`（约 8KB–16KB）。Hook 主角主更新函数 `Player_Update()`，在单帧内执行：
+  1. 正常执行 `Player_Update(P1)`；
+  2. 备份静态全局变量区中与主角强绑定的状态（当前输入指针、连击计数器、无敌帧标记、当前抓取目标）；
+  3. 将全局变量切换为 P2 上下文并调用 `Player_Update(P2)`；
+  4. 还原 P1 全局上下文。
+* **优点**：P2 原生继承原版全部物理碰撞、地形吸附、全套招式表编辑器、商店购买与处决动画。
+* **难点**：必须穷举并隔离所有分散在 `SLUS_215.03` `.bss`/`.data` 段中的主角隐式全局变量，逆向工作量极大。
+
+> **工程推荐**：一期与二期全面采用 **路径 A（槽位劫持 + 自定义动作状态机）** 确保主线 100% 可通关；在积累完整全局变量符号表后，三期可平滑演进至路径 B。
+
+### 4.2 P2 实体全生命周期状态图
+
+```text
+[Uninitialized]
+      | (进入新房间 / RoomId 变更)
+      v
+[AcquiringSlot] ---> (扫描 ActorPool 空闲槽位 + 继承 P2 上房间血量/能量)
+      |
+      v
+[ActiveCombat] <=====================> [HiddenInCutscene] (过场标志位 == 1)
+      |    ^                                 (坐标移至地下 -50m 暂停碰撞，
+      |    | (队友靠近长按交互键 2.0s)        过场结束瞬移回 P1 身后 1.4m)
+      v    |
+   [Downed] --------> (若 P1 也同时倒地) ---> [GameOver (交还原生死亡逻辑)]
+```
+
+---
+
+## 第五章：核心模块二 —— 双人动作状态机、6 段连招与无敌帧系统
+
+为了在路径 A 下还原《神之手》爽快、精准的近战打击手感，`P2ActorController` 与 `P2MoveList` 实现了一套数据驱动的动作状态机（配置文件 `p2_movelist.ini`）：
+
+### 5.1 动作帧数据结构（`MoveSpec`）
+每个招式均包含精确的帧数据定义：
+* `actionId`：对应 `SLUS_215.03` 动作表中的动画索引。
+* `durationSec`：动作总时长（神之手解放期间自动乘以 `0.80` 攻速加速）。
+* `startupSec` / `activeSec`：前摇与有效攻击判定窗口。
+* `iFrameSec`：无敌帧持续时间。在 `iFrameTimer_ > 0` 期间，若检测到 EE 内存中 P2 血量下降，控制器立即回滚血量，实现精准的闪避/必杀无敌保护。
+* `damage` / `tensionGain` / `tensionCost`：基础伤害、命中能量回复与必杀能量消耗。
+
+### 5.2 核心战斗机制实现
+1. **6 段方块连招链（Square Combo Chain）**：
+   * 连续按下 `PAD_SQUARE` 在 `0.60s` 连招窗口内依次触发 `Hit1 (Jab)` → `Hit2 (Straight)` → `Hit3 (Hook)` → `Hit4 (Uppercut)` → `Hit5 (SpinBackfist)` → `Hit6 (GodFinisher)`。
+   * 超过窗口未输入则自动重置 `comboStep_ = 0`。
+2. **功能性派生技**：
+   * `PAD_TRIANGLE`：浮空技（`HighLauncher`），便于与 P1 形成浮空接力连段。
+   * `PAD_CROSS`：重踢（`RoundhouseKick`），负责击飞控场与解围。
+   * `PAD_CIRCLE`：破防技（`GuardBreaker`），专门针对高难度下高频防御的精英怪。
+3. **标志性四向闪避（Right-Stick Directional Dodge）**：
+   * 实时检测右摇杆输入幅度（阈值 `> 0.65`），按主轴方向触发左闪（`DodgeLeft`）、右闪（`DodgeRight`）、后空翻（`DodgeBack`）或下蹲闪避（`DodgeDuck`），赋予 `0.22s` 无敌帧。
+4. **快捷轮盘必杀技（Quick Roulette Shortcuts）**：
+   * 原版轮盘会冻结整个游戏画面。为避免 P2 频繁暂停打断 P1 节奏，P2 采用 **`L1 + 方块/三角/叉/圆`** 直接消耗能量释放 4 个预设必杀技（`DragonKick`、`ShaolinBlast`、`GodStomp`、`YesManKablaam`），全程无缝衔接、零时间冻结。
+5. **神之手解放（God Hand Unleash）**：
+   * 当 `tension >= 50.0` 时按下 `L2` 激活，持续 8 秒（每秒消耗 12 点能量），期间移动速度提升 `1.25x`、全招式硬直缩短 `20%`，并赋予起手 `0.65s` 无敌帧。
+
+---
+
+## 第六章：核心模块三 —— 基于 `SDL3.dll` 的双人独立输入架构
+
+### 6.1 运行时动态绑定（零静态链接依赖）
+由于 GHR 根目录已自带 `SDL3.dll`，Mod 无需在编译期链接 `SDL3.lib`，而是通过 `GetModuleHandleA("SDL3.dll")` + `GetProcAddress` 动态解析以下 7 个核心 ABI 导出函数：
+* `SDL_GetGamepads` / `SDL_free`
+* `SDL_OpenGamepad` / `SDL_CloseGamepad`
+* `SDL_UpdateGamepads`
+* `SDL_GetGamepadButton` / `SDL_GetGamepadAxis`
+
+### 6.2 设备隔离与分配策略
+* **模式 1：键鼠（P1）+ 单手柄（P2）**：当 `coop.ini` 中 `P1UsesKeyboard=1` 时，P1 走原版 `controls.ini` 键鼠链路，Mod 自动将系统检测到的 **0 号 SDL3 手柄** 独占分配给 P2。
+* **模式 2：双手柄（P1 手柄 0 + P2 手柄 1）**：当 `P1UsesKeyboard=0` 时，Mod 跳过 0 号手柄，自动打开 **1 号 SDL3 手柄**（或用户指定的 `P2GamepadIndex`）供 P2 使用。
+* **单机无手柄开发调试回退（Keyboard Fallback）**：当未检测到 P2 手柄且 `P2KeyboardFallback=1` 时，自动启用键盘右侧独立键区供单人测试：
+  * 移动：`I / J / K / L`
+  * 攻击：`U`（方块）、`O`（三角）、`H`（叉/救援）、`N`（圆）
+  * 功能：`Y`（L1 快捷轮盘修饰键）、`P`（R1 冲刺）、`M`（L2 神之手解放）
+
+### 6.3 摇杆死区与边缘触发（JustPressed）
+* **径向重映射死区**：对于轴输入 $v \in [-1, 1]$，若 $|v| < d$（默认 $d = 0.18$）则归零；否则按 $\text{sign}(v) \cdot \frac{|v| - d}{1 - d}$ 线性重映射至 $[0, 1]$，消除摇杆漂移同时保持微操线性度。
+* **边沿检测**：维护 `buttons` 与 `prevButtons` 两帧位掩码，精确区分按住（`IsDown`）与单帧按下（`JustPressed`），确保连招与必杀不会因长按按键而误连发。
+
+---
+
+## 第七章：核心模块四 —— 动态共享镜头与 `tfx.fx` 透视椭圆协同改造
+
+### 7.1 动态共享视野数学模型
+每帧读取原版摄像机快照 `nativeCam`（包含 `eye` 与 `target`），按以下公式计算双人共享镜头：
+
+1. **中点计算**：
+   $$M = \frac{P_1 + P_2}{2}$$
+2. **动态拉远距离**：
+   设两人水平间距 $D = \sqrt{(P_{1x} - P_{2x})^2 + (P_{1z} - P_{2z})^2}$，目标镜头距离为：
+   $$d_{\text{target}} = \text{clamp}\left(d_{\min} + D \cdot k_{\text{scale}},\ d_{\min},\ d_{\max}\right)$$
+   默认参数：$d_{\min} = 3.2\text{ m}$，$d_{\max} = 11.5\text{ m}$，$k_{\text{scale}} = 0.68$。
+3. **帧率无关指数平滑**：
+   $$\alpha = 1 - e^{-\lambda \cdot \Delta t} \quad (\lambda = 8.5)$$
+   对中点 $M$ 与距离 $d$ 分别进行指数插值，彻底消除 P2 瞬移或闪避时的镜头抖动。
+4. **轨道方向保持**：
+   保留原版镜头从 `target` 指向 `eye` 的单位方向向量 $\hat{u}$，将新镜头位置设为：
+   $$\text{target}' = M + (0,\ 1.25,\ 0), \qquad \text{eye}' = \text{target}' + \hat{u} \cdot d_{\text{smooth}}$$
+   这样既允许 P1 自由旋转视角，又能保证两人始终处于画面中心舒适区。
+
+### 7.2 距离软约束（Soft Leash）与自动脱困
+* **软约束**：当 $D > 12.0\text{ m}$ 时，`P2ActorController` 仅允许 P2 朝向缩短 $D$ 的方向移动，禁止继续背向拉扯镜头。
+* **超时脱困**：若因高低差（$|P_{1y} - P_{2y}| > 4.0\text{ m}$）或地形卡位导致分离超过 `3.0s`，系统自动将 P2 瞬移至 P1 背后 `1.4m` 安全点；玩家亦可随时按 `F4` 手动触发紧急归位。
+
+### 7.3 GHR `tfx.fx` 透视椭圆（`PS_SEE_THROUGH`）协同扩展
+GHR 在 `resources/shaders/dx11/tfx.fx` 与 `vulkan/tfx.glsl` 的 `cb1` 常量缓冲中内置了防墙体遮挡透视功能：
+* `SeeThroughA.xy`：透视椭圆屏幕中心（像素坐标）。
+* `SeeThroughA.zw`：透视椭圆横/纵半径的倒数（`1 / rx`, `1 / ry`）。
+* `SeeThroughEye.xyz`：摄像机世界坐标；`w` 为玩家腰部高度（用于过滤保留地面，不溶解脚下地板）。
+
+在双人模式下，镜头拉远后 P1 和 P2 分居画面左右两侧，原版单人椭圆半径会漏掉边侧玩家。`SharedCameraSystem::ComputeExpandedSeeThrough` 根据两人间距动态计算扩张系数：
+$$E = \text{clamp}\left(1.0 + 0.12 \cdot D \cdot \text{padding},\ 1.0,\ 2.5\right)$$
+将 `SeeThroughA.z` 除以 $E$（横轴大幅放宽）、`SeeThroughA.w` 除以 $\min(E, 1.6)$（纵轴适度放宽），从而在零修改着色器源码的前提下，让 `tfx.fx` 的 4x4 Bayer 抖动溶解效果同时保护 P1 和 P2 视野。
+
+---
+
+## 第八章：核心模块五 —— 战斗导演系统（Combat Director）
+
+### 8.1 友军免伤机制（Friendly Fire Filter）
+在伤害结算或受击回调中，校验攻击者与受击者阵营：
+```cpp
+if (!cfg.friendlyFire && attacker.faction == ActorFaction::Player &&
+    victim.faction == ActorFaction::Player && attacker.eeAddr != victim.eeAddr) {
+    return BLOCK_HIT;
+}
+```
+同时保留 `FriendlyFire=1` 配置项，供喜欢“互殴整活”的玩家开启。
+
+### 8.2 动态 AI 仇恨分流算法（Aggro Split）
+原版所有敌人无脑追踪 P1。`CombatDirector` 为房间内每个激活敌人维护 `AggroRecord { p1RecentDamage, p2RecentDamage }`，每帧按 `15.0/s` 衰减历史伤害，并计算对两名玩家的仇恨分：
+$$S_i = \frac{10.0}{1.0 + \text{dist}(E, P_i)} + 0.05 \cdot D_{\text{recent}}(E, P_i) \cdot W_{\text{aggro}} \quad (i \in \{1, 2\})$$
+将得分更高者的 EE 地址写入敌人的 `targetActorEeAddr` 偏移处。效果：
+* 敌群在接敌瞬间会按站位自然分流，不会全部堆叠在 P1 脸上。
+* 当 P2 在背后输出或使用挑衅/重击时，敌人会迅速转身迎战 P2，形成真正的双人拉扯配合。
+
+### 8.3 处决互斥锁（Punish Mutual Exclusion）
+结合 `resources/punish_fit.txt` 中定义的五大处决类型（`Suplex`、`GorillaSuplex`、`Stinger`、`CobraTwist`、`Spanking`），`CombatDirector` 维护一张带自动超时回收的锁表 `punishLocks_[victimEeAddr] = { attackerEeAddr, remainingSec }`：
+* 当 P1 对某敌人发动 `CobraTwist`（锁定时长 `2.40s`）时，写入 `punishLockFlag = 1` 并登记锁表。
+* 锁定期间，P2 无法对该敌人触发抓取或处决，防止双方骨骼绑定冲突导致模型飞天或永久硬直。
+* 若动画意外被打断，超时计时器归零后自动释放锁，杜绝敌人无敌软锁。
+
+### 8.4 动态难度与轮盘子弹时间
+* **血量动态缩放**：在每个战斗房间首次扫描到新刷出的敌人时，按房间规则（普通房 `1.65x`，Boss 房 `1.80x–2.00x`）一次性缩放其 `hp` 与 `maxHp`，并用 `scaledEnemies_` 集合去重，防止重复乘算。
+* **轮盘子弹时间**：当 P1 打开原生轮盘时，可将 `GameSpeedFloatAddr` 写入 `0.10`（10% 子弹时间）而非完全暂停，降低对 P2 手感的割裂感。
+
+---
+
+## 第九章：核心模块六 —— 剧情推进、过场安全、地形跨越与倒地救援
+
+### 9.1 房间切换与状态继承
+`StorySyncManager` 每帧监听 `RoomIdAddr`：
+* 一旦检测到 `roomId != currentRoomId_`，立即查询 `boss_rooms.ini` 加载新房间规则。
+* 清空上一房间的 `CombatDirector` 仇恨表、血量缩放集合与处决锁。
+* 触发 `P2ActorController::ResetForNewRoom`，保留 P2 上一房间的剩余血量与能量槽，在新房间 `ActorPool` 中重新申请槽位并将 P2 放置于 P1 身旁。
+
+### 9.2 过场动画（Cutscene）防崩溃隔离
+原版过场动画严格编排了机位与角色站位。当 `CutsceneFlagAddr != 0` 且 `HideP2InCutscenes=1` 时：
+1. 立即暂停 P2 输入采样与动作状态机；
+2. 将 P2 实体坐标下移至 `y - 50.0f` 隐藏于场景下方，彻底退出碰撞与渲染视野；
+3. 隐藏 D3D11 Co-op HUD；
+4. 过场结束瞬间（`CutsceneFlagAddr == 0`），立即将 P2 瞬移回 P1 背后安全点并恢复控制。
+
+### 9.3 `sprint_traversal.txt` 单向障碍物跟随辅助
+GHR 的 `resources/sprint_traversal.txt` 精确记录了每个房间可翻越窗台与滑铲通道的坐标、法线及 `oneway` 标记（例如 `r503 GOW_w01 window ... oneway to 509`、`r604 JMP_01 window ... jump slide oneway`）。
+`GhrDataLoader` 启动时自动解析该文件。战斗/跑图期间，若检测到 P1 靠近某个 `oneway` 窗口且 P2 与 P1 间距超过 `5.0m`，`P2ActorController` 自动辅助 P2 播放翻越/滑铲动作（`VaultJump` / `Slide`）并吸附至 P1 同侧，彻底解决单向门把 P2 关在墙外的痛点。
+
+### 9.4 双人倒地与拉起救援系统（Downed & Revive）
+* **单人倒地拦截**：当 P1 血量降至 `<= 1.0` 且 P2 仍存活时，拦截 P1 死亡，将 P1 血量锁在 `1.0` 并标记 `p1Downed = true`；P2 血量归零时进入 `P2Action::Downed`。
+* **救援交互**：存活队友靠近倒地队友 `2.2m` 范围内并长按交互键（`PAD_CROSS`）累计 `2.0s`，即可将其拉起并恢复 `30%` 最大生命值（附带 `1.2s` 起身无敌帧）。
+* **团灭判定**：仅当 `p1Downed && p2Downed` 同时成立时，才将 P1 血量写回 `0.0`，交由原版引擎触发标准的 Game Over 结算流程。
+
+---
+
+## 第十章：核心模块七 —— 全章节房间与 Boss 战兼容性矩阵
+
+通过 `config/boss_rooms.ini` 实现逐房间精细化控制，以下为核心节点配置策略：
+
+| 房间 ID（Hex） | 区域/剧情节点 | 安全区 | Boss 房 | 敌人血量倍率 | 特殊防卡死策略 |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `0000` | 标题 / 过场枢纽 | 是 | 否 | `1.00x` | 暂停倒地判定，隐藏战斗 HUD |
+| `0001` | 商店 / 赌场（Shop & Casino） | 是 | 否 | `1.00x` | 禁止战斗输入与仇恨，P2 可自由走动不影响 P1 买招式 |
+| `0100`–`0101` | Stage 1 沙漠小镇 / 桥梁 | 否 | 否 | `1.60x–1.65x` | 启用基础共享镜头与仇恨分流 |
+| `0102` | Stage 1 Boss 战 | 否 | 是 | `1.80x` | 进房强制集结 P2；严控处决互斥锁 |
+| `0200`–`0205` | Stage 2 峡谷与 Boss 竞技场 | 否 | 是 | `1.65x–1.85x` | 开启高低差脱困检测 |
+| `0301` | Stage 3 城市街道 | 否 | 否 | `1.70x` | 狭窄巷道动态放宽 `PS_SEE_THROUGH` 透视椭圆 |
+| `0401`–`0404` | Stage 4 电梯与高层 Boss 战 | 否 | 是 | `1.70x–1.85x` | 电梯升降期间缩短 P2 软约束半径至 `5.0m`，防止掉出电梯平台 |
+| `0500`–`0509` | Stage 5 马戏团 / 仓库 / Boss | 否 | 是 | `1.75x–1.90x` | 结合 `sprint_traversal.txt`（`r503`→`509`）自动辅助单向窗跨越 |
+| `0604` | Stage 6 高塔跳台区 | 否 | 否 | `1.80x` | 结合 `r604` `JMP_01` 滑铲/跳跃窗口辅助跟随 |
+| `0701` | Stage 7 最终 Boss 战 | 否 | 是 | `2.00x` | 最高血量倍率，强制集结并全程监控过场阶段切换 |
+
+---
+
+## 第十一章：核心模块八 —— 原生 Direct3D 11（SM 5.0）双人 HUD 渲染管线
+
+### 11.1 为什么放弃 GDI 与 PS2 原生 2D 贴图修改
+* 修改 PS2 原生 2D UI 贴图需要逆向复杂的 GS 精灵绘制列表与固定显存分配，极易与宽屏补丁冲突。
+* 使用 Windows GDI（`GetDC` + `TextOutA`）在全屏/无边框 D3D11 窗口上会产生严重闪烁且无法透明混合。
+
+### 11.2 `IDXGISwapChain::Present` Hook 与 SM 5.0 批处理渲染器
+1. **无侵入发现 Present 地址**：在 `D3D11PresentHook::Install` 中创建一个隐藏的临时窗口与 D3D11 虚拟设备（兼容 Feature Level `11_1` 与 `11_0`），从虚拟 `IDXGISwapChain` 的虚函数表第 8 项提取 `Present` 真实地址，随即销毁虚拟设备并对该地址安装 14 字节 x64 绝对跳转 Inline Hook。
+2. **原生 SM 5.0 管线**：首次进入 `Present` 时，通过 `D3DCompile` 编译极简的 `vs_5_0` / `ps_5_0` 顶点与像素着色器，创建动态顶点缓冲（`D3D11_USAGE_DYNAMIC`）与 Alpha 混合状态（`SRC_ALPHA` / `INV_SRC_ALPHA`）。
+3. **布局与视觉元素**：
+   * 屏幕右上角绘制半透明深色底板、P2 绿色/红闪血条与金色神之手能量槽。
+   * 任一玩家倒地时，屏幕底部中央自动弹出青色救援进度条。
+   * 过场动画期间自动隐藏所有 HUD 元素，保持电影感。
+
+---
+
+## 第十二章：核心模块九 —— 可选局域网 / 直连 UDP 联机同步协议
+
+对于不方便使用 Parsec / Steam Remote Play 的局域网双机玩家，Mod 内置了轻量级 Winsock2 非阻塞 UDP 传输层（`CoopNetTransport`）：
+
+### 12.1 报文结构（`#pragma pack(push, 1)`）
+* **通用包头（`NetHeader`，12 字节）**：魔数 `0x43524847`（`'GHRC'`）、包类型（`1=P2Input`, `2=WorldSync`）、版本号、载荷长度、单调递增序列号 `sequence`（自动丢弃乱序旧包）。
+* **客户端输入包（`NetP2InputPacket`，24 字节）**：Client 以 60Hz 将 P2 按键位掩码与 16 位量化摇杆轴值发送至 Host。
+* **主机状态广播包（`NetWorldSyncPacket`，56 字节）**：Host 以 60Hz 广播当前 `roomId`、`inCutscene`、P1/P2 倒地状态、双人坐标、血量、能量与 P2 动作 ID。
+
+---
+
+## 第十三章：工程化构建、调试工具链与测试验收体系
+
+### 13.1 自动化构建与一键部署
+* 工程采用 **CMake 3.24+ / C++20 / Ninja**，同时提供 Clang 与 MSVC 两套 `CMakePresets.json` 预设。
+* 运行 `.\scripts\build_and_deploy.ps1 -GameDir "C:\Users\nb\Desktop\God Hand Rearmed"` 可全自动完成：配置 → 编译 `version.dll` 与测试集 → 执行 CTest → 部署 DLL 与 4 份 `.ini` 配置文件至游戏目录。
+
+### 13.2 热键与实时调试支持
+* **`F3`**：开关调试遥测状态（实时显示当前房间 ID、EE 内存挂载状态、Dry-Run/Live 模式、P2 手柄状态与当前招式名）。
+* **`F4`**：强制将 P2 瞬移至 P1 身后安全点（防卡死紧急快捷键）。
+* **`F5`**：游戏运行中热重载 `coop.ini`、`coop_offsets.ini`、`p2_movelist.ini`、`boss_rooms.ini`，无需重启游戏即可调参。
+
+### 13.3 离线单元测试覆盖（`ghr_coop_tests`）
+在脱离 `GHR.exe` 的环境下，自动化测试套件严格校验以下 5 大核心链路：
+1. `sprint_traversal.txt` 与 `punish_fit.txt` 真实格式文本解析；
+2. 6 段连招链、快捷轮盘扣能量与无敌帧血量保护；
+3. 模拟 32MB EE 内存下的房间切换、Boss 房规则加载、P2 倒地与 P1 靠近长按救援闭环；
+4. UDP 输入报文的 16 位量化打包/解包精度；
+5. D3D11 HUD 几何顶点的归一化坐标生成。
+===== END FILE =====
+===== FILE: god_hand_rearmed.md | Size=214 | Hash=C0203E375CD8 =====
+# *God Hand: Rearmed*（GHR）双人闯关与剧情联机改造全案
+
+**目标平台与基线**：基于 PS2 静态重编译架构的 *God Hand: Rearmed*（`GHR.exe` / `SLUS_215.03` / `pcsx2gs.dll` / `SDL3.dll`）
+===== END FILE =====

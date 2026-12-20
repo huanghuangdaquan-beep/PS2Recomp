@@ -1,0 +1,584 @@
+﻿===== FILE: r7_b4_report.md | Size=25427 | Hash=E53A1B787C81 =====
+# 第 7 轮蜂群优化 · B4 报告（GS 前端 / 同步 / 统计口径）
+
+- 角色：B4（Builder-4）。可写边界：`gs_frontend.cpp`、`ps2_memory.cpp`（仅 VIF1/GS 等待、profiler 统计段）。
+- 本轮实际改动：**仅 `ps2_memory.cpp` 一个文件、一处统计基线修复（B4-R4）**。`gs_frontend.cpp` 本轮**零改动**（审计结论：默认热路径已 lean，无确定低风险收益，见 §4）。
+- 单 TU 编译：**exit=0**，日志 `C:\Users\nb\Desktop\zhz3\_diag\r7_b4_v1_compile.log`（16 字节，仅回显源文件名，无 warning/error），obj `C:\Users\nb\Desktop\zhz3\_diag\r7_b4_v1.obj`（5,206,084 字节，mtime 2026-12-17 09:21:33），pdb `r7_b4_v1.pdb`。
+- 编译命令（总控脚本，未自行拼 cl 参数）：
+  `pwsh -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 -Src "<...>\ps2_memory.cpp" -Tag b4_v1`
+- 未运行游戏、未运行 cmake build、未改 build/、未动 B1/B2/B3 文件。
+
+---
+
+## 1. 结论摘要（先看这个）
+
+1. **`[wait]` 首行 `vif1_fence=24169 > window_ms=17854`、`busy+idle=40208 ≫ 17854` 的确切根因是「首个打印窗口混用了进程生命周期累计值与短窗口时钟」，不是两个线程重复计 busy，也不是单位换算错。**
+   - 旧代码把 `s_t0/s_tsc0/s_prev` 声明在「每 4096 次 fence 调用」的 checkpoint 块内：它们在**第 4096 次调用**才初始化，而 `s_prev` 要等第一次 `ms>=1000` 打印才更新。第 4096 次时 `ms≈0` 不打印；到第 8192 次（或更晚）第一次真正打印时，`s_prev` 仍为 0，于是 `v[i]=(g_waitTicks[i]-0)/tpm` 是**进程启动以来的累计 TSC**，而 `window_ms` 只覆盖第 4096→8192 次调用之间的墙钟（日志实测 17854ms）。
+   - worker 的 `busy+idle` 近似等于 worker 线程自启动以来的墙钟（实测 24411+15797=40208ms），其中约 22s 以上的累计量落在首个时钟窗口之外（启动/开场阶段）。`n=24` 同理是生命周期等待次数（稳态窗口约 12）。
+   - **后续窗口全部正常**：`run_opt_after2_err.log` 第 1047/1259/1451 行 `busy+idle` 分别为 15025/18892/19187，与 `window_ms` 15025/18897/19181 几乎完全相等。这反证 TSC→ms 换算（tpm）正确、单 worker 计数无重复。
+2. **修复（只改统计口径，不改任何等待/唤醒/锁/调度行为）**：在**第一次 EE fence 调用**（函数入口早退之后）用函数内 static 基线对象快照 `g_waitTicks[0..6]`，并对「读后清零」的 GS/前端/VK 统计与 fsite 环做一次归零；`t0/tsc0` 也从这一刻起算。这样第一个打印窗口就是 `[首次 fence, 首次满足 ms>=1000 的 checkpoint]` 的真实增量。改动位置：`ps2_memory.cpp:1452-1482`（新增 `B4WaitBaseline`）、`1487/1491/1496-1497`（改用基线）、`1540-1541`（窗口结束重置）。
+3. **`[fsite]/[gsq]` 并非被截断或条件关闭**：它们与 `[wait]` 在同一个打印块里（`ps2_memory.cpp:1514-1539`）。`run_opt_diag2_err.log` 第 889-892 行就有 `[gsq]/[gsq2]/[fsite]`；只是该次运行只走到**一个** checkpoint（进程在第二个 4096 次调用前被结束/卡死），所以日志尾部没有第二组。更早的 `run_opt_diag_err.log`（34KB）整份没有任何 `[wait]`，是因为 4096 次 fence 调用的 checkpoint 从未达成。
+4. **VIF1 worker 无默认开启的忙等自旋**：worker 与 EE fence 都用条件变量等待（`cvWork.wait` / `cvIdle.wait`），无丢失唤醒；唯一的 `_mm_pause` 有界自旋在可选 DMA1 copier 路径（默认关）。**未做任何唤醒/调度改动**（无确定收益，乱改反而可能增加延迟）。
+5. **GS 前端默认热路径已 lean**：`PS2X_GS_LEAN` 默认开（`gs_frontend.cpp:2134-2147`），逐图元 `g_gqBuild` 计时被跳过（`6077/6091`，对应 `build_ms=0`）；`s_rdLatchPrims` 原子、各 RD/RTT/census 探针均有默认关闭门控；顶点拷贝是**必需的单次拷贝**（`m_vtxQueue` 会被后续图元覆盖，不能改成指针）。`g_gqSubmit/g_gqDraws` 是**每 run flush**（非每图元）的 relaxed 原子，开销相对 `SubmitRun` 可忽略。**无确定低风险收益，未改代码**。
+6. **`[prof] pixels=0` 是口径误导**：`g_profPrims/g_profPixels` 只在 CPU 光栅后端 `gs_cpu_backend.cpp` 累加，DX11 路径从不递增；DX11 下 `prims` 只是 CPU 回退图元数，`pixels` 恒 0（不代表没渲染像素）。打印点在 B2 专属 `ps2_runtime.cpp:10744-10754`，计数器在 B1 相关 `gs_cpu_backend.cpp`，**越界未改**，跨边界补丁见 §7。
+
+---
+
+## 2. `[wait]` 统计的源码逐行算术推导
+
+### 2.1 各计数器的累加位置、线程、单位
+
+`g_waitTicks[8]` 定义于 `ps2_memory.cpp:627`（命名空间作用域，零初始化，`std::atomic<uint64_t>`，单位是 **TSC tick**，打印时除以 `tpm` 换算成 ms）。
+
+| 下标 | 打印字段 | 累加位置（当前文件行号） | 线程 | 含义 |
+|---|---|---|---|---|
+| [0] | `vif1_fence` | `ps2_memory.cpp:1435`（`ps2_vif1_fence` 等待）；`1328`（`ps2_vif1_sync_lag`） | **仅 EE**：两函数在 `t_onVif1Worker` 时早退（`1425`、`1310`） | EE 线程在 VIF1 fence/同步滞后上阻塞的 TSC |
+| [1] | `vif1_enqueue` | `ps2_memory.cpp:1233`、`1253`（`vif1EnqueueJob`/`vif1EnqueueSourceChainJob` 入队等待） | EE | 入队时等 worker 腾出队列的时间 |
+| [2] | `gs_fence` | `ps2_gif_arbiter.cpp:437`（`ps2_gs_async_fence`） | 生产者（EE/worker 调用方） | 等 GS 异步 fence 的时间（日志恒 0） |
+| [3] | `gs_backpressure` | `ps2_gif_arbiter.cpp:286`（`gsFlushPending` 队列满阻塞）、`607`（`GifArbiter::drain` 异步路径） | **生产者线程**：VIF1 worker（`ps2_memory.cpp:1032` 的 `ps2_gs_async_batch(false)`→`gsFlushPending`）；EE 经 `ps2_gs_async_fence`/`wait_ticket`/batch 也可能进入 | 生产者被 GS 队列反压阻塞的时间；**可与 [4]/[0] 嵌套重叠，不能相加** |
+| [4] | `vif1_worker_busy` | `ps2_memory.cpp:1033`、`1042`（worker 处理完一个 job 后） | **仅 VIF1 worker 单线程** | 从 job 出队后（`wkT0=993`）到处理结束的 TSC |
+| [5] | `n`（fence 次数） | `ps2_memory.cpp:1436`、`1329` | EE | 实际发生等待的 fence/sync_lag 次数（计数，非时间） |
+| [6] | `vif1_worker_idle` | `ps2_memory.cpp:984`（`cvWork.wait` 返回后） | **仅 VIF1 worker 单线程** | worker 等新 job 的 TSC（`idT0=980`） |
+
+`g_waitTicks[4]/[6]` 全仓只有上述 3 个写入点（已对整个 `PS2Recomp` 树 grep 确认），**不存在第二个 worker 线程重复计 busy/idle**。`t_onVif1Worker` 是 `thread_local`（`ps2_memory.cpp:956` 置位，线程生命周期内不复位），worker 自身调用 fence 会在 `1425` 早退，也不会把 worker 等待重复计入 EE 的 [0]。
+
+### 2.2 旧打印窗口的时间线（根因）
+
+打印门控（旧代码，`ps2_memory.cpp` 原 1453-1474）：
+
+```cpp
+static uint64_t s_calls = 0;
+if ((++s_calls & 0xFFFu) == 0u)          // 每 4096 次 fence 调用进一次
+{
+    static auto s_t0 = steady_clock::now();   // ← 首次进入=第4096次调用才初始化
+    static uint64_t s_tsc0 = __rdtsc();
+    static uint64_t s_prev[8]{};              // ← 零初始化；仅在 ms>=1000 分支内更新
+    const auto now = ...;
+    const double ms = (now - s_t0).count();
+    if (ms >= 1000.0) {
+        const double tpm = (tsc - s_tsc0) / ms;
+        for i: v[i] = (cur - s_prev[i]) / tpm;  // 首次打印时 s_prev 仍为 0
+        s_prev[i] = cur;
+        ...
+        s_t0 = now; s_tsc0 = tsc;
+    }
+}
+```
+
+时间线：
+
+1. 进程启动后 `g_waitTicks` 全为 0；VIF1 worker/GS worker 在首次 DMA/入队时启动并开始累计 [4]/[6]/[3] 等。
+2. 第 4096 次 EE fence 调用：进入 checkpoint，`s_t0/s_tsc0` 初始化为当前时刻，`s_prev={0}`；此时 `ms≈0 <1000`，**不打印、不更新 `s_prev`、不重置 `s_t0`**。
+3. 第 8192 次（或更晚，若中间 checkpoint 的 `ms<1000`）第一次满足 `ms>=1000`：
+   - `window_ms = now - s_t0` 只覆盖「第 4096 次 → 本次」的墙钟，diag2 实测 **17854ms**。
+   - `tpm = (tsc_now - tsc_4096)/17854`，TSC 不变频（Haswell invariant TSC），换算率本身正确。
+   - 但 `v[i]=(g_waitTicks[i]-0)/tpm` 是**进程启动至今的累计 TSC**。于是：
+     - `vif1_fence=24169ms`、`n=24`（生命周期累计；稳态窗口 n≈12）。
+     - `worker_busy=24411`、`worker_idle=15797`，和 **40208ms**，近似 worker 自启动以来的墙钟；其中约 `40208-17854≈22.3s` 落在第 4096 次 checkpoint 之前（启动/开场加载阶段，精确值未单独打点，属推断上界）。
+4. 同一打印块内：
+   - `[gsq]` 的 `ps2_gs_async_stats` 是 **exchange 读后清零**（`ps2_gif_arbiter.cpp:440-447`），首次打印返回 GS worker 生命周期累计：diag2 `gs_busy=27787 + gs_idle=12419 = 40206ms`，与 worker 侧 40208 互相印证。
+   - `[gsq2]` 的 `ps2_gs_front_stats` 同样 exchange 清零（`gs_frontend.cpp:1749` 起），首次返回生命周期：`draws=432980`、`submit_ms=24095`。
+   - `[fsite]` 环在每次打印后清空（旧 `1538`），首次打印也是生命周期：`waits=22`、`ms=24147.8`。
+5. 第一次成功打印后 `s_prev/s_t0/s_tsc0` 与 GS 计数器全部重置，之后每个窗口都是真增量。**这就是为什么只有「每个进程的第一行 `[wait]`」异常，后续行正常。**
+
+旁证（`run_opt_after2_err.log`，稳态窗口，`busy+idle≈window`）：
+
+| 行 | window_ms | fence | busy | idle | busy+idle |
+|---|---|---|---|---|---|
+| 1047 | 15025 | 14811 | 14878 | 147 | 15025 |
+| 1259 | 18897 | 18597 | 18676 | 216 | 18892 |
+| 1451 | 19181 | 18870 | 18949 | 238 | 19187 |
+
+### 2.3 修复后的期望数值关系（验收口径）
+
+设每个打印窗口墙钟为 \(W\)（`window_ms`），TSC 换算率 `tpm`，`Δx` 为该窗口内计数器增量：
+
+- `vif1_fence = Δ[0]/tpm`：单 EE 线程下 **≤ W**（EE 阻塞时间）；`n = Δ[5]`。
+- `gs_backpressure = Δ[3]/tpm`：生产者（VIF1 worker，可能含 EE）被 GS 反压时间，**嵌套在 worker_busy 内、也与 EE fence 重叠，禁止把 fence/backpressure/busy 相加**。
+- `worker_busy = Δ[4]/tpm`、`worker_idle = Δ[6]/tpm`：单 worker 下 **busy+idle ≈ W**（差值仅为出队/入队/notify 等未计时小间隙）；饱和时 `idle≈0、busy≈W`。
+- `[gsq] gs_busy+gs_idle ≈ W`（单 GS worker）；`producer_blocks=Δg[2]`。
+- `[gsq2] draws=Δf[2]`、`build_ms=Δf[0]/tpm`（lean 默认开，≈0）、`submit_ms=Δf[1]/tpm`。
+- 本次卡顿场景的物理含义：EE fence ≈ worker_busy ≈ gs_backpressure ≈ W，是**同一段等待在三个视角的嵌套表达**（EE 等 worker，worker 等 GS 队列），不是三份独立耗时。
+
+> 多线程说明：本工程 EE 客逻辑为单线程（`ps2_runtime.cpp:8990` 的 fence 仅在 fnreplay 测试路径，仍在 EE 线程）。若未来出现多个宿主线程并发调用 `ps2_vif1_fence`，`[0]/[5]` 会是多线程之和、可能 >W；当前构建不存在该情况。
+
+---
+
+## 3. 本轮代码改动（B4-R4）
+
+文件：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\ps2_memory.cpp`
+
+### 3.1 新增首次 fence 基线对象（`ps2_memory.cpp:1452-1482`）
+
+在 `ps2_vif1_fence()` 入口早退（async 关 / worker 线程）之后、`s_calls` checkpoint 之前，新增函数内 static：
+
+```cpp
+struct B4WaitBaseline
+{
+    uint64_t prev[8]{};
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    uint64_t tsc0 = __rdtsc();
+    B4WaitBaseline()
+    {
+        for (int i = 0; i < 7; ++i)
+            prev[i] = g_waitTicks[i].load(std::memory_order_relaxed);
+        uint64_t gq[5]{};
+        ps2_gs_async_stats(gq);      // exchange 清零 GS busy/idle/blocked/peak/pkts
+        uint64_t gq2[3]{};
+        uint64_t vk[4]{};
+        ps2_gs_front_stats(gq2);     // exchange 清零 g_gqBuild/Submit/Draws
+        ps2_gs_vk_stats(vk);         // exchange 清零 VK 统计
+        for (FenceSite &site : s_fenceSites) { site.n = 0; site.ticks = 0; }
+    }
+};
+static B4WaitBaseline s_waitBase;
+```
+
+- 构造时机：第一次在 EE 线程进入 `ps2_vif1_fence`（magic-static 线程安全初始化，仅一次）。
+- 快照 `g_waitTicks[0..6]`，并把「读后清零」的 GS/前端/VK 统计与 fsite 环归零，使首个打印窗口与时钟起点对齐。
+- `FenceSite`/`s_fenceSites`（`ps2_memory.cpp:1339-1340`）、三个 `extern "C"` 统计函数（`1334-1336`）均在本函数之前声明，编译通过。
+
+### 3.2 窗口计算改用基线（`1486-1498`）
+
+- `ms` 由 `now - s_waitBase.t0`（原 `s_t0`）；`tpm` 用 `s_waitBase.tsc0`；增量用 `s_waitBase.prev[i]`。
+- 窗口结束重置改为 `s_waitBase.t0 = now; s_waitBase.tsc0 = tsc;`（`1540-1541`）。
+- 其余打印格式、字段顺序、`ms>=1000` 门控、每 4096 次调用的 checkpoint 节奏**完全不变**。
+
+### 3.3 为何安全 / 如何回退
+
+- **安全性**：纯诊断只读/清零。`g_waitTicks` 是 `relaxed` 原子；`ps2_gs_async_stats/front/vk_stats` 本来就每个打印窗口 exchange 一次，提前在首次 fence 多 exchange 一次不影响任何执行逻辑（这些计数器唯一消费者就是本打印块，已全树确认）。不触碰 `cv.wait/notify`、`pending/busy` 状态、锁顺序、唤醒语义、EE/内存解释器。
+- **运行时开关**：无（统计修正不改变游戏行为，不需要 A/B 开关）。
+- **代码回退**：`git revert` 该 hunk（或把 `1452-1482` 的 `B4WaitBaseline`/`s_waitBase` 删除，并把 `1487/1491/1496-1497/1540-1541` 恢复为函数内 `s_t0/s_tsc0/s_prev` 静态声明）。注意：`git diff` 中 `ps2_memory.cpp` 另有 `224`、`1786+` 等 hunk 是**前几轮未提交的内存读写探针改动**，非本轮产生，回退时不要误伤。
+- 单 TU 编译：**exit=0**，`_diag\r7_b4_v1_compile.log`，obj/pdb 时间 `2026-12-17 09:21:33`。
+
+### 3.4 改前 / 改后对照（期望）
+
+| 项 | 改前（diag2 首行，生命周期混入） | 改后首个窗口期望 |
+|---|---|---|
+| `window_ms` | 17854（仅 checkpoint 间隔） | 首次 fence→首次合格 checkpoint 的真实墙钟 W |
+| `vif1_fence` | 24169（生命周期） | ≤ W（EE 单线程阻塞） |
+| `n` | 24（生命周期） | 本窗口实际等待次数（稳态约 12 量级） |
+| `worker_busy+idle` | 40208（≈worker 生命周期） | ≈ W（误差仅未计时小间隙） |
+| `[gsq] busy+idle` | 40206（生命周期） | ≈ W |
+| `[gsq2] draws/submit` | 432980 / 24095（生命周期） | 本窗口增量 draws / submit_ms |
+| `[fsite] waits/ms` | 22 / 24147.8（生命周期） | 本窗口 top 等待点 |
+
+> 说明：修复后首个窗口会**排除首次 fence 之前的启动累计**（这部分本来就没有对应时钟窗口，无法构成「每秒占比」）。若总控希望额外保留一份「进程生命周期累计」字段，应另加独立 cumulative 行，本轮未擅自扩展格式（避免破坏日志解析）。
+
+---
+
+## 4. GS 前端提交热路径审计（`gs_frontend.cpp`，本轮未改）
+
+### 4.1 逐图元原子 / 探针（默认均关闭或已降频）
+
+- `s_rdLatchPrims.fetch_add`：`gs_frontend.cpp:7074-7075`，已由粘性标志 `s_rdLatchPrimsEverActive`（RD 首次激活后置位，`6377`）或 `PS2X_GS_LATCH_PRIMS=1` 门控；RD 从未激活时零原子开销。
+- `ps2_gw_count(0,1)`：`7076`，仅 `g_gwOn`（PROBE-GW，默认关）。
+- `[gsskip]`：`7077-7085`，仅 `s_gsSkipActive` 时进入，且日志 1 秒最多一条。
+- RD 普查/绘制日志：`6502`（`s_rdCensusOn`）、`6505`（`s_rdGsDrawLogOn`）、`6507`（`s_rtt0LogOn`）、`6509`（`s_rd78TrLogOn`），全部 env 默认关；`rdCensusRecordDraw` 内的 mutex（`1134`）只在开关打开时才会走到。
+- 插值探针 `s_interpProbeActive`（`6141`）、RT2 日志（`7157`，仅无 backend 且前 400 次）均默认关。
+- 结论：默认配置下逐图元路径**没有字符串格式化或文件 I/O**。
+
+### 4.2 `m_runPrims` 形成 / flush / 顶点拷贝
+
+- `reserve(512)`：`7119-7120`，仅在 `m_runPrims.empty()` 且容量不足时执行一次；`clear()`（`7190`）保留容量，无重复分配。
+- 入队：`7122-7127`，`emplace_back()` 后把 `m_vtxQueue[0..vc-1]`（vc≤3）拷入 `rp.vertices`。
+  - **该拷贝必需，不能改成指针**：`m_vtxQueue` 是成员定长队列，后续图元会覆盖其内容，而 `SubmitRun` 延迟到 flush（`7153`）才发生；保存指针会指向被覆盖的当前队列（use-after-overwrite）。
+  - `GSVertex` 是平凡可拷贝结构（`gs_types.h:103-118`，约 40 字节），理论上可把 ≤3 次赋值换成 `memcpy(vc*sizeof(GSVertex))`，但每图元仅 ≤120 字节、编译器通常已内联，且不在主导耗时（`submit_ms≈24s` 是 backend），**收益不可测，不建议为改而改**。
+  - 常见路径**不存在二次顶点拷贝**：`refreshDrawBatch`（`6333-6371`）只更新 state/vertexCount，不拷顶点；`batch.vertices` 仅在 sprite 显示源（`6083-6088`）和延迟拷贝（`6106-6110`）特殊分支填充。`buildDrawBatch`（`7199` 起）是 CPU backend 等其他路径使用的独立 helper，不在本 run 提交链上。
+- flush 触发点：状态/几何类型变化（`7109-7113`）、满 512（`7128-7129`）、`flushDeferredOrdered`（`7193-7197`）。
+
+### 4.3 `g_gqBuild/g_gqSubmit/g_gqDraws` 原子开销
+
+- `g_gqBuild`：`6077` 取 TSC、`6091-6092` 累加，但 `lean=isGsLeanEnabled()` 默认 **true**（`2134-2147`，`PS2X_GS_LEAN` 未设即开），此时 `gqT0=0` 且**跳过累加**，所以日志 `build_ms=0` 是预期，不是漏计。
+- `g_gqSubmit`/`g_gqDraws`：`7154-7155`，**每个 run flush 一次**（不是每图元），各一次 `__rdtsc` + relaxed `fetch_add`。相对 `m_backend->SubmitRun`（`7153`，主导耗时）可忽略。
+- 若未来要进一步降频，可在 run 内用局部变量累计、每 N 个 run 或 flush 时批量 `fetch_add`；但会增加提前 return/异常路径丢计数的风险，当前无证据表明值得做。**仅候选，不改。**
+
+### 4.4 主导耗时归属
+
+`submit_ms=24095`（diag2 首行为生命周期值，修复后为窗口增量）测量的是 `m_backend->SubmitRun`（`7153`），即 DX11/VK backend 的逐图元提交与内部 bbox flush，属 B1 战区（`ps2_dx11_gs_backend.cpp`，本轮未触碰）。B4 在前端没有可确定的低风险收益点。
+
+---
+
+## 5. VIF1 异步 worker 等待/唤醒审计（`ps2_memory.cpp`，未改行为）
+
+- **worker 等待**：`cvWork.wait`（`981`）带谓词 `!q.empty() || ...`，返回后测 idle（`980-984`）。无自旋。
+- **EE fence 等待**：`cvIdle.wait`（`1433`）在 `st.m` 下检查 `q.empty() && !busy && copierQ.empty() && !copierBusy`；worker 在 job 结束、`busy=false` 后于同一把锁内 `notify_all`（`1066`、`1069`）。谓词在锁内复查，**无丢失唤醒**；EE 先读 `pending`（`1428`）再上锁的竞态也由谓词兜底（若 worker 已完成，wait 立即返回）。
+- **`waitDma1CopyDone`**（`808-830`）：先做最多 64 次 `_mm_pause` 有界自旋，再 `cvCopy.wait`；仅在 `dma1CopierEnabled()`（`713-717`，需 `PS2X_DMA1_COPIER=1`，**默认关**）时生效。默认配置下不存在该自旋。
+- **copierQ/copierBusy 是否多余 fence**：fence 谓词包含它们是为了在可选 DMA1 copier 模式下保证「EE 写寄存器前，拷贝链已发布到 IO 寄存器」（`syncDma1PublishedToIoRegs`，`820` 附近）。默认关闭时无影响；在开启时删除该条件可能破坏 DMA1 拷贝顺序，**无正确性测试前不建议改**。
+- **`ps2xMq` 队列锁**：`ps2xMqPush/Pop/Front/Clear` 均为短临界区、无嵌套锁、无锁内回调，粒度合理，未改。
+- **结论**：未发现默认开启的确定忙等自旋；按任务要求「不确定则只写审计结论+候选清单」，本轮**不新增 `SwitchToThread`/改 wait 语义**（在无实测自旋证据时改调度可能增加唤醒延迟）。
+  - 候选（需实测后再做，且仅 copier 模式）：若 profiler 证明 `waitDma1CopyDone` 的 64 次 pause 在某机型上耗时显著，可把自旋次数下调或直接走 cv，并加 `PS2X_DMA1_SPIN=0` 开关。
+
+---
+
+## 6. `[prof]` 口径与日志默认策略
+
+- `[prof]` 行打印于 `ps2_runtime.cpp:10744-10754`（B2 专属，未改）：
+  - `prims=` 来自 `g_profPrims`，`pixels=` 来自 `g_profPixels`。
+  - 二者**只在 CPU 光栅后端** `gs_cpu_backend.cpp` 累加（定义 `47-48`；图元累加如 `937`，像素累加如 `1984`）。DX11 后端（`ps2_dx11_gs_backend.cpp`）不递增。
+  - 因此 DX11 运行时 `prims=21..66` 是**CPU 回退图元数**（对应 `[dx11] cpuPrims=2840` 量级），不是总提交图元；总图元应看 `[gsq2] draws`（diag2 生命周期 432980，修复后为窗口增量）。`pixels=0` 表示「DX11 路径未统计像素」，**不代表没有渲染像素**，当前标签有误导性。
+- 日志默认策略：本轮新增的唯一运行期动作是首次 fence 的一次性基线初始化（无字符串格式化、无文件 I/O）；窗口打印频率不变（每 4096 次 fence 调用且 `ms>=1000`）。未在逐图元路径新增任何日志。
+
+---
+
+## 7. 需总控批准的跨边界改动（本轮未自行修改）
+
+### 7.1 `[prof]` 标签澄清（B2 文件 + B1 计数器）
+
+- 文件：`PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp`，约 `10744-10754`（`[prof]` 打印）。
+- 原因：DX11 下 `prims/pixels` 仅 CPU 回退口径，标签误导。为不破坏现有 `grep prims=` 解析，建议**追加**而非改名：
+
+```cpp
+// 建议补丁（仅示意，未应用；行号以总控当前工作区为准）
+ps2xSafeLog("[prof] fps=%.1f ee_ms=%.0f gs_ms=%.0f prims=%llu pixels=%llu"
+             " cpuPrims=%llu cpuPixels=%llu\n",
+             fps, eeMs, gsMs,
+             (unsigned long long)g_profPrims.load(),
+             (unsigned long long)g_profPixels.load(),
+             (unsigned long long)g_profPrims.load(),   // 与 prims 同源，显式标注 CPU
+             (unsigned long long)g_profPixels.load());
+```
+
+  更彻底的方案是在 DX11 后端（B1）新增 `g_dx11Prims/g_dx11Pixels`（像素需后端在 draw 时统计，成本较高，可选），由 `[prof]` 一并打印。**B4 不越界改 B1/B2 文件。**
+
+### 7.2 可选：copier 自旋开关（B3/总控）
+
+- 文件：`ps2_memory.cpp` 的 `waitDma1CopyDone`（`808-830`，本文件在 B4 可写范围内，但因属可选 DMA1 路径且无实测自旋证据，本轮未改）。若总控实测该路径有忙等，可加 `PS2X_DMA1_SPIN` 开关下调 `_mm_pause` 次数。
+
+---
+
+## 8. 总控验收清单（实跑由总控串行调度，B4 不启动游戏）
+
+1. **编译**：`cmake --build build --target ps2EntryRunner`（总控执行）应通过；B4 单 TU 已 exit=0（`_diag\r7_b4_v1_compile.log`）。
+2. **运行**：按 capture 脚本（`PS2X_VIF1_ASYNC=1`，默认不开 DMA1 copier）跑约 90s，收集 stderr 到新日志。
+3. **首个 `[wait]` 窗口**（修复后）：
+   - `vif1_fence ≤ window_ms`（允许 TSC/时钟少量误差，建议 <5%）；
+   - `vif1_worker_busy + vif1_worker_idle ≈ window_ms`（建议误差 <5%，饱和时 idle 应很小）；
+   - `n` 为该窗口实际等待次数（稳态约十几量级，不再是生命周期 24/42）；
+   - `[gsq] gs_busy+gs_idle ≈ window_ms`；`[gsq2] draws` 为单窗口增量（不再首行就是 432980 这类生命周期大数）；`[fsite] waits` 为单窗口值。
+4. **后续窗口**：关系保持（busy+idle≈window、fence≈busy≈backpressure 的嵌套关系），与 `run_opt_after2` 稳态行一致。
+5. **无行为回归**：`fps`、`ee_ms`、`vsyncTick`、`kicks`、画面与操作应与修复前同档（本次只改统计基线；若 fps 波动属噪声或其他战区改动）。
+6. **日志完整性**：每个 `[wait]` 后应紧跟 `[gsq]`、`[gsq2]`、`[fsite]`（fsite 可能因无等待点而缺行，属正常）；若整份日志无 `[wait]`，说明未达成 4096 次 fence checkpoint（与 `run_opt_diag_err.log` 相同，非截断）。
+7. **回退演练（可选）**：按 §3.3 还原 hunk 后，首行应恢复「生命周期混入」的旧表现，证明开关/回退路径有效。
+
+---
+
+## 9. 未验证项 / 诚实声明
+
+- **未实跑游戏**（任务禁止 B4 启动 `ps2EntryRunner.exe`/capture）；修复正确性由源码逐行推导 + 多份历史日志交叉验证 + 单 TU 编译保证，运行期数值关系待总控实跑确认。
+- 首个窗口排除的「首次 fence 之前启动累计」精确毫秒数未单独打点；约 22s 是由 `40208-17854` 推断的上界（worker 可能晚于进程启动）。
+- 「单 EE 线程」结论基于当前源码与 fnreplay 测试路径；若未来启用多宿主 EE 线程，`[0]/[5]` 可能跨线程求和，需重新评估。
+- `[prof] pixels=0` 的 DX11 像素统计未实现（跨 B1/B2 边界，见 §7.1）；本轮仅澄清口径。
+- GS 前端顶点拷贝/原子降频仅给候选，未改代码（无确定可测收益，避免为交差乱改）。
+- `gs_frontend.cpp` 工作区 diff 中前几轮的 80 行改动非本轮产生；本轮对该文件**零编辑**。
+- 未执行任何 `git checkout/reset/clean/restore`，未写 `build/`、`build_clang/`。
+
+===== END FILE =====
+===== FILE: r7_b5_report.md | Size=27175 | Hash=FFF74AF3B709 =====
+# 第 7 轮蜂群优化 · B5 报告（全仓静态缺陷扫描 / 平台 / 呈现 / 基线脚本 / 诊断税 / 线程）
+
+- 执行者：B5（Builder-5）
+- 时间：2026-12-17
+- 工程根：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp`（`PS2Recomp\` 为子模块）
+- 纪律：未运行 `cmake --build`、未写 `build\`/`build_clang\`、未启动 `ps2EntryRunner.exe`、未执行 `capture_game.ps1`/`r7_ab_run.ps1` 实跑；仅做 ParseFile 语法校验、`-DryRun` 预检与单 TU 编译。未做任何 git 操作。
+
+---
+
+## 0. 结论摘要
+
+1. **新增标准 A/B 基线脚本** `_diag/r7_ab_run.ps1`：进程互斥检查（绝不杀别人的进程）、与 `capture_game.ps1` 一致的 DX11 基线环境、`-EnvOverride` 后置覆盖、stdout/stderr 重定向、仅 Stop 自己启动的 PID、`summary.json`（含 env/时间/退出码/日志字节数/exe SHA256）。ParseFile **0 错误**，`-DryRun` 预检通过（exe/elf/iso/vk ICD 均存在）。
+2. **边界内修复 2 处，均单 TU 编译 exit=0**：
+   - `ps2xRuntime/src/main.cpp:205-235`：`getExecutablePath` 原来无条件取 `argv[1]`，`--iso x.iso` 形式会把 `"--iso"` 当 ELF 路径；改为跳过选项及 `--iso` 的值，取第一个位置参数。标准脚本位置参数调用行为不变。
+   - `ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp`：新增**默认关闭**的 `PS2X_DX11_SKIP_VK=1` 开关（要求 `PS2X_DX11=1` 且 `PS2X_GS_DX11=1`），跳过 lavapipe/Vulkan 实例与设备初始化；`ps2xSdlActive()`、上传快路径、present 失败回退、shutdown 均已配套。默认（不设变量）行为与现状逐字节一致。
+3. **SPU2 只读审计（`ps2xIOP/src/spu2/spu2_state.cpp`、`spu2_mixer.cpp`）未发现确定 bug，未改动**；上一轮 AutoDMA 批量/缓冲复用逻辑正确（见 §4）。
+4. **诊断税**：`ps2xSafeLog`（`ps2_runtime.cpp:1430-1448`）默认走 256KB 全缓冲 + 100ms 后台 flush，**不是每行 fflush**；热路径日志（`[prof]`/`[fps]`/`[fxc]` 约 1Hz，`[wait]`/`[gsq2]` 按窗口聚合，DX11 GS 后端均为前 3 次+每 300 次节流/一次性闩锁）。唯一结构性税是**入口无条件 `vsnprintf` 4096 字节 + 互斥锁**，且无全局/标签级别门。该函数在 B2 边界，**只给补丁建议，未改**（§5）。
+5. **线程/优先级**：进程/线程提权与 EcoQoS 关闭全部由 `PS2X_SCHED=1` 显式开启，**默认关**（`ps2_runtime.cpp:9216-9240`、`ps2_memory.cpp:961-964`、`ps2_gif_arbiter.cpp:302-305`，实现 `probe_prof.cpp:1009-1032`）。无帧时主循环已 `sleep 900us`（`ps2_runtime.cpp:10756-10766`，`PS2X_IDLE_SPIN=1` 可恢复忙等），输入轮询已限频 4ms（`ps2_runtime.cpp:10743-10749`）。**未新增线程、未改亲和性**（亲和性实验开关属 B4/B2 边界，未做）。
+6. **未做全链接/实跑验证**；并发 swarm 期间 `ps2_runtime.cpp` 等文件行号可能被其他 builder 移动，引用以函数名+当前行号为准。
+
+---
+
+## 1. 扫描范围、方法与文件数
+
+- 目录：
+  - `PS2Recomp/ps2xRuntime/src`：**89 个 .cpp + 54 个 .h/.hpp**
+  - `PS2Recomp/ps2xIOP/src`：**26 个 .cpp + 25 个 .h/.hpp**
+  - 合计 **115 .cpp / 79 头文件（194 个文件）**；另参考 `PS2Recomp/ps2xRuntime/CMakeLists.txt`、`build/compile_commands.json`（401 条）。
+- 方法：Grep（ripgrep）模式扫描 + `_diag/r7_b5_scan.ps1` 计数；对命中点逐个 Read 核实上下文，避免把“有界固定串拷贝/静态缓存 getenv”误报为缺陷。
+- 模式计数（runtime / IOP，含头文件；`r7_b5_scan.ps1` 输出）：
+
+| 模式 | runtime | IOP |
+|---|---:|---:|
+| `getenv(` | 543 | 3 |
+| `fopen(` | 61 | 0 |
+| `std::mutex/lock_guard/unique_lock` | 1757 | 100 |
+| `ps2xSafeLog(` | 863 | 4 |
+| `strcpy/strcat/sprintf(` | 15 | 0 |
+| `memcpy(` | 2380 | 42 |
+| `new ` | 43 | 0 |
+| `delete ` | 3 | 1 |
+| `HRESULT x =` | 9 | 0 |
+| `GetDeviceRemovedReason` | 2 | 0 |
+
+> 说明：543 次 `getenv` 绝大多数是 `static const bool s_xxx = []{ getenv(...) }()` 形式的**一次性缓存**（如 `ps2_sdl_platform.cpp:286-290`、`ps2_runtime.cpp:10756`），不是每帧读取。真正每帧 `getenv` 的点需逐文件确认；本次在 B5 边界文件内未发现热路径裸 `getenv`（SDL/DX11 均为静态缓存）。
+
+---
+
+## 2. 问题分级清单
+
+### 高（可确定的内存破坏/崩溃）
+- **本次扫描未发现边界内可确定的高危缺陷。** 所有 `strcpy/strcat` 命中均为有界固定缓冲或 guest 内存模拟（见下）。
+
+### 中
+
+| 编号 | 位置 | 触发条件 | 后果 | 处置 |
+|---|---|---|---|---|
+| M1 | `ps2xRuntime/src/main.cpp:205-235`（原 L217-224） | 以选项开头启动，如 `ps2EntryRunner.exe --iso game.iso`（无位置 ELF 参数） | `getExecutablePath` 把 `"--iso"` 当 ELF 路径，文件不存在；`PS2X_DEFAULT_BOOT_ELF` 回退不可达。标准脚本因位置参数 `SCAJ_201.44` 不触发 | **已修**（§3.1） |
+| M2 | `ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp:1744`（建窗带 `SDL_WINDOW_VULKAN`）、`:1807`（无条件 `InitVulkan`） | `PS2X_DX11=1 PS2X_GS_DX11=1` 且无 Vulkan 驱动（HD4400 走 lavapipe） | 仍创建 Vulkan instance/device/swapchain/命令池/信号量及 lavapipe 软件渲染线程与内存；DX11 present 成功时这些对象仅用于失败回退/RD/FSR。属“白吃”，但**当前是可用路径**，不能默认删 | **已加默认关闭开关** `PS2X_DX11_SKIP_VK=1`（§3.2），默认行为不变 |
+| M3 | `ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp:327`（guest `strcpy`）、`:448`（guest `strcat`） | guest 字符串在 2MB RDram 内无 NUL 终止，或目标缓冲不足 | `::strcpy/strcat` 按 NUL 写穿 guest RAM 分配边界（host 侧无长度参数）。`strncpy/strncat` 有长度参数，不受影响 | **跨边界未改**（Kernel/Stubs 非 B5 可写目录）。建议 owner 用 `strnlen`/`memchr` 限定到 RAM 区间，或在 `getMemPtr` 侧保证映射长度；需总控批准（§6.2） |
+
+### 低 / 信息
+
+| 编号 | 位置 | 结论 |
+|---|---|---|
+| L1 | `ps2_dx11_present.cpp:693-703`（`vsCb->Map`） | Map 失败被静默忽略，但旧常量缓冲仍绑定、后续 Draw 安全；非缺陷。若要可观测，可加“前 3 次+每 300 次”节流日志（B5 未加，避免新增日志行）。 |
+| L2 | `ps2_runtime.cpp:1430-1448` | `ps2xSafeLog` 入口先 `vsnprintf` 再判 `len>0`，无级别/标签门；高频调用点即使最终不写文件也付格式化+锁成本。当前热路径调用均已节流，故实际税低。**B2 边界，补丁建议见 §5**。 |
+| L3 | `ps2_runtime.cpp:1421-1427` | 日志后台线程每 100ms 唤醒并 `ps2xFlushLog`（锁+fflush）。2C4T 上属可忽略的周期唤醒；`PS2X_LOG_SYNC=1` 时不启动该线程（`:1417`）。无需改。 |
+| L4 | `probe_prof.cpp:1009-1032` + 调用点 `ps2_runtime.cpp:9216-9240`、`ps2_memory.cpp:961-964`、`ps2_gif_arbiter.cpp:302-305` | 进程 `ABOVE_NORMAL`、线程 `ABOVE_NORMAL`、关闭 EcoQoS、`timeBeginPeriod(1)` 全部由 `PS2X_SCHED=1` 开启，**默认关**。B5 不建议在 2C4T 上默认开（提权可能与 EE/GS 工作线程争抢 SMT）；维持现状。 |
+| L5 | `gs_cpu_backend.cpp:1638-1648` | `char texBuf[32]`，`snprintf` 有界，另一分支 `strcpy(texBuf,"none")`（5 字节）安全。**非缺陷，未改**（gs 目录 B1/B4 专属）。 |
+| L6 | `probe_ae.cpp:5789-5821` | 每段 `char b[32]` 由 `snprintf` 写入（最长约 11 字节），16 段拼接进 `char hex48/hex4c/buf[512]`（≤约 176 字节），无溢出。**非缺陷，未改**。 |
+| L7 | `ps2_sdl_platform.cpp` 全文件 | 每帧 CPU 拷贝仅在非 DX11 快路径（`EnsureStagingBuffer`+`memcpy`，`:2663-2672`，长度 `frameW*4*frameH` 且先校验 `<=cpuFrame.size()`）；DX11 激活时 `skipStagingCopy=true`（`:2474-2475`）。事件轮询已限频，无忙等。 |
+| L8 | `ps2_dx11_present.cpp:269`、`:717` | `PS2X_DX11_PRESENT_INTERVAL` 默认 1（VSync），`Present(interval,0)`；设备移除有 `GetDeviceRemovedReason` 检测（`:101-107`）与一次性闩锁（`:190`），创建/Resize 均检查 HRESULT。未发现空转 Present：无新帧时由上层 250ms 重呈现节流（`ps2_runtime.cpp:9701-9709`），不是每循环 Present。 |
+
+---
+
+## 3. 已修项（边界内，含证据 / 回退 / 编译）
+
+### 3.1 M1：main.cpp 选项首参误判
+
+- 文件：`PS2Recomp/ps2xRuntime/src/main.cpp`
+- 行号：`getExecutablePath` 内 **L205-235**（注释 L208-213，`--iso` 消费 L219-222，选项跳过 L223-225）。
+- 触发：`argv[1]` 以 `-` 开头（典型 `--iso <path>` 且未给位置 ELF）。旧代码直接 `return path(argv[1])`，尝试加载名为 `--iso` 的文件，`PS2X_DEFAULT_BOOT_ELF` 回退不可达。
+- 修复：从 `argv[1]` 起扫描，`--iso` 跳过其值，其余 `-` 开头选项跳过，返回第一个位置参数；无位置参数时维持原默认 boot ELF 逻辑。
+- 兼容性：标准启动 `ps2EntryRunner.exe SCAJ_201.44`（位置参数、不以 `-` 开头）走同一返回分支，行为不变；`--iso` 解析主循环（`main.cpp:320` 起）未改动。
+- 回退：还原该函数为“`argc>=2 && argv[1]` 直接返回”即可（git 工作区有大量未提交改动，**禁止 checkout/reset**，手工反向编辑）。
+- 编译：unity 批量 TU（`unity_0_cxx.cxx` 同时包含 `runner/register_functions.cpp` 与 `src/main.cpp`），禁用 PCH 后单编 **exit=0**。
+  - 日志：`_diag/r7_b5_main_compile.log`（成功时仅回显源文件名）
+  - 目标：`_diag/r7_b5_main.obj`（3,850,106 字节）、`r7_b5_main.pdb`
+  - 说明：直接用 `r7_compile_tu.ps1` 编 unity 会因 `/Fd` 重定向与 PCH 冲突报 C2859；B5 用专用脚本 `_diag/r7_b5_compile_nopch.ps1`（加 `/Y-`）解决，未改总控的 `r7_compile_tu.ps1`。
+
+### 3.2 M2：可选跳过 Vulkan/lavapipe 初始化（默认关闭）
+
+- 文件：`PS2Recomp/ps2xRuntime/src/lib/platform/ps2_sdl_platform.cpp`
+- 改动点（当前行号）：
+  1. 结构体字段 `bool vkSkipped = false;` —— **L123**；`reset()` 清零 —— **L208**。
+  2. 环境判定 `sdlVulkanInitSkipped()`（静态缓存，要求 `PS2X_DX11=1`、`PS2X_GS_DX11=1`、`PS2X_DX11_SKIP_VK=1`）—— **L288-305**（`getenv` 在 L297）。
+  3. `ps2xSdlInit`：建窗（`SDL_WINDOW_VULKAN`，L1744）后，跳过分支置位并打印一次 —— **L1792-1803**；否则原 `InitVulkan` 失败即 shutdown+return false 的逻辑保留 —— **L1804-1813**（`InitVulkan` 调用 L1807）。
+  4. `ps2xSdlActive()`：窗口存在且（有 VK 设备 **或** `vkSkipped`）—— **L1838-1844**。保证音频/手柄/事件循环在跳过模式下仍被上层视为 active（SDL 音频流独立于 Vulkan，`SDL_OpenAudioDeviceStream` 在 L3391）。
+  5. `ps2xSdlUploadFrame`：`!skipStagingCopy && !g_sdl.vkSkipped` 才建 staging —— **L2474-2475**。
+  6. `ps2xSdlPresent`：DX11 未呈现且 `vkSkipped` 时，节流（前 3 次+每 300 次）记录并直接 return，**不触碰 null VK 设备**；该早退位于原“Vulkan fallback”日志之前，避免误导 —— **L2623-2657**。
+  7. `ps2xSdlShutdown` 尾部清 `vkSkipped`，便于后续重新 init —— **L3246**；VK 资源销毁本就有 null 判空（L3106、L3143、L3149），无需改。
+- 触发/收益：仅当显式设置 `PS2X_DX11_SKIP_VK=1` 且 DX11 双开关打开时生效；省掉 lavapipe 软件设备/交换链/命令池及相关后台线程与内存（具体 MB/线程数需总控实跑对比，B5 未实跑）。
+- 代价/限制（必须告知总控）：跳过模式下 **Vulkan 失败回退、RD 视图（`PS2X_SDL_RD=1`）、FSR、ImGui Vulkan 后端不可用**；标准基线 `PS2X_SDL_RD=0`、未开 FSR/调试 UI，故不受影响。若 DX11 present 持续失败，帧被丢弃并按节流日志输出，不会崩溃。
+- 默认策略：不设 `PS2X_DX11_SKIP_VK` 或设为 `0` → 完全走原路径，**现有可用行为不变**。
+- 回退：删除上述 7 处或把 `sdlVulkanInitSkipped()` 改为恒 `false`（环境变量即失效）。
+- 编译：`ps2_sdl_platform.cpp` 单 TU **exit=0**（改动后二次编译确认）。
+  - 日志：`_diag/r7_b5_sdl2_compile.log`；obj `_diag/r7_b5_sdl2.obj`（4,844,098 字节）。
+  - 首次编译产物 `r7_b5_sdl.obj`/`r7_b5_sdl_compile.log` 同样 exit=0。
+
+### 3.3 未改动但已验证的边界文件
+
+- `ps2_dx11_present.cpp`：未改（无确定 bug；见 L1/L8）。
+- `ps2xIOP/src/spu2/spu2_state.cpp`、`spu2_mixer.cpp`：未改（见 §4）。
+- `capture_game.ps1`：未改（保持原参数/默认值/输出文件名；其默认 Root 仍是旧 chat 路径，总控实跑需显式 `-Root C:\Users\nb\Desktop\zhz3`，新脚本已把默认 Root 改为当前路径）。
+
+---
+
+## 4. SPU2 只读审计结论（不重复上一轮）
+
+- `spu2_state.cpp`
+  - `writeRam`（约 L83-95）：`dst+chunk-1` 为 uint32，PS2 RAM 2MB 内无溢出；`m_writtenBlocks` 位图按 `(dst>>4)>>6` 索引，容量与 `kRamSize/16/64` 匹配（头文件定义，未改）。
+  - `readAutoDmaFrames` 批量路径（约 L460-494）：`totalBytes=frameCount*4`，`ringSize` 为 4 对齐，起始读指针 4 对齐，跨环回绕与原逐帧逻辑等价；`frameCount` 来自 IOP 侧且有上限，`vector` 扩容在 `spu2_mixer.cpp:424` 以 `frameCount*2` 计算。
+  - `setEffectAttr`（约 L353）等日志为低频 guest 寄存器写入，非热路径。
+- `spu2_mixer.cpp`
+  - 混响 `EffectSizes/EffectParams` 索引：mode 在 L565 被掩码到 0..9，`EffectSizes[10]`、`EffectParams[160]`（10×16）均不越界；`mode_data` 拷贝 64 字节与 32 个 uint16 匹配（L104）。
+  - 混响读写 lambda 均按 `% size` 回绕（L113-116 等），无越界。
+  - 语音插值/`advanceBlock`（L500-560）：`sampleIdx>=28` 才推进，`decoded[0..27]` 访问安全；块结束 `continue` 不越界。
+  - `mixBlock` 快照在锁内（L388-389），`pendingReset` 先清后 reset；`g_peakAccum` CAS 循环（L701-705）正确。
+  - AutoDMA 批量/缓冲复用（上一轮改动）未见回归：`s_autoDmaScratch[ci]` 按 `frameCount*2` resize，使用处 L596-600 有 `hasAutoDma[ci]` 守卫。
+- 结论：**无确定 bug，不修改**（遵守“不要重复改同一处”）。
+
+---
+
+## 5. 诊断税审计与 B2 补丁建议（ps2_runtime.cpp，未改）
+
+### 5.1 现状（证据）
+
+- `ps2xSafeLog`：`ps2_runtime.cpp:1430-1448`。
+  - 每次调用先 `initStderrRedirection()`（内部 `std::call_once`，仍有一次原子加载/函数调用），再 `vsnprintf(buf,4096,...)`（L1433-1436），`len>0` 才加锁 `fwrite`（L1438-1444）；**仅当 `PS2X_LOG_SYNC=1` 时每行 `fflush`**（L1445-1446）。
+  - 默认 `s_logSync=false`（L1409、L1415-1416），目标流 256KB 全缓冲（L1418-1419），后台线程每 100ms flush（L1421-1427），退出/崩溃 `atexit` flush（L1420）。
+- 日志频率实测（`_diag/run_opt_diag2_err.log`，1012 行 / 约 18s 窗口，`[wait] window_ms=17854`）：`[prof]` 52、`[fps]` 52、`[fxc]` 50（约 1Hz）；`[wait]` 1、`[gsq2]` 1、`[dx11]` 7、`[stall:diag]` 6、`[guest-fallback-interp]` 37；其余为 IOP 文件/SIF 事件日志（CID1/dvd/sg2pkt/mq 等，事件驱动非每帧）。**未见每图元/每帧同步写文件**。
+- DX11 GS 后端（`gs/ps2_dx11_gs_backend.cpp`，B1/B4 边界）日志均为一次性闩锁或“前 3 次+每 300 次”节流（如 L1627-1630、L1796-1799、L1826-1829、L1885-1886），测试注入日志由 `PS2X_GS_FAIL_TEST` 显式开启（L1089、L1109）。
+- `[prof] present_ms` 语义澄清（总控/AGX 曾误读为单次 Present 29.64ms）：它是**一个统计窗口内所有呈现段墙钟时间的累加值**——`s_profPresentUs` 在帧尾累加（`ps2_runtime.cpp:10737`，起点 `presT0` 见 L9767），每秒换算并打印（L10817-10828）。3-4 FPS 下 29.64ms 是该秒内数帧的合计，不是单次 `Present` 耗时；单次 Present 的细分在 `[ft]`/`[pace]`/`[cadence]` 探针里（`ft3Record` L10677/L10701）。
+
+### 5.2 建议补丁（需 B2 批准；B5 未改、未编译）
+
+目标：在**默认完全保留现有日志**的前提下，给 `ps2xSafeLog` 增加一个总开关与标签黑名单，使热路径可在不重新编译的情况下静默。文件：`PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp`，函数 `ps2xSafeLog`（L1430）。需确认该 TU 已包含 `<cstring>`/`<string>`（当前已用 `std::string`，应已包含）。
+
+```cpp
+void ps2xSafeLog(const char *fmt, ...)
+{
+    initStderrRedirection();
+
+    // ==== B5 PROPOSAL (needs B2 approval; not applied) ====
+    // Default behavior unchanged: PS2X_LOG_DISABLE unset/0 and no deny list.
+    static const bool s_logMasterOff = []() {
+        const char *e = std::getenv("PS2X_LOG_DISABLE");
+        return e && e[0] == '1';
+    }();
+    if (s_logMasterOff)
+        return;
+
+    // Comma-separated exact [tag] deny list, e.g. PS2X_LOG_DENY_TAGS="wait,gsq2,stall:diag".
+    static const std::string s_logDenyTags = []() {
+        const char *e = std::getenv("PS2X_LOG_DENY_TAGS");
+        return e ? std::string(e) : std::string();
+    }();
+    if (!s_logDenyTags.empty() && fmt && fmt[0] == '[')
+    {
+        const char *close = std::strchr(fmt + 1, ']');
+        if (close)
+        {
+            const std::string tag(fmt + 1, static_cast<size_t>(close - (fmt + 1)));
+            size_t start = 0;
+            while (start <= s_logDenyTags.size())
+            {
+                size_t comma = s_logDenyTags.find(',', start);
+                std::string tok = s_logDenyTags.substr(
+                    start, comma == std::string::npos ? std::string::npos : comma - start);
+                // trim leading/trailing spaces
+                size_t b = tok.find_first_not_of(" \t");
+                size_t e2 = tok.find_last_not_of(" \t");
+                if (b != std::string::npos)
+                    tok = tok.substr(b, e2 - b + 1);
+                if (tok == tag)
+                    return;
+                if (comma == std::string::npos)
+                    break;
+                start = comma + 1;
+            }
+        }
+    }
+    // ==== END B5 PROPOSAL ====
+
+    char buf[4096];
+    va_list args;
+    va_start(args, fmt);
+    int len = std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    if (len > 0)
+    {
+        size_t writeLen = (len < static_cast<int>(sizeof(buf))) ? static_cast<size_t>(len) : (sizeof(buf) - 1);
+        std::lock_guard<std::mutex> lock(s_logMutex);
+        FILE *target = s_realStderrFile ? s_realStderrFile : stderr;
+        ps2xLogSetup(target);
+        std::fwrite(buf, 1, writeLen, target);
+        if (s_logSync)
+            std::fflush(target);
+    }
+}
+```
+
+- 默认策略：不设 `PS2X_LOG_DISABLE`/`PS2X_LOG_DENY_TAGS` 时所有日志照常（与当前一致）。
+- 总控开启方式：`PS2X_LOG_DISABLE=1` 全静默（崩溃/退出 flush 仍在）；或 `PS2X_LOG_DENY_TAGS="wait,gsq2,guest-fallback-interp"` 按标签静默。
+- 风险：标签解析只匹配 `fmt` 前缀 `[tag]`，与现有日志格式一致；`fmt` 为 NULL 或无 `]` 时不拦截。补丁未经编译（B2 边界），合入前需 B2 单 TU 编译。
+
+> 另：IOP 侧 CID1/dvd/sg2pkt/mq 等事件日志（`ps2xIOP/src`，非 spu2 目录）在本次日志中占比最高（约 400/1012 行），但均为 IOP 事件驱动、非每帧；若总控需要进一步降税，需由 IOP owner 在对应模块加同样的环境门（B5 无写权限）。
+
+---
+
+## 6. 线程 / 2C4T 审计与跨边界事项
+
+### 6.1 现状（无需改动）
+
+- 优先级/电源：`PS2X_SCHED=1` 才把进程设为 `ABOVE_NORMAL_PRIORITY_CLASS` 并关 EcoQoS（`ps2_runtime.cpp:9216-9224`），游戏线程 `THREAD_PRIORITY_ABOVE_NORMAL`（`ps2_runtime.cpp:9237-9240`）；`ps2_memory.cpp:961-964`、`ps2_gif_arbiter.cpp:302-305` 为同一开关下的工作线程提权。实现见 `probe_prof.cpp:1009-1032`（无 REALTIME/HIGHEST、无亲和性改动）。
+- 空闲等待：无新帧时主循环 `sleep_for(900us)`（`ps2_runtime.cpp:10759-10766`），`PS2X_IDLE_SPIN=1` 恢复 `yield()` 忙等；SDL 输入轮询默认 4ms 限频（`ps2_runtime.cpp:10743-10749`），非 SDL 模式另有 `PS2X_IDLE_POLL_MS`。
+- 后台线程：SDL 音频回调线程、日志 100ms flush 线程、probe 采样线程（`probe_prof.cpp:996-997`，仅 `PS2X_PROBE` 类开关）、VIF1/GS 异步工作线程（B3/B4 边界）。B5 **未新增任何线程**。
+- 自旋：`ps2_memory.cpp:825` 的 `_mm_pause()` 与 VIF1 fence 自旋属 B4/B3 边界，B5 未改；在 2C4T 上是否把纯自旋改为“自旋 N 次后 `SwitchToThread`/短 sleep”需 B3/B4 结合 `[wait] vif1_fence` 数据决策，B5 不越界。
+- 亲和性：未做任何改动；若总控要实验“EE 线程绑核”，建议作为**默认关闭**的新环境开关由 B2/B4 实现，B5 不提供半成品。
+
+### 6.2 需总控批准的跨边界补丁
+
+1. **M3（LibC guest 字符串越界写）**：文件 `PS2Recomp/ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp:317-340`（strcpy）、`:438-460`（strcat）。建议 owner 改为基于 guest RAM 区间的有界拷贝（先 `strnlen(hostSrc, ramSize-destOffset)`，目标剩余空间不足时截断并告警），或在 `getMemPtr` 层保证可写长度。B5 未改（Kernel/Stubs 不在可写清单）。
+2. **§5.2 日志门补丁**：`ps2_runtime.cpp:1430`（B2 边界），完整补丁见上，需 B2 编译验证。
+3. VIF1/GS 自旋与 `[wait]`/`[gsq2]` 降频：分别属 B3/B4/B1 边界，B5 仅提供频率实测（§5.1），不提供未经验证的补丁。
+
+---
+
+## 7. A/B 基线脚本 `_diag/r7_ab_run.ps1`
+
+### 7.1 行为与参数
+
+- 参数：`-Root`（默认 `C:\Users\nb\Desktop\zhz3`）、`-Seconds`（默认 90）、`-Tag`（**必填**，正则 `^[A-Za-z0-9_.-]+$`）、`-EnvOverride`（hashtable，默认环境设置后覆盖；值为 `$null` 表示删除该变量）、`-NoStop`、`-IntervalSeconds`（默认 5）、`-DryRun`。
+- 启动前：`Get-Process ps2EntryRunner` 若已存在则**报错退出且不杀任何进程**；校验 exe/ELF 存在。
+- 基线环境（与 `capture_game.ps1` 一致）：`PS2X_FRONTEND=sdl`、`PS2X_GS_DX11=1`、`PS2X_DX11=1`、`PS2X_GS_ASYNC=1`、`PS2X_VIF1_ASYNC=1`、`PS2X_EEDC=1`、`PS2X_SDL_RD=0`、`PS2X_ISO=C:\Users\nb\Desktop\Zhuo Hou La 3 (Asia).iso`、`PS2X_DEFAULT_BOOT_ELF=<Root>\ApeEscape3_Recomp\SCAJ_201.44`、`VK_ICD_FILENAMES=C:\Tools\mesa\x64\lvp_icd.x86_64.json`，并把 `C:\Tools\vulkan-sdk\Bin` 前置到 PATH（存在时）。随后应用 `-EnvOverride`。
+- 启动：`Start-Process` 重定向到 `_diag\r7_<Tag>_out.log` / `r7_<Tag>_err.log`，工作目录为 `ApeEscape3_Recomp`，参数 `SCAJ_201.44`。
+- 停止：到时仅对**自己启动的 PID** `Stop-Process -Force`，`WaitForExit(5000)`，必要时 `taskkill /PID <pid> /T /F` 兜底；`-NoStop` 时不停止（summary 标注，需总控手动清理）。
+- 输出：`_diag\r7_<Tag>_summary.json`，字段含 `Tag/DryRun/Pid/Exe/ExeTimestampUtc/ExeSha256/WorkingDirectory/Elf/StartedAt/EndedAt/DurationMs/RequestedSeconds/ExitCode/NaturalExit/StoppedByScript/NoStop/OutLog/ErrLog/OutBytes/ErrBytes/BaselineEnv/EnvOverride/OverrideRemoved/EffectiveEnv`。
+- 截图：**有意不实现**。`capture_game.ps1` 已拥有窗口截图 C# 类型与周期 PNG；两个脚本同时跑会启动第二个游戏进程（禁止）。需要截图时由总控串行调用 `capture_game.ps1`（注意显式 `-Root C:\Users\nb\Desktop\zhz3`）。
+
+### 7.2 校验证据
+
+- ParseFile：`_diag/r7_b5_script_parse.log` → `PARSE OK: no syntax errors (10011 bytes)`。
+- DryRun（不启动游戏）：`-Tag b5dryrun` 输出 `DryRun=True`，`ExeExists/ElfExists/IsoExists/VkIcd=True`，`EffectiveEnv.PS2X_DX11=1 PS2X_GS_DX11=1`；临时 summary 已删除。
+- 脚本自身不做实跑；实跑由总控串行调度。
+
+### 7.3 总控验收命令示例（B5 不执行）
+
+```powershell
+# A 基线（90s）
+pwsh -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_ab_run.ps1 `
+  -Tag base90 -Seconds 90
+
+# B 单变量对照（例如关闭 DX11 GS 批量提交；变量名以 B1/B4 实际支持为准）
+pwsh -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_ab_run.ps1 `
+  -Tag batch0 -Seconds 90 -EnvOverride @{ PS2X_DX11_BATCH = '0' }
+
+# 可选：验证 Vulkan 跳过开关（默认关闭路径之外的新实验路径）
+pwsh -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_ab_run.ps1 `
+  -Tag skipvk -Seconds 90 -EnvOverride @{ PS2X_DX11_SKIP_VK = '1' }
+
+# 预检（不启动游戏）
+pwsh -NoProfile -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_ab_run.ps1 `
+  -Tag preflight -DryRun
+```
+
+期望：每个 Tag 生成 `r7_<Tag>_out.log`、`r7_<Tag>_err.log`、`r7_<Tag>_summary.json`；`summary.json` 中 `ExitCode`（自然退出）或 `StoppedByScript=true`（到时强杀）、`DurationMs≈Seconds*1000`、`OutBytes/ErrBytes>0`、`ExeSha256` 与当前 exe 一致；`EnvOverride`/`EffectiveEnv` 能看到覆盖值。若启动前已有 runner，脚本以非零退出且不杀进程。
+
+---
+
+## 8. 编译 / 校验证据汇总
+
+| 项 | 命令/工具 | 结果 | 日志/产物 |
+|---|---|---|---|
+| r7_ab_run.ps1 语法 | `[System.Management.Automation.Language.Parser]::ParseFile` | **0 错误** | `_diag/r7_b5_script_parse.log` |
+| r7_ab_run.ps1 预检 | `-DryRun` | 通过（exe/elf/iso/icd 均存在，env 正确） | 控制台输出（临时 json 已清） |
+| main.cpp（unity_0 批量） | `r7_b5_compile_nopch.ps1`（`/Y-`，/Fo//Fd 重定向） | **exit=0** | `_diag/r7_b5_main_compile.log`、`r7_b5_main.obj` |
+| ps2_sdl_platform.cpp | `r7_compile_tu.ps1 -Tag b5_sdl2` | **exit=0** | `_diag/r7_b5_sdl2_compile.log`、`r7_b5_sdl2.obj` |
+| ps2_dx11_present.cpp | 未修改，未编译 | — | — |
+| spu2_state.cpp / spu2_mixer.cpp | 未修改，未编译 | — | — |
+| 全仓模式计数 | `_diag/r7_b5_scan.ps1` | 正常输出 | 本报告 §1 |
+
+> 说明：`r7_compile_tu.ps1` 对 unity 批量 TU 会因 PCH 的 `/Fd` 绑定报 C2859（已在 §3.1 记录），B5 用专用 `/Y-` 脚本绕过；未改动总控脚本与 `build\` 目录。
+
+---
+
+## 9. 未验证项 / 风险
+
+1. **未实跑游戏**（纪律禁止）：`PS2X_DX11_SKIP_VK=1` 的实际内存/线程收益、DX11 失败回退行为、A/B 脚本的计时与进程清理，均需总控串行实跑确认。
+2. **未做全链接**：单 TU 编译通过不等于链接通过；`main.cpp` 走 unity 批量、sdl 为独立 TU，均未链接成 exe（禁止写 build）。
+3. **并发改动**：扫描期间 `ps2_runtime.cpp` 等文件被其他 builder 改动（行号有位移，如 `[prof]` 累加由约 L10662 移至 L10737、`PS2X_SCHED` 由约 L9141 移至 L9216）；本报告引用以当前磁盘内容为准，合入前建议总控重新核对行号。
+4. **M3（LibC 越界写）与 §5.2 日志门补丁**未实施，需对应 owner/B2 批准与编译。
+5. A/B 脚本未实现窗口截图（设计如此，见 §7.1）；`-NoStop` 会留下进程，需总控负责清理。
+6. 未覆盖 `ps2xIOP` 非 spu2 模块的逐行审计（仅模式计数与日志频率分析）；IOP 事件日志降税需对应 owner 处理。
+
+===== END FILE =====

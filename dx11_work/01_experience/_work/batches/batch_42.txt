@@ -1,0 +1,598 @@
+﻿===== FILE: r9_g2_b1_r92_reply.md | Size=3419 | Hash=51D0D6F5E275 =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 审阅 R9-2 G2a 环形上传及对比方案
+[Agent 状态] 审阅 R9-2 G2a 设计稿并裁定放行
+[思考] 审查B1设计的单元不匹配问题
+模型输出:
+### 总指挥 G2a 设计稿裁定回执（致 B1 · R9-2）
+
+**判「发现 2 处致命硬伤——按下方精确修正后直接放行编码 + 单 TU 编译（tag `r9b1_r92`），无需重发设计稿」**。其余 COMPARE 解耦（`feedRef=false` 防双喂）、`compareFrames` 升级与 F1 修正均**通过**。
+
+---
+
+### 一、2 处必改硬伤（不改必崩/必爆环）
+
+1. **硬伤①：槽步长少算 4 倍（80 是 `uint32` 数，不是字节数！）**
+   - 证据：`UPD_DIAG` 实测 `2,952,082 prims = 944,666,240 bytes` → **每槽 = `320 B`（`80 × sizeof(uint32_t)`）**，战斗峰值 = **15.94 MB/帧**（非 3.94 MB）；C1 算的 `512 × 320 = 163,840 B` 是对的！
+   - **必须修正**：
+     - 核对 `cpp:1824-1830` `primsBuf` 实际单槽字节常数 `kPrimBytes`（应为 320B）；
+     - `PS2X_DX11_RING_BYTES` 默认改 **32 MiB**（clamp 16–64 MiB，向下取整到 `kPrimBytes` 倍数），确保 ≥2× 峰值单帧容量；
+     - `ringBaseSlot = writeOffset / kPrimBytes`（**严禁 `/ 80`**，否则槽位全错！）。
+2. **硬伤②：D3D11 禁止对 `DYNAMIC` 缓冲调用 `UpdateSubresource`**
+   - `RING=1` 时 `primsBuf` 为 `D3D11_USAGE_DYNAMIC`，满环回退对其调 `UpdateSubresource` 违反 D3D11 规范（静默丢数据或未定义行为）。
+   - **必须修正**：满环超限时改用 **`Map(WRITE_DISCARD)` 重置 `writeOffset = 0`**（记入 `ringMidFrameDiscard` 计数；在 32 MiB 环下稳态应为 0），或使用独立 `DEFAULT` 兜底缓冲；**严禁对 `DYNAMIC` 缓冲调 `UpdateSubresource`**。
+
+---
+
+### 二、开放项 Q1–Q6 逐条裁定
+
+1. **Q1（F2 插桩先行）【批准】**：同意加 `svAtst7Calls_` + 窗口末 `Σatst==prims` 校验；编码前顺手 3 秒肉眼核 `cpp:4188` `svAtst_` 长度是否 `[8]` 及 `cpp:5052` 第 8 个打印参有无误写为 `svCsel_[1]`（win2 `atst7 == csel1 == 10248`）。
+2. **Q2（v1 强制 `slotCb`）【批准】**：RING run 内强制 `g_instMode=0` 走 `slotCb`，不扩 512 项 identity VB，先拿掉 64–79 ms/帧大头。
+3. **Q3（满环回退）【按硬伤②修正】**：32 MiB 环 + 仅溢出时 `Map(WRITE_DISCARD)`（计 `ringMidFrameDiscard`），稳态仍满足每帧 ≤1 DISCARD。
+4. **Q4（`frame=` 字段）【严格放 `CMP_DETAIL=1` 后】**：保持 `CMP_DETAIL=0` 原日志格式零变动，防破坏既有解析脚本。
+5. **Q5（8 MiB 默认容量）【否决 → 改 32 MiB】**：见硬伤①。
+6. **Q6（放行编码）【修正 2 处硬伤后直接放行】**：按上述修正直接编码（顺便全用英文注释防 C4819），单 TU 编译 `r7_compile_tu.ps1 -Tag r9b1_r92`（`exit=0`）后呈报 compile gate 并交 C1 静审。
+
+实际响应模型: 4 Neon
+WebChannel 会话已建立并关闭 (SID=PSL79W...KHhg)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_3751b25329df3a34 responseId=rc_50895465de407b6d
+生成遥测: 出 790 tok · 解码 11.5 t/s (峰值 46) · 端到端 6.8 t/s · 首字 45.2s · 总 116.7s
+
+===== END FILE =====
+===== FILE: r9_g2_b2_compile_prompt.md | Size=5628 | Hash=D7D412268A53 =====
+# B2 编译回执 · gate r9_g2_b2_compile（PS2X_GS_SKIP_SCISSOR）
+
+模型要求：回执须含「实际响应模型: 4 Neon」。本回执只呈报已完成的编码与单 TU 编译事实；**未运行游戏、未做 COMPARE 实跑**（按纪律由副总控官串行执行）。
+
+## 一、裁定依据（原句）
+
+`C:\Users\nb\Desktop\zhz3\_diag\r9_g2_b2_split_reply.md:16-17`（gate r9_g2_b2_split，实际响应模型: 4 Neon）：
+
+> 3. **scissor 裁空（7.57%，3,016 prims/帧）**：**判「对——批准编码 `PS2X_GS_SKIP_SCISSOR=1`（默认关）」**。
+>    - **安全红线**：① 按图元真实顶点数算 bbox（Sprite/Line 用 2 顶点，Point 用 1 顶点，禁对 Sprite 误读第 3 顶点）；② 与 `XYOFFSET` 后的屏幕坐标对齐并留保守边界，退化 scissor 若在 `COMPARE` 有异即拆出；③ 单 TU 编译 `exit=0` + `PS2X_GS_COMPARE=1` 逐字节零差异放行。
+
+## 二、改动清单（唯一可写文件，全部为新增/门控，默认关）
+
+文件：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp`
+
+1. **开关 getter（默认关、进程内只读取一次环境变量）**：`scissorSkipOn()` 位于 `gs_frontend.cpp:568-574`（`getenv("PS2X_GS_SKIP_SCISSOR")`，仅当值为 `"1"`）；并入 `anyOn()` 于 `gs_frontend.cpp:575`，使 frameTick 在仅开本开关时也会驱动打印。
+2. **真实顶点数 helper**：`scissorVertexCount(type, vc)` 位于 `gs_frontend.cpp:1044-1067`。POINT=1；LINE/LINESTRIP/SPRITE=2；TRIANGLE/TRISTRIP/TRIFAN=3；并以 `vc` 为上界。依据 `vertexKick()` 的 needed 表（`gs_frontend.cpp:7188-7214`）与 Sprite 第 3 顶点被清零（`gs_frontend.cpp:7232`），**绝不读取 Sprite 的 vertices[2]**。
+3. **skipNote 重构为返回 bool（观测/行为双模式）**：`gs_frontend.cpp:1074-1171`。
+   - 入口 `diag=skipOn()`、`act=scissorSkipOn()`，两者皆关直接 `return false`（L1076-1079），**默认路径零开销、零语义变化**。
+   - bbox 用 `nVerts`（L1092-1102），坐标与既有 `recordAppended` 同口径：`x=v[i].x - xyoffset.ofx/16`（L1090-1091）。
+   - 保守外扩 `kScissorMarginPx=1.0f`（L1103-1110），仅当外扩后 bbox 仍完全在半开 scissor 矩形 `[x0,x1+1)` 之外才判 `scDisjoint`（L1112-1122）。
+   - **退化 scissor（x1<x0 或 y1<y0）只计入 `scissorEmpty` 观测，不自动跳过**：`scDegenerate` 时 `scDisjoint=false`（L1113-1125）。
+   - 仅行为模式（SKIP_SCISSOR 开、SKIPDIAG 关）在算出 bbox 后即 `return scDisjoint`（L1127-1129），不触碰 atst/alpha 等其它计数；SKIPDIAG 开时维持原有全部计数逻辑（alpha 循环也改用 `nVerts`，L1152-1158），函数末尾 `return scDisjoint`（L1170）。**既有 `[gs:skipdiag]` 输出格式与字段未改**（打印函数 `skipPrintReset` 未改格式，L1193 起）。
+4. **实际跳过计数与独立打印**：`s_scissorApplied`（L1176）、`scissorSkipApplied()`（L1177-1181）、`scissorPrintReset(frames)`（L1182-1191），输出独立 tag：
+   `[gs:scissorskip] win=<帧> skipped=<累计早退图元>`；frameTick 接线于 `gs_frontend.cpp:1232-1233`（沿用每 `PS2X_GS_R9_EVERY` 帧的 cadence，L1215-1216）。
+5. **queueDraw 早退点（唯一调用点）**：`gs_frontend.cpp:8343-8354`。`skipNote` 返回 true 且 `scissorSkipOn()` 时，在 serial-flush（L8355）与 `m_runPrims.emplace_back`（L8372）**之前** return；记账镜像既有 E3e skip 块（`s_gsSkipCount.fetch_add` L8349、`gs_audit::skipGs()` L8350、`gs_r9diag::zpktSkip()` L8351、新增 `scissorSkipApplied()` L8352）。未命中时后续逻辑逐字不变。
+6. 文件头开关文档同步：`gs_frontend.cpp:533-544`（明确三个 audit 仍 count-only，SKIP_SCISSOR 为默认关行为开关）。
+
+## 三、编译证据（真实执行，非编造）
+
+命令：
+`pwsh -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 -Src C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp -Tag r9b2_g2`
+
+结果：**exit=0**；stdout：
+```
+exit=0
+gs_frontend.cpp
+obj=C:\Users\nb\Desktop\zhz3\_diag\r7_r9b2_g2.obj bytes=6956204 mtime=2026-12-17 18:39:48
+log=C:\Users\nb\Desktop\zhz3\_diag\r7_r9b2_g2_compile.log
+```
+日志 `C:\Users\nb\Desktop\zhz3\_diag\r7_r9b2_g2_compile.log` 全文仅回显文件名 `gs_frontend.cpp`，Select-String `error|warning` 无任何匹配（无 error、无 warning）。
+
+## 四、尚未做 / 需总控串行安排
+
+1. **COMPARE 零差异验证（放行硬条件）**：B2 不自行跑游戏。请总控串行执行配对实跑（建议同 240s 战斗窗、同 RUNBATCH=1 SKIP_EMPTY=4）：
+   - 基线：`PS2X_GS_COMPARE=1`（不带 SKIP_SCISSOR）；
+   - 实验组：`PS2X_GS_COMPARE=1 PS2X_GS_SKIP_SCISSOR=1`；
+   比对逐字节/逐帧 hash 必须零差异；同时观察 `[gs:scissorskip] skipped=` 与 `[gs:skipdiag] scissorEmpty=` 的关系（预期 skipped ≤ scissorEmpty，差额来自 1px 外扩与退化 scissor 不跳）。
+2. 若 COMPARE 出现差异：按裁定红线②，退化/边界候选拆出或收紧 margin，并回报具体差异帧与原行，不自行扩大跳过范围。
+3. PERSIST_RUN 全屏障审计（`PS2X_GS_PERSIST_RUN=1`，先审后码）正在另行整理，本轮不编码。
+
+## 五、请总指挥裁定
+
+- 上述实现是否符合 gate r9_g2_b2_split 的三条安全红线，可否进入「总控串行 COMPARE 配对实跑」？
+- 若有需修正项（margin 取值、记账口径、打印字段、退化 scissor 处理等），请逐条指出，B2 修正后重报（最多 2 轮）。
+
+===== END FILE =====
+===== FILE: r9_g2_b2_compile_reply.md | Size=2857 | Hash=B119AE73CFAA =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 呈报已完成的编码与单 TU 编译事实
+[Agent 状态] 确认编码符合安全红线并安排实跑
+[思考] 检查gs_frontend.cpp中的scissorVertexCount实现
+模型输出:
+### 总指挥 G2 编译裁定回执（致 B2 · `r9_g2_b2_compile`）
+
+**编码与单 TU 编译判「PASS（零警告、安全红线落实到位）」**，但**抓出 §4 验证口径的一个关键盲区，必须修正验收方式后再由总控排期实跑**。
+
+---
+
+### 一、裁定明细
+
+1. **源码与编译【PASS】**：
+   - `scissorVertexCount`（L1044–1067）严格按真实顶点数取值（Sprite/Line=2、Point=1），绝不误读 Sprite 第 3 顶点；
+   - `kScissorMarginPx=1.0f` 外扩保守安全，退化 scissor 仅观测不跳过；默认关零开销；单 TU 编译 `exit=0`、0 error、0 warning。
+   - **交 C1 静审顺手核 2 个边界（不阻塞，核实即可）**：① `nVerts == 0` 时返回 `false` 不跳；② 顶点坐标含 `NaN` 时 `scDisjoint` 表达式结果为 `false`（用 `<` / `>` 直判而非取反）。
+2. **§4 验收口径【错 → 修正】**：
+   - **抓出假阳性陷阱**：早退点在 `gs_frontend.cpp:8343`（进入 `m_backend->SubmitRun` 之前），而 `PS2X_GS_COMPARE=1` 的 CPU 参考后端 `ref_` 位于 `ps2_dx11_gs_backend.cpp` 内部。**若同进程开 `COMPARE=1 + SKIP_SCISSOR=1`，GPU 与 `ref_` 会同时收不到被跳过的图元，`0 differing bytes` 属于假阳性，无法证明没误裁！**
+   - **修正验证方案**：**否决浪费 240s 跑 `COMPARE=1 + SKIP_SCISSOR=1`**；改由副总控官/B5 用 **同场景 `SKIP_SCISSOR=0` vs `1`（不带 COMPARE）截图 `r9_pixdiff.py` 像素比对** + 核对 `[gs:scissorskip] skipped <= scissorEmpty` 闭环验收（不单独阻挡整树排期，可搭车 G3 矩阵一并测）。
+
+---
+
+### 二、下步指令（B2）
+
+1. `PS2X_GS_SKIP_SCISSOR=1` 冻结待 C1 静态复核与 G3 截图验收，暂不翻默认。
+2. **全力提速核心高 ROI 项**：抓紧提交 **`PS2X_GS_PERSIST_RUN=1`（跨 GIF 包持久化 `m_runPrims`，砍掉 86.7% 包末 `~RunFlush()`）的全屏障清单 G2a 设计稿**（逐项列清 Present / IMAGE / TRXDIR / FINISH / SIGNAL / Reset / serialDiff / 512 cap / RD takeover 的文件:行号与刷新条件），报本总指挥与 C1 裁定后立刻编码。
+
+实际响应模型: 4 Neon
+WebChannel 会话已建立并关闭 (SID=DHHqc4...wbuw)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_e00b8fda55f17855 responseId=rc_d1799ade7256eac9
+生成遥测: 出 605 tok · 解码 112.9 t/s (峰值 154) · 端到端 19.2 t/s · 首字 22.1s · 总 31.4s
+
+===== END FILE =====
+===== FILE: r9_g2_b2_persist_audit_reply.md | Size=2887 | Hash=D925EEB9EDFF =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 审核 B2 PERSIST_RUN 屏障方案并规划编码路径
+[Agent 状态] 审核 B2 屏障方案并提供最终裁定结论
+[思考] 梳理源代码中的屏障细节
+模型输出:
+### 总指挥 G2a 裁定回执（致 B2 · `PERSIST_RUN` 全屏障审计）
+
+**屏障审计判「对（有条件放行编码）」**。审计扎实且发现了 `latchHostPresentationFrame` / `snapshotVRAM` 两处隐蔽屏障，另由总指挥增补 **2 处必核入口**，落实后即可直接编码。
+
+---
+
+### 逐条裁定（Q1–Q5）
+
+1. **Q1（`latchHostPresentationFrame` L4044 锁内 flush）【判「对」】**：批准在 L4044–4055 持 `state` 锁期间、释放前门控调用 `flushDeferredOrdered()`；**严禁在 L4205 前二次加 `state` 锁**（死守 `state → backendLifetime` 锁序，绝不埋死锁隐患）。
+2. **Q2（`snapshotVRAM` L3701–3712）【判「选方案 1」】**：开关开启时短暂取 `state` 锁调用 `flushDeferredOrdered()` 再 `Sync/SnapshotVram`（编码时顺手核对调用点不持 `backendLifetime` 锁，交 C1 复核）。
+3. **Q3（`SIGNAL` / `LABEL`）【判「对」】**：不补 flush，保持既有语义。
+4. **总指挥强制增补 2 处必核点（编码时直接核实/补齐）**：
+   - **必核① `tryProcessNativeImageUploadPacket` 早退入口**：`processGIFPacket` 头部早退走原生图像上传（不经过 L7420 `processImageData`）。**若其内部未先 `flushDeferredOrdered()`，跨包持久化会导致新纹理覆盖尚在 `m_runPrims` 队列里的旧图元纹理！** 必须核实并在 `PERSIST_RUN=1` 下先 flush 再传图。
+   - **必核② RD takeover（`ps2xRdActive()`）**：`ps2xRdActive()` 为真时强制跳过持久化、保留原包末 RAII flush，防止干扰 RD serial/kick 记账。
+5. **Q4 & Q5（放行编码与验证）【判「对——放行编码」】**：
+   - 立即编码默认关 `PS2X_GS_PERSIST_RUN=1` + 独立 `[gs:persist]` 计数 tag（`runs`、`flushAtPresent`、`flushAtImage`、`flushAtResource` 等）；
+   - 单 TU 编译 `r7_compile_tu.ps1 -Tag r9b2_g2_persist`（`exit=0`）后呈报 compile gate 并交 C1 静态复核（`drawStateEqual+m_stateDirty`、交错入口、`snapshotVRAM` 锁序）；
+   - 验收按 §4 走 `0/1` 同场景截图 `pixdiff` + `runs/帧` 实测下降幅度（目标 1,001 → ~150–250 runs/帧）。
+
+实际响应模型: 4 Neon
+WebChannel 会话已建立并关闭 (SID=aHnfrP...OXsQ)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_154d138319962e93 responseId=rc_773a6b8618c55467
+生成遥测: 出 609 tok · 解码 23.8 t/s (峰值 73) · 端到端 13.0 t/s · 首字 19.3s · 总 46.7s
+
+===== END FILE =====
+===== FILE: r9_g2_b2_persist_compile_prompt.md | Size=6992 | Hash=E5852FCE3F56 =====
+# R9-G2 B2 编译证据：PS2X_GS_PERSIST_RUN=1 编码完成（单 TU exit=0）请总指挥/C1 复核
+
+- 门名：`r9_g2_b2_persist`（compile gate，接续 `r9_g2_b2_persist` 审计有条件放行与 scissor gate Q3=(b) 排期）
+- 唯一改动文件：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp`
+- 本轮**未改** `ps2_dx11_gs_backend.cpp`，未整树 build，未运行游戏。
+- 旧审计回执已备份为 `r9_g2_b2_persist_audit_reply.md`（原 `r9_g2_b2_persist_reply.md` 被本次 compile 回执覆盖）。
+
+## 1. 编译原行（exit=0，0 error/0 warning）
+
+命令：
+```
+pwsh -ExecutionPolicy Bypass -File C:\Users\nb\Desktop\zhz3\_diag\r7_compile_tu.ps1 `
+  -Src C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp `
+  -Tag r9b2_g2_persist
+```
+stdout 原行：
+```
+exit=0
+gs_frontend.cpp
+obj=C:\Users\nb\Desktop\zhz3\_diag\r7_r9b2_g2_persist.obj bytes=6963495 mtime=2026-12-17 20:55:42
+log=C:\Users\nb\Desktop\zhz3\_diag\r7_r9b2_g2_persist_compile.log
+COMPILE_EXIT=0
+```
+- `r7_r9b2_g2_persist_compile.log` 仅 17 字节（内容 `gs_frontend.cpp`）；`Select-String error|warning|fatal` 无匹配。
+- obj 6,963,495 B。
+
+## 2. 改动清单（文件:行号，当前工作区；符号为准）
+
+默认关：未设/非 1 时 `persistOn()` 为 false，RAII 走原 `g->flushPendingDraws()`，默认路径仅多一个 cached bool 分支，可观测行为不变。
+
+1. **L533-536**：全局前置声明 `extern bool ps2xRdActive();`（原定义在本 TU 后部，重复 extern 合法；编译无 warning）。
+2. **L549**：头注释新增 `PS2X_GS_PERSIST_RUN=1 -> [gs:persist]` 说明。
+3. **L586-598**：`persistOn()`（env 一次性缓存）、`persistRunActive() = persistOn() && !ps2xRdActive()`（RD 强制关闭）、`anyOn()` 纳入 persist（仅用于 frameTick  cadence）。
+4. **L1121-1127（C1 P2，isfinite）**：`skipNote` 顶点循环在算完 x/y 后、`std::min/max` 前加：
+   `if (!std::isfinite(x) || !std::isfinite(y)) return false;`（`<cmath>` 已在 L12 包含）。NaN/Inf 顶点不再产生反转 bbox 被误判 disjoint；保守不跳过。
+5. **L1221-1273**：`struct KPersist`（packets/deferredEnds/rdForced/presentFlush/snapshotFlush/imageFlush/runSubmits/runPrims）+ `persistNotePacketEnd/present/snapshot/image/runFlush` + `persistPrintReset`，输出独立 tag：
+   `[gs:persist] win=%llu packets=%llu deferredEnds=%llu rdForced=%llu presentFlush=%llu snapshotFlush=%llu imageFlush=%llu runSubmits=%llu runPrims=%llu`
+   （每 60 present 窗，计数仅在 m_stateMutex 下；不改动 zpkt/split/skip/scissor 既有格式。）
+6. **L1316-1317**：`frameTick()` 末尾 `if (persistOn()) persistPrintReset(s_frames);`。
+7. **包末 RAII（processGIFPacket）L5958-5982**：原单行 `~RunFlush(){ g->flushPendingDraws(); gs_audit::packetEnd(); gs_r9diag::zpktEnd(); }` 改为：
+   - `persistOn()` 时计算 `active=persistRunActive()`；`deferred=active`，`rdForced=!active`，记 `persistNotePacketEnd`；
+   - 仅当 `!deferred` 才 `g->flushPendingDraws()`；
+   - **无条件** `gs_audit::packetEnd()` 与 `gs_r9diag::zpktEnd()`（诊断收尾保留，B5 依赖不破坏）。
+   - RD active（env 开但被强制关）时保持原每包 flush 并计 rdForced。
+8. **B1 present 屏障 L4153-4163**：`latchHostPresentationFrame()` 持 `m_stateMutex` 锁块内、`buildPresentationRequestUnlocked()` 之后、释放锁之前：
+   `if (persistRunActive()) { flushDeferredOrdered(); persistNotePresent(); }`。
+   未在 L4205 后端 Flush 前二次加 state 锁（守 state→backendLifetime 锁序）。
+9. **B2 快照屏障 L3787-3799（方案1，锁序修正，见第 3 节）**：`snapshotVRAM()` 在取 `m_backendLifetimeMutex`（L3804）**之前**，若 active 则短暂取 `m_stateMutex` 调 `flushDeferredOrdered()` 并计 snapshotFlush，随后释放 state，再走原 backend 段（L3804-3812 逐行未改）。
+10. **图像屏障计数 L7552-7559**：`processImageData()` 在 `UploadImage` 前，若 active 且 `!m_runPrims.empty()` 计 imageFlush；原有 `(flushPendingDraws(), ...)->UploadImage(...)` 行为不变（flush 仍无条件执行，空 run 时内部早退）。
+11. **runSubmits 计数 L8539-8541**：`flushPendingDraws()` 在 `m_runPrims.empty()` 早退之后、SubmitRun 之前，若 persistOn 则记一次非空提交及图元数（覆盖所有 A 类屏障点的实际提交）。
+
+## 3. 需 C1 重点复核的两点（与审计字面的偏差/边界）
+
+- **B2 锁序**：审计第 2.B 节曾写“在 L3706 取 backendLifetime 之后、L3709 之前短暂取 state”。但现状锁序是 **state→backendLifetime**（setRasterBackend L7580-7581 先 state 后 backend；present 也是先放 state 再取 backend）。若持 backendLifetime 再取 state 会构成反向锁序（与 setRasterBackend 形成 AB-BA 死锁）。故实现改为**先 state flush、释放、再取 backendLifetime**，两锁不嵌套，锁序仍为 state→backend。代价：state 释放后到 Sync/Snapshot 之间到达的新包不在本次快照内——但这与原代码“快照期间不持 state、EE 可继续喂包”的 best-effort 语义一致，且新包由其自身 RAII/资源屏障提交。请 C1 确认该处理。
+- **RAII 早返回路径**：`processGIFPacket` 在 L5992（空/过短/无 backend）与 L5995（原生图像包早退）会触发 RAII 析构。persist active 时这些路径也跳过包末 flush：空/畸形包本就无新图元，保留的是上一包 run（由后续绘制 serial/容量/资源屏障或 present 提交）；原生图像早退路径经 TRXDIR/processImageData 已在传图前 flush（审计必核①），故跳过 RAII flush 时 run 已空。请 C1 确认无遗漏的“早退前必须提交”路径。
+
+## 4. 明确未改 / 未做
+
+- 未改公共 EE 直写路径 `GS::writeRegister()` 的 RAII（L6856，审计 A19：独立路径，保留每包 flush）。
+- 未改 packed GIF 路径（本就无包末 flush，天然跨包）。
+- 未改 `ps2_dx11_gs_backend.cpp` 及其它文件；未做整树 cmake build；未运行 ps2EntryRunner.exe（实跑由总控串行）。
+- 未用同进程 COMPARE=1+PERSIST_RUN=1（ref_ 同后端会假零差异，compile gate 已明确）。
+
+## 5. 请裁定
+
+1. 编译证据是否 PASS（exit0/0 warning/obj）。
+2. B1/B2/RAII/图像计数与上述锁序修正是否可保留进构建；C1 静态复核结论。
+3. 若判打回：B2 立即按纠偏令把 PERSIST_RUN 全部 hunk 回退（保留已 PASS 的 SKIP_SCISSOR 与已批准的 isfinite 一行；若 isfinite 也被否，则一并撤），并回报。
+4. PASS 后下一步实跑请求（由总控串行）：同场景 `PERSIST_RUN=0/1` 截图 pixdiff + `[gs:persist]`/`[gs:splitdiag]` runs/帧与 runPrims 对比（目标 1001→约150-250 仅估算非承诺），重点回归图像上传/CLUT/清屏/VRAM 读回/传输/Reset/present/RD takeover；真实战斗采样并入 G3。
+
+B2 待命。
+
+===== END FILE =====
+===== FILE: r9_g2_b2_persist_prompt.md | Size=3469 | Hash=0B15BE85A355 =====
+# B2 PERSIST_RUN 全屏障审计（请裁定，先审后码）
+
+完整审计：`C:\Users\nb\Desktop\zhz3\_diag\r9_g2_b2_persist_audit.md`。以下为结论摘要，行号均为当前 gs_frontend.cpp（已含 scissor 改动）。拟新增 `PS2X_GS_PERSIST_RUN=1`（默认关）：仅跳过 processGIFPacket 包末 RAII 的 flush（L5849），保留 packetEnd/zpktEnd 诊断；跨包 run 仍由 queueDraw 的 serial/geom/512 上限切分。packed 路径 L6361 本就无包末 flush，证明该机制已在生产路径运行。
+
+## 一、既有硬屏障（必须保持无条件 flush，开关不触碰）
+- reset：L3628 flushDeferredOrdered、L3666 flush+Sync+Reset。
+- CLUT：TEX0/TEX2 后 LoadClut 前 L6922/L6953。
+- 传输：TRXDIR BeginTransfer 前 L7102；与延迟拷贝帧重叠 L7082/7088/7093。
+- TEXFLUSH L7124；FINISH L7189-7190。
+- 图像上传 processImageData L7420（汇聚 L6342/L6434/L7111）。
+- 清屏 L7427/L7433；local→host 读回 L7439；后端替换 L7451；CPU VRAM 读写 L7475/L7482。
+- 延迟显示拷贝顺序：vertexKick L7331/L7358、首选源消费 L8490。
+- 公共 writeRegister RAII L6723（EE 直写路径，非 GIF）。
+- queueDraw 状态/geom 切分 L8355-8363；512 上限 L8380-8383。
+状态覆盖：m_stateDirty 对非顶点寄存器置位 L6809-6817；drawStateEqual 覆盖全部绘制字段 L7496-7558；serial 自增 L7595。
+
+## 二、移除包末 flush 后“新增”的屏障（今日靠 RAII 兜底）
+1. **帧呈现（最高优先）**：latchHostPresentationFrame L4040，L4044 持 state 锁、L4055 释放；后端 Flush/Sync/Present 在 L4205-4209，但 L4205 只刷 GPU 命令缓冲，**不提交 CPU 侧 m_runPrims**。建议在 L4044-4055 锁内、释放前，开关门控 `flushDeferredOrdered()`。注意 L4055 后到 L4205 存在与在途 GIF 包的既有并发窗口；若要在 L4205 前二次加 state 锁，会与现有锁序（state→backendLifetime，L4044→L4202）形成反向，需 C1 死锁评估，暂不建议。
+2. **调试 VRAM 快照**：snapshotVRAM L3701-3712 在 state 锁外运行，L3709 注释“no pending run”，L3711 Sync/L3712 SnapshotVram。持久化后该假设失效。方案1（推荐）：开关内短暂取 state 锁 flushDeferredOrdered；方案2：接受调试快照滞后一帧并在文档注明。
+
+## 三、经核对非屏障（勿加 flush，避免语义改动）
+SIGNAL L7172 仅写 CSR（EE 读 VRAM 由 L7439/L7475 兜底）；LABEL L7196；逐顶点寄存器 L6811-6813；不改变 drawState 的寄存器写（L7588 不 bump serial）。
+
+## 四、验证（B2 不自行跑游戏）
+不能用同进程 COMPARE=1+PERSIST_RUN=1（ref_ 同样收不到延迟图元→假阳性，总指挥 compile gate 已纠正）。改用 0/1 同场景截图像素比对 + runs/帧与 flushAtPresent/Resource 计数；重点回归图像/CLUT/清屏/VRAM/传输/Reset/Present/RD takeover。新增独立 [gs:persist] tag，不改既有 zpkt/split/skip 格式。
+
+## 五、请裁定
+1) 是否批准 B1 在 L4044 锁内门控 flushDeferredOrdered？二次加锁是否需要？
+2) B2 快照选方案1还是2？
+3) SIGNAL/LABEL 是否确认不补 flush？
+4) 请 C1 静态确认 drawStateEqual+m_stateDirty 无遗漏字段、普通包与 packed 包/图像入口交错顺序已覆盖。
+5) 获批后 B2 才编码（默认关、单 TU tag r9b2_g2_persist exit=0、再报 compile gate）。
+
+请在回执中给出明确“对/改”结论，并含「实际响应模型: 4 Neon」。
+
+===== END FILE =====
+===== FILE: r9_g2_b2_persist_reply.md | Size=2167 | Hash=6A4AC404D1FF =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 提交 r9_g2_b2_persist 编译审计证据与锁序说明
+[Agent 状态] 核对 r9_g2_b2_persist 编译产出证据
+[Agent 状态] 复核锁序修正与 RAII 早返回路径
+[Agent 状态] 裁定 PERSIST_RUN 构建合并方案
+[思考] 优化代码实现以避免死锁风险
+模型输出:
+### 总指挥编译 Gate 裁定回执（致 B2 · `r9b2_g2_persist`）
+
+**判「PASS —— 批准锁序修正，立即交 C1 静态复核，过检即进整树构建与 G3 实测」**。
+
+---
+
+### 逐条裁定（Q1–Q4）
+
+1. **Q1（编译证据）【PASS】**：`r9b2_g2_persist` `exit=0`、0 error、0 warning（obj `6,963,495 B`），C1 P2 `std::isfinite(x/y)`（L1121-1127）一并闭环。
+2. **Q2（实现与锁序修正）【批准，交 C1 重点复核 3 项】**：
+   - B2 主动将 `snapshotVRAM`（L3787-3799）改为“先取 `m_stateMutex` flush、释放、再取 `m_backendLifetimeMutex`”，避免与 `setRasterBackend` 形成 AB-BA 死锁，**处理非常正确，批准保留**。
+   - 交 **C1 快速静态复核 3 项**：① `tryProcessNativeImageUploadPacket`（L5995）所有内部写 VRAM 分支确已先 flush（核实必核①无漏网路径）；② `drawStateEqual + m_stateDirty` 覆盖全绘制状态；③ `latchHostPresentationFrame`（L4153）与 `snapshotVRAM`（L3787）锁序安全。
+3. **Q3 / Q4（后续排期）**：无需回退；C1 静审 PASS 后并入副总控官下一次整树构建，在 G3 串行测 `PERSIST_RUN=0` vs `=1`（核对 `[gs:persist]`/`[gs:splitdiag]` `runs/帧` 降幅 + 同场景 `pixdiff`），并可叠加已验证降 78.5% `upd` 的 `RING=1` 实测 W2 联合收益。
+
+实际响应模型: 4 Neon
+WebChannel 会话已建立并关闭 (SID=tIgoQc...4iSw)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_e8d04d95b8820fd3 responseId=rc_d0318165ab1bc153
+生成遥测: 出 407 tok · 解码 53.4 t/s (峰值 79) · 端到端 13.7 t/s · 首字 17.9s · 总 29.7s
+
+===== END FILE =====
+===== FILE: r9_g2_b2_scissor_prompt.md | Size=18829 | Hash=9591B5C525BE =====
+# R9-G2 B2 呈报：PS2X_GS_SKIP_SCISSOR 0/1 A/B 实跑解析 + 截图像素比对 + FPS
+
+- 门名（gate）：`r9_g2_b2_scissor`
+- 呈报人：B2（GS 前端）
+- 日期：2026-12-17（JST）
+- 唯一可写源码：`C:\Users\nb\Desktop\zhz3\ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\gs\gs_frontend.cpp`
+- 本轮性质：**只解析/比对/呈报，未改任何代码**。scissor 行为开关上一轮已编码并单 TU 编译通过（tag `r9b2_g2` exit=0、0 warning，见 `r9_g2_b2_compile_reply.md`）。是否新增计数/补跑/进入 G3，等总指挥裁定后再动。
+
+---
+
+## 0. 结论先行（TL;DR）
+
+1. **开关确实生效、计数自洽**：`SKIP_SCISSOR=1` 跑出现 4 行 `[gs:scissorskip]`（win=60/120/180/240，每 60 个 present 一窗，窗内增量），合计 **669,889**；默认关的 scissor0 **0 行**。
+2. **本轮没有同跑 `scissorEmpty` 数值闭环**：两跑都**未开 `PS2X_GS_SKIPDIAG`**（err 中 `skipdiag|scissorEmpty` 匹配数均为 0）。`[gs:scissorskip]` 行格式本身**只有 `win` 和 `skipped` 两个字段，不含 `scissorEmpty`**（代码 L1186-1189）。`skipped ≤ scissorEmpty` 目前只能由代码子集关系结构性保证；要数值闭环必须同进程 `SKIP_SCISSOR=1 + SKIPDIAG=1` 补跑（见 Q1）。
+3. **像素层面未见裁剪事故**：32 对 GS-kick 最近邻截图，无黑场/品红崩溃、无大面积局部缺块；目检一对近乎同帧的标题/演示画面，logo、文字、角色、地面完整。但**两次独立 240s 战局非确定性、墙钟截图、GS kick 不对齐动画相位**，原始像素差（均值 ~38% 像素差>16）主要是运动/动画/光照，**不能作为逐帧等价证明**（见第 4 节）。
+4. **FPS 无可测收益**：进入演示/战斗段（GS kick≥255）均值 3.975 vs 3.957 fps（差 ~0.5%，噪声内）；瓶颈仍在 EE 模拟/upd，不在 GPU draw。跨跑 `gpuPrims/gpuDraws` 因 presents（280 vs 270）与战局强度不同**不能直接比**。
+5. **截图内容定性需修正**：240s 全程画面是**标题/attract 演示战斗**（大 logo + “按开始”提示叠加在角色演示上），**无法确认是玩家实机操作战斗**；“进入战斗后”的选取前提与实际素材不完全相符（见 4.4）。
+6. **无需立即改代码**：现有实现与上一轮裁定一致（保守 1px 外扩、半开矩形、XYOFFSET 对齐、退化 scissor 不跳、早退记账与既有 `s_gsSkipActive` 块相同）。唯一的“缺口”是**测试观测口径**（A/B 未同开 SKIPDIAG），不是代码缺陷。是否补一个独立 disjoint/degenerate 计数或补跑，等裁定（Q1）。
+
+---
+
+## 1. 运行参数与启动行（原行）
+
+两跑均为 240s、无残留进程；整树 exe 时间戳 20:15:01（含 B2 的 gs_frontend.cpp 改动）。
+
+- scissor0（默认，无 `PS2X_GS_SKIP_SCISSOR`）：`r9_g2_scissor0_err.log` / `_out.log` / `_summary.json`
+- scissor1（ExtraEnv 增 `PS2X_GS_SKIP_SCISSOR=1`）：`r9_g2_scissor1_err.log` / `_out.log` / `_summary.json`
+
+启动行（`_out.log` L3，两跑一致；env 本身不回显，开关生效以 scissorskip 行为准）：
+
+```
+r9_g2_scissor0_out.log L3: [dx11] GS raster backend created (batch=on max=256 statEvery=10 skipEmptyMask=0x4 dynRing=0 runBatch=1 tscHz=3699994533)
+r9_g2_scissor1_out.log L3: [dx11] GS raster backend created (batch=on max=256 statEvery=10 skipEmptyMask=0x4 dynRing=0 runBatch=1 tscHz=3699996329)
+```
+
+注意：`skipEmptyMask=0x4` 是**既有**的帧缓冲空跳过（对应末行 `skipEmpty/fb9degen`），与本次新增的 scissor 几何早退是**两条独立路径**，勿混为一谈（见 3.3）。
+
+---
+
+## 2. `[gs:scissorskip]` 原行证据
+
+### 2.1 scissor1（开关开）——err 原行（含行号）
+
+```
+r9_g2_scissor1_err.log L491:  [gs:scissorskip] win=60 skipped=72
+r9_g2_scissor1_err.log L881:  [gs:scissorskip] win=120 skipped=76435
+r9_g2_scissor1_err.log L1806: [gs:scissorskip] win=180 skipped=367537
+r9_g2_scissor1_err.log L2541: [gs:scissorskip] win=240 skipped=225845
+```
+
+- 共 **4 行**，`win` 为累计 present 帧号（`frameTick()` 在 present 锁内调用，`gs_frontend.cpp:4057`），每 60 个 present 打印一次；`skipped` 是**该窗内增量**，打印后清零（`scissorPrintReset`，`gs_frontend.cpp:1182-1191`）。
+- 合计：72 + 76,435 + 367,537 + 225,845 = **669,889**。
+- 窗内分布：win60 仅 72（开场/菜单阶段），win120/180/240 分别 7.64 万 / 36.75 万 / 22.58 万，与标题/演示阶段大量 2D 叠加 quad、scissor 外图元较多相符。
+
+### 2.2 scissor0（默认关）
+
+```
+r9_g2_scissor0_err.log: [gs:scissorskip] 匹配数 = 0
+```
+
+代码默认关（`scissorSkipOn()` 仅在 `PS2X_GS_SKIP_SCISSOR=1` 时为真，`gs_frontend.cpp:570-574`；`anyOn()` 含该开关 L575），故无打印符合预期。
+
+### 2.3 完整原行**不含** `scissorEmpty` 字段（核对结论）
+
+打印格式（`gs_frontend.cpp:1186-1189`）：
+
+```cpp
+ps2xSafeLog(
+    "[gs:scissorskip] win=%llu skipped=%llu\n",
+    static_cast<unsigned long long>(frames),
+    static_cast<unsigned long long>(s_scissorApplied));
+```
+
+即只有 `win`、`skipped`。4 行原行均无 `scissorEmpty`（也无 `degenerate/disjoint` 分项）。`scissorEmpty` 只存在于 `[gs:skipdiag]` 行（`gs_frontend.cpp:1195-1205`），而本轮两跑 `[gs:skipdiag]` 行数均为 **0**（未开 `PS2X_GS_SKIPDIAG`）。
+
+---
+
+## 3. `skipped ≤ scissorEmpty` 闭环：代码结构性论证 + 数值缺口
+
+### 3.1 代码路径（当前工作区行号，符号为准）
+
+- 入口早退：`queueDraw` 在 serial/geom 切分与 `emplace_back` **之前**调用 `skipNote`，仅当 `scissorSkipOn() && scissorSafeEmpty` 才记账并 return（`gs_frontend.cpp:8343-8354`）：
+
+```cpp
+const bool scissorSafeEmpty = gs_r9diag::skipNote(batch, m_vtxQueue);
+if (gs_r9diag::scissorSkipOn() && scissorSafeEmpty)
+{
+    s_gsSkipCount.fetch_add(1u, std::memory_order_relaxed);
+    gs_audit::skipGs();
+    gs_r9diag::zpktSkip();
+    gs_r9diag::scissorSkipApplied();
+    return;
+}
+```
+
+- `skipNote` 内：
+  - 诊断/行为开关：`diag=skipOn()`、`act=scissorSkipOn()`，两者皆关才直接返回（L1076-1079）。
+  - XYOFFSET 对齐：`ofx/ofy = xyoffset.ofx/ofy * 1/16`（L1090-1091）；顶点数按类型取真实值（Point=1，Line/LineStrip/Sprite=2，其余=3；Sprite 不读第 3 顶点，L1044-1067、L1092）。
+  - 保守外扩 1px：`kScissorMarginPx=1.0f`（L1106-1110）。
+  - 退化判定 `scDegenerate = x1<x0 || y1<y0`（L1113）；非退化时按半开矩形 `[x0,x1+1)` 判 disjoint（L1115-1122）。
+  - `scEmpty = scDegenerate || scDisjoint`（L1123）；**仅当 diag 开**才 `++s_k.scissorEmpty`（L1124-1125）。
+  - 行为模式（只开 SKIP_SCISSOR、不开 SKIPDIAG）：`if (!diag) return scDisjoint;`（L1128-1129）——**退化 scissor 不跳过**。
+  - diag 模式末尾 `return scDisjoint;`（L1170）。
+
+### 3.2 子集关系（结构性保证）
+
+- 实际 `skipped`（`s_scissorApplied`）只在 `scDisjoint==true`（非退化且外扩后仍不相交）时 +1。
+- SKIPDIAG 的 `scissorEmpty` = `scDegenerate || scDisjoint`。
+- 因此同一进程、同一 60-present 窗内恒有：
+
+\[
+\text{skipped(disjoint)} \le \text{scissorEmpty(degenerate}\lor\text{disjoint)}
+\]
+
+差值 = 该窗内“退化 scissor”候选数（这些按上一轮裁定**只观测不跳过**）。
+
+### 3.3 本轮为何拿不到数值闭环
+
+A/B 两跑都只开了 `PS2X_GS_SKIP_SCISSOR=1`（run1），**未开 `PS2X_GS_SKIPDIAG=1`**：
+
+```
+r9_g2_scissor0_err.log: skipdiag|scissorEmpty 匹配 = 0；[gs:skipdiag] 行数 = 0
+r9_g2_scissor1_err.log: skipdiag|scissorEmpty 匹配 = 0；[gs:skipdiag] 行数 = 0
+```
+
+且 `scissorEmpty` 的自增被 `if(diag)` 门控（L1124），所以行为跑里根本不统计它。**结论：本轮只能给出代码级子集证明，不能给出“同一窗 skipped≤scissorEmpty”的实测数字。** 要数字闭环，需同进程 `PS2X_GS_SKIP_SCISSOR=1 PS2X_GS_SKIPDIAG=1` 补跑（两开关独立、默认关；SKIPDIAG 纯计数，不改变渲染）。
+
+### 3.4 计数口径限制（不要误读 6.39%）
+
+- run1 末行 `runPrims=10484567`（实际 append 进 run 的图元）。669,889 / 10,484,567 ≈ **6.39%**，但分母**不含**任何早退图元（既有 mask/abe 跳过、scissor 跳过等），不是严格的 queueDraw 跳过率；严格分母 `draws` 只有 SKIPDIAG 才打印（本轮未开）。该比值仅作量级参考。
+- 末行 `skipEmpty=34839 fb9degen=34839`（run0 为 33142/33142）是**既有** `skipEmptyMask=0x4` 的帧缓冲空/退化路径，与 `[gs:scissorskip]` 无关；两者数值接近只是因为本场景 fb9 退化与 scissor 空都较多，**不能互相替代或相加**。
+
+---
+
+## 4. 截图像素比对（方法、结果、局限）
+
+### 4.1 选取与对齐方法
+
+- 截图 1600×900 PNG，墙钟每 5s 一张；summary `Shots[]` 含 `TimeSec/Title/Screenshot/NonBlank/AverageR/G/B/MagentaRatio`。
+- 两跑 `FirstNonBlankAtSec=83`（run0 首帧 GS kick=255；run1 GS kick=268），故只取 `TimeSec>=83 且 NonBlank` 的战斗/演示段，共 **32 个配对**（83s→240s）。
+- 窗口标题 `Ape Escape 3 Recomp - FPS: N (GS <kick>)` 解析 GS kick；用**单调最近 GS-kick 配对**（每 run0 帧取 kick 差最小的 run1 帧），比墙钟对齐更接近同一模拟帧。
+- 指标：整帧 RGB 平均绝对差、`max channel diff`、`diff_ratio>0` 与 `>16`、平均亮度及亮度差、黑场率（亮度<8）、16×9 网格亮度位移（定位局部缺块）。
+- 脚本与产物：
+  - `_diag\r9_g2_b2_scissor_pixdiff.py`
+  - `_diag\r9_g2_b2_scissor_pixdiff.csv`（32 行逐对）
+  - `_diag\r9_g2_b2_scissor_pixdiff.json`（聚合 + 最差 5 对）
+
+### 4.2 聚合结果（32 对）
+
+| 指标 | mean | median | min | max |
+|---|---|---|---|---|
+| diff_ratio(channel>16) | 0.385 | 0.379 | 0.136 | 0.628 |
+| mean_abs_diff | 27.33 | 27.12 | 7.66 | 51.72 |
+| 亮度差 lum_delta（run0-run1） | -1.46 | -1.13 | -16.37 | +17.49 |
+| 黑场率 run0 / run1 | 0.378 / 0.380 | 0.391 / 0.382 | 0.302 / 0.306 | 0.441 / 0.463 |
+| 网格最大亮度位移 | 107.4 | 112.8 | 38.2 | 168.6 |
+| GS kick 差 dGS | 4.81 | 5 | 0 | 13 |
+
+- 两跑 `MagentaRatio` 最大值均为 **0**（无品红未初始化/清屏异常）。
+- 异常扫描（黑场率跳变>0.12、|亮度差|>20、diff_ratio>0.8）：**无任何一对命中**。最大亮度摆动 ±16~17 出现在过场/光照切换段（如 94-114s、171-192s），且两跑黑场率同步变化，符合不同战局的场景/镜头差异，而非固定区域被裁掉。
+- 最近 kick 子集 `dGS<=2`（6 对）：diff16 均值 0.321、最大 0.383，meanAbs 22.0——即使 kick 差 0~2，像素仍有明显差异。
+
+### 4.3 目检（人工看图）
+
+- `shot_r9_g2_scissor0_94s.png`（GS283）：大 logo 居中、角色群、月亮/星空/草地完整。
+- `shot_r9_g2_scissor1_88s.png`（同为 GS283）：logo 正处于滑出动画相位，角色/地面/月亮/星空同样完整，**没有**出现“某块几何被整块裁掉”的黑矩形/空洞；差异来自过场动画相位不同。
+- `shot_r9_g2_scissor0_223s.png` 与 `shot_r9_g2_scissor1_212s.png`（dGS=4，diff16=0.136、meanAbs=7.7，最接近的同场景对）：logo 位置、“按开始”提示、角色站位、地面三角网格基本一致，未见缺块/错裁。
+
+### 4.4 必须如实说明的局限（不能据此宣称逐帧等价）
+
+1. **两次独立 240s 战局非确定性**：输入/AI/时序不完全一致，墙钟截图时刻对应的模拟帧不同；GS kick 对齐也不能保证动画相位相同（GS283 两图 logo 相位不同即为实证）。
+2. 因此 ~38% 的像素差主要是运动、角色动画、镜头与光照差异；“无崩溃/无局部缺块/品红为 0”是**弱的负面证据**，不能替代逐帧正确性。
+3. **素材是标题/attract 演示**：240s 内画面持续叠加 logo 与“按开始”提示（`shot_*_223s/212s` 可见），更像 attract/demo 而非玩家实机战斗；3D 战斗几何的覆盖度有限。
+4. 严格像素正确性仍需：**确定性同输入回放 + 同帧锁定截图**（或在跳过点对“被跳过图元”单独做不经过共享后端的 CPU 参考光栅化）。注意上一轮 compile gate 已明确：**禁止同进程 `COMPARE=1 + SKIP_SCISSOR=1`**，因为 CPU 参考后端 `ref_` 也在 `ps2_dx11_gs_backend.cpp` 内、会同样收不到被跳过图元，导致 0 differing bytes 假阳性。
+
+---
+
+## 5. FPS / 帧率稳定性与性能
+
+### 5.1 末行 dx11 原行（`[dx11] presents=`，各取最后一条）
+
+```
+r9_g2_scissor0_err.log L2850: [dx11] presents=280 empty=10 gpuPrims=10562923 gpuDraws=10124812 avgBatch=1.043 cpuPrims=0 skipEmpty=33142 fb1=0 ... fb9=33142 fb9out=0 fb9empty=0 fb9degen=33142 fb9bbox=0 ovl=9833051 full=0 ext=291761 stDiff=0 push=5100 ppages=84262 pushSkip=20244525 binds=5210 bindSkip=10119602 unbinds=5210 cycMs{push=3378.5 upd=17398.7 bind=187.6 draw=100002.9} cycRate{push=20.0 upd=113.0 bind=1.2 draw=646.8}ms/s ... runCalls=267295 runPrims=10595398 ... why=periodic
+r9_g2_scissor1_err.log L2905: [dx11] presents=270 empty=10 gpuPrims=10450432 gpuDraws=9994810 avgBatch=1.046 cpuPrims=0 skipEmpty=34839 ... fb9=34839 fb9degen=34839 ... cycMs{push=3553.3 upd=20034.4 bind=178.2 draw=99610.1} cycRate{push=20.6 upd=138.1 bind=1.1 draw=631.8}ms/s ... runCalls=272552 runPrims=10484567 ... why=periodic
+```
+
+| 指标 | scissor0 | scissor1 | 说明 |
+|---|---:|---:|---|
+| presents | 280 | 270 | 结束 present 数不同 |
+| gpuPrims | 10,562,923 | 10,450,432 | 跨跑战局强度不同，绝对值不可直接比 |
+| gpuDraws | 10,124,812 | 9,994,810 | 同上 |
+| avgBatch | 1.043 | 1.046 | 基本持平 |
+| skipEmpty / fb9degen（既有路径） | 33,142 | 34,839 | 非本次 scissor |
+| runCalls | 267,295 | 272,552 | — |
+| runPrims | 10,595,398 | 10,484,567 | — |
+| cycMs draw / cycRate draw | 100,002.9 / 646.8 ms/s | 99,610.1 / 631.8 ms/s | 总时长与帧率不同，率值仅参考 |
+| 结束 GS kick | 708 | 744 | run1 模拟推进更多 |
+
+按 present 归一（**仅量级参考**，两跑 present 数与战局不同）：gpuPrims/present 37,725 vs 38,705；gpuDraws/present 36,160 vs 37,018。run1 单 present 图元反而略高，说明不能据此宣称“减少了 GPU 负载”。
+
+### 5.2 FPS（`[fps] FPS:` 行，正则解析）
+
+| 范围 | run0 n / min / med / max / avg | run1 n / min / med / max / avg |
+|---|---|---|
+| 全程 | 178 / 3 / 4 / 23 / **4.382** | 184 / 3 / 4 / 24 / **4.332** |
+| GS kick≥255（演示/战斗段） | 157 / 3 / 4 / 6 / **3.975** | 163 / 3 / 4 / 6 / **3.957** |
+
+- 启动瞬间 max=23/24 为菜单/开场，剔除后演示段两跑均为 3~6 fps、均值差约 -0.018 fps（~0.5%），属噪声范围，**无稳定可测的帧率提升**。
+- 结合上一轮 G15 survey（EE 模拟约 1000ms/帧、draw 率约 630-650ms/s），瓶颈在 EE 模拟/upd；scissor 跳过的是 queueDraw 阶段的少量图元（且本场景 avgBatch≈1.04、run 切分频繁），不足以改变整体帧率。
+
+---
+
+## 6. 代码现状与是否需要修正
+
+- 本轮**未改代码**（A/B 解析任务）。scissor 实现仍为上一轮获批版本：默认关、独立开关、真实顶点数、XYOFFSET 对齐、1px 保守外扩、退化不跳、早退记账与既有 `s_gsSkipActive` 块一致（`gs_frontend.cpp:8343-8354`）。
+- 上一轮单 TU 编译：tag `r9b2_g2` exit=0、0 error/0 warning（obj `_diag\r7_r9b2_g2.obj`，log `r7_r9b2_g2_compile.log`）。
+- **当前未发现需要立即修正的代码缺陷**。唯一待补的是“同跑数值闭环”的观测手段（见 Q1），这属于测试/观测增强，不是渲染正确性 bug。
+- 合规：未改 `ps2_dx11_gs_backend.cpp`；未做整树 cmake build；未自行运行 `ps2EntryRunner.exe`（实跑由总控串行执行）；未动 git。
+
+---
+
+## 7. 请总指挥裁定（逐条）
+
+**Q1｜数值闭环怎么补？**
+- 方案 A（推荐，零代码改动）：下一轮由总控串行补一次同进程 `PS2X_GS_SKIP_SCISSOR=1 PS2X_GS_SKIPDIAG=1`（可再带 `PS2X_GS_R9_EVERY=60`），在同一 60-present 窗内直接比对 `skipped`（disjoint）与 `scissorEmpty`（degenerate∨disjoint），验收 `skipped ≤ scissorEmpty`，差值应等于退化候选数；同时核对 `[gs:skipdiag] draws` 得到真实跳过率。
+- 方案 B（需改代码+重编译）：在 `[gs:scissorskip]` 行额外打印 `disjoint` 与 `degenerate` 两个累计/窗内计数（独立默认关、纯计数、不改变分支），使不开 SKIPDIAG 也能闭环。若选 B，我会按“独立开关默认关 + 单 TU tag（建议 `r9b2_g2_scissordiag`）exit0 + 再报 compile gate”执行，**获“对”后才编码**。
+- 请确认退化 scissor“只观测不跳过”的保守策略维持不变（本轮代码即如此）。
+
+**Q2｜像素正确性证据是否足以进入 G3？**
+当前证据：保守几何边界 + 退化不跳 + 与既有早退相同的记账/不触发额外 flush（跳过图元未 append，后续真实图元的 serial 失配仍会正常 flush，L8355-8363）+ 无黑/品红/局部缺块的弱负面目检。但独立战局无法逐帧证明。请裁定：
+- (a) 接受现有证据，scissor 维持默认关、冻结待 C1 静审与 G3 截图验收；或
+- (b) 要求先做确定性同输入帧锁定/回放截图，或在跳过点对被跳过图元做**不经过共享 `ref_` 后端**的独立 CPU 参考比对（规避 COMPARE 假阳性）；若需要，请明确可用的确定性输入/回放手段与执行方（我不自行跑 exe）。
+
+**Q3｜性能方向？**
+本轮无 FPS 收益且瓶颈在 EE/upd。是否：(a) 冻结 scissor 性能优化、仅保留默认关实现待 G3；或 (b) 仍要我继续定位 queueDraw/run 切分开销（例如结合 PERSIST_RUN 已获批的 present 锁内 flush 方案）？注意 PERSIST_RUN 上一轮已“有条件放行编码”但本轮按“先审后码”未编码，是否排期请一并示下。
+
+**Q4｜场景覆盖？**
+240s 素材主要是标题/attract 演示（含“按开始”），未见明确玩家实机战斗。若要覆盖真实 3D 战斗几何，是否由总控/驱动侧提供可进入实际战斗的确定性输入脚本再采一轮？请明确执行方与窗口时长。
+
+---
+
+## 8. 产物清单（均在 `C:\Users\nb\Desktop\zhz3\_diag\`）
+
+- `r9_g2_scissor0_err.log / _out.log / _summary.json`、`r9_g2_scissor1_*`
+- `shot_r9_g2_scissor0_*.png`、`shot_r9_g2_scissor1_*.png`（1600×900，5s 间隔）
+- `r9_g2_b2_scissor_pixdiff.py`、`r9_g2_b2_scissor_pixdiff.csv`、`r9_g2_b2_scissor_pixdiff.json`
+- 本文件：`r9_g2_b2_scissor_prompt.md`；回执目标：`r9_g2_b2_scissor_reply.md`（若网络失败则为 `.invalid`，不编造）
+
+请总指挥裁定。B2 待命，获“对”后再编码。
+
+===== END FILE =====
+===== FILE: r9_g2_b2_scissor_reply.md | Size=2810 | Hash=E97DA1408BAF =====
+生效配置: 模型=4 Neon (pro) [e6fa609c3fa255c0] | effort=max (DEEP_THINK) | 通道=webchannel | Agent=FEATURE_MODE_REMY
+[Agent 状态] 解析 Scissor 几何裁剪行为及图像比对结果
+[Agent 状态] 核对 Scissor 裁剪与诊断计数逻辑
+[思考] 分析测试结果以验证剪裁性能
+模型输出:
+### 总指挥裁定回执（致 B2 · `r9_g2_b2_scissor`）
+
+**判「`SKIP_SCISSOR` 阶段性结案（保持默认关，不再单独投入机时）—— 立即切换全力编码 `PS2X_GS_PERSIST_RUN=1`」**。
+
+---
+
+### 逐条裁定（Q1–Q4）
+
+1. **Q1（数值闭环）【选方案 A，零改动、搭车 G3】**：不改 `SKIP_SCISSOR` 打印代码，也不单独加跑 240s；留待 G3 组合实跑时同进程带上 `PS2X_GS_SKIP_SCISSOR=1` + `PS2X_GS_SKIPDIAG=1` 完成同窗 `skipped ≤ scissorEmpty` 数值闭环。退化 scissor“只观测不跳过”维持不变。
+2. **Q2（像素正确性）【选 `(a)`】**：接受现有“无黑/品红/局部缺块 + 几何保守边界”证据，**保持默认关、暂不翻默认**，不为其单独做确定性回放工程。
+   - **同步 C1 静审结果**：C1 已对 `SKIP_SCISSOR` 判静态 PASS，仅留 1 项 P2（`:1094-1101` 哨兵 `std::min(1e30f, NaN)` 理论漏洞），**本次搭车 `PERSIST_RUN` 编码顺手补 1 行 `if (!std::isfinite(x) || !std::isfinite(y)) return false;` 即可**。
+3. **Q3（性能方向）【选 `(b)` —— 立即编码 `PS2X_GS_PERSIST_RUN=1`】**：`SKIP_SCISSOR` 仅 ~6% 图元，在 4 FPS 下属噪声内；真正能砍掉 **86.7% `SubmitRun`** 的大头是 **`PERSIST_RUN`**。立即按前次裁定编码：
+   - 跳过 `processGIFPacket` 包末 RAII flush（`ps2xRdActive()` 时强制禁用持久化）；
+   - `latchHostPresentationFrame` L4044 持 `state` 锁内门控 `flushDeferredOrdered()`（禁二次加锁）；
+   - `snapshotVRAM` L3701 方案 1 门控加锁 flush；
+   - **必核 `tryProcessNativeImageUploadPacket` 早退入口先 flush**（防覆盖待绘旧纹理）；
+   - 加独立 `[gs:persist]` 计数 + 顺手补上述 1 行 `std::isfinite`；
+   - 单 TU 编译 `r7_compile_tu.ps1 -Tag r9b2_g2_persist`（`exit=0`）后报 compile gate 并交 C1 静审。
+4. **Q4（场景覆盖）**：attract/演示窗已足以验证 `PERSIST_RUN` 的 `runs/帧` 降幅；真实玩家战斗采样统一并入 G3 终验由副总控官/人工进关执行，不单独重跑。
+
+实际响应模型: 4 Neon
+WebChannel 会话已建立并关闭 (SID=NVeW1r...FzMA)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: 4 Neon
+会话坐标: conversationId=c_c1382c99a12ea545 requestId=r_88e2924baeb406a5 responseId=rc_c44e2e3bc9c456d4
+生成遥测: 出 609 tok · 解码 117.3 t/s (峰值 140) · 端到端 20.3 t/s · 首字 19.7s · 总 30.0s
+
+===== END FILE =====

@@ -1,0 +1,356 @@
+﻿===== FILE: r9_g2_c1_review_g1.md | Size=53928 | Hash=E133FB5BD2ED =====
+# 第 9 轮 G2 · C1（Critic 红队）G1.5 预审报告（第一轮）
+
+- 审查人：C1（只读全仓；本文件与 `r9_g2_c1_g15_prompt.md`/reply 为仅有的写入）
+- 时间：2026-12-17 18:08 JST
+- 触发：副总控官 G2 第一轮任务；依据 `_diag/agx_reply_r9_step1.md`（总指挥 G1 裁定，17:57:59 落盘）、`r9_c1_review_g1.md` §8.8/§9、`r9_b1_report.md` §4/§6/§7
+- 审查方式：只读源码/日志/文件时间；未跑游戏、未整树构建、未 git checkout/reset/clean、未改任何源码/脚本。
+- 快照：`ps2_dx11_gs_backend.cpp` mtime **2026-12-17 18:05:02**、246,097B（审查期间 B1 正在编辑；18:05:37 产出 `r7_r9b1_g15a.obj` 2,103,135B / `.pdb` 937,984B / 编译日志 829B）。**本报告行号为 18:05:02 版本；若 B1 继续编辑，以符号名与最终 mtime 重新核对。**
+
+---
+
+## 0. 结论（先给判定）
+
+**G1.5 Step A 代码层静态核对：PASS（谓词与口径逐条符合总指挥裁定）；G1.5 验收：待审（缺编译 exit 原行、缺改后 60s SURVEY 原始日志、缺 B1 书面报告、缺一处旧日志计数异常解释）。**
+
+- B1 在 18:05 落地的 g15a 已完成：COLCLAMP/FGE 从 `surveySafety` 放行、W2 的 ABE 收紧为 kind1-only（kind2 仅保留在实验性 W3）、ATST/AFAIL OR 规则正确（ATST=ALWAYS 不被 afail 误杀）、z32hi/tex 重叠/DATE 门保留、w0_m1 未被改动、sw 口径未变、开关默认关、survey 谓词未接入渲染路径。
+- **但 C1 不能据此判 G1.5 达标**：总指挥门槛是“改完→重跑 1 次 60s SURVEY→覆盖≥85% 且预计 resolve≤15/帧”（`agx_reply_r9_step1.md:21`）。改后运行日志尚不存在；`r9_g1_obs3_err.log`（17:50）是**改前二进制**，其 W1/W2/W3 cov=0 只能证明旧谓词的阻塞点，不能作为 G1.5 覆盖率/resolve 证据。
+- 另发现 1 处旧日志直方图求和异常（§3-F2）与 1 处打印头注释陈旧（§3-F1），需 B1 在重跑前/后解释修正。
+- B3 未触碰寄存器写（本轮 mtime 未变、`noteKick` 纯计数）；B2/B4 时间窗内无越界改动；R9-2 环形上传**尚未实现**（无 `NO_OVERWRITE`/ring 符号），G2a 同步要求见 §5。
+
+---
+
+## 1. G1.5 修改验收清单（逐条，含当前原行证据）
+
+> 判定口径：**代码静态项**看 18:05:02 版本原句；**运行验收项**必须有改后日志原行 + 编译 exit 原行，否则记“待证据”。
+
+| # | 验收项 | 判定 | 证据（文件:行号 + 原句） |
+|---|---|---|---|
+| 1 | COLCLAMP 放行（仅 survey 预测；原始计数保留） | **PASS（静态）** | `surveySafety` 已无 colclamp：`ps2_dx11_gs_backend.cpp:558-562` `return !f.date && !f.pabe && !f.fba && !f.dthe && !f.fbmsk && !f.scissorBad && !f.texCfgBad;`；W2 经 `surveySafety` 放行（`:591`）。原始观测未删：`if (f.colclamp) ++svColclamp_;`（`:4748`）、`if (f.colclamp) ++svRej_[SR_COLCLAMP];`（`:4775`）。 |
+| 2 | FGE 放行（同上，原始计数保留） | **PASS（静态）** | `surveySafety` 已无 fge（`:560`）；W2 `:591`。原始计数保留：`if (f.fge) ++svFge_;`（`:4746` 一带）、`if (f.fge) ++svRej_[SR_FGE];`（`:4773`）。注释明示 G1.5 放行：`:554` `// G1.5: FGE and COLCLAMP=1 are released from the safety exclusion.` |
+| 3 | ABE kind1 放行、**不含 kind2** | **PASS（静态）** | W2：`:587` `const bool alphaOk = f.abe == 0u \|\| f.alphaKind == 1u;`（无 kind2）。kind2 仍被分类与记录：`:387` `f.alphaKind = 2; // additive Cs*As + Cd`。kind2 仅保留在**实验性 W3**：`:599` `const bool alphaOk = f.abe == 0u \|\| f.alphaKind == 1u \|\| f.alphaKind == 2u;`，且 W3 注释 `:593-596` 明确“NOT approved by G1.5 … informational only”。 |
+| 4 | ATST 规则 = `(!ate \|\| atst==ALWAYS \|\| afail==KEEP)`，**绝不无条件要求 afail==KEEP** | **PASS（静态）** | `:542-553`：`if (!f.ate) return true;`（`:544-545`）→ `if (f.atst == 1u) // ATST=ALWAYS: pass regardless of AFAIL (G1.5)`（`:546-547`）→ `if (f.afail == 0u) // AFAIL=KEEP`（`:548-549`）→ W3 专用 `allowZbOnly && f.afail==2`（`:550-551`）。W2 以 `surveyAtstRule(f, false)` 调用（`:591`），不含 ZB_ONLY。短路顺序保证 ATST=ALWAYS 且 afail=FB_ONLY/ZB_ONLY/RGB_ONLY 时仍放行。 |
+| 5 | z32hi==0（Z32 高字节干净） | **PASS（静态）** | W2：`:589` `(f.zpsm == 48u \|\| f.zpsm == 49u) && !f.z32hi`。采样仅在 zpsm==48 且前 3 顶点：`:410-421`（`if (f.zpsm == 48u)` … `if (hi != 0u) { f.z32hi = 1; ... }`）。顶点级采样局限仍在报告/注释中（r9_b1_report.md §3.6）。 |
+| 6 | 无 texFb/texZ 重叠 | **PASS（静态）** | W2：`:590` `!f.texFbOvl && !f.texZOvl`。重叠计算：`:518-523`（`if (texPages.test(pg) && fbPages.test(pg)) f.texFbOvl = 1;` / `... zPages ... f.texZOvl = 1;`）。注意仍是单 prim bbox 近似，batch 动态并集是 G2 项（C1 §8.8-P0-1 同源）。 |
+| 7 | DATE 禁止 | **PASS（静态）** | `surveySafety` `:560` 首项 `!f.date`；特征解码 `:365` `f.date = static_cast<uint8_t>((ctx.test >> 14) & 1u);`。 |
+| 8 | w0_m1 复刻不动（M1 身份隔离） | **PASS（静态）** | `surveyW0M1` `:619-657` 仍逐条复刻 `hwEvaluate`（`:3248` 起）：tri/fbpsm/`!zmask \|\| ztst!=1`（`:625`）、date（`:627`）、abe（`:629`）、pabe（`:631`）、fba（`:633`）、ate（`:635`）、fge（`:637`）、dthe（`:639`）、colclamp（`:641`）、fbmsk（`:643`）、scissor（`:645`）、TME 时 isTexPsm+自身 bbox 重叠（`:647-655`）。与现网 `hwEvaluate`（`:3248-3355`，colclamp 原句 `:3309` `if (st.colclamp != 0u)`）一致；w0 仍拒绝 FGE/COLCLAMP 是正确的（它是 M1 复刻，不是 G1.5 白名单）。 |
+| 9 | swTotal = swLabel + swFbp + swFrame 口径 | **PASS（静态，沿用 C 段 §9.1）** | 每帧：`:4860` `const uint64_t frameTotal = svFrameLabel_[w] + svFrameFbp_[w] + 1u;`（+1=帧边界保守项）；窗口累计 `:4861-4863`；打印格式 `:5152-5153` `swLabel=... swFbp=... swFrame=... swTotal=...`，参数 `:5157-5160`（label/fbp/`frames`/`svWinTotalSum_`）；窗口重置 `:5175-5183`。跨帧不比较（`:4834` 一带 `svHasLastLabel_=false`）。**未建模 host/TRX/显式 flush 的非全局上界声明仍在**（`:4853-4857`），G3 以实测 resolve 裁决。 |
+| 10 | 所有开关默认关 | **PASS（静态）** | `hwSurvey_ = false;` `:2087`，仅 `getenv("PS2X_DX11_HW_RT_SURVEY")=="1"` 置真（`:2088-2089`）；`updDiag_ = false;` `:2096`，仅 `PS2X_DX11_UPD_DIAG=1`（`:2097-2098`）；cadence 默认 60（`:2090`、`:2099`）。本轮未新增默认开开关。 |
+| 11 | 仅 survey 观测区改动，未碰 hwEvaluate/渲染语义 | **PASS（静态）** | `surveyAtstRule/surveySafety/surveyW1/W2/W3` 的全部调用点仅在 survey 记录/漏斗/标签：`:4768`（reject 计数）、`:4791`（funnel s7）、`:4793`（funnel s9）、`:4803-4806`（label[4]）。`hwEvaluate`（`:3248` 起）内无任何 `survey*` 调用；survey 函数不返回给真实 reject/draw 路径。 |
+| 12 | 编译 exit=0 原行 | **待证据** | `r7_r9b1_g15a_compile.log`（829B）仅 3 条既有 C4819（`:1`、`:1960`、`:2611`），无 error；`r7_r9b1_g15a.obj` 2,103,135B、`.pdb` 937,984B 均 18:05:37 生成（obj 生成是成功强旁证）。但日志未回显 exit code；`r7_r9b1_g15a_compile.bat:5` 为 `exit /b %ERRORLEVEL%`。**需 B1 提供编译脚本控制台 `exit=0` 原行，或由总控复跑单 TU 编译。** |
+| 13 | G1.5 重跑 60s SURVEY：覆盖≥85% 且预计 resolve≤15/帧 | **待运行证据（当前无）** | 改后二进制尚无运行日志。`r9_g1_obs3_err.log` 为 17:50 旧二进制（见 §2），其 W2 cov=0 不可用于阈值判定。门槛原文：`agx_reply_r9_step1.md:21` “覆盖 ≥85% 且 预计 resolve ≤ 15 次/帧”；若 resolve>15 需先定位高频状态（ABE kind2/ATST 6/7 等）再决定是否扩白名单（同 `:22`）。 |
+| 14 | 分母/窗口/场景可追溯 | **待运行证据** | 需新日志 meta 行（`prims/submitPrims/fillFailAttempts`）、窗口帧数/时间戳、启动 env 回显（`PS2X_DX11_HW_RT_SURVEY=1`、`SURVEY_EVERY=60`、`RUNBATCH=1`、`SKIP_EMPTY=4` 等实际生效值）与战斗场景锚定；`prims` 为 Submit 入口口径（含 fill 失败/replay），不得与 `gpuPrims_` 直接相除（r9_b1_report.md §3.1）。 |
+
+**清单外的保守门（总指挥未明确放行，B1 不得夹带放宽）**：PABE/FBA/DTHE/FBMSK/scissorBad/texCfgBad 仍在 `surveySafety`（`:560-561`）；非 tri、fbpsm≠0、zpsm∉{48,49}、geomFail 仍在 W2 之外（`:588-590`）。obs3 旧窗这些项均接近 0（见 §2），不影响覆盖率；若 G1.5 重跑显示某项成为主要阻挡，须由总指挥单独裁定，B1 不得自行放行。
+
+---
+
+## 2. 改前旧窗 obs3 证据（仅证明旧谓词阻塞点，不作 G1.5 达标证据）
+
+文件 `_diag/r9_g1_obs3_err.log`（17:50 落盘，早于 17:57 裁定与 18:05 改码），win=3、present=240、frames=60：
+
+- meta 原行：`[dx11:hwrt_survey] win=3 present=240 frames=60 prims=2715585 submitPrims=2715585 fillFailAttempts=8591`
+- alpha：`abe0=481 abe1=2715104 ... kind0=481 kind1=2660698 kind2=22246 kind3=32160`（kind1 占 97.98%；kind2 0.82%）
+- atest：`ate0=1022775 ate1=1692810 atst0=78058 atst1=2608967 atst2=0 atst3=0 atst4=0 atst5=0 atst6=28560 atst7=10080 ... afail0=1038615 afail1=1676729 afail2=241 afail3=0`
+- reject：`r3_z32hi=872 r4_texFbOvl=4485 r5_texZOvl=116 r7_atstAfail=90418 r9_date=1680 r12_fge=2628256 r14_colclamp=2715585 r15_fbmsk=120 r17_geom=8591 r18_blendOther=32160`
+- funnel：`step7_atstAfail=2621222(96.53%) step8_abe0=0(0.00%) step9_safety=0(0.00%)`
+- whitelist：`w0_m1 cov=0 ... w1_base cov=0 ... w2_alpha cov=0 ... w3_afailZbOnly cov=0`（旧 `surveySafety` 含 fge/colclamp、W2 含 kind2 但被 fge/colclamp/abe0 联合压成 0）。
+
+解读：旧窗中 COLCLAMP=1 为 100%（2,715,585/2,715,585）、FGE≈96.8%（2,628,256）、ATST=ALWAYS 占比高、Z32 高字节非零仅 872（0.032%），与总指挥裁定引用的量级一致；但**该窗口是改前二进制、且场景/稳态锚定/env 回显本轮未核验，不能作为 G1.5 阈值判定**。
+
+---
+
+## 3. 新代码（g15a）缺陷与待澄清项
+
+- **F1（P2，文档/解析一致性）**：whitelist 行头注释未随 W2 身份更新。`:5142` 仍为 `note=w0_m1_is_current_M1_replica_W1_W3_are_M2_proposals_not_M1_approved`，而同段新增 `:5143` `w2Approved=G1.5_first_M2_FGE_COLCLAMP_ABEkind1_ATST_OR_ATE0_OR_ATSTALWAYS_OR_AFAILKEEP`。建议把 note 改为明确“W2=G1.5 批准的 SURVEY 预测档（仅观测，非 M2 已实现）；W1/W3 仍为实验候选；w0=M1 复刻”，避免 B5/只读日志者误读。B5 解析侧需同步：W2 语义已从“kind1+kind2”变为“kind1-only + fge/colclamp 放行”，且新增 `w2Approved` 键；G1.5 判定应取 W2（或总指挥指定的新 tier），不得再用旧 W2 口径。
+- **F2（数据完整性，需 B1 解释）**：旧日志 win=3 的 `atst0..atst7` 求和为 **2,725,665**，比 meta `prims=2,715,585` 多 **10,080**（恰等于 atst7 桶值）；同窗口 abe/kind/ate/afail 直方图均精确等于 2,715,585。当前 g15a 打印格式（`:5037-5056`，15 个参数）与计数点（surveyRecord 内单次 `++svAtst_[f.atst]`）表面正确，需 B1 确认：① 16:46 旧二进制是否存在 atst7 额外自增/窗口重置遗漏（g15a 是否已顺带修复）；② G1.5 重跑后必须满足 `Σatst=prims`（以及各直方图求和=prims），否则 atst/afail 联合分布不可用于阈值。
+- **F3（编译证据）**：见清单 #12，缺 exit=0 控制台原行。
+- **F4（运行证据）**：见清单 #13/#14，缺改后 60s 窗口与 env/场景锚定；在总控串行实跑前，C1 不承认任何“覆盖率/resolve 已达标”的说法。
+- **F5（报告同步）**：`_diag/r9_b1_report.md` mtime 仍为 16:50:08（G1.5 改码前），未记录 g15a 的谓词变更、funnel step9 语义变化（`:4782-4784` 注释已写但报告未写）、W2 收紧 kind2 与 B5 接口影响。需 B1 补报告或在 agx/群内给出书面变更说明。
+
+---
+
+## 4. B3 / B2 / B4 边界审查（只读）
+
+- **B3（vu1_func.inc）：本轮未触碰寄存器写，PASS（静态）。** 文件 mtime **2026-12-17 16:13:27**（G1 裁定前，与 C1 §8.3 一致）。`noteKick`（`:2468-2485`）在 `primLoops==0` 时仅做计数：`++s_zeroKick`（`:2477`）、按 imageTags 分 `s_imageKick`/`s_regOnlyKick`（`:2480-2483`），**无 return、无跳过 kick/寄存器提交**；`regOnlyKick` 仅为观测桶（`:2414` 声明、`:2530` 打印）。GIF Path1 提交链 `submitPath1Batched/flushPath1Pending`（`:6935-6976` 一带）为既有 PERF-V1I 批处理，本轮 mtime 未变。G2 若 B3 做“跳过空图元装配”，C1 要求：寄存器写与 Path1 提交必须完整保留，静审逐行核对，COMPARE 零差异。
+- **B2（gs_frontend.cpp）**：mtime **16:15:26**，G1.5 时间窗（17:57 后）未改；`git status --short`（PS2Recomp 仓）仍为 C1 §8.6 记录的 M/?? 集合，无新增源码文件。
+- **B4（ps2_memory.cpp / ps2_runtime.cpp）**：mtime 分别 **16:11:10 / 10:58:55**，未改；`ps2_runtime.cpp` 的 stall FIX 仍默认关（C1 §8.4）。
+- **头文件/其他**：`gs_backend.h`、`gs_types.h` mtime 2026-12-16 09:25；`ps2_vu1_core.cpp` 2026-12-16 22:45。`git status` 中 `ps2_dx11_gs_backend.cpp` 仍为 untracked（`??`），无法用 git diff 隔离 g15a 增量；C1 以 mtime+符号检索+原行核对替代，建议总控在整树构建前留一份 g15a 备份/diff 归档。
+- 18:04 后 `_diag` 新增的 `r9_g2_b4_g2a_*`、`r9_g2_b5_g2a_*`、`r9_g2_b2_parse_split.ps1` 均为 prompt/脚本/回执，非源码；B2/B4/B5 未越界改他人文件。
+
+---
+
+## 5. R9-2 环形上传（NO_OVERWRITE）预审：尚未实现
+
+全文件检索 `NO_OVERWRITE|ringAllocFail|ringWrap|writeOffset|PS2X_DX11_RING` **0 命中**；现有上传仍为每批 `WRITE_DISCARD`（slotCb `:3159`、legacy prims `:3675`、run prims `:3910` 一带），`dynamicRing_` 默认关（`:2003-2005` 一带，行号随 g15a 略移）。r9_b1_report.md §7 仅为设计稿。
+
+G2a 设计/接口评审时 C1 预声明验收点（沿用 C1 §8.8-P0-5 与 r9_b1_report.md §7.1）：
+
+1. 容量上界：单 run ≤ `kRunMaxPrims=512 × kPrimStride=20 × 4B = 163,840B`；环容量须大于“GPU 在途未完成上传字节”，回绕不得覆盖在飞数据（fence/query 或帧边界 DISCARD 同步，禁止裸 NO_OVERWRITE 回绕）。
+2. 每帧至多一次 DISCARD；帧内回绕策略（DISCARD 重传或 legacy 回退）必须明确，`ringDiscardCount/ringWrapCount/ringAllocFail` 计数与默认关开关齐备。
+3. 回绕后 `StartInstanceLocation`/slotCb 基址（`baseOffset/80`，16B/256B 对齐）正确性；失败回退 legacy 重放不得画错槽（`runFailFirst_` 既有机制）。
+4. 与 B2 split-run 的顺序契约：提交顺序不变、首槽后端分配、B2 不自行计算偏移；COMPARE 零差异后方可翻默认。
+
+---
+
+## 6. 给总指挥的裁定请求（随 agx 发送）
+
+1. **G1.5 档身份**：C1 建议以 W2（g15a 已改为 kind1-only + FGE/COLCLAMP 放行）作为 G1.5 阈值判定档，并要求 B1 更新 whitelist 行头 note（F1）与 B5 解析；是否同意，或要求另增独立 `w4_g15` tier 以保留 W2 历史口径？
+2. **resolve 口径**：G1.5 的“≤15 次/帧”是否接受 `swAvg`（已建模 label+fbp+frame 的保守计数，非全局上界，host/TRX/显式 flush 未建模）作为筛选代理、G3 以实测 resolve ms/帧终裁？若要求严格上界，需 B1 在 `resolveHwRt` 各调用点补窗口计数（G2 项）。
+3. **F2 异常**：是否要求 B1 在重跑前先解释/修复 obs3 atst 求和多 10,080 的问题，还是允许重跑后用“直方图求和=prims”校验一并确认？
+4. **节奏**：C1 本轮为预审；正式 G1.5 PASS 待 B1 书面完成 + 编译 exit 原行 + 总控串行 60s 重跑日志（含 env/窗口锚定）。在副总控通知 B1 改完/编译完成前，C1 不做最终放行。
+
+---
+
+## 7. 总指挥裁定回执（18:11:53 落盘，`r9_g2_c1_g15_reply.md`，实际响应模型: 4 Neon）
+
+C1 已亲自调用 `agx_gate_send.ps1`（attempt=1，exit=0，2,728B）。裁定原句摘录：
+
+1. **判定档**：“**维持 g15a 现有 `w2_alpha`，不另增 `w4_g15`**（避免无谓返工拖慢 G1.5 实跑）。”F1（`:5142` 过时 note）“**不阻塞本次 60s 实跑**，纳入 B1 下一次改文件（G2a）时顺手更新；B5 同步按 `w2_alpha` 新口径解析。”
+2. **resolve 口径**：“**批准以 `swAvg` 作为 G1.5 快速筛选代理，G3 以实测 `resolveHwRt` 计数终裁**。”并要求 B1 在 M2 正式编码时“在 `resolveHwRt` 调用点补齐窗口实测计数”。
+3. **F2 求和异常**：“**重跑后先用求和校验确认，不阻塞本次 60s 实跑**（占比 0.37%，不影响 ≥85% 覆盖与乒乓趋势判定）。若新 60s SURVEY 仍出现 `Σatst != prims`，列为 B1 在 G2a 必查的 P2 计数修复项。”
+4. **节奏与全局**：“**批准 C1 保持‘预审 PASS / 终裁待 60s 实跑日志’**。”同步：① B1 已提交 `r9b1_g15a` 控制台 `exit=0` 原行，总指挥已放行整树构建并跑 60s G1.5 SURVEY（搭车 B4 `PS2X_STALL_DIAG_FIX=1`）；② B3 方案 A（本轮零源码改动、不做 `EMPTYKICK_FAST`）、B4 本轮零源码改动；③ R9-2 六条预声明“**正式采纳……作为 B1 R9-2 G2c 的硬门禁**”。
+5. **下步指令（致 C1）**：“保持只读待命，等待副总控官回填 ① `r9_g2_compare`（B5）与 ② 60s G1.5 SURVEY（B1）原始日志，随后立即按上述门禁出终审意见报本总指挥。”
+
+### 7.1 C1 对“exit=0 原行”的独立核验（证据链备注）
+
+- B1 新报告 `_diag/r9_g2_b1_report.md`（18:12:10，18,482B）`:135` 称“**exit=0**（stdout 首行 `exit=0`）”，`:136` 称日志 829B、`error C/fatal error` 计数 0、C4819 计数 3，`:137` obj 2,103,135B/mtime 18:05:37。
+- 但 `_diag` 目录内**未见独立的控制台 stdout 捕获文件**；`r7_r9b1_g15a_compile.log` 本身只有 3 条 C4819（`:1`/`:1960`/`:2611`），无 exit 文本。obj/pdb 生成 + 零 error 是强旁证，B1 报告与总指挥回执均称 exit=0；**正式 G2b 单 TU 编译门禁仍建议由总控复跑或补存 stdout 原行**（C1 未自行编译，遵守只读/不整树构建约束）。
+- 代码 mtime 在 18:05:02 后未再变化（18:12 复核仍为 246,097B）；B1 报告 §3 行号与本报告一致（W2 `:585-592`、atst `:542-553`、safety `:558-562`、打印 `:5137-5144`）。
+
+### 7.2 当前状态（本轮结束时）
+
+- **G1.5 谓词层：PASS（C1 静态预审，总指挥已确认）**。
+- **G1.5 终裁：待审**——等整树构建 + 60s SURVEY 原始日志（w2_alpha cov/pct、swAvg/swTotal、Σatst 求和校验、env/窗口锚定）与 B5 COMPARE 产物；阈值 ≥85% 覆盖、swAvg≤15/帧仅为 G1.5 筛选，G3 实测 resolve 终裁。
+- **G2a/G2b/G2c**：B3/B4 本轮零源码改动已裁定；R9-2 环形上传六条为 G2c 硬门禁；C1 待命，收到副总控通知后做正式复审并再次 agx。
+
+（C1 第一轮预审 + 总指挥裁定归档完，2026-12-17 18:14 JST）
+
+---
+
+# 8. G1.5 实跑终审（240s，tag `r9_g2_g15`；日志 18:27 落盘）
+
+> 数据源：`_diag/r9_g2_g15_err.log`（235,358B）、`r9_g2_g15_out.log`（28,314B）、`r9_g2_g15_summary.json`（92,661B）；对照 `r9_g2_compare_err.log`（235,358B 级，2,778 行）。以下数字均由 C1 从原行复算。
+
+## 8.1 运行真实性与环境（PASS）
+
+- 启动原行 `r9_g2_g15_out.log:3`：`[dx11] GS raster backend created (batch=on max=256 statEvery=10 skipEmptyMask=0x4 dynRing=0 runBatch=1 ... hwRt=0 hwSurvey=1 surveyEvery=60 updDiag=1 updEvery=60)`。
+- `r9_g2_g15_summary.json`：`ExitCode=-1`、`ActualSeconds=240`、`RequestedSeconds=240`（脚本到时 kill，非崩溃）；`FirstWindowAtSec=61`、`FirstNonBlankAtSec=84`、`WindowFound=True`；末帧 `MagentaRatio=0.0`（画面非洋红兜底）。
+- 9 个 ExtraEnv 全部进入 EffectiveEnv：`PS2X_DX11_SKIP_EMPTY=4`、`RUNBATCH=1`、`PS2X_GS_SPLITDIAG=1`、`PS2X_GS_ZPKT_AUDIT=1`、`PS2X_STALL_DIAG_FIX=1`、`UPD_DIAG=1`、`HW_RT_SURVEY=1`、`SURVEY_EVERY=60`、`PS2X_GS_SKIPDIAG=1`。
+- err 日志无 `fatal/exception/device removed/DXGI_ERROR/assert` 命中。
+- 窗口结构：win0（present 0–60，pre-battle，prims=1,457）、win1/2/3（战斗，present 60–240）。战斗约在 present≈72（≈65s）开始，故 win1 含约 12 个战前帧；总指挥“240s 而非 60s”的解释与 `FirstWindowAtSec=61` 一致。
+
+## 8.2 覆盖率门禁：PASS（原行可核）
+
+| win | prims | w2 cov | pct | swLabel | swFbp | swFrame | swTotal | swAvg | min/max | swRunBnd |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 1,457 | 0 | 0.00% | 0 | 0 | 60 | 60 | 1.00 | 1/1 | 0 |
+| 1 | 1,467,262 | 1,421,472 | 96.88% | 597 | 0 | 60 | 657 | 10.95 | 1/40 | 475 |
+| 2 | 2,988,939 | 2,893,171 | 96.80% | 1,184 | 0 | 60 | 1,244 | 20.73 | 14/31 | 940 |
+| 3 | 2,718,437 | 2,624,446 | 96.54% | 1,255 | 0 | 60 | 1,315 | 21.92 | 19/26 | 943 |
+
+- 原行：`r9_g2_g15_err.log:1067/1730/2366`（win1/2/3 whitelist）。合并战斗窗：cov 6,939,089 / prims 7,174,638 = **96.717%**（C1 复算），≥85% 门禁。
+- w3_afailZbOnly 三窗与 w2 **逐字段相同**（`1421472/2893171/2624446`，sw 全同）：本批 ZB_ONLY 无增量（afail2 仅 187/244/240，且多被其它门挡住）。
+- w0_m1/w1_base 四窗 cov=0：符合“M1 全保守 / ABE=0 严格子集”预期；不构成缺陷。
+- 漏斗 win2：`step7_atstAfail=2893171` 与 w2 cov 相等（B1 报告 §10.2 引原行），说明在已过 tri/CT32/Z32/!z32hi/!tex/!cfg 的图元中 ATST/AFAIL 是最后主闸门；`step8_abe0=0` 是 W1 顺序漏斗（强制 ABE=0），不代表 W2 被 ABE 拒。
+
+## 8.3 resolve 门禁：字面阈值未过；“单向≈10”是估计而非实测（C1 保留意见）
+
+- G1 裁定原文门槛（`agx_reply_r9_step1.md:21`）：“覆盖 ≥85% 且 **预计 resolve ≤15 次/帧**”。survey 自身的预计口径 `swAvg` 在 win2=**20.73**、win3=**21.92**，合并 17.87（swTotal 3,216/180 帧；纯 label 翻转 16.87/帧），**win2/win3 与合并值均超过 15**；仅 win1=10.95 达标。
+- 总指挥在 `r9_g2_b1_g15b_reply.md:16` 裁定“实际单向 HW→UAV resolve 仅 ~10 次/帧”。但 C1 核对：**代码没有方向计数器**（whitelist 仅 swLabel/swFbp/swFrame/swTotal/swAvg/swMin/swMax/swRunBnd）。B1 报告 `r9_g2_b1_report.md:269` 已如实说明该数是“按二值序列 swLabel/2”的估计（win1≈4.98、win2≈9.87、win3≈10.46），其前提是翻转严格交替；且该估计未含每帧 +1 边界、未含 UAV→HW 的 pullGpu 代价，也不是全系统上界（host/TRX/显式 flush 未建模）。
+- **C1 结论**：覆盖率 PASS；resolve 字面门禁在 2/3 战斗窗未达标，总指挥以“双向→单向折算 + G3 实测终裁”行使裁量放行，C1 记录为**条件放行**，不得在 G3 实测前宣称“resolve≤15 已验证”。G3 必须以 `[dx11:hwrt] resolve=` 实测（含 HW→UAV 与 UAV→HW 两个方向、pullGpu/flush）终裁；建议 G2a 在 `resolveHwRt` 调用点补方向/原因窗口计数（总指挥已要求，`r9_g2_b1_g15b_reply.md:24`）。
+
+## 8.4 F2（Σatst 异常）：运行二进制中复现，根因仍未定位；不影响 w2/sw
+
+- C1 独立复算（原行 `r9_g2_g15_err.log` win1/2/3 atest）：
+  - win1：atst0+1+6 = 37,155+1,415,568+14,539 = 1,467,262 = prims；**atst7=5,208 为额外项**。
+  - win2：78,332+2,881,571+29,036 = 2,988,939 = prims；**atst7=10,248 额外**。
+  - win3：77,236+2,612,641+28,560 = 2,718,437 = prims；**atst7=9,996 额外**。
+  - 即 `Σatst0..7 − prims` 恰等于 atst7（5,208/10,248/9,996）；ate 与 afail 各窗均精确等于 prims。win0（战前、runBatch 未大规模启用）atst7=0 且求和正常。
+- 源码侧（Desktop 与 Doubao 两份哈希一致 `440BC64C…`，mtime 均 18:05:02；编译 bat 实际编译 Doubao 路径）：`svAtst_` 仅 `ps2_dx11_gs_backend.cpp:4733` `++svAtst_[f.atst];` 单次自增；打印 `:5037-5056` 为 8 字段 8 实参；清零 `:5200`。**静态未见第二写入点**，B1 报告 `:288-292` 同样未定位（旧二进制/字段提取/数组内存重叠/其它写入点均待排除）。
+- 影响面：w2 覆盖与 sw 走逐图元布尔 `surveyAtstRule()` 与独立 r7 计数，**不依赖 atst 直方图**，故 G1.5 放行结论不受 F2 影响；但 G2a 必须：① 定位写入点（建议加窗口末 `Σatst==prims` 运行时断言与 atst7 专项计数）；② 修复后重编译+重跑校验；③ 顺带修 F1 过时 note（`:5142`，总指挥已批准 G2a 顺手改）。
+
+## 8.5 “75–80% 切换由 r7 驱动”与新规则联合计数：证据不足
+
+- 总指挥裁定称“75–80% 切换由 r7_atstAfail 驱动”（`r9_g2_b1_g15b_reply.md:16`）。但 survey **没有翻转级触发原因记录**；可直接证实的是：swRunBnd/swLabel = 79.6%/79.4%/75.1%（win1/2/3，B1 报告 :265），以及 r7 是最大单类 reject（win1-3 合计 223,912，3.12%）。“run 边界占比高”与“r7 驱动翻转”是两件事，不能等同；B1 报告 `:270` 已明确保留。C1 要求 G2a 的 resolve 窗口计数带触发原因（atst/afail/abe/tex/…），否则 G3 无法验证归因。
+- 新追加 M2 规则 `(ate==1 && atst==NEVER(0) && afail==FB_ONLY(1)) → DepthWriteMask=ZERO`：
+  - 方向上与 PS2“全失败写色不写深”语义相容（保留 DepthEnable/ZTST、PS 不 discard、不做 2-pass），但**当前 survey 只有边际直方图**：win2 `atst0=78,332` 含 ate=0 图元，`afail1=1,932,641` 含其它 atst；`78,332/90,898=86.18%` 只是“atst0 占 r7”的**上界近似**，不是 `(ate1,atst0,afail1)` 联合计数。该规则能从 r7 回收多少图元、“覆盖率≈99%、resolve≤5/帧”均为**未实测预测**。
+  - 实现硬要求（G2a 静审）：FB_ONLY 必须**写颜色**（不能走 discard）、深度测试仍生效、仅关闭深度写；其余非 ALWAYS 的 FB_ONLY（GEQUAL/NOTEQUAL）与 ZB_ONLY 保持 UAV 回退；COMPARE 必须覆盖该路径并零差异。
+
+## 8.6 B5 COMPARE 日志：C1 不代下结论，但证据缺口必须补齐
+
+`r9_g2_compare_err.log`（240s，tag r9_g2_compare，ExtraEnv 仅 `PS2X_GS_COMPARE=1/RUNBATCH=1/SKIP_EMPTY=4`；ExitCode=-1）：
+
+- `[dx11cmp]` 共 64 行 = 1 行头（`L417` `comparing 512x448 frames (gpuPrims=112 cpuPrims=0)`）+ 63 行 `differing bytes`；`frame size mismatch` = 0。
+- 差异字节（C1 复算）：min 5,766（0.44%）、max 650,314（49.62%）、均值 516,309（≈39.4%）；前 5 帧 3.13%/1.99%/1.99%/0.44%/0.90%，末 5 帧约 45.9–49.6%。差异随帧显著增大，是高优先级待解释信号，但**不能据此判定 M2 回归**（M2 尚未编码，本跑是现有 RUNBATCH 路径）。
+- 证据缺口（请 B5/总控补齐）：
+  1. 差异行**无帧号/时间戳/场景锚点**，无法与 survey 窗口或战斗状态关联；
+  2. 无阈值、无 PASS/FAIL 判定、无逐帧 gpuPrims；末帧前进程被 kill，`compareFrames` 的 300 帧汇总（`ps2_dx11_gs_backend.cpp:2851-2853`）未打印，**总比较帧数/零差异帧数未知**（最后一次周期 dump 为 presents=70，`L2624`）；
+  3. 头行 `cpuPrims=0` 是 **DX11 后端 CPU 回退绘制计数**（`cpuDraw` 在 `:2827` `++cpuPrims_`），**不是参考端原语数**；参考帧来自 `ref_->Present(request)`（`:2636`），参考端是否完整渲染、其原语/帧缓冲状态未在日志中给出，C1 无法仅凭此日志确认“GPU vs 有效 CPU 参考”；
+  4. 本跑因 `pullGpu()` 全同步（`cpuDraw :2820`）240s 仅到约 70 presents，与 survey 240 presents 场景覆盖不同，跨跑相关性有限。
+- C1 立场：在 B5 给出逐帧关联、参考端有效性、阈值判定与最终汇总前，**不得把该 COMPARE 日志作为“零差异/无回归”证据**；M2 编码后的 COMPARE 验收需另跑并保留完整汇总（或降低汇总阈值/加结束标记）。
+
+## 8.7 R9-2 上传侧实测（支撑环形上传 G2a）
+
+win2 upd_diag 原行：`runs=73868 runPrims=2988733 bytes=956394560 bytesPerFrame=15939909.3 runSlotsMsPerFrame=80.847 slotCbMsPerFrame=12.774 slotCbMaps=2853480 slotCbHits=2586 dynMapFails=0`（win1：35,182 runs / 469.5MB / 35.04ms；win3：70,939 runs / 869.8MB / 74.76ms）。每 prim 约一次 Map（2.85M maps / 2.99M prims），缓存命中极低（2,586），是 R9-2 环形上传的直接实测依据。C1 六条硬门禁（容量>在途字节、回绕同步、每帧至多一次 DISCARD、回绕后槽位基址正确、失败安全回退、默认关+COMPARE 解耦）继续有效；另需把 `SubmitRun` 约 L2262 的 `needPerPrim=(ref_!=nullptr)||...` 对 GPU 快路径的阻断解耦（总指挥 `r9_g2_b1_g15b_reply.md:28`），否则 COMPARE 与 RUNBATCH 互斥。
+
+## 8.8 C1 终审结论（G1.5 实跑）
+
+1. **覆盖率：PASS**（96.72%，三战斗窗 96.54–96.88%，原行可核）。
+2. **resolve 门禁：字面未达标（win2/3 swAvg 20.73/21.92、合并 17.87>15）；总指挥已按“单向≈10（swLabel/2 估计，无方向埋点）+ G3 实测终裁”条件放行。C1 保留：G3 实测前不得宣称 resolve 达标，G2a 必须补方向/原因计数。**
+3. **F2：复现确认（atst7 额外 5,208/10,248/9,996），源码单次自增、根因未定位；不影响 w2/sw，G2a 必修并加断言。**
+4. **COMPARE：证据不足，C1 不代 B5 下结论；63 帧差异、后期约 48–50% 为高优先级信号，需 B5 逐帧/参考端/阈值/汇总补齐后再判。**
+5. **新 M2 规则（NEVER+FB_ONLY→DepthWriteMask=ZERO）**：语义方向可接受但未实现、联合计数缺失、~99%/≤5 为预测；G2a 静审 + COMPARE 零差异为放行前提。
+6. **节奏**：C1 待命；R9-2 G2a 设计稿与 M2 G2a 设计稿到位后做静态审，G3 串行实跑后做终验。
+
+（C1 G1.5 实跑终审完，2026-12-17 18:5x JST）
+
+---
+
+## 9. 总指挥 G1.5b 终审裁定归档（18:5x 落盘，`r9_g2_c1_g15b_reply.md`，实际响应模型: 4 Neon）
+
+C1 经 3 次尝试（前 2 批遇服务端 `code=1060 Precondition check failed`，第 3 批 attempt=3 成功，3,186B）。裁定原句：
+
+> **“红队终审判「PASS（极高水准，严谨纠偏全部采纳）」”**
+
+1. **Q1 口径全票采纳**：“覆盖率 PASS（96.72%）/ resolve 条件放行（严禁在 G3 实测前宣称 ≤15 已验证）/ F2 与 COMPARE 为 G2a–G3 拦截项”。
+2. **Q2 G2a 必做**：步骤 1（R9-2）修 F2/F1 并加窗口末 `Σatst==prims` 校验；步骤 2（M2）在 `resolveHwRt` 埋双向计数（HW→UAV/UAV→HW+触发原因），并在 `hwEvaluate()` 统计 `(ate1,atst0,afail1)` 实际命中数；不另插 240s 纯 survey。
+3. **F2 新线索（C1 已独立复核原行）**：总指挥指出三窗 `atst7` 与 alpha 段 `csel1` 完全相等。C1 复核 `r9_g2_g15_err.log` alpha 原行：win1 `csel0=1451516 csel1=5208 csel2=10538`、win2 `csel0=2958073 csel1=10248 csel2=20618`、win3 `csel0=2688329 csel1=9996 csel2=20112`，与 atst7（5208/10248/9996）逐窗相等；win0 两者均为 0。静态补充：`f.atst` 解码有掩码 `ps2_dx11_gs_backend.cpp:351` `(ctx.test >> 1) & 7u`（无越界索引）；成员声明顺序 `svCsel_[4]`（`:4183`）、`svAtst_[8]`（`:4188`）、`svAfail_[4]`（`:4189`）；打印参数表 `:5037-5056` 表面 15 参 15 实参。根因（打印错位/内存别名/编译二进制差异）留 B1 步骤 1 定位，C1 复审时要求“修复+断言+重跑求和为 0 差”三件套。
+4. **Q3 COMPARE**：批准轻量方案 B（仅比有效显示区 `width*height*4`、加帧号与首帧 `refPrims`、落盘首个差异帧与首个 >10% 大差异帧的 DX/CPU 双帧图）+ 解耦 L2262；步骤 1 后 B5+C1 看双帧定性；M2 G2a 可并行设计，但 **G3 验收不得建立在未定性的 COMPARE 基线上**。
+5. **Q4 两步顺序维持**：先步骤 1（R9-2 环形上传 6 门禁 + F2/F1 + COMPARE 解耦/方案 B）单 TU 编译→C1 静审→实跑验 upd 与双帧；后步骤 2（HW_RT M2）。
+6. **C1 后续待命审查项**：B2 `PS2X_GS_SKIP_SCISSOR`（补核 `nVerts==0` 与 NaN 边界）及即将提交的 `PERSIST_RUN`；B1 步骤 1 提交后正式静审。
+
+（C1 第二轮终审 + 裁定归档完）
+
+---
+
+# 10. B2 `PS2X_GS_SKIP_SCISSOR` 静态复审（2026-12-17 19:0x JST）
+
+> 审查对象：`gs_frontend.cpp` mtime 18:38:57、382,708B（B2 第二轮）；报告 `r9_g2_b2_round2_report.md`；编译回执 `r9_g2_b2_compile_reply.md`。只读，未改源码。
+
+## 10.1 结论
+
+**静态功能 PASS（默认关、早退位置/记账镜像/顶点数/XYOFFSET/外扩/退化处理均正确）；1 项 P2 加固项（NaN 表述与防御），不阻塞 G3 截图验收，但翻默认前必须处理或书面确认输入域不可达。** 最终放行以 G3 同场景 `SKIP_SCISSOR=0 vs 1` 像素零差异 + `skipped≤scissorEmpty` 闭环为准；COMPARE 配对已被总指挥否决（假阳性，`r9_g2_b2_compile_reply.md:18-20`），C1 同意。
+
+## 10.2 逐条核对（当前行号，原句）
+
+| 红线 | 判定 | 证据 |
+|---|---|---|
+| 开关默认关、仅 `"1"`、独立于 SKIPDIAG | PASS | getter `:570-574` `static const bool s_on = []{ const char *e=getenv("PS2X_GS_SKIP_SCISSOR"); return e && e[0]=='1'; }();`；并入 `anyOn()` `:575`；行为模式 `:1076-1079` `const bool diag=skipOn(); const bool act=scissorSkipOn(); if(!diag&&!act) return false;` |
+| nVerts==0 / 空指针不跳 | PASS | `:1080-1082` `const uint8_t vc=b.vertexCount; if(vc==0u \|\| !v) return false;` |
+| 真实顶点数（Point1/Line·LineStrip·Sprite2/Tri*3，不读 Sprite 第 3 顶点） | PASS | helper `:1049-1067`；Sprite 第 3 槽在 `vertexKick` 被清零 `:7310-7315`（`batch.vertices[2]=GSVertex{};`），且 helper 对 SPRITE 只取 2。**strip 不会多顶点漏算**：`vertexKick` 每顶点调用、`needed` 对 LINESTRIP/TRISTRIP 均为 2/3（`:7279-7287`），绘制后移位保留 1/2 顶点（`:7396-7408`），每个 queueDraw 批次即一段/一三角；批次 vc 另有 `min(vertexCount,3)` 封顶（`:7600`、`:8459`）。 |
+| XYOFFSET 同口径 | PASS | `:1090-1091` `ofx=static_cast<float>(c.xyoffset.ofx)*(1.0f/16.0f)`，与审计 bbox `:266-267` 完全一致；顶点 x/y 为像素（XYZ 定点整数/16，`:6113/:6229/:6580/:6621/:6659/:6690`）。 |
+| 保守外扩 1px、半开矩形 | PASS（偏保守，只可能少跳） | `:1106-1110` 四边 ±1.0f；`:1117-1120` `sx1=sc.x1+1`，`maxX<=sc.x0 \|\| minX>=sx1 ...` 判定；与审计 `:281-289` 同约定，额外外扩不会产生误裁。 |
+| 退化 scissor 只计数不自动跳 | PASS | `:1113` `scDegenerate=(sc.x1<sc.x0 \|\| sc.y1<sc.y0)`；`:1115` 仅非退化才计算 disjoint；`:1123-1125` `scEmpty=scDegenerate\|\|scDisjoint` 仅用于计数；行为返回 `:1128-1129` `if(!diag) return scDisjoint;`（退化时为 false）。 |
+| 早退在 serial flush / emplace 之前 | PASS | 调用 `:8346`；早退 `:8347-8354`；serial flush 在 `:8355-8363`，`m_runPrims.emplace_back()` 在 `:8372`，`recordAppended` `:8378`、`zpktAppend` `:8379` 均在早退之后，被跳过图元不进 run、不记 append，与既有 E3e 跳过路径一致。 |
+| 记账镜像 E3e（s_gsSkipCount/skipGs/zpktSkip + 独立 applied） | PASS | B2 `:8349-8352` 与 E3e `:8336-8338` 同序：`s_gsSkipCount.fetch_add`、`gs_audit::skipGs()`、`gs_r9diag::zpktSkip()`，另加 `scissorSkipApplied()`。`skipGs()` 内部按 audit 开关门控（`:208-212`），`zpktSkip()` 按 zpkt 开关+active 门控（`:675-679`），关闭时为空操作。 |
+| 独立计数/打印/帧节拍 | PASS | `s_scissorApplied` `:1176`；`scissorSkipApplied()` `:1177-1181`；`[gs:scissorskip] win=.. skipped=..` `:1182-1191`；frameTick 接线 `:1232-1233`（anyOn 含 scissor，`:575`）；与 skipdiag 同 cadence、同 s_frames，可做 skipped≤scissorEmpty 闭环。 |
+| 作用域/线程 | PASS（沿用既有模式） | 全部在 `gs_r9diag` 命名空间与文件内 static；`s_k`/`s_scissorApplied` 为普通 uint64，与既有审计同锁约定（头注释 `:546-549`）；唯一调用点 `:8346`（grep 确认）。 |
+| 单 TU 编译 | PASS（证据强度：obj+回执） | `r7_r9b2_g2.obj` 6,956,204B mtime 18:39:48、pdb 2,584,576B；`r7_r9b2_g2_compile.log` 仅 `gs_frontend.cpp`（17B，无 error/warning 文本）；compile gate 回执 `r9_g2_b2_compile_reply.md:14-17` 记录 exit=0、0 error/0 warning。日志本身未回显 exit 行，建议总控归档 stdout 原行（非阻塞）。 |
+
+## 10.3 P2 加固项：NaN 表述错误 + 缺显式防御（不阻塞 G3，翻默认前处理）
+
+- 总指挥 compile 回执 `r9_g2_b2_compile_reply.md:17` 与 B2 报告 §6.3 称“NaN 时 `<`/`>` 直判为 false”。**该表述对当前实现不成立**：`minX/maxX` 以有限哨兵初始化（`:1093` `1e30f/-1e30f`），`std::min/max` 遇 NaN 时返回第一参数（`NaN<x` 为 false），NaN 顶点被静默忽略；若整批顶点均为 NaN，bbox 保持倒置哨兵（min≈+1e30、max≈-1e30），`:1119` 的 `maxX<=sc.x0` 反为 true，**会被判为 disjoint 而误跳**。混合 NaN+有限顶点时，NaN 顶点同样被忽略。
+- **实际可达性低**：顶点 x/y 全部来自 XYZ 定点整数 `static_cast<float>(整数)/16.0f`（`:6113/:6229/:6580/:6621/:6659/:6690`），整数→float 不会产生 NaN/Inf；全文件唯一 `isfinite` 在 `:4150`（与顶点无关）。故当前游戏数据路径下不可达，**不构成 G3 截图验收阻塞**。
+- 建议（翻默认前）：在 `:1094-1102` 循环内对 `x/y` 加 `if (!std::isfinite(x) || !std::isfinite(y)) return false;`（保守不跳），或在报告中明确“输入域为定点整数、NaN 不可达”并纠正“比较直判 false”的错误描述。
+
+## 10.4 G3 验收口径（C1 同意 compile gate 裁定）
+
+1. 同场景/同输入时序，`PS2X_GS_SKIP_SCISSOR=0` 与 `=1`（**不带 PS2X_GS_COMPARE**，避免 GPU/ref_ 同时丢图元的假阳性）截图，`r9_pixdiff.py` 逐帧零差异；注意两跑帧对齐（约 1fps、战斗起点 present≈72，需按 present/输入对齐而非墙钟）。
+2. 同跑开 `PS2X_GS_SKIPDIAG=1`，核对每窗 `[gs:scissorskip] skipped` ≤ `[gs:skipdiag] scissorEmpty`（差额=1px 外扩+退化不跳）。
+3. 若出现像素差异：保留差异帧与原行，B2 收紧 margin/拆分退化候选后重报（最多 2 轮）；默认保持关，待 G3 与总指挥裁定。
+
+（C1 B2 scissor 静态复审完）
+
+## 10.5 总指挥裁定归档（回执 `r9_g2_c1_skipscissor_reply.md`，实际响应模型: 4 Neon）
+
+- **Q1【批准】**：采纳「静态 PASS + 1 项 P2 加固（不阻塞 G3）」，确认更正“比较直判 false”的错误表述（回执 L8-10）。
+- **Q2【选方案①】**：NaN 守卫搭车 B2 正在进行的 `PERSIST_RUN` 同一次改动，在 `:1094-1101` 循环内补 `if (!std::isfinite(x) || !std::isfinite(y)) return false;`，零额外编译轮次（回执 L11）。
+- **Q3【全票批准】**：G3 不带 COMPARE、present/输入对齐、`r9_pixdiff.py` 像素比对 + 同跑 SKIPDIAG 校验 `skipped≤scissorEmpty`；默认保持关（回执 L12）。
+- 下步：C1 待命接审 B2 `PERSIST_RUN` 编译回执与 B1 R9-2 编译回执（回执 L14）。
+
+---
+
+# 11. B1 R9-2 G2c 静态复审（环形上传 + COMPARE 解耦 + compareFrames + F1/F2）
+
+> 对象：`ps2_dx11_gs_backend.cpp` 265,242B / mtime 2026-12-17 19:14:02 / SHA256 前16 `AE8EE80833B2BA8C`（Desktop 与 Doubao 编译副本哈希一致）。材料：`r9_g2_b1_r92_design.md`、`r9_g2_b1_r92_reply.md`（4 Neon，2 硬伤修正）、`r9_g2_b1_r92_compile_reply.md`（4 Neon，PASS 交 C1）、`r9_g2_b1_report.md §14`。只读，未改源码/脚本，未构建/运行。
+
+## 11.1 总结论
+
+**环形/解耦/F2 核心机制静态 PASS（未发现越界、错槽、双喂 ref、默认路径行为改变等渲染正确性缺陷）；但有 1 项 P1 可观测性缺口（环计数从不打印，G3 无法验证“稳态 AllocFail/MidFrameDiscard=0”）与 1 项 P2 格式偏差（CMP_DETAIL=0 的 size-mismatch 行被加了 `frame=`，违反总指挥 Q4“零变动”）。建议 B1 补这两项后再进 G3；P3 若干可排期。**
+
+## 11.2 六条硬门禁逐条（当前行号原句）
+
+| # | 门禁 | 判定 | 证据 |
+|---|---|---|---|
+| 1 | 容量>在途字节/超大 run 回退 | PASS | `kPrimBytes=kPrimStride*4=320`（`:161-164`）；默认 32MiB、clamp16–64、320B 对齐（`:2061-2068`）；单 run 上限 512×320=163,840B（`:169`、`:2454`）；`bytes>ringCapacityBytes_` 先于任何状态变更返回 -1（`:4204-4210`）。 |
+| 2 | 回绕/在途同步 | PASS（含 P3 加固） | 帧边界 `frameId=lastCallNo_; newFrame=(ringFrameId_!=frameId)`（`:4198-4199`），`lastCallNo_` 仅在 Present 末更新（`:2696`），Present 先 flush+pull（`:2644-2651`）；帧首/回退/溢出走 DISCARD，帧内 NO_OVERWRITE（`:4202-4228`）；**不做帧内回绕覆盖**，溢出走 DISCARD rename（`:4211-4217`，旧分配由运行时保活）；legacy 回退 DISCARD 后 `ringWriteBytes_=0; ringDiscardPending_=true`（`:3973-3975`），下一 run 强制 DISCARD（`:4202-4203`）。P3：`ringDiscardPending_` 在 Map 结果前就被清（`:4222` vs `:4228-4242`），建议移到 Unmap 成功后；Map 失败实为设备移除且 legacy 重放会重新 DISCARD，故无实际错槽。 |
+| 3 | 每帧至多 1 次稳态 DISCARD | PASS（异常路径另计） | 稳态仅帧首一次 DISCARD，其余 NO_OVERWRITE；溢出 `++ringMidFrameDiscard_`（`:4216`）、legacy 回退 `++ringLegacyDiscard_`（`:3975`）。runBegin 的 CLUT 变更会 `flushPending()`（`:3305-3309`）触发 legacy DISCARD，属异常/状态切换路径且有计数，非稳态。 |
+| 4 | 回绕后槽位基址正确 | PASS | `baseBytes=ringWriteBytes_; ringRunBaseSlot_=baseBytes/kPrimBytes`（`:4243-4250`，偏移恒 320 对齐）；flushPending 环分支 `ringFirst=ringRunBaseSlot_+batchFirst_`（`:3885`）并 `updateSlotBase(ringFirst,/*forceLegacyInst=*/true)`（`:3886`）；`forceLegacyInst\|\|!instSlotActive_?0:1` 强制 g_instMode=0（`:3387-3388`），identity VB 不扩；环分支不设 startInstanceLocation（保持 0，`:3874`、`:3895` 的 INST 分支被跳过），DrawInstanced 用 iid+g_slotBase（`:4045-4048`）；slotCb Map 失败置 `runSlotFail_/runFailFirst_` 且不 Draw（`:3887-3893`），SubmitRun 从 runFailFirst_ 重放后缀（`:2539-2554`）。 |
+| 5 | 失败安全回退 | PASS | 上传失败 `runBaseSlot<0` → 整 run legacy 逐 prim 重放（`:2459-2471`），此时尚未 Phase2/Draw；runBegin 失败（`:2401-2414`）、okCount=0（`:2438-2450`）、顶点不足/needPerPrim（`:2386-2397`）均在任何 Draw 前重放；Map 失败 `++ringMapFail_/dDynMapFail_` 并首错日志（`:4229-4241`）。 |
+| 6 | 默认关 + COMPARE 解耦 | PASS（P2 见 11.4） | RING/CMP_DECOUPLE/CMP_DETAIL 默认 false（`:2058`、`:2075-2077`、`:2082-2084`）；启动行仅在任一开启时追加（`:2173-2182`）；RING 仅在 RUNBATCH 时 active（`:2069`），缓冲默认仍 512×320=163,840B、DYNAMIC 仅 ring/dynamic 时（`:1832-1839`）。解耦：入口整包预喂 ref（`:2360-2372`），`needPerPrim=(ref_!=nullptr&&!cmpDecouple_)||...`（`:2373-2374`）；**5 处 replay 全部 `submitOneLocked(b,!decoupleRef)`**：`:2394`、`:2412`、`:2448`、`:2469`、`:2553`；`submitOneLocked` 仅在 `feedRef` 时喂 ref 并计数（`:2284-2288`），预喂与 replay 互斥，`cmpRefPrimsFrame_` 每帧 Present 后清零（`:2720`）。非解耦时 `decoupleRef=false`，表达式与默认实参保持旧行为。 |
+
+## 11.3 F2 / F1 / 编译证据
+
+- **F2 越界根治 PASS**：`svAlphaCombo_[256]`（`:4525`）；索引四选择器均 `&3u`（`:380-383`），最大 255；自增 `:5075`；打印遍历 `i<256`（`:5346-5348`）；窗口复位 `memset`（`:5571`）。`svAtst7Calls_` 仅 atst==7 自增（`:5079-5080`）、复位 `:5575`；`svLastTestRaw_` 每 prim 记录（`:5081`）、复位 `:5576`。窗口末不变量 `atstSum`（`:5388-5390`）对比 `n=svWinPrims_`（`:5244`、`:5391`），失配打印原始 TEST 解码（`:5394-5405`）。旧根因（[81] 数组键 90 落入 svAtst_[7]）在结构上成立；最终以 G3 实跑 `atstInvariantMismatch` 归零为准。
+- **F1 PASS**：note 已更新为批准文本（`:5515`），`w2Approved=` 机器键保留（`:5516`）。
+- **编译**：`r7_r9b1_r92.obj` 2,126,784B / 19:14:20、pdb 937,984B；`r7_r9b1_r92_compile.log` 仅 3 条既有 C4819（cpp:1/1956/2588），无 error；exit=0 见 compile gate 回执 `r9_g2_b1_r92_compile_reply.md:8,14`（日志本身未回显 exit 行，建议补 stdout 归档，非阻塞）。
+
+## 11.4 必须处理 / 建议项
+
+- **P1（G3 前补）环计数无任何日志输出**：`ringRuns_/ringAllocFail_/ringMidFrameDiscard_/ringLegacyDiscard_/ringBytesUsed_` 仅自增（`:4208/:4216/:4248-4249/:3975`）与声明（`:4394-4399`），`updWindowPrint`（`:5623-5645`）与周期 `[dx11]` 行（`:5714-5757`）均未打印；`ringMapFail_` 仅因并入 `dDynMapFail_`（`:4232`）可间接见。总指挥 compile 回执要求 G3 验证“`ringMidFrameDiscard/AllocFail/MapFail=0`”（`r9_g2_b1_r92_compile_reply.md:23`），当前日志无法证实。建议在 updDiag 窗口或周期行追加环字段（默认关时不影响既有格式，或仅 ringActive 时追加）。
+- **P2（G3 前修）CMP_DETAIL=0 格式偏差**：size-mismatch 行在 detail 分支之外，恒带 `frame=%llu`（`:2957-2959`），违反总指挥 Q4“`frame=` 严格放 CMP_DETAIL=1、CMP_DETAIL=0 零变动”（`r9_g2_b1_r92_reply.md:31`）。该路径 B5 240s 为 0 次，但严格解析兼容应把 frame 字段移到 detail 门内。
+- **P3**：① DISPLAY 寄存器自动解码未实现，detail 模式默认整帧、仅 `PS2X_DX11_CMP_RECT` 手动矩形（`:2991-3003`、`(void)req` `:3064`），故“显示区/全帧双口径”在未设 env 时数值相同；② `cmpDumpFrame` 相对目录 `_diag`、`CreateDirectoryA`/fopen 失败静默（`:2919-2933`）；③ `RING_BYTES` 非法值 strtoull=0 后被 clamp 到 16MiB（非设计承诺的回退 32MiB）且无非法标注（`:2062-2068`）；④ RING=1 但 RUNBATCH=0 时启动行打印 `ring=0 ringBytes=...` 但无“inert”标注（`:2173-2182`、`:2069`）；⑤ detail 模式不再输出旧 `differing bytes of` 行（`:3039-3047`），B5 解析器需适配 `displayDiff/fullDiff`（集成提示，非缺陷）。
+
+## 11.5 越界扫描
+
+18:00 后仅 `gs_frontend.cpp`（B2，18:38）与 `ps2_dx11_gs_backend.cpp`（B1，19:14）两个源文件被改；`vu1_func.inc` 未在列表中（B3 未碰寄存器写），无其他 TU/头文件越界改动。
+
+（C1 R9-2 G2c 静审完，待总指挥裁定）
+
+## 11.6 总指挥裁定归档（回执 `r9_g2_c1_r92_reply.md`，实际响应模型: 4 Neon，L23/L26）
+
+- **核心机制静态 PASS**；P1/P2 先补后建：B1 补环计数打印（`ringActive_` 时在 updDiag `:5623-5645` 或周期行 `:5714-5757` 追加 `ringRuns/ringAllocFail/ringMidFrameDiscard/ringLegacyDiscard/ringBytesUsed`）+ 把 `:2957-2959` size-mismatch 的 `frame=` 移入 `cmpDetail_` 门内；单 TU 编译 tag `r9b1_r92_p1` exit=0 后贴 ~10 行 diff，C1 1 分钟快核即放行整树构建/G3，不重走整篇重审（回执 L14-17）。
+- Q2 顺手修 2 个 1 行项：① `:4222` `ringDiscardPending_=false` 移到 Map/Unmap 成功后；② `:2062-2068` RING_BYTES 非法值回退默认 32MiB。其余 P3（DISPLAY 自动解码、dump 失败日志、inert 标注）本轮不动；CMP_DETAIL=1 新格式知会 B5（回执 L18-20）。
+- Q3 正式认可“ref 恰好一份、顺序一致”，作为 HW_RT M2 复用基础（回执 L21）。
+- 备注：agx 网关本轮先遇 1060/TLS（`.invalid` 273/228/122B 留痕），退避后第 5 次成功；回执头模型字段瞬时显示 `MODE_CATEGORY_PRO`，但正文两处字面 `实际响应模型: 4 Neon` 满足门禁。
+
+## 11.7 P1/P2/P3 快补 1 分钟快核（r9b1_r92_p1，2026-12-17 19:53）
+
+对象 267,797B / mtime 19:53:14 / SHA256 `742CE550F1B4D7D1...`；Desktop 与 Doubao 编译副本哈希一致；obj 2,128,685B/19:53:37，log 仅 2 条既有 C4819（cpp:1/2586）无 error，exit=0 见 B1 报告 §2（log 本身不回显 exit）。
+
+- **P1 PASS**：`updWindowPrint` 仅 `ringActive_` 时 snprintf 五个累计计数（`:5655-5668`），格式串末改 `slotFails=%llu%s\n`（`:5675`）、末参 `ringDiag`（`:5692`）；非环时 `ringDiag=""`，输出逐字符不变。缓冲 256B 足够（后缀约 110B）。计数为进程累计、非窗口差分，B1 已在报告 §1.1 声明，单调可查，满足“验零溢出”。
+- **P2 PASS**：size-mismatch 早退分支按 `cmpDetail_` 二分（`:2978-2984`）；默认恢复无 frame 旧格式 `"[dx11cmp] size mismatch %ux%u vs %ux%u\n"`，detail 才带 frame。
+- **P3① PASS**：`ringDiscardPending_` 不再于 Map 前清除（`:4245-4250` 仅复位 offset/frameId），Map 失败 `return -1`（`:4256-4268`）保留 pending；Unmap 成功后才清（`:4273-4275`）。
+- **P3② PASS**：RING_BYTES 用 endptr 严格解析，无数字/尾部垃圾/0 回退 32MiB 并告警（`:2061-2082`）；合法值仍 clamp16–64MiB、320B 对齐（`:2083-2086`）。
+- 范围：19:00 后仅本文件改动；未触渲染/环主逻辑/COMPARE 解耦。**C1 快核 PASS，可进整树构建+G3。**
+
+---
+
+# 12. HW_RT M2 G2a 设计稿只读预审（2026-12-17 20:xx JST，非 gate）
+
+独立全文：`r9_g2_c1_m2_preaudit.md`。对象 `r9_g2_b1_m2_design.md`（420 行），基线 p1 267,797B。结论：**方案层 P0-1..6 均有对应、默认关/回退/未验证项诚实；但 2 项编码前必须修正 + 6 项实现不变量。**
+
+- **A（高，SV_Depth/WriteMask 混淆）**：设计 §6.3 对 `ATE1/ATST0/AFail1` 写“PS 不写 SV_Depth（或写了也被 mask 忽略，建议不写）”错误。bbox VS z 恒 0（`:722`）、HW PS 无 SV_Depth（`:1742-1755`）；`DepthEnable=TRUE` 且 PS 不输出时硬件用光栅 z=0 比较，`WriteMask=ZERO` 只挡写深不挡测试。UAV 深度失败在写色前 return（`:1136-1141`）。**必须：DepthEnable=TRUE 即输出 `float(p.zv)/2^24`，与写掩码无关。**
+- **B（高，ZTE=0 自相矛盾）**：UAV rmw 完全不读 ZTE（测试 `:1131-1137`、写 `:1188`；ZTE 仅 survey `:350`）。§6.3“ZTE=0→DepthEnable=FALSE”与 §P0-3“先对齐 UAV 现状不加 ZTE 短路”冲突。须先证明状态层保证 ZTE=0⇒ZTST=ALWAYS，否则 HW 按 ZTST 决定使能并把 UAV 忽略 ZTE 登记独立 P1。
+- **C（P1）**：pullGpu 先 resolve 后 memcpy gpu 页（`:2878-2907`），同页 hwOwned_/gpuColor_ 重叠会被旧 UAV 覆盖；UAV→HW 同 FBP 切换 `activateHwTarget` 早退（`:3669-3671`）不 pull。须保证每入口 pull 清空 gpuColor_/gpuZ_，Z 页初始化/回写独立于 C32 color swizzle（`:3713-3726`/`:3754-3773`）。
+- **D（P1）**：`z32hi` 仅 psm48 采样（`:413-424`），对 Z32(psm49) 恒 0；w2 `!z32hi`（`:592`）不构成 Z32 高位拒绝。需补 Z32 实测或明确首版全拒，且 hwEvaluate 需自行解码顶点 z（拿不到 SurveyFeat）。
+- **E（P1）**：kind1 PS 整数混合（公式 `:1165`、alpha 仍取源 a `:1177`）的目标色 SRV 拷贝须在 pull/前序 HW 子批之后、每次 draw 前刷新；RTV/SRV 不同资源；保留 `>>7`/clamp/csel2-3→fix/A·B·D 2-3→0。
+- **F（P1）**：M1 深度门是 `ZMSK=1 && ZTST=ALWAYS`（`:3506-3511`），设计 §2“`!zmask`”笔误；surveyAtstRule/w2 尚未含 FB_ONLY 析取（`:545-556`/`:588-595`），96.72% 非可 HW 比例。
+- **G（P3/红线）**：M2 启动字段须像 R9-2 一样按开关门控（`:2173-2199`），否则默认启动行变化。
+- **H（P1）**：同态键补 zbp/zpsm/zte/ztst/zmask/ate/atst/afail/abe/alphaKind/选择器/fix/tex；RUNBATCH 同态假设需用 serial 变化点验证。
+- 另：I DSV UpdateSubresource 绑定/同步；J 全 KEEP 批不置 hwOwned_、SKIP_EMPTY 不触发 resolve；K depth/blend 默认 1 与“新开关默认 0”措辞需总指挥确认；L B5 基线未归因前不得宣称零差异；M EE→double→slot→zv 转换链待证；N 联合命中计数 prim/batch 分桶；O 环内 identity VB 核对。
+
+预审非 gate；编码前待总指挥对 A/B/D/E/K 裁定，编码后 C1 正式 G2c。
+
+### 12.1 总指挥裁定归档（回执 `r9_g2_c1_m2_reply.md`，实际响应模型: 4 Neon，L30/L33）
+
+- 总评：“红队预审判『极高价值，成功拦截 3 处致命设计坑』”。
+- **P1 快核正式 PASS**：“准予副总控官整树构建并进 G3 实测”（B1 另需顺手合入 B5 的 ref_ 4 处转发 + 640 stride 补丁，非 C1 动作）。
+- **A 采纳并强化**：“DepthEnable=TRUE 时绝不允许硬件拿常数 z=0 做深度测试！”首选真实 3 顶点 VS 输出 `z24/2^24`（Early-Z）；若暂留 bbox，则 DepthEnable=TRUE（不论 WriteMask）PS 必须无条件输出 SV_Depth。C1 保留：VS fp32 插值 vs UAV 双精度+取整（`:1263-1268`）须 COMPARE 验证。
+- **B 采纳**：按 ZTST 对齐 UAV、不加 ZTE 短路；状态层 ZTE 归一化另查，缺失则独立 P1。
+- **E 改判（覆盖 C1 方案 A）**：kind1 必须 D3D 固定混合 `SRC_ALPHA/INV_SRC_ALPHA/ADD` + PS 输出 `saturate(As*255/128)`，严禁 RT→SRV 拷贝手算 Cd。C1 保留：整数 `>>7`/clamp 与浮点舍入可能 1 级差异须 COMPARE；alpha 通道须独立混合状态以保留源 a（`:1160-1167`、`:1177`）。
+- **C/F/G/H 全采纳**；D（Z32 高位无实测）、K（子开关默认措辞）在回执中未单列，按 C1 预审意见在 B1 修订稿中闭环。
+- **编码暂不放行**：B1 出 1 页修订回执 → C1 快速复核 → 副总控编码指令后再编码。
+
+===== END FILE =====

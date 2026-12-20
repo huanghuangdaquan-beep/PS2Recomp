@@ -1,0 +1,321 @@
+﻿===== FILE: opt_codegen_report.md | Size=25277 | Hash=66227C6F5F60 =====
+# 重编译器代码生成优化报告（Builder #3）
+
+- 工程根：`C:\Users\nb\Doubao\chats\2026-12-16\new-chat\ApeEscape3_Recomp`
+- 日期：2026-12-16（KST）
+- 范围：按《战神原生PC移植-技术详解.md》§6.1（locals / `ctx->pc` 写回点）、§6.2（调用调度）、§5.6（补丁风格：开关、回退、测量）的思路，做**保守的、可验证的** PC 写回削减。
+- 约束遵守：
+  - 只写了 `PS2Recomp\ps2xRecomp\**`（4 个源文件）、`tools\opt_recomp_codegen.py`（新增），以及指定 diag 目录 `C:\Users\nb\Doubao\chats\2026-12-16\new-chat\_diag\` 下的 `codegen_sample\**` 与本报告。
+  - 注：样本最初误写到工程内 `ApeEscape3_Recomp\_diag\`，已整体迁移到上述同级共享 diag，并删除了我在工程内新建的 `_diag`（其中仅含本轮产物）。
+  - **未修改** `recomp_source\` 下任何原地生成代码（只把真实样本复制到 `codegen_sample\input\`）。
+  - **未修改** `PS2Recomp\ps2xRuntime\src\lib` 下任何文件（只读分析）。
+  - 未整树构建、未启动游戏、未做 clang 全量重编译；仅用 `build-recomp\compile_commands.json` 中对应 target 的真实 `cl.exe` 命令做了 3 个单 TU 编译。
+
+---
+
+## 1. 结论（TL;DR）
+
+1. **emitter 改进已落地并通过真实单 TU 编译**：在 `function_emitter.cpp` 增加“观察点 PC 写回”判定，纯 ALU 直线指令不再每条都写 `ctx->pc`；由环境变量 `PS2X_CODEGEN_PC_DEFER=1` 显式开启，**默认关闭**（classic 行为不变，符合 §5.6 的回退开关要求）。
+2. **幂等后处理脚本已落地**：`tools\opt_recomp_codegen.py`，支持 `--check / --apply / --sample / --summary / --diff / --out-dir`，做三类可证明安全的删除（T1 重复 pc 写、T2 终止符后的死 pc 写、T3 纯 ALU 段的 pc 延迟写）。在 3 个真实生成函数 + 1 个边界夹具上验证，二次 `--check` 为 0 改动（幂等）。
+3. **样本数据（仅前 200 个文件子集，不可外推全量）**：476,820 行、12,797 处 `ctx->pc =`，可删 2,652 行（约 **20.7%** 的 pc 存储）：T1=576、T2=41、T3=2035。
+4. **本轮不建议把脚本 `--apply` 到 `recomp_source`、也不建议默认开启 emitter 开关**：未做全量构建、内存回归与游戏冒烟，无法证明 EPC/中断/存档路径在全量语料上零回归。建议下轮在分支上 apply/重生成后走完整验证（见 §9）。emitter 代码与脚本本身可作为**休眠工具**合入。
+
+---
+
+## 2. 根因分析
+
+### 2.1 现状：classic 形态，每条指令前都写 PC
+
+`function_emitter.cpp` 在非延迟槽指令路径上，先无条件发射
+
+```cpp
+ss << "    ctx->pc = 0x" << std::hex << inst.address << "u;\n" << std::dec;
+```
+
+（改动前位于原第 203–204 行），随后才是指令体。分支指令则由 `control_flow_emitter.cpp` 的 `emit()` 在第 557 行再写一次 `ctx->pc = branchPc()`。函数入口在 `function_emitter.cpp` 第 102 行写 `ctx->pc = function.start`。
+
+由此产生三类冗余：
+
+- **入口重复写**：函数入口的 `ctx->pc = start` 与第一条指令（或分支发射器）的同值写之间，只有注释/空行；resume switch（第 93–101 行）在入口写之前读取 `ctx->pc`，之后的入口写对正常路径与 resume 跳转路径都被第一条指令的写覆盖。
+- **纯 ALU 段逐条写**：像 `sub_00100134` 那样连续 24 条 `padduw`（无访存、无调用、无分支、无异常），每条前都有一次 `ctx->pc` 内存写；这些指令既不会 fault，也不会调用运行时，PC 在该段内不被任何外部观察者读取。
+- **终止符后的死写**：尾调用（如真实样本 `sub_00100380_0x100380` 中的 `sub_00100380_0x100380(...); return;`）之后，发射器仍可能输出 fallthrough 的 `ctx->pc = end`（`sub_00100380` 第 27 行、`sub_001058A0` 第 71 行），该语句不可达。
+
+### 2.2 为什么不能简单“全删”
+
+`ctx->pc` 是异常 EPC、调用/分发、DMA/桩日志、调试探针、函数回放等多条路径的输入（逐项见 §6）。补丁 08 的 locals 模式之所以能省，是因为它把 guest 寄存器留在 C++ 局部变量、只在“可能被观察的点”写回；这要求完整的活跃性/调用/异常分析。本轮在**不做全量构建与游戏验证**的约束下，只实现其中**可由指令 opcode + 生成体文本双重判定、且可文本验证**的安全子集；完整 GPR 本地化（liveness、跨调用/分支/异常的写回）不在本轮范围（见 §10）。
+
+---
+
+## 3. emitter 改动清单（文件 + 行号）
+
+> 行号为改动后当前文件行号（2026-12-16）。
+
+### 3.1 `PS2Recomp\ps2xRecomp\include\ps2recomp\code_generator.h`
+
+- 第 60–64 行：新增 `setDeferPcStores(bool)` 声明（含补丁 08 思路与默认关闭说明）。
+- 第 79 行：新增成员 `bool m_deferPcStores = false;`。
+
+### 3.2 `PS2Recomp\ps2xRecomp\src\lib\code_generator.cpp`
+
+- 第 159–162 行：`CodeGenerator::setDeferPcStores` 定义。
+
+### 3.3 `PS2Recomp\ps2xRecomp\src\lib\function_emitter.cpp`（核心）
+
+- 第 28–157 行：匿名命名空间内新增 `isPcDeferrablePureAlu(const Instruction&, const std::string& body)`。判定为“可延迟 PC 写”需**同时**满足：
+  1. 生成体是**单行**、以 `SET_GPR_U32/S32/U64/S64/ZE32/VEC` 开头（排除注释型 NOP、多行块、访存/控制块）；
+  2. 生成体不含任何可观察 token：`runtime->`、`SignalException`、`raiseCop0Exception`、`throw`、`READ/WRITE/Load/Store`、`dispatch`、`eeCheckpoint`、`ps2_syscalls/ps2_stubs`、`ctx->pc`、`ctx->f[`、`ctx->vu0_`、`ctx->cop0_`、`ctx->ll`、`ctx->in_delay_slot`、`ctx->branch_pc`、`ctx->hi/lo/sa`、`goto/return/if (/for (/while (/switch (/do {`、`std::memcpy`；
+  3. opcode 属于严格白名单：立即数 `ADDIU/SLTI/SLTIU/ANDI/ORI/XORI/LUI/DADDIU`，或 `SPECIAL` 下的移位/逻辑/比较/乘除/HI-LO/MOVZ-MOVN 等（**刻意排除 `ADD/SUB/DADD/DSUB`**，因为会触发整数溢出异常；排除 trap/syscall/break/分支/COP0/1/2/访存），或 `OPCODE_MMI`（MMI 整数指令本身不 fault，且第 2 条的体 token 门会拦截 HI/LO/访存/调用）。
+- 第 334–357 行：非延迟槽指令路径改为**先生成指令体**，再决定是否发射 PC 写：
+
+```cpp
+const MemoryAccessHint memoryHint = resolveMemoryAccessHint(inst, constantRegisters);
+const std::string instructionBody = cg.translateInstruction(inst, memoryHint);
+
+const bool deferPcStore =
+    cg.m_deferPcStores &&
+    !internalTargets.contains(inst.address) &&   // 内部跳转/resume 目标保留
+    isPcDeferrablePureAlu(inst, instructionBody);
+
+if (!deferPcStore) {
+    ss << "    ctx->pc = 0x" << std::hex << inst.address << "u;\n" << std::dec;
+}
+ss << "    " << instructionBody;
+...
+```
+
+  - `internalTargets.contains(inst.address)` 为真（该指令是分支/resume 落点、其前有 `label_...`）时**保留** PC 写，避免 goto/resume 落到该标签时 PC 陈旧。
+  - 延迟槽/分支路径（`hasDelaySlot`）、GIF DMA 抑制路径（`gifDmaKickPlan.suppresses`）**完全未改**，仍由 `control_flow_emitter` / DMA 完成点写 PC。
+
+### 3.4 `PS2Recomp\ps2xRecomp\src\lib\ps2_recompiler.cpp`
+
+- 第 14 行：新增 `#include <cstdlib>`（`std::getenv`）。
+- 第 1027–1034 行：在 `setEmitInstructionComments(true)` 后读取开关：
+
+```cpp
+// Patch-08 style observation-point PC writeback. Opt-in via
+// PS2X_CODEGEN_PC_DEFER=1; unset/0 keeps the classic per-instruction
+// ctx->pc stores (the documented fallback).
+if (const char *pcDeferEnv = std::getenv("PS2X_CODEGEN_PC_DEFER")) {
+    m_codeGenerator->setDeferPcStores(pcDeferEnv[0] != '\0' && pcDeferEnv[0] != '0');
+}
+```
+
+> 说明：emitter 改动默认关闭，不设置环境变量时生成代码与改动前逐字节一致（除新增的、不参与代码生成的函数/成员外）。本轮未运行重编译器生成新代码（避免触碰 `recomp_source`），因此 emitter 路径只做了编译验证，未做产物级比对；产物级验证建议下轮在分支上进行。
+
+---
+
+## 4. 后处理脚本 `tools/opt_recomp_codegen.py`
+
+### 4.1 用法
+
+```bash
+# 只读检查（有可删行时退出码 1），打印逐行原因与 unified diff
+python tools/opt_recomp_codegen.py --check --diff FILE.cpp [FILE2.cpp ... | DIR ...]
+
+# 就地应用（仅删除整行，不改写表达式、不插入标记）
+python tools/opt_recomp_codegen.py --apply FILE.cpp [...]
+
+# 应用到独立输出目录（不覆盖输入）
+python tools/opt_recomp_codegen.py --apply DIR --out-dir OUTDIR
+
+# 只看汇总计数
+python tools/opt_recomp_codegen.py --summary --check DIR
+
+# 复制真实样本到 <repo>/../_diag/codegen_sample/{input,output}（即 new-chat\_diag），
+# 生成报告并做幂等自检；可用 --sample-dir DIR 覆盖
+python tools/opt_recomp_codegen.py --sample
+```
+
+- `--sample` 默认输出到 `<repo-root>/../_diag/codegen_sample`（任务指定的同级共享 diag），可用 `--sample-dir` 覆盖；`--repo-root` 默认是 `tools/` 的父目录。
+- 目录参数递归收集 `*.cpp`；仅标准库（Python 3.8+）。
+- `--apply` 不做任何格式化/重排，保留原换行符（`newline=""`），因此二次执行无新增改动（幂等）。
+
+### 4.2 三类变换
+
+| 变换 | 触发条件（全部满足才删） | 保守点 |
+|---|---|---|
+| **T1 重复 PC 写** | 两个**字面量** `ctx->pc = A;` 之间只有空行/注释；值相同；中间无 label | 删**较早**的入口写，保留靠后的指令写（resume goto 到 label 时仍执行后者） |
+| **T2 终止符后死写** | 同一花括号深度上，`return/goto/break/continue;`（非同行 `if(...) return;`）之后、下一个 label/`}`/预处理屏障之前的字面量 PC 写 | 用花括号深度栈 + `#if/#endif` 深度；条件返回、`#if` 块内一律不删 |
+| **T3 纯 ALU 段延迟写** | 指令注释 `// 0xADDR: 0xRAW mnemonic` 后紧跟同地址字面量 PC 写；指令前无 label；助记符在白名单（或 MMI `p*`）；指令体为**单行** `SET_GPR_*` 且无 §3.3 的可观察 token；体之后下一个有效行是下一条指令注释或 PC 写 | 非字面量 PC（`jumpTarget`/`getRegU32`）、访存、分支、延迟槽、syscall/COP0、调用、checkpoint、label、函数尾无后续 PC 写等全部跳过 |
+
+脚本**从不删除读取**（如入口 `switch(ctx->pc)`），也**从不改写**任何表达式；无法匹配的形态直接跳过并计入“未处理”，不会猜测。
+
+### 4.3 样本与 `--check` 真实输出
+
+样本为 `recomp_source` 中**真实生成文件的副本**（非编造数据）：
+
+- `codegen_sample/input/sub_00100134_0x100134.cpp`（24 条连续 `padduw`）
+- `codegen_sample/input/sub_00100380_0x100380.cpp`（入口重复 + 尾调用后死写）
+- `codegen_sample/input/sub_001058A0_0x1058a0.cpp`（resume switch、访存 `sd/lw/ld`、JAL 延迟槽、`dispatchGuestBranch`、内部 label、尾调用死写）
+- `codegen_sample/edge_cases/input.cpp`（**合成的最小边界夹具**，仅用于文本变换单测，已在文件头注明；覆盖非字面量 PC、条件 return、`#if` 屏障、label 目标、溢出 ADDI、函数尾）
+
+`--sample` 自动把输入复制到 `input/`、变换到 `output/`、写出 `check_report.txt`，并对 `output/` 再跑一次分析做幂等自检。关键输出（完整见 `check_report.txt`）：
+
+```
+### sub_00100134_0x100134.cpp
+L21  T1 duplicate ctx->pc store ...
+L24  T3 ctx->pc deferred for non-faulting ALU 'padduw' ...
+...（L27–L90 共 23 条 T3）
+
+### sub_00100380_0x100380.cpp
+L21  T1 duplicate ctx->pc store ...
+L27  T2 ctx->pc store unreachable after an unconditional return ...
+
+### sub_001058A0_0x1058a0.cpp
+L26  T1 duplicate ...
+L29/L32/L35/L59 T3（addiu/daddu/lui/daddu）
+L71  T2 ... unreachable after return ...
+
+[sample] idempotency OK: second --check pass reports no changes
+```
+
+边界夹具 `edge_cases/check.txt` 显示：A（入口重复+ALU）删除；**B 访存、C 非字面量 PC、E 条件 return 后写、F 预处理屏障、G label 目标、H 溢出 ADDI、I 函数尾全部保留**。`edge_cases/output/input.cpp` 二次 `--check` 为 0 改动。
+
+### 4.4 子集统计（只读，未改 `recomp_source`）
+
+对 `recomp_source` 前 200 个 `*.cpp`（476,820 行、12,797 处 `ctx->pc =`）：
+
+```
+files scanned : 200
+files changed : 186
+lines removed : 2652
+  T1: 576
+  T2: 41
+  T3: 2035
+```
+
+约占该子集 pc 存储的 **20.7%**。**注意**：前 200 个文件位于低地址、含大量初始化用 `padduw`/`addiu`，不代表全量 23,243 个文件（351 MB）的分布；全量扫描因耗时未在本轮完成。
+
+---
+
+## 5. 单 TU 编译真实输出
+
+使用 `build-recomp/compile_commands.json` 中 `ps2_recomp_lib` 的真实命令（MSVC `14.44.35207`、`/std:c++20 /O2 /arch:AVX2 /utf-8` 等，仅把 `/Fo`、`/Fd` 重定向到临时目录，未改任何编译选项），先编译基线、再编译改动后三个 TU：
+
+```
+function_emitter.cpp
+RESULT_function_emitter.cpp=0
+code_generator.cpp
+RESULT_code_generator.cpp=0
+ps2_recompiler.cpp
+RESULT_ps2_recompiler.cpp=0
+```
+
+- 基线（改动前）：`function_emitter.cpp` `EXITCODE=0`。
+- 改动后：三个 TU 均 `RESULT_...=0`，无 warning/error（完整控制台回显见 `codegen_sample/tu_compile.log`；`.obj` 产物在 `%TEMP%\ae3_tu\`：`function_emitter.cpp.obj` 1,740,082 B、`code_generator.cpp.obj` 4,499,581 B、`ps2_recompiler.cpp.obj` 7,154,213 B）。
+- 未链接、未构建整个 `ps2_recomp` 可执行文件（按约束）。
+
+---
+
+## 6. 正确性 / 安全论证：谁读 `ctx->pc`，以及为什么不会漏写
+
+### 6.1 `ctx->pc` 的读者清单（运行时侧，逐项）
+
+对 `PS2Recomp\ps2xRuntime` 全量 `.cpp/.h/.inc`（排除 `src\lib\decomp\` 下的 guest 反编译生成代码）做 `ctx->pc` 读点扫描，共 **68 处**，按用途归类：
+
+| 类别 | 代表位置（file:line） | 对 PC 新鲜度的要求 | 本轮处理 |
+|---|---|---|---|
+| **异常交付（最关键）** | `src\lib\ps2_runtime.cpp:1725` `ctx->cop0_epc = ctx->pc;`（`raiseCop0Exception`，延迟槽时改用 `branch_pc`，见 1716–1722）；内存慢路径/`SignalException` 经此抛异常 | 故障指令地址必须在异常抛出前写入 | 所有可能 fault 的指令（访存、溢出 ADDI/DADDI、syscall/break/trap、COP0、未处理指令）都**不满足** T3 白/体门，PC 写保留；T2/T1 只删同值重复或不可达写 |
+| **调用/分支分发** | `ps2_runtime.cpp:5912` `dispatchGuestBranch` 内 `ctx->pc = targetPc`；5938/5940/5951 函数回放/探针读；`ps2_dcall.cpp:80-82` 直接调用循环 `while (ctx->pc != fallthrough ...)`、`nextPc=ctx->pc`；EE 运行/回放循环 `ps2_runtime.cpp:6015-6153`、`8794-8863` | 调用入口、直接调用返回点、分发目标必须正确 | 分支/JAL/JALR 走 `control_flow_emitter`，其 `emit()` 先写 `branchPc`、延迟槽写 `delayPc`、目标写 `targetPc`；T3 助记符白名单不含任何分支/调用，体含 `dispatch`/`runtime->` 也会被拦；这些写一律保留 |
+| **函数返回 / 恢复** | 生成代码入口 resume switch（`function_emitter.cpp:93` 读 `ctx->pc`）；JR `$ra` 路径 `control_flow_emitter.cpp:265`（写 `ctx->pc=jumpTarget; return;`）；`ps2_runtime.cpp:6021/6111` 用 `hasFunction(ctx->pc)` 选函数 | resume/返回后 PC 必须是目标 | T1 只删 switch **之后**的入口重复写，switch 本身与所有读点不动；resume goto 到 label 时，该 label 的指令写保留（label 目标不参与 T3）；返回路径的 PC 写在分支发射器内，未被脚本触碰 |
+| **系统调用 / 桩** | `ps2_runtime.cpp:4277/4289/4307` syscall 包装日志；`Kernel/Stubs/System.cpp:31/49/74/337/349/803`；`SIF.cpp:494/645/664/814`；`MPEG.cpp:2231/2797`；`GS.cpp:1409`；`RPC.cpp:739`（`event.pc`）；`Deci2.cpp:225`；`Unimplemented.cpp:36` | 桩内日志/控制可能读调用者 PC（如 `System.cpp:803 callerPc`） | 任何 `ps2_syscalls::/ps2_stubs::`、`runtime->` 调用都使 T3 体门失败；调用前的 PC 写保留。T2 不删调用语句本身，只删 return 之后的死写 |
+| **DMA / 内存回调** | 扫描 `*dma*` 文件无 `ctx->pc` 直接读；DMA 传输相关的 `SIF.cpp` 仅在日志中读 PC；内存慢路径探针 `ps2_runtime.cpp:7477/7489/7497/7841` | DMA 提交/MMIO/慢内存访问是可观察调用，可能触发异常或回调 | 访存指令体含 `READ/WRITE/Load/Store`，T3 拒绝；MMIO 走 `runtime->Load/Store`，同样拒绝。DMA 完成回调本身不读 `ctx->pc`，但提交点的 PC 写被保留 |
+| **调试 / 探针 / 回放** | `probe_ae.h` 中大量 `on*` 探针回调以 `pc` 为形参；`ps2_runtime.cpp:5856/6801/9014/9053/11504`；`dev_console.cpp:245-255`（按 `ctx->pc` 判断是否恢复原函数）；`ps2_runtime.h:271/296/323`（写探针） | 探针/控制台可能在任意调用点读取当前 PC | 探针只在运行时调用/慢路径/分支处触发，这些点的 PC 写均保留；纯 ALU 段内没有探针调用（体门保证无 `runtime->`/`ps2_`），因此不会在“PC 未更新”的窗口被探针读取 |
+
+> 注：`ps2xRuntime/include/ps2_runtime_macros.h:725` 已有“P 变体”设计——`READ32P(pcv,...)` 等只在特殊地址慢路径里补写 `ctx->pc`，快速 RDRAM 路径不写。这与本轮“只在可观察点写回”的方向一致；当前重编译器尚未使用 P 变体（`ps2xRecomp/src` 中无 `READ32P` 引用），可作为下一轮与本方案叠加的候选。
+
+### 6.2 中断 / 检查点
+
+EE 线程的预算/中断检查点 `PS2Runtime::eeCheckpointDue`（声明 `ps2_runtime.h:457`）在生成代码中只出现在**回边/内部目标**（`control_flow_emitter.cpp:180` 的 `if (runtime->eeCheckpointDue()) return;`）以及 `decomp/` 反编译函数中；GPR/内存宏内没有逐指令中断轮询。T3 只在“无调用、无分支、无 checkpoint、无 label”的直线 ALU 段内延迟写，因此该段内不存在中断交付点；下一个可观察指令（访存/分支/调用/异常）之前必有其自身的 PC 写。
+
+### 6.3 白名单 / 黑名单（脚本与 emitter 一致）
+
+**T3 白名单（满足全部才延迟）**
+
+1. 指令注释地址与紧随的字面量 `ctx->pc` 一致；
+2. 助记符 ∈ 严格集合（`addiu/slti/sltiu/andi/ori/xori/lui/daddiu`；`sll/srl/sra/sllv/srlv/srav/movz/movn/mfhi/mthi/mflo/mtlo/mult/multu/div/divu/addu/subu/and/or/xor/nor/slt/sltu/daddu/dsubu/dsll/dsrl/dsra/dsllv/dsrlv/dsrav/dsll32/dsrl32/dsra32/mfsa/mtsa`），或 MMI `p*`；
+3. 指令前无 `label_...`（非内部目标/resume 落点）；
+4. 生成体为单行 `SET_GPR_*`，且不含 §3.3 的任何可观察 token；
+5. 体之后下一个有效行是下一条指令注释或 PC 写（保证后续存在可观察写回点）。
+
+**黑名单（命中即保留 PC 写，不确定不改）**
+
+- 非字面量 PC：`ctx->pc = jumpTarget`、`getRegU32(ctx,31)` 等（T1/T2/T3 都只处理字面量）；
+- 访存/MMIO：`READ/WRITE/FAST_READ/FAST_WRITE/Load/Store`；
+- 异常/陷阱：`SignalException/raiseCop0Exception/throw`，以及会溢出的 `add/sub/dadd/dsub`（opcode 层排除）；
+- 调用/分发/桩：`runtime->`、`dispatch`、`ps2_syscalls`、`ps2_stubs`、`eeCheckpoint`；
+- 控制流：`goto/return/if/for/while/switch/do`，分支与延迟槽（延迟槽的 PC 写在注释之前，T3 的“注释后紧跟 PC”结构天然不匹配）；
+- 非 GPR 上下文：`ctx->f[`、`vu0_`、`cop0_`、`ll`、`in_delay_slot`、`branch_pc`、`hi/lo/sa`；
+- 多行体、未知 opcode、内部 label 目标、函数尾无后续 PC 写；
+- T2 额外要求：同深度无条件终止符、无 label、无 `#if/#endif` 预处理屏障、非同行条件 `if(...) return;`。
+
+### 6.4 “不会漏写可观察状态”的论证
+
+- **异常**：唯一会把 `ctx->pc` 写入 `cop0_epc` 的 `raiseCop0Exception` 只可能由故障指令触发；所有故障类指令都在黑名单/白名单外，其 PC 写在指令体之前保留。被延迟的 ALU 指令在 MIPS/PS2 上不产生地址错误、不产生整数溢出（白名单刻意排除有符号 `add/sub`）、不产生协处理器异常、不调用运行时，因此不会进入异常路径。
+- **中断**：直线 ALU 段内无 checkpoint/调用，运行时不在该段轮询中断（§6.2）；中断若在段末被处理，EPC 由下一条可观察指令的 PC 写提供。
+- **调用/返回/DMA/桩/探针**：这些都是运行时调用或分支，对应指令体含 `runtime->/ps2_/dispatch` 或属于分支 opcode，PC 写保留；调用返回后调用方的下一条指令仍有自己的 PC 写。
+- **resume/label**：内部目标与函数入口 switch 不参与删除；T1 只删 switch 之后、且被第一条指令写覆盖的入口写。
+- **幂等**：脚本只删整行、不插入标记、不改写表达式；对 `output/` 二次 `--check` 为 0（已实测）。
+
+---
+
+## 7. 预期收益（不夸大）
+
+- 子集（前 200 文件）中约 **20.7%** 的 `ctx->pc` 存储可被删除（T1 576 / T2 41 / T3 2035）。这些是每次 guest 指令都可能发生的结构体字段写，删除可减少指令数、存储转发与对 `ctx` 缓存行的写压力。
+- 但**本轮没有运行时基准**，不能给出 ns/调用或帧时间数字；文档 §6.1 的 **-22%（战斗）** 是完整 locals（含 GPR 寄存器本地化）的实测，**不能**套用到本轮仅 PC 写回的子集。
+- 全量 23,243 文件/351 MB 的可删比例未测；前 200 个低地址文件初始化代码密集（大量 `padduw/addiu`），可能高估 T3 占比。
+
+---
+
+## 8. 风险与限制
+
+1. **文本级变换不做完整 C++ 解析**：依赖生成代码的规整格式（4 空格缩进、单行 `ctx->pc=`、`// 0xADDR:` 注释）。若未来 emitter 改格式，脚本会因不匹配而跳过（保守），不会误删；但也意味着覆盖率可能下降。
+2. **opcode 白名单需随解码器演进维护**：新增的纯 ALU 助记符若未登记，会被保守保留（不影响正确性，只影响收益）；反之若把可故障指令误纳入白名单则有 EPC 风险——因此体 token 门与 label/调用门是第二、第三道防线，且 emitter 默认关闭。
+3. **未做全量构建/测试/游戏验证**：按约束未整树编译、未跑内存回归与存档/过场冒烟。`recomp_source` 原地代码未改，脚本仅在副本样本上验证。
+4. **完整 GPR 本地化未实现**：跨调用、跨分支、跨异常的寄存器活跃性需要 liveness 分析与全量回归；本轮明确不做，避免在无测试条件下引入存档/过场类难以复现的 bug（文档 §6.1 所述风险）。
+5. emitter 开关为构建期环境变量 `PS2X_CODEGEN_PC_DEFER`，不是运行时开关；开启后需重跑重编译器并重新编译生成代码。
+
+---
+
+## 9. 是否建议本轮合入 / 下轮 apply 建议
+
+**本轮建议：**
+
+- ✅ 合入 `tools/opt_recomp_codegen.py`（纯新增、只读分析、幂等）与 emitter 改动（**默认关闭**、三个 TU 编译通过、不改变默认生成结果）。
+- ❌ **不建议**本轮对 `recomp_source` 执行 `--apply`，也不建议默认开启 `PS2X_CODEGEN_PC_DEFER`。
+
+**下轮（有完整构建与测试条件时）建议按序：**
+
+1. 在独立分支对 `recomp_source` 跑 `python tools/opt_recomp_codegen.py --apply recomp_source --out-dir <staging>`（或设 `PS2X_CODEGEN_PC_DEFER=1` 重生成），先 `--check --summary` 记录全量可删量。
+2. 全量构建（允许时）并跑文档 §6.3 提到的内存/DMA 回归（80 项）、存档读写、过场/分支/resume 与异常路径冒烟。
+3. A/B 计时（同场景、同机器、同窗口），对比 EE 线程 ns/指令与帧时间；若收益为噪声则保持默认关闭。
+4. 验证通过后再考虑：默认开启 emitter 开关、把脚本纳入生成后流水线；随后立项完整 GPR locals（liveness + 安全点写回），那才是对标补丁 08 `-22%` 的主体工作。
+
+---
+
+## 10. 未做事项（如实说明）
+
+- 未修改 `recomp_source\` 任何文件；未修改 `ps2xRuntime\src\lib` 任何文件。
+- 未做全量/链接构建、未启动游戏、未跑 clang 全量重编译；仅 3 个单 TU 的 `cl /c` 编译。
+- 未完成全量 23,243 文件扫描（耗时较长）；收益数字仅来自前 200 文件子集。
+- 未实现完整寄存器本地化（GPR locals）；本轮只交付 PC 观察点写回的安全子集与文本后处理。
+- 未对 emitter 新路径做产物级 diff（需运行重编译器并生成 ELF 输入，超出本轮约束）。
+
+---
+
+## 附：复现命令
+
+```powershell
+# 1) 样本与幂等自检（输出到 ..\_diag\codegen_sample，即 new-chat\_diag）
+cd C:\Users\nb\Doubao\chats\2026-12-16\new-chat\ApeEscape3_Recomp
+python tools\opt_recomp_codegen.py --sample
+
+# 2) 只读检查任意目录
+python tools\opt_recomp_codegen.py --summary --check recomp_source
+
+# 3) 单 TU 编译（命令取自 build-recomp\compile_commands.json，/Fo /Fd 重定向到临时目录）
+#    先 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+#    再执行 function_emitter.cpp / code_generator.cpp / ps2_recompiler.cpp 的 cl 命令
+```
+
+===== END FILE =====

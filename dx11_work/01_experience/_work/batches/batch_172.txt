@@ -1,0 +1,420 @@
+﻿===== FILE: w4_report.md | Size=15657 | Hash=52CA979AE41F =====
+# W4 报告：呈现/帧上传/FXC/洋红回退根因修复（最终版）
+
+- Worker：W4（运行时帧供给与回退路径组）
+- 唯一改动文件：`PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp`
+- 只读参考：`platform/ps2_dx11_present.cpp`、`platform/ps2_sdl_platform.cpp`、`gs/gs_frontend.cpp`、`gs/ps2_dx11_gs_backend.cpp`、`gs/gs_cpu_backend.cpp`、`Kernel/EeScheduler.cpp`、`render/rd_view.cpp`
+- 启动配置：`启动游戏_DX11.bat`（`PS2X_FRONTEND=sdl PS2X_DX11=1 PS2X_GS_DX11=1 PS2X_SDL_RD=0 PS2X_GS_ASYNC=1 PS2X_VIF1_ASYNC=1 PS2X_EEDC=1`）
+- 语法检查：`/Zs` 单 TU，**退出码 0**，无 `error C`/`fatal error`（`_diag/w4_syntax3.exit`、`w4_syntax3.log`）。未链接、未实跑（总控统一编译实跑）。
+
+> 行号说明：本文件行号为 2026-12-16 最终编辑后的当前工作区行号。该文件可能被其它 Worker 并发编辑，若行号漂移，以函数名/代码片段为准。改动前原始行号见 git diff（`_diag/w4_runtime.diff`）与任务书（1975-1997、10350、10402、10436）。
+
+---
+
+## 1. 一句话结论
+
+整屏紫/粉（255,0,255）**不是 DX11 呈现层产生的**，而是 `UploadFrame()` 在 `copyLatchedHostPresentationFrame()` 失败时主动上传的诊断洋红帧；旧逻辑还在 copy 之前就消费 `g_hostPresentSeq`、并在失败分支把 `s_hasUploadedFrame=true`，导致同 seq 早退、洋红覆盖最后一帧，并在 GS 长时间无帧（17:09 日志 `kicks=0 prims=0`、`Same scene for 130s`）期间持续上屏。
+
+最终修复（仅 `ps2_runtime.cpp`）：
+
+1. **seq 延迟提交**：`g_hostPresentSeq` 只在 copy+upload 成功后写入 `s_lastUploadedSeq`（`pendingSeq`），失败不消费 seq，下一 present tick 自动重试 copy。
+2. **失败不再涂洋红、不覆盖好帧**：已有成功帧时直接保留并返回上一帧尺寸；首帧从未产出时只上传一次黑帧；旧洋红行为改为显式 opt-in（`PS2X_NOFRAME_MAGENTA=1`），并加节流诊断 `[frame:no-host]`。
+3. **上传尺寸保持 640×512 全画布不变**：曾尝试的「DX11 紧上传」经核实是基于错误前提（误以为 DX11 不裁 UV），已回退；DX11 与 Vulkan 都有 validW/validH 裁剪。
+4. FXC / level-hold 的 `!ps2x_dx11_present_active()` 门控**不改**：RD=0 时本就不可达；DX11 成功时 Vulkan 合成结果不会上屏。
+
+---
+
+## 2. 证据链（文件:行号）
+
+### 2.1 洋红的唯一整屏来源：运行时失败兜底
+
+改动前（git diff 中 `-` 行，原 `ps2_runtime.cpp:1975-1997`）：
+
+```cpp
+if (!rt->gs().copyLatchedHostPresentationFrame(...)) {
+    if (ps2xSdlActive()) {
+        std::vector<uint8_t> magenta(FB_WIDTH*FB_HEIGHT*4);
+        for (...) { magenta[i+0]=255; magenta[i+1]=0; magenta[i+2]=255; magenta[i+3]=255; }
+        ps2xSdlUploadFrame(magenta.data(), FB_WIDTH, FB_HEIGHT, FB_WIDTH*4u);
+    } else {
+        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
+        ...
+    }
+    outWidth = FB_WIDTH; outHeight = DEFAULT_DISPLAY_HEIGHT;
+    s_lastWidth = outWidth; s_lastHeight = outHeight;
+    s_hasUploadedFrame = true;   // ← 失败也标记“已上传”
+    return;
+}
+```
+
+- 全工程 `ps2xSdlUploadFrame(` 的实际调用只有两处：失败兜底（原 1985）与正常帧上传（原 2211）。
+- GS 后端的 `0xFFFF00FF`（`gs/ps2_dx11_gs_backend.cpp:382,480,520`、`gs/gs_cpu_backend.cpp:2181,2239,3582`、着色器 `gs/vk/gs_draw.frag:96,193,233`）是**未知 PSM/CLUT/纹素格式的逐纹素兜底**，不是整屏填充；这些文件只读、本次未改。它们可能造成个别纹理发紫，不能解释「整屏」紫粉。
+- 其它上屏路径核查：`ps2_runtime.cpp:9025` 的 `GenImageColor(..., BLANK)` 仅用于非 SDL（raylib）初始纹理且颜色非洋红；level-hold/rdgfx 关闭时不产生整屏洋红（FXC/level-hold 在 RD=0 不可达，见 2.5）。全文件现仅 `PS2X_NOFRAME_MAGENTA=1` 显式 opt-in 会生成 255,0,255（`1994、2049`）。
+
+### 2.2 洋红如何被送到 DX11 交换链
+
+- `platform/ps2_sdl_platform.cpp:2362-2393`：`ps2xSdlUploadFrame` 把数据拷进 `g_sdl.cpuFrame`，置 `frameW/frameH/hasFrame=true`。
+- `platform/ps2_sdl_platform.cpp:2491-2494`：`ps2xSdlSetPresentRegion` 仅记录 `validW/validH`。
+- `platform/ps2_sdl_platform.cpp:2497` 起 `ps2xSdlPresent()`；DX11 激活时在 `2516-2517` 调 `ps2x_dx11_present_rgba(cpuFrame, frameW, frameH, frameW*4, validW, validH)`，成功即 return（约 2543 行注释「fall through to the Vulkan path」）。
+- `platform/ps2_dx11_present.cpp:656-658`：DX11 每帧先 `ClearRenderTargetView(..., {0,0,0,1})`；`679-686` 仅在本次确实上传了帧时 Draw，否则只清黑。**DX11 层自身不产生洋红**。
+
+结论：屏幕紫色 = 运行时上传的洋红像素经 `cpuFrame → DX11 纹理` 上屏。
+
+### 2.3 为什么 copy 会失败：GS 还没有可呈现的 DISPLAY 帧
+
+- `gs/gs_frontend.cpp:4462-4474`：`copyLatchedHostPresentationFrame` 在 `!m_hasHostPresentationFrame || m_hostPresentationFrame.empty()` 时清空 out 尺寸并返回 false。
+- `gs/gs_frontend.cpp:2955`：`bool hasFrame = static_cast<bool>(frame);`，`frame` 来自 `m_backend->Present(request)`（2948）。
+- `gs/gs_frontend.cpp:3011-3018`：保存 `m_hostPresentationFrame/Width/Height`，并置 `m_hasHostPresentationFrame = hasFrame`。
+- `gs/gs_frontend.cpp:3021-3025`：**仅当 `hasFrame` 为真**才 `g_hostPresentSeq.fetch_add(1)`。
+- DX11 GS 后端的 `Present` 委托 CPU 后端：`gs/ps2_dx11_gs_backend.cpp:1186-1205`（`cpu_->Present(request)`，空帧时在 1203-1206 打印 DISPFB/DISPLAY 寄存器诊断）。
+
+17:09 旧日志 `[fxc] classicFrames=282 rgbaOk=282 prevOk=0 composited=0`、`kicks=0 prims=0`、`[stall:diag] Same scene for 130s cur=0x00000000`（现 `ps2_runtime.cpp:10732`）互相印证：呈现循环在跑、`rgbaOk` 把洋红也计为有效 RGBA，但 GS 没有新 kick / 没有有效显示帧，于是持续走失败兜底。根因（EE/EEDC/VIF1 卡死或 DISPLAY 未配置）在 GS/EE 上游，超出 W4 文件范围；W4 保证不再用洋红掩盖、不吞 seq、可重试、有日志。
+
+### 2.4 门控分析：RD=0 + DX11 下 vblank latch 开启，但旧代码在 copy 前就消费 seq
+
+- `PS2X_SDL_RD=0` 时不初始化 rdgfx（`ps2_runtime.cpp` initialize 段，约 2849-2856），`rdgfx_vk::active()` 为 false；`ps2xRdTakeoverOn()` 为 false（`render/rd_view.cpp:1674-1690`）。
+- `ps2xVblankLatchEnabled()`（`Kernel/EeScheduler.cpp:2847-2880`）在未设 `PS2X_VBLANK_LATCH` 且 takeover 关闭时返回 true（约 2857-2861）。
+- PresentTick：`ps2_runtime.cpp:9518` `hasNewFrame`（vblank 模式比较 `currentPresentSeq != s_lastPresentedSeq`）；`9525` `shouldPresent` 含 250ms 空闲重呈现；正常帧 `UploadFrame(..., skipLatch=false)` 在 `9620`（takeover classic 的 skip 调用在 `9609`，本配置不走）。
+- 旧 vblank 分支在 copy 前无条件 `s_lastUploadedSeq = curSeq`（原 1943），失败兜底又置 `s_hasUploadedFrame=true`（原 1997）。之后同 seq 的 PresentTick 在早退判断（现 1928/1947）直接返回，不再 copy；而 `g_hostPresentSeq` 只在真正出帧时自增（2.3），洋红因此被一直保留。
+- EE 侧 vblank latch 仍独立运行：`EeScheduler.cpp:2951-2967`（kicks 变化或每 30 tick）；`PS2X_GS_ASYNC=1` 时走 postPresentLatch（`EeScheduler.cpp:2796-2841`）。因此「vblank 事件完全不 latch」不成立；问题是 **UploadFrame 自身在首帧失败后不再重试 copy，且 seq/上传标志被失败路径污染**。
+
+### 2.5 FXC / level-hold 门控核实（不改）
+
+- FXC 条件（现 `ps2_runtime.cpp:10419`）：
+  `rdgfx_vk::active() && rdFx && hasPrev && hasRgba && !ps2x_dx11_present_active()`。
+- level-hold 条件（现 `10471`）：同样带 `!ps2x_dx11_present_active()`。
+- RD=0 下 `rdgfx_vk::active()==false`、`rdFx` 初值 false、`hasPrev=false`（旧日志 `prevOk=0`），这两个分支本就不可达；新增的 DX11 门控没有丢掉 RD=0 下能成立的合成。
+- RD=1 + DX11 同时开启时该门控也正确：DX11 成功时 `ps2xSdlPresent()` 提前 return（`ps2_sdl_platform.cpp:2535` 附近），Vulkan 后缓冲不会被呈现；FXC 分支里的 `rdgfx_vk::beginFrame/draw*/endFrame` 只会产生无人上屏的 Vulkan 提交。原始 RGBA 帧仍由 `UploadFrame` 上传（`2277`），经 `ps2xSdlSetPresentRegion`（`10505`）+ `ps2xSdlPresent()`（`10506`）走 DX11。
+- 边角（只读平台层，W4 未改）：`PS2X_DX11=1` 但 DX11 初始化失败时，`ps2x_dx11_present_active()` 仍只看环境变量（`ps2_dx11_present.cpp:494-502`），而 `ps2x_dx11_present_rgba` 因 `!g_p.ok` 返回 0（`523-528` 附近），`ps2xSdlPresent` 落 Vulkan（`ps2_sdl_platform.cpp:2537-2543`）。此时 FXC/level-hold 已被 env 门控跳过，Vulkan 只呈现原始 cpuFrame（无 FXC 叠加）。平台未暴露 ready 访问器，建议平台组补「初始化成功」判定或让 FXC 门控改用真实 ready 状态。
+
+### 2.6 尺寸 / validW / validH / presentWidth / presentHeight（曾误判，已纠正）
+
+- 上传缓冲 `s_uploadBuffer` 为 640×512（`ps2_runtime.cpp:1826`，`DEFAULT_FB_SIZE`）；copy 循环按 `width/height` 拷到 640 步长画布（`2252-2270`），随后**始终按 `FB_WIDTH×FB_HEIGHT` 上传**（`2277`）。
+- `presentWidth/presentHeight` 初值 640/448（`9600-9601` 附近），`UploadFrame` 成功后经 out 参数写回实际 `width/height`（`2281-2282`），在经典 SDL 分支经 `ps2xSdlSetPresentRegion`（`10505`）写入平台 `validW/validH`（`ps2_sdl_platform.cpp:2491-2494`）。
+- **DX11 着色器确实做 UV 裁剪**：`ps2_dx11_present.cpp:600-607` 计算 `cropW/cropH = min(valid, w/h)`，`648-650` 计算 `uMax=cropW/w, vMax=cropH/h`，`671` 把 `{uMax,vMax}` 写入顶点常量缓冲；Vulkan 路径在 `ps2_sdl_platform.cpp:2682-2683` 用 `cropW/cropH` 做源裁剪。
+- 因此「640×512 纹理 + 448 有效行在 DX11 被压缩/露黑边」的猜测**不成立**：UV 裁剪会只采样前 448 行。W4 一度实现的「DX11 紧上传 copyWidth×copyHeight」属无依据投机改动，已回退（现 `2272-2279` 仅保留说明性注释，上传尺寸与改动前一致）。
+
+---
+
+## 3. 改动清单（文件:行号，均为改动后）
+
+文件：`PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp`
+
+1. **seq 延迟提交（1922、1934、1953、2284-2286）**
+   - 新增 `uint64_t pendingSeq = s_lastUploadedSeq;`（1922）。
+   - `skipLatch` 分支（1925-1935）与 `vblankLatchOn` 分支（1936-1954）不再在 copy 前写 `s_lastUploadedSeq`，只记录 `pendingSeq`（1934、1953）。
+   - 成功 copy+upload 后才 `s_lastUploadedSeq = pendingSeq;`（2284-2286，仅 `skipLatch||vblankLatchOn`）。
+   - vblank 首帧仍只内联 latch 一次（1941-1945）；后续 latch 由 EE vblank 路径驱动（`EeScheduler.cpp:2951-2967`）。copy 失败不提交 seq，下一 present tick 重新 copy 最新 latch。曾考虑的「失败后 250ms 内联补 latch」已删除：它可能在 GS async 卡住时阻塞主呈现线程，且 seq 不提交 + 每 tick 重试已覆盖该需求。
+   - 非 vblank 分支（1955-1970）逻辑不变。
+
+2. **洋红失败兜底重写（1984-2061）**
+   - 节流诊断 `[frame:no-host] copyLatched failed #n tick seq vblank skip initial uploaded lastW lastH`（1990-2013）：前 3 次 + 每 60 tick 一次。
+   - 已有成功上传帧：用 `s_lastWidth/Height` 作为 out 尺寸直接返回，**不再上传、不覆盖 cpuFrame**（2015-2023）；呈现循环每 tick 重绘 `g_sdl.cpuFrame`/DX11 纹理。
+   - 从未有过帧：仅上传一次全黑填充（SDL 2031-2046 / raylib 2047-2053），**不置 `s_hasUploadedFrame`、不消费 seq**；`PS2X_NOFRAME_MAGENTA=1` 恢复旧 255,0,255 诊断色（1993-1996、2035-2044、2049）。
+   - 首帧黑帧上传后写 `s_lastWidth/Height` 与 out 尺寸（2056-2059），保证 `SetPresentRegion` 拿到合法值。
+
+3. **正常上传路径（2251-2287）**
+   - 上传尺寸/步长与改动前一致：`ps2xSdlUploadFrame(s_uploadBuffer.data(), FB_WIDTH, FB_HEIGHT, FB_WIDTH*4)`（2277）；仅新增注释说明 valid 裁剪在下游（2272-2275）。
+   - 成功后 `s_hasUploadedFrame=true`（2283）并提交 seq（2284-2286）。
+
+4. **未改动但已核实的段**
+   - FXC 门控 `10419`、level-hold 门控 `10471`、`SetPresentRegion`+`ps2xSdlPresent` `10505-10506`、PresentTick 主门控 `9518/9525`、UploadFrame 调用 `9609/9620`：均未改。
+
+---
+
+## 4. 未证实点 / 风险
+
+1. **EE 是否真死锁**：17:09 的 `kicks=0 prims=0`、`Same scene for 130s` 表明 GS 无新帧，但静态代码无法区分 EE 卡死、EEDC/VIF1 async 死锁、DISPLAY 未配置。W4 只保证「无帧时不紫屏、可重试、有日志」；若 EE 真死锁，画面停在黑/最后一帧，需总控结合新日志与 EE 线程状态继续查（超出 W4 文件）。
+2. **DX11 初始化失败回退不一致**：见 2.5 末尾。若实跑出现 `[dx11p] permanent DX11 failure; using Vulkan fallback`（`ps2_dx11_present.cpp:150`），FXC/level-hold 会被 env 门控跳过而 Vulkan 呈现原始帧；需平台组补 ready 访问器或改门控（只读文件，W4 未改）。
+3. **`PS2X_NOFRAME_MAGENTA` 为新增显式诊断开关**：默认黑帧/保留帧。若总控希望保留「无帧即洋红」的旧视觉约定，可在启动脚本加 `PS2X_NOFRAME_MAGENTA=1`；默认行为已从「紫屏」改为「黑/保留」。
+4. **skipLatch（RD=1 classic）路径**：seq 提交同样后移到成功之后。RD=1 本次未实跑，建议总控回归 takeover classic fallback，确认不会因 seq 不提交而重复 copy（copy 廉价，成功即提交，预期无性能回退）。
+5. **并发编辑漂移**：工作区存在其它 Worker 的未提交改动（`git diff --stat` 约 164 insertions/57 deletions，含 initialize/loadELF 等无关 hunk 与行尾归一化）。W4 的 hunk 集中在 1913-2287；若总控编译时行号/上下文变化，以函数名与代码片段为准。
+
+---
+
+## 5. 建议总控实跑验证点
+
+1. `启动游戏_DX11.bat`（RD=0、DX11=1）：开机/卡顿阶段应为**黑色或最后一帧**，不再整屏紫粉；日志出现节流的 `[frame:no-host] ... vblank=1 skip=0 initial=1 uploaded=...`，据此区分 seq 不增（GS 无帧）与 copy 尺寸异常。
+2. 出画后确认比例/裁切正常（DX11 UV 裁剪 + validW/H），无纵向压缩或底部黑带；`[fxc]` 在 RD=0 下 `composited=0` 属预期。
+3. 人为停在开机 logo 前：首帧黑一次，之后不重复上传、不刷屏；恢复出画后立即正常。
+4. 设 `PS2X_NOFRAME_MAGENTA=1` 复现旧洋红，确认开关有效。
+5. RD=1（`rd` 参数）回归 takeover classic 帧与 seq 去重。
+6. 若仍紫屏：若 `[frame:no-host]` 从未出现却紫，需排查其它上传路径（当前 Grep 仅两处，已排除）或 GS 逐纹素兜底 `0xFFFF00FF`（`ps2_dx11_gs_backend.cpp:382/480/520` 等），转 GS 后端组；若 `uploaded=1` 且画面仍紫，说明紫色来自游戏/GS 纹理而非运行时兜底。
+
+---
+
+## 6. 单 TU 语法检查
+
+- 命令：取 `build/compile_commands.json` 中 `ps2_runtime.cpp` 的原始 flags（`/std:c++20 /EHsc /DPS2X_HAS_SDL3=1 ...`），去掉 `/Fo`、`/Fd`，追加 `/Zs`，经 VS2022 BuildTools `vcvars64.bat` 执行；输出重定向到 `_diag/w4_syntax3.log`，未写 build 目录（`/Zs` 不产生 obj/pdb）。
+- 结果：**通过**。`cl.exe` 退出码 0（`_diag/w4_syntax3.exit` 内容为 `0`），日志无 `error C`/`fatal error`。
+- 仅语法/语义检查，未链接、未实跑；运行时行为以总控实跑为准。
+
+===== END FILE =====
+===== FILE: w5_report.md | Size=27668 | Hash=31C77CA6C120 =====
+# W5：EE/boot 停滞根因取证 — `sub_00439100` 定时器链表编程器反编译级分析
+
+- 审计方式：只读检索 / 阅读 recomp 源码与运行时源码；**未修改任何源码、未编译、未运行 exe**。
+- 工程根：`C:\Users\nb\Doubao\chats\2026-12-16\new-chat`
+- 反编译源码：`ApeEscape3_Recomp\recomp_source`（下文路径均相对该目录）
+- 运行时：`ApeEscape3_Recomp\PS2Recomp\ps2xRuntime\src\lib\`
+- 关联报告：`w6_report.md`（Timer2/中断投递运行时侧）、`w7_report.md`（MMIO 写链/GS 别名）、`w8_report.md`（stall 采样）。本报告只补**游戏侧软件定时器子系统**的静态语义，不重复 w6/w7 的运行时结论。
+
+---
+
+## 0. 结论摘要（先看这个）
+
+1. **`sub_00439100(a0)` 不是死等循环**。它是“按软件定时器有序链表给 Timer2 重设 COMP/MODE”的有界遍历函数：`a0`=当前 64 位时间；`0x6532FC`（当前回调打包句柄）`>=0` 时立即返回且不碰任何 MMIO；链表空则 `COMP=0`；非空则选出最近窗口末端 `s0`，按 `delta=s0-a0` 与 `0x7333`(29491) 比较，远距写绝对 COMP、近距写 `COUNT+(0x7333>>(4*CLKS))`，两条路径都对 MODE 做读-改-写（强制 bit11=0）。函数内**不轮询 COUNT、不测试 EQUF、没有自旋**。
+2. `0x6532E0` 是定时器管理器结构：`+0x00` 溢出高字、`+0x08` IRQ 句柄、`+0x10` 空闲节点数、`+0x14` 空闲链表头、`+0x18` 活动定时器有序链表头、`+0x1C` 当前回调打包 ID（-1=空闲）。初始化在 `sub_00438DB0`（清 E0/F0、在 `0x71D780` 建 128 个 0x40 空闲节点、注册 IRQ11=`0x439350`、配 Timer2）；插入在 `sub_00439290`，摘链在 `sub_00439318`；`+0x1C` 仅由 Timer2 中断体 `sub_00439350` 写（回调前写打包值，所有出口写 -1）。
+3. **可证伪的退出条件**：停滞环要退出，必须 (a) Timer2 COUNT 持续前进并产生 EQUF 0→1、IRQ11 被投递、`0x439350` 跑完并把 `0x6532FC` 复位为 -1、到期节点被摘链/回调；(b) 外层启动握手等待的某个软件标志被定时器回调或其它核置位。采样环里的 `sub_004311F8` 是 `*(u32*)(0x718FC0+a0*4)` getter；直接调用者只有 `sub_001DBF2C`，它在 `0x1DC0F8` 自旋等表项 31（`0x71903C`）非 0、在 `0x1DC108` 读表项 30（`0x719038`）。**表项 31 的写入者是 setter `sub_00431210`，但全源码无直接 `jal 0x431210`（经函数表/间接调用，`register_functions.cpp:235161` 只注册了 getter）**，因此“谁置位 31”尚未闭环。
+4. 观测到 `0x438DA0/0x438D90`（Timer2 COMP/MODE 写）出现在 stall 环，证明采样时刻 `0x6532FC<0` 且 `0x439350` 至少完整跑过一次（BSS 初值 0 会让首次 `439100` 早退，只有 `439350` 把 FC 写成 -1 后才会出现 MMIO 写）。所以“FC 初始为 0 导致 439100 永不编程”不成立。
+5. 运行时侧存在一个**未决极性冲突**（详见 §6）：运行时与单测按“写 1 清 EQUF/OVFF”（W1C）实现（`ps2_memory.cpp:2433-2443`、`ps2_memory_tests.cpp:254-289`），而游戏在 `439350/439100/438FF0` 中全部用 `MODE & ~0x400/~0x800/~0xC00`（**写 0**）清标志。w6 已指出：在 W1C 下 `439100` 回写时 bit10 保留读值（旧 EQUF=1 时写回 1 反而能清），但 bit11 被强制写 0（W1C 下**不**清 OVFF）。PS2Tek 仅写 “W: Clears flag”，未明确 0/1 极性；此项需以真机/权威手册或运行时 MMIO 轨迹定论，**不能仅凭静态代码断言运行时 bug**。
+
+---
+
+## 1. `sub_00439100` 逐条反推
+
+文件：`sub_00439100_0x439100.cpp`（地址范围 `0x439100–0x439278`）。
+
+### 1.1 参数 / 返回 / 全局基址
+
+- `a0`（函数内 `a3`）：**当前 64 位时间戳**，单位与链表节点的 `f10/f18/f20` 一致（总线周期缩放后的 Timer2 时间）。调用点佐证：
+  - `sub_00438FF0` 先调 `sub_004395F8` 取当前时间，再 `jal 0x439100`（`sub_00438FF0_0x438ff0.cpp:147-168`，调用点 `0x439054`）。
+  - `sub_00439350` 在中断收尾处用缩放后的当前时间作 `a0` 尾调 `439100`（`sub_00439350_0x439350.cpp:1046-1067`，`0x439570`，delay slot 用 `dsllv` 按 CLKS 缩放）。
+- 返回值：**无实际语义（void）**。`FC>=0` 早退路径把 `v0` 留成 `0x6532E0`（`0x439124→0x439278`，文件 58-72、443-475 行），其余路径尾调 `438D90/438DA0`（二者也无返回值）。所有调用者均不使用返回值。
+- 全局结构基址：`lui $v0,0x65; addiu $v0,$v0,0x32E0` → `0x6532E0`（34-42 行）。
+
+### 1.2 入口快速退出：`0x6532FC >= 0`
+
+- `lw $v1,0x1C($v0)`（`0x439120`，55-57 行）读当前回调打包 ID `FC`。
+- `bgez $v1, 0x439278`（`0x439124`，58-72 行）：**若 `FC>=0`（正在执行某个定时器回调 / 句柄有效），直接跳到 epilogue 返回，不读 MODE、不写 COMP/MODE**。这是重入保护：回调期间不允许重设硬件比较值。
+- 注意：`FC` 是有符号 32 位；`-1`（`0xFFFFFFFF`）才是“空闲、允许编程”。
+
+### 1.3 链表为空：COMP=0，MODE 清 OVFF（写 0）
+
+- delay slot 读活动链表头 `lw $a2,0x18($v0)`（`0x439128`，65-66 行，即 `F8`）。
+- 读 Timer2 MODE：`lui $v1,0x1000; lw $s2,0x1010($v1)`（`0x43912C-0x439134`，74-82 行；物理 `0x10001010`，kseg1 `0xB0001010`）。
+- `bnel $a2,$zero,0x43916c`（`0x439138`，83-97 行）：头非空则进入遍历；delay slot 取头节点 `+0x18`（91-92 行）。
+- 头为空（`F8==0`）：
+  1. `a0=0`，`jal 0x438DA0` 写 Timer2 COMP=`0`（`0x439140`，99-111 行；`0x438DA0` 即 `sw a0→0xB0001020`）。
+  2. `a0 = s2 & 0xFFFFF7FF`（清 bit11=OVFF），尾调 `0x438D90` 写 MODE（`0x439148-0x439164`，113-144 行；`0x438D90` 即 `sw a0→0xB0001010`，经 `entry_438d10` 关中断→写→`mtc0 ErrorEPC`→`eret`）。
+  - 语义：没有待触发定时器时，把比较值设为 0（避免立即比较命中），并尝试清溢出标志。**在运行时 W1C 实现下，写 0 不会清 OVFF（见 §6）**。
+
+### 1.4 链表遍历：求“最近到期窗口末端” `s0`
+
+非空时从 `F8` 头节点开始（`0x43916c`，146 行起）。节点字段（64 位，小端）：
+
+- `+0x10`：周期/间隔 `f10`（`ld`，146-149 行）。
+- `+0x18`：基准/锚点 `f18`（`ld`，150-153 行）。
+- `+0x20`：累计/已用 `f20`（`ld`，154-157 行）。
+- 排序键：`d = f20 + f10 - f18`（`0x43917c-0x439180`，159-173 行），即该节点的“下一到期时刻（总线周期单位）”。该算术与插入函数 `sub_00439290` 完全一致（`d=f20+f10-f18`，`sub_00439290_0x439290.cpp:34-63`）。
+
+遍历逻辑（`0x439184-0x4391ec`，174-289 行）：
+
+1. 若当前节点 `next(+0x00)==0`（链表尾），直接令 `s0=d` 跳到 `0x4391e4`（159-173 行）。
+2. 否则取后继节点的 `d_next`，与当前 `d` 比较：
+   - 若 `d_next - d < 0x7333`（`sltu`，178-195 行），说明相邻到期点距离小于一个窗口，继续向后走（`s0=d`，211-214 行）。
+   - 否则在 `0x4391b0` 处推进到下一节点（218-236 行），重复比较；当出现“后继间隔 >= 窗口”或到尾时，`s0` 停在**连续密集到期窗口的最后一个节点的到期时刻**。
+3. 到达 `0x4391e4`（290-294 行）：`s1 = s2 & 3`（Timer2 MODE 的 CLKS 位，0=bus/1=÷16/2=÷256/3=HBLANK）。
+4. `delta = s0 - a0`（`0x4391e8`，295-298 行；`a0`=当前时间）。
+5. `slti v0, delta, 0x7333`（`0x4391ec`，299-302 行）：
+   - `delta >= 0x7333`（`v0==0`，`beqz` 到 `0x439240`，303-317 行）→ **远距分支（绝对比较）**。
+   - `delta < 0x7333`（fall-through）→ **近距分支（相对比较）**。
+
+> 说明：`0x7333=29491` 是“临近阈值”，不是定时器周期。它把“到期点还很远”与“马上要到期/已过期”分开，分别用绝对 COMP 与相对 COUNT+偏移编程。
+
+### 1.5 近距分支（`delta < 0x7333`，`0x4391f8`，318-385 行）
+
+- `a1 = CLKS << 2`（`sll`，318-321 行；即 `4*CLKS`，用于把总线周期数换算成 Timer2 计数刻度）。
+- `v0 = 0x10001000`（Timer2 COUNT 物理地址，322-324 行）；`a0 = 0x7333`（325-327 行）。
+- `a0 = 0x7333 >> (4*CLKS)`（`dsrlv`，328-330 行）。
+- **读一次 COUNT**：`lw v0,0x00(v0)`（`0x439208`，331-333 行），符号扩展（334-339 行）。
+- `a0 = COUNT + (0x7333>>(4*CLKS))`，`jal 0x438DA0` 写 COMP（340-352 行，`0x439210`）。
+- 随后 `a0 = s2 & ~0x800`（清 OVFF 位），尾调 `0x438D90` 写 MODE（353-385 行，`0x43921c`）。
+
+### 1.6 远距分支（`delta >= 0x7333`，`0x439240`，386-442 行）
+
+- 先 `a0 = s2 & ~0x800`，`jal 0x438D90` 写 MODE（386-407 行，`0x439240`）。
+- `a1 = CLKS<<2`（408-411 行）；`s0 = s0 >> (4*CLKS)`（`dsrlv`，415-417 行），符号扩展（424-429 行）。
+- 尾调 `0x438DA0` 写 `COMP = s0`（433-442 行，`0x439268`）。
+
+### 1.7 退出条件汇总（函数内部）
+
+| 退出路径 | 条件 | 是否写 MMIO |
+|---|---|---|
+| 快速返回 | `FC(0x6532FC) >= 0` | 否 |
+| 空链表 | `FC<0` 且 `F8(0x6532F8)==0` | COMP=0；MODE 写 `s2&~0x800` |
+| 非空·近距 | `delta<0x7333` | COMP=`COUNT+(0x7333>>(4*CLKS))`；MODE 写 `s2&~0x800` |
+| 非空·远距 | `delta>=0x7333` | MODE 写 `s2&~0x800`；COMP=`s0>>(4*CLKS)` |
+
+**函数内没有任何“等待 COUNT 前进 / 等待 EQUF / 等待某全局变化”的循环**；链表遍历有界（节点数 ≤128）。因此“死等”不可能发生在 `439100` 内部，只能发生在它的调用者或外层启动握手循环（见 §4）。
+
+---
+
+## 2. `0x6532E0` 全局结构：字段、写入者、初始化、链表操作
+
+### 2.1 字段表（基址 `0x6532E0`，通过 `lui 0x65/addiu 0x32E0` 后用偏移访问）
+
+| 偏移 | 地址 | 类型 | 推断用途 | 写入者 |
+|---|---|---|---|---|
+| `+0x00` | `0x6532E0`（低 32 位） | u32 | Timer2 时间的**溢出高字**（64 位时间的低半）；与 `+0x04` 组成 64 位 `E0` | 初始化清零 `sub_00438DB0:114-116`（`0x438df0`）；Timer2 溢出中断里 `E0+1` 写回 `sub_00439350:964-1002`（`0x439530-0x439548`）；反初始化清零 `sub_00438DB0:646-648` |
+| `+0x04` | `0x6532E4` | u32 | 64 位 `E0` 的高半（`ld`/`sd` 访问，随 `+0x00` 一起） | 同上（64 位写） |
+| `+0x08` | `0x6532E8` | u32 | Timer2 中断**句柄**（`RegisterIntrHandler(0xB,0x439350,...)` 返回值）；`<0` 表示未注册 | `sub_00438DB0:278-279`（`0x438e7c`，`sw v0,0x8(s2)`）；反初始化写 `-1`（`sub_00438DB0:656-657`）。读：`sub_00438DB0:72-89`、`sub_00439870` 等 |
+| `+0x0C` | `0x6532EC` | u32 | **未在定时器簇中发现直接访问**（`0x6532xx` 全量检索仅命中 E0/E8/F0/F4/F8/FC）；可能为保留字段或由其它模块经基址+0xC 访问，本次未追到 | — |
+| `+0x10` | `0x6532F0` | u32 | **空闲节点计数**（free count） | 初始化 0：`sub_00438DB0:120-122`（`0x438df8`）；回调结束回收节点时 `-1`（`sub_00439350` 约 `0x4394A8-0x4394C0`） |
+| `+0x14` | `0x6532F4` | u32 | **空闲节点链表头**（初始为节点池 `0x71D780`） | 初始化 `0x71D780`：`sub_00438DB0:144-145`（`0x438e0c`）；回收时头插（`sub_00439350`）；读：`sub_004396C8` 等 |
+| `+0x18` | `0x6532F8` | u32 | **活动定时器有序链表头**（按 `d` 升序） | 插入时更新：`sub_00439290:200-201`（`0x439310`，`sw a2,0x18(v0)`）；删头时更新：`sub_00439318`（`0x439330`）；读：`sub_00439100:65-66`、`sub_00439290:52-54`、`sub_00439350` |
+| `+0x1C` | `0x6532FC` | s32 | **当前回调打包 ID / 派发深度标志**：`-1`=空闲；回调期间为 `(node_ptr<<4) \| node+0x08` 的打包值 | 仅 `sub_00439350` 写：回调前 `sw v0,0x1C(s2)`（`sub_00439350:574-575`，`0x439454`）；所有出口写 `-1`（`sub_00439350:912-918`，`0x439504/0x439508`）。读：`sub_00439100:55-57` 及 `sub_00439780/439920/439A20/439D60`（如 `sub_00439920:107`、`sub_00439A20:116/485`、`sub_00439D60:123`） |
+
+> 说明：`FC` 的打包值低 4 位来自节点 `+0x08` 字段（定时器 ID/类型），高位是节点地址左移 4 位；具体掩码以 `0x439438-0x439454` 的 `sll`/`or` 为准。它被定时器增删 API 用来判断“是否正在回调中操作本节点”，从而避免在回调内重入链表。
+
+### 2.2 节点结构（0x40 字节，池 `0x71D780`，共 128 个）
+
+初始化（`sub_00438DB0`）：把 `0x71D780` 起 `0x2000` 字节清零（`129-135` 行），随后以 `0x40` 为步长、`0x7F` 次循环把每个节点的 `+0x00` 串成空闲链（`147-186` 行，`0x438e14-0x438e34`），`F4=0x71D780`。
+
+节点字段（由插入/删除/中断体反推）：
+
+| 偏移 | 推断用途 |
+|---|---|
+| `+0x00` | 后继指针（活动/空闲链通用） |
+| `+0x04` | 前驱指针（活动双向链） |
+| `+0x08` | 定时器 ID/类型（打包进 FC；回调参数之一） |
+| `+0x0C` | 标志位；一次性定时器完成后清 bit1（`sub_00439350`） |
+| `+0x10` | 周期/间隔 `f10`（64 位） |
+| `+0x18` | 基准/锚点 `f18`（64 位） |
+| `+0x20` | 累计到期量 `f20`（64 位） |
+| `+0x28` | 回调函数指针（`jalr` 目标） |
+| `+0x2C` | 回调时恢复的 GP 值 |
+| `+0x30` | 回调参数（64 位） |
+| `+0x38` | 备用参数/对齐（未在本次路径中确认） |
+
+### 2.3 初始化序列 `sub_00438DB0`（`0x438db0–0x438ff0`）
+
+- 参数 `a0`=MODE 基础位（实际由 `sub_00438758` 传 `2`，即 CLKS=÷256）。
+- `E8` 句柄校验：若已注册（`>=0`）走重配分支（`72-89` 行）。
+- `E0=0`（114-116）、`F0=0`（120-122）；建空闲池（见 2.2）。
+- 注册中断：`RegisterIntrHandler(0xB /*INTC_TIM2*/, 0x439350, 0, 0)`，`a1=0x440000-0x6CB0=0x439350`（`206-230` 行，`0x438e48-0x438e5c`）；返回句柄存 `E8`（278-279）。
+- 配 Timer2 MODE：读旧值，清 CLKS（`&~3`），OR 入 `a0`，再 OR `0x300`（CMPE+OVFE，311-313 行）；若 bit7(CUE) 未置，则经 `sub_00438D80` 关中断并 OR `0xC80`（CUE+CMPE+OVFE，333-345 行），`COMP=0xFFFF`（348-360 行），写 MODE（363-375 行）。
+- `EnableIntc(0xB)`（`func_42EF28`，378-390 行）。
+- 反初始化入口 `0x438F08`：`ReleaseIntrHandler(0xB)`（`func_42E0E0`，566-578）、`DisableIntc(0xB)`（`func_42EEC0`，597-609）、MODE=`0xC00`（612-624）、`E0=0`（646-648）、`E8=-1`（656-657）。
+- 启动总序列 `sub_00438758`：`438508→438648→438C38→438DB0(2)→438FF0→42F1B8→438880→437D70→尾跳43A470`；唯一直接调用者 `sub_00100210` 在 `0x10031C`（`sub_00100210_0x100210.cpp:447-448`）。
+
+### 2.4 插入 / 摘除 / 中断体
+
+- **插入 `sub_00439290`**（`0x439290–0x439318`）：计算 `d=f20+f10-f18`（34-63）；读 `F8` 头（52-54）；按 `d` 升序遍历，维护双向链 `+0x00/+0x04`（87-88、132-134、143-144、152-154）；插在头部时更新 `F8`（`0x439310`，200-201）。
+- **摘除 `sub_00439318`**（`0x439318–0x439350`）：删头时 `F8=next`（`0x439330`），否则改前驱的 next；并把节点归还空闲链、`F0++`。
+- **Timer2 中断体 `sub_00439350`**（`0x439350–0x4395F8`）：
+  1. 读 MODE，若 EQUF(bit10)=0 或活动链表为空或无到期节点，直接跳 `0x439500`（约 `0x43938c/0x43939c`，分支点见 280、316、514、889、906 行）。
+  2. 逐节点处理到期：摘链（`439318`）、置 `FC` 打包值（`0x439454`，574-575）、`jalr` 回调（回调前恢复 GP）。
+  3. 回调返回值语义：`0`=一次性（已摘链，清节点 `+0x0C` bit1）；`-1`=周期重载（周期 clamp：`ret>0x3998` 用 `ret`，否则 `0x3999=14745`；`f20+=周期` 后重新插入）。
+  4. 收尾 `0x439500`：`FC=-1`（912-918）；若 OVFF(bit11)=1，则 `E0++` 并写回、MODE 清 EQUF（`0x439530-0x439548`，964-1002）；用 `((E0<<16)|COUNT)<<(4*CLKS)` 算当前时间（1018-1053）；尾调 `439100` 重设 COMP（1046-1067）。
+- **轮询更新 `sub_00438FF0`**（`0x438ff0–0x439080`）：MODE 掩码 `0xFFFFF3FF`（清 bit10/11）后 OR `0x80`（CUE），经 `438D90` 写回（122-144）；`4395F8` 取时（147-153）；`439100(time)`（156-168）。第二入口 `0x439080`。
+- **时间读取 `sub_004395F8`**（`0x4395f8–0x439648`）：读 `E0` 与 COUNT，按 CLKS 缩放；若读到 OVFF 竞态则重读 COUNT 并在寄存器内 `E0+1`（**不写回 E0**）。带关中断版本 `sub_00439648` 被大量游戏函数调用（158518、233D14、28A378、28A684、28A910、51345C 等）。
+
+---
+
+## 3. 调用者清单（全量直接 `jal` 检索）
+
+### 3.1 `sub_00439100` 的直接调用者（5 处）
+
+| 调用者 | 调用点地址 | 源码行 | 性质 |
+|---|---|---|---|
+| `sub_00438FF0`（轮询更新） | `0x439054` | `sub_00438FF0_0x438ff0.cpp:156-168` | 主循环/周期轮询重设 COMP |
+| `sub_00439350`（Timer2 ISR） | `0x439570` | `sub_00439350_0x439350.cpp:1046-1067` | 中断收尾重设 COMP |
+| `sub_00439920` | `0x4399AC` | `sub_00439920_0x439920.cpp:229-230` | 定时器增删/启动类 API（先读 `FC`，107 行） |
+| `sub_00439A20` | `0x439AC4` | `sub_00439A20_0x439a20.cpp:256-257` | 定时器 API（两处读 FC：116、485 行） |
+| `sub_00439D60` | `0x439E2C` | `sub_00439D60_0x439d60.cpp:303-304` | 定时器 API（读 FC：123 行） |
+
+> 这三个 API 都先 `lw v1,0x1C(v0)` 判 `FC`，再调 `4395F8` 取当前时间、改链表、调 `439100` 重编程。`sub_00439780` 等则只做 FC/句柄比较与摘链，不直接写 MMIO。
+
+### 3.2 `sub_004311F8`（getter）的调用者
+
+- 定义：`sub_004311F8_0x4311f8.cpp`，`a0` 为表索引，返回 `*(u32*)(0x718FC0 + a0*4)`。
+- **直接 `jal 0x4311F8` 仅 `sub_001DBF2C` 两处**：
+  - `0x1DC0F8`，`a0=31`：`sub_001DBF2C_0x1dbf2c.cpp:726`（`while(4311F8(31)==0)` 自旋，循环体 696-752）。
+  - `0x1DC108`，`a0=30`：同文件 `:754`（754-786 行）。
+- 函数表注册：`register_functions.cpp:235161`（`g_ps2RecompiledFunctionTable[836734] = sub_004311F8_0x4311f8`），因此还可能经函数指针间接调用；`sub_001DBF2C` 自身有多个入口（`register_functions.cpp:76028-76054`）。
+- 表项地址：index31=`0x718FC0+31*4=0x71903C`；index30=`0x719038`。
+- 同文件 setter `sub_00431210`（写 `a1` 到 `0x718FC0+a0*4`）与另一 getter `sub_00431230`（基址 `0x718E18`）。**全源码无直接 `jal 0x431210`**，推测经函数表/回调间接调用；这是“谁置位 index31”尚未闭环的点。
+
+### 3.3 `sub_00438D90` / `sub_00438DA0`（Timer2 MODE/COMP 写）的调用者
+
+- `438D90`（写 `0xB0001010`）：`sub_00438DB0`（初始化/反初始化）、`sub_00438FF0`、`sub_00439100`（空表/近距/远距三路径）、`sub_00439350`（溢出收尾）。
+- `438DA0`（写 `0xB0001020`）：`sub_00438DB0`（COMP=0xFFFF）、`sub_00439100`（COMP=0/相对/绝对）、`sub_00439350`（重设 COMP）。
+- 二者都经 `entry_438d10`（`entry_438d10_0x438d80.cpp`）做“关中断→写 MMIO→`mtc0 ErrorEPC`→`eret`”。w6 §4 已指出该薄包装在 `di` 后等待 EIE 清零的循环里若 `eeCheckpointDue()` 为真会提前 `return`，可能跳过 MMIO 写与 `eret`，属条件性风险。
+
+---
+
+## 4. “退出停滞循环需要满足什么”——可证伪条件
+
+stall 采样只给“最近 5 个不同函数”环（`4311F8→438DA0→439100→438D90→4311F8`），**不给 PC**，因此不能断定外层死等点就是 `1DBF2C`；但该环与“定时器重编程 + 表项轮询”完全吻合。退出需同时满足：
+
+### 条件 A：Timer2 硬件比较中断能持续产生并被派发
+
+1. COUNT 按 `CLKS` 前进（运行时 `advanceEeTimers`，`ps2_memory.cpp:1508-1592`；IO 读前 flush，`ps2_runtime.cpp:7424-7438`）。
+2. COUNT==COMP 且 `CMPE=1`、旧 `EQUF=0` 时，运行时置 EQUF 并返回中断位（`ps2_memory.cpp:1580-1583`）。
+3. scheduler 消费 pending 并 `dispatchIrq(false, 9+2=11)`（`EeScheduler.cpp:963`、`2565-2573`）。
+4. 游戏侧 `439350` 执行：处理到期节点、回调、`FC=-1`、按新链表重设 COMP。
+
+**可证伪观测**：卡死窗口内若 `0x10001000`(COUNT) 不增长、或 `0x10001010` 的 CUE/CMPE/EQUF 状态异常、或 `m_pendingEeTimerInterrupts`/`dispatchIrq(11)` 无记录，则 A 不成立。w6 §5 已把“`g_fnReplayActive`/`PS2X_EEDC_NOYIELD` 旁路周期记账与 checkpoint”“INTC/COP0 真实向量缺口”列为条件性嫌疑。
+
+### 条件 B：外层等待的软件标志被置位
+
+- 若实际外层是 `sub_001DBF2C` 的 `while(4311F8(31)==0)`（`0x1DC0F8`，`sub_001DBF2C:726`），则必须有代码把 `0x71903C`（表项 31）写成非 0；该写者是 `sub_00431210`（setter），但无直接调用点，疑似经函数表/定时器回调间接调用。
+- 若置位动作依赖某个 Timer2 回调（`439350` 内 `jalr node+0x28`），则条件 A 不成立时该标志永不置位，外层自旋永不退出——这与“GS 从未写寄存器（启动早期握手未完成）+ ee_ms≈481ms/s 紧凑自旋 + 函数环固定”的现象一致。
+
+**可证伪观测**：直接读 `0x71903C`/`0x719038` 的运行时值；若恒为 0 且 Timer2 侧无新中断，则命中“定时器回调未执行→握手标志未置位→外层轮询死等”链。反之若表项已非 0，则 `1DBF2C` 不是实际停滞点，需按 stall 日志的 PC 采样重新定位外层。
+
+### 条件 C：`FC` 不被长期卡在 `>=0`
+
+- `439100` 在 `FC>=0` 时立即返回且不写 COMP/MODE。若某回调自身自旋或未返回，`FC` 会停在打包值，后续所有 `439100` 调用都空转。
+- 但 stall 环中出现 `438DA0/438D90`，说明采样时刻 `FC<0`、`439350` 至少完整跑到收尾；故“FC 初值 0 导致永不编程”不成立（BSS 零值会被首次 `439350` 的 `-1` 覆盖）。残留风险是“某次回调后 FC 未复位”，需在卡死时读 `0x6532FC` 验证。
+
+---
+
+## 5. 专项：COUNT / CLKS / `0x7333` / EQUF 与“是否死等”
+
+1. **COUNT 只在近距分支读一次**：`0x439208`（`sub_00439100:331-333`），用于 `COMP=COUNT+(0x7333>>(4*CLKS))`；远距分支不读 COUNT，直接用绝对到期值 `s0>>(4*CLKS)`。
+2. **CLKS 确实参与缩放**：`s1=MODE&3`（`0x4391e4`，290-294 行），`a1=CLKS<<2`（318-321、408-411 行），即右移 `4*CLKS` 位（CLKS=2 时为 8 位，对应 ÷256 时钟）。`0x7333=29491` 是临近窗口阈值，不是 COUNT 比较值；真正的比较值是写入 `0x10001020` 的 COMP。
+3. **`439100` 不判断 EQUF/OVFF**：它只在 MODE 读-改-写时把 bit11 强制写 0（`&~0x800`），bit10(EQUF) 保留读值。EQUF 的判定在 `439350` 入口与 `438FF0` 的掩码里。
+4. **不存在“若 COUNT 未前进则在 439100 内死等”的逻辑**：COUNT 不前进只会让硬件比较中断不产生（条件 A），不会让 `439100` 自旋。最接近“死等”的是：
+   - `sub_001DBF2C` 的 `while(4311F8(31)==0)`（`0x1DC0F8`）与 `while(42E780(...)>=0)`（`0x1DC0E8`，696-723 行）；
+   - `entry_438d10` 关中断后等待 EIE 读回 0 的循环（w6 §4 已记录 checkpoint 提前返回风险）；
+   - 各定时器 API 对 `FC` 的等待/重试（需结合 `439780/439920/439A20/439D60` 进一步确认是否有有界/无界等待）。
+
+---
+
+## 6. 未决冲突：EQUF/OVFF 清除极性（W1C vs 写 0）
+
+- 运行时实现：MODE 写时 `status = (old & 0xC00) & ~(value & 0xC00)`，即**写 1 清标志**（`ps2_memory.cpp:2433-2443`，位常量 333-338）；单测明确断言写 1 清 EQUF/OVFF（`ps2xTest/src/ps2_memory_tests.cpp:254-289`）。
+- 游戏写法：`439350` 溢出收尾 `MODE & ~0x400`（写 0 清 EQUF，`sub_00439350:964-1002`）；`439100` 全部路径 `MODE & ~0x800`（写 0 清 OVFF，如 113-144、353-385、386-407 行）；`438FF0` 用 `0xFFFFF3FF`（写 0 清 bit10/11）。
+- w6 §1.3/§5.3 的解释：在 W1C 下，`439100` 回写保留 bit10，若旧 EQUF=1 则写回 1 会被运行时清除；但 bit11 被强制写 0，**OVFF 不会被该写清除**（写 0=保留）。w6 同时指出“写 COMP 是否在 CUE=1 时清 EQUF”未实现（`ps2_memory.cpp:2444-2446`），若真机有此副作用则是另一处缺口。
+- 权威资料：PS2Tek EE Timers（`https://israpps.github.io/ps2tek/PS2/EE/Timers.html`）对 bit10/11 仅标注 “W: Clears flag”，并明确“定时器中断边沿触发：仅当标志 0→1 时向 EE 发中断”，但**未写明是写 0 还是写 1 清除**；ps2sdk 位定义（`https://ps2dev.github.io/ps2sdk/timer_8h.html`，ZRET=6/CUE=7/CMPE=8/OVFE=9/EQUF=10/OVFF=11）与运行时常量一致。
+- **结论**：静态证据不足以判定运行时 W1C 是 bug 还是游戏依赖“写 COMP/其它副作用清标志”。若真机为 W0C（写 0 清），则运行时会让 EQUF/OVFF 粘滞，而 `advanceEeTimers` 只在 0→1 跳变时再报中断（`ps2_memory.cpp:1580-1589`），可能导致后续 Timer2 比较中断不再产生、软件定时器回调停摆——这与症状相容，但**必须用卡死窗口的 MODE/COUNT/COMP 读写轨迹或真机手册定论**，本报告不单方面断言。
+
+---
+
+## 7. 建议的最小只读验证（不编译、不运行 exe；仅在已有日志/下次运行时加探针）
+
+1. 卡死窗口内周期性记录：`0x10001000` COUNT、`0x10001010` MODE（CUE/CMPE/OVFE/EQUF/OVFF/CLKS）、`0x10001020` COMP，以及 `0x6532E0/E8/F0/F4/F8/FC` 与 `0x719038/0x71903C`。
+2. 确认 `dispatchIrq(false,11)` 与 `439350` 是否在首次后再次进入；若 COUNT 前进、COMP 命中但 EQUF 不复位、无第二次 IRQ，则聚焦 §6 极性/COMP 副作用。
+3. 若 `0x71903C` 恒 0，追 setter `0x431210` 的间接调用来源（函数表 index 836734 附近、或 `jalr` 到 `0x431210` 的回调），确认置位者是否为定时器回调。
+4. 用 stall 采样的真实 PC（而非仅函数名环）确认外层是否为 `1DBF2C` 的 `0x1DC0F8` 自旋；若 PC 落在别处，按新 PC 重新定位等待对象。
+5. 复核启动环境是否设置 `PS2X_FNREPLAY*`、`PS2X_EEDC_NOYIELD=1`、`PS2X_ACCT_BATCH=0`（w6 §5.1），这些会旁路周期记账/中断消费。
+
+---
+
+## 8. 关键证据索引
+
+- `sub_00439100_0x439100.cpp`：FC 读 55-57；FC>=0 早退 58-72；F8 读 65-66；MODE 读 74-82；空表 COMP=0 99-111、MODE 113-144；遍历 146-289；CLKS 290-294；delta 295-302；近距 COUNT/COMP 318-352、MODE 353-385；远距 MODE 386-407、COMP 408-442；epilogue 443-475。
+- `sub_00439350_0x439350.cpp`：FC 打包写 574-575；FC=-1 912-918；E0++/清 EQUF 964-1002；当前时间 1018-1053；尾调 439100 1046-1067。
+- `sub_00438DB0_0x438db0.cpp`：E8 校验 72-89；E0=0 114-116；F0=0 120-122；池 0x71D780/0x2000/128×0x40 129-186；注册 IRQ11 206-230；E8 存句柄 278-279；MODE/COMP 311-375；EnableIntc 378-390；反初始化 485-657。
+- `sub_00439290_0x439290.cpp`：d 计算 34-63；F8 读 52-54；链指针 87-154；F8 头更新 200-201。
+- `sub_00439318_0x439318.cpp`：删头 F8 更新（`0x439330`）。
+- `sub_00438FF0_0x438ff0.cpp`：MODE 掩码/置 CUE 122-144；取时 147-153；调 439100 156-168。
+- `sub_00439920_0x439920.cpp:107,229-230`；`sub_00439A20_0x439a20.cpp:116,256-257,485`；`sub_00439D60_0x439d60.cpp:123,303-304`。
+- `sub_004311F8_0x4311f8.cpp`：getter 基址 `0x718FC0`；setter `0x431210`；`register_functions.cpp:235161`。
+- `sub_001DBF2C_0x1dbf2c.cpp`：`0x1DC0E8` 自旋 696-723；`0x1DC0F8` 等 index31 726-752；`0x1DC108` 读 index30 754-786。
+- 运行时：`ps2_memory.cpp:320-345`（基址/位/时钟）、`1508-1592`（advanceEeTimers，1580-1589 中断位）、`2433-2446`（MODE W1C、COMP 写）、`541-544`（GS 默认值）；`EeScheduler.cpp:963,2565-2573`；`ps2_memory_tests.cpp:254-289`。
+- 外部资料：`https://israpps.github.io/ps2tek/PS2/EE/Timers.html`；`https://ps2dev.github.io/ps2sdk/timer_8h.html`。
+
+===== END FILE =====
