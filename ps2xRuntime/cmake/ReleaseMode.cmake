@@ -2,27 +2,62 @@ include(CheckIPOSupported)
 
 option(PS2X_ENABLE_LTO "Link Release targets with interprocedural optimization" ON)
 
+# Fast math: OFF keeps /fp:precise so VU1/EE FP results stay bit-exact (FMA fusion can
+# diverge after ~80 boots). ON switches to /fp:fast for graphics-friendly but less precise math.
+# NOTE: MSVC /fp:precise already disables cross-expression FMA contraction; if the Release build
+# is ever switched to clang-cl, append `-ffp-contract=off` to keep the same precision guarantee.
+option(PS2X_FAST_MATH "Enable /fp:fast in Release builds (may break VU1 bit-exact FP)" OFF)
+
+# CPU baseline:
+#   sse2  -> 不传 /arch，保持 x64 默认 SSE2 基线（最老机器可跑，无 AVX 要求）
+#   avx   -> /arch:AVX（AVX1；不含 AVX2，Sandy Bridge/AVX1 机器可跑）
+#   avx2  -> /arch:AVX2（x86-64-v3，Haswell 及以后；老 CPU 会 SIGILL）
+# PS2X_AVX2=ON 是历史兼容开关，等价于 PS2X_CPU_BASELINE=avx2。
+option(PS2X_AVX2 "Enable /arch:AVX2 (x86-64-v3) in Release builds" OFF)
+set(PS2X_CPU_BASELINE "avx" CACHE STRING "Release CPU baseline: sse2 | avx | avx2")
+set_property(CACHE PS2X_CPU_BASELINE PROPERTY STRINGS sse2 avx avx2)
+
 check_ipo_supported(RESULT IPO_SUPPORTED OUTPUT IPO_ERROR)
 
 function(EnableFastReleaseMode TargetName)
     message("> Enabling optimization for: ${TargetName}")
     if(MSVC)
+        if(PS2X_FAST_MATH)
+            set(_ps2x_fp_flag "/fp:fast")
+        else()
+            set(_ps2x_fp_flag "/fp:precise")
+        endif()
+
+        if(PS2X_AVX2 OR PS2X_CPU_BASELINE STREQUAL "avx2")
+            set(_ps2x_arch_flag "/arch:AVX2")
+        elseif(PS2X_CPU_BASELINE STREQUAL "avx")
+            set(_ps2x_arch_flag "/arch:AVX")
+        else()
+            set(_ps2x_arch_flag "")
+        endif()
+
+        set(_ps2x_rel_opts
+            /O2 # speed
+            /Ob2 # inline aggressively
+            /Oi # intrinsics
+            /GL # whole program opt
+            /Gy # function-level linking
+            /Gw # global data in COMDAT
+            /GF # string pooling
+            /Zc:inline # remove unreferenced inline
+            /DNDEBUG
+            /GS- # Disable Buffer Security Check (faster)
+            ${_ps2x_fp_flag}
+        )
+        if(NOT _ps2x_arch_flag STREQUAL "")
+            list(APPEND _ps2x_rel_opts ${_ps2x_arch_flag})
+        endif()
+        if(MSVC)
+            list(APPEND _ps2x_rel_opts /Qspectre-) # Disable Spectre mitigations (faster), cl.exe only
+        endif()
+
         target_compile_options(${TargetName} PRIVATE
-            $<$<CONFIG:Release>:
-                /O2 # speed
-                /Ob2 # inline aggressively
-                /Oi # intrinsics
-                /GL # whole program opt
-                /Gy # function-level linking
-                /Gw # global data in COMDAT
-                /GF # string pooling
-                /Zc:inline # remove unreferenced inline
-                /fp:fast # fast math (graphics friendly)
-                /DNDEBUG
-                /arch:AVX2 # Advanced Vector Extensions 2
-                /GS- # Disable Buffer Security Check (faster)
-                $<$<CXX_COMPILER_ID:MSVC>:/Qspectre-> # Disable Spectre mitigations (faster), cl.exe only: clang-cl rejects it
-            >
+            $<$<CONFIG:Release>:${_ps2x_rel_opts}>
         )
 
         if(TARGET ${TargetName})
@@ -30,7 +65,7 @@ function(EnableFastReleaseMode TargetName)
                 $<$<CONFIG:Release>:
                     /LTCG # link-time code generation
                     /OPT:REF # remove unreferenced
-                    /OPT:ICF # fold identical COMDATs
+                    /OPT:ICF # fold identical COMDAT
                 >
             )
         endif()

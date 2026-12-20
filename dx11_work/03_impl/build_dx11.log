@@ -1,0 +1,80 @@
+适用于 .NET Framework MSBuild 版本 17.14.60+43b635718
+
+  Checking File Globs
+  1>Checking Build System
+  glfw.vcxproj -> C:\Users\nb\Desktop\ps2recomp\dx11_work\baseline_build\_deps\raylib-build\raylib\external\glfw\src\glfw.dir\Release\glfw.lib
+  Building Custom Rule C:/Users/nb/Desktop/ps2recomp/ps2xRuntime/CMakeLists.txt
+  ps2_iop.vcxproj -> C:\Users\nb\Desktop\ps2recomp\dx11_work\baseline_build\ps2xIOP\Release\ps2_iop.lib
+  Building Custom Rule C:/Users/nb/Desktop/ps2recomp/ps2xRuntime/CMakeLists.txt
+  Building Custom Rule C:/Users/nb/Desktop/ps2recomp/dx11_work/baseline_build/_deps/raylib-src/src/CMakeLists.txt
+  imgui.vcxproj -> C:\Users\nb\Desktop\ps2recomp\dx11_work\baseline_build\ps2xRuntime\Release\imgui.lib
+  raylib.vcxproj -> C:\Users\nb\Desktop\ps2recomp\dx11_work\baseline_build\_deps\raylib-build\raylib\Release\raylib.lib
+  Building Custom Rule C:/Users/nb/Desktop/ps2recomp/ps2xRuntime/CMakeLists.txt
+  rlImGui.vcxproj -> C:\Users\nb\Desktop\ps2recomp\dx11_work\baseline_build\ps2xRuntime\Release\rlImGui.lib
+  Building Custom Rule C:/Users/nb/Desktop/ps2recomp/ps2xRuntime/CMakeLists.txt
+  game_overrides.cpp
+  ps2_gif_arbiter.cpp
+  ps2_audio.cpp
+  ps2_audio_vag.cpp
+  ps2_audio_stream.cpp
+  ps2_gs_memory.cpp
+  gs_frontend.cpp
+  gs_cpu_backend.cpp
+  ps2_iop_host.cpp
+  ps2_memory.cpp
+  ps2_ipu.cpp
+  ps2_pad.cpp
+  ps2_rom_device.cpp
+  ps2_vfs.cpp
+  ps2_runtime.cpp
+  ps2_vif1_interpreter.cpp
+  ps2_vu1_core.cpp
+  ps2_vu1_upper.cpp
+  ps2_vu1_lower.cpp
+  games_database.cpp
+  正在生成代码...
+  正在编译...
+  gs_dx11_backend.cpp
+  gs_dx11_config.cpp
+  gs_dx11_device.cpp
+  gs_dx11_eval.cpp
+  gs_dx11_ring.cpp
+  gs_dx11_shaders.cpp
+  gs_dx11_vram.cpp
+  EeScheduler.cpp
+  Audio.cpp
+  CD.cpp
+  Compatibility.cpp
+  DMA.cpp
+  Font.cpp
+  GS.cpp
+  IPU.cpp
+  LibC.cpp
+  MPEG.cpp
+  MemoryCard.cpp
+  Pad.cpp
+  SIF.cpp
+  正在生成代码...
+  正在编译...
+  TTY.cpp
+  Unimplemented.cpp
+  VU.cpp
+  Dispatcher.cpp
+  Interrupt.cpp
+  Sync.cpp
+  Thread.cpp
+  正在生成代码...
+  Deci2.cpp
+  FileIO.cpp
+  RPC.cpp
+  System.cpp
+  Deci2.cpp
+  FileIO.cpp
+  RPC.cpp
+  System.cpp
+  ps2_runtime.vcxproj -> C:\Users\nb\Desktop\ps2recomp\dx11_work\baseline_build\ps2xRuntime\Release\ps2_runtime.lib
+  Building Custom Rule C:/Users/nb/Desktop/ps2recomp/ps2xRuntime/CMakeLists.txt
+raylib.lib(rcore.obj) : warning LNK4006: CloseWindow 已在 user32.lib(USER32.dll) 中定义；已忽略第二个定义 [C:\Users\nb\Desktop\ps2recomp\dx11_work\baseline_build\ps2xRuntime\ps2EntryRunner.vcxproj]
+raylib.lib(rcore.obj) : warning LNK4006: ShowCursor 已在 user32.lib(USER32.dll) 中定义；已忽略第二个定义 [C:\Users\nb\Desktop\ps2recomp\dx11_work\baseline_build\ps2xRuntime\ps2EntryRunner.vcxproj]
+C:\Users\nb\Desktop\ps2recomp\dx11_work\baseline_build\ps2xRuntime\Release\ps2EntryRunner.exe : warning LNK4088: 因 /FORCE 选项生成了映像；映像可能不能运行 [C:\Users\nb\Desktop\ps2recomp\dx11_work\baseline_build\ps2xRuntime\ps2EntryRunner.vcxproj]
+  ps2EntryRunner.vcxproj -> C:\Users\nb\Desktop\ps2recomp\dx11_work\baseline_build\ps2xRuntime\Release\ps2EntryRunner.exe

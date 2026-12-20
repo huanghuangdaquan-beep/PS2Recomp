@@ -398,6 +398,48 @@ add_library(ps2_runtime STATIC
     src/lib/games_database.cpp
 )
 
+# Experimental DX11 GS raster backend. Code is compiled only on WIN32; at runtime the
+# backend still defaults to GSCpuBackend unless PS2X_GS_BACKEND=dx11 (or the
+# PS2X_GS_DX11 / PS2X_DX11 aliases) are set in the environment. Any device / shader /
+# init failure falls back to the bundled CPU backend automatically.
+option(PS2X_ENABLE_DX11 "Build the experimental DX11 GS raster backend" ON)
+
+if(NOT WIN32)
+    set(PS2X_ENABLE_DX11 OFF CACHE BOOL "DX11 backend is Windows-only" FORCE)
+endif()
+
+if(WIN32 AND PS2X_ENABLE_DX11)
+    target_sources(ps2_runtime PRIVATE
+        src/lib/gs/dx11/gs_dx11_backend.cpp
+        src/lib/gs/dx11/gs_dx11_config.cpp
+        src/lib/gs/dx11/gs_dx11_device.cpp
+        src/lib/gs/dx11/gs_dx11_eval.cpp
+        src/lib/gs/dx11/gs_dx11_ring.cpp
+        src/lib/gs/dx11/gs_dx11_shaders.cpp
+        src/lib/gs/dx11/gs_dx11_vram.cpp
+    )
+    target_include_directories(ps2_runtime
+        PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/dx11
+    )
+    target_compile_definitions(ps2_runtime PRIVATE PS2X_ENABLE_DX11=1)
+    target_link_libraries(ps2_runtime PRIVATE d3d11 dxgi d3dcompiler dxguid)
+
+    set(PS2X_DX11_SHADERS
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/dx11/shaders/gs_uav_common.hlsl
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/dx11/shaders/gs_uav_vs.hlsl
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/dx11/shaders/gs_uav_ps.hlsl
+    )
+    # HLSL files are staged beside the executable via a POST_BUILD hook on ps2EntryRunner
+    # (added later in this file), matching GSDx11Shaders::LocateShaderDir() lookup order.
+endif()
+
+if(MSVC)
+    # DX11 sources ship UTF-8 (no BOM) headers; parse them as UTF-8 on the GBK (936)
+    # default code page to avoid preprocessor corruption and C4819 noise.
+    target_compile_options(ps2_runtime PRIVATE /utf-8)
+endif()
+
 if(PS2X_ENABLE_RUNTIME_LOGS)
     target_compile_definitions(ps2_runtime PUBLIC
         PS2_RUNTIME_LOGS=1
@@ -523,6 +565,13 @@ if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
 endif()
 
 ps2x_stage_ffmpeg_runtime_dlls(ps2EntryRunner)
+
+if(WIN32 AND PS2X_ENABLE_DX11)
+    add_custom_command(TARGET ps2EntryRunner POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ps2EntryRunner>/shaders"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PS2X_DX11_SHADERS} "$<TARGET_FILE_DIR:ps2EntryRunner>/shaders"
+        VERBATIM)
+endif()
 
 if(PS2X_IS_VITA)
     set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d PARENTAL_LEVEL=1") 
