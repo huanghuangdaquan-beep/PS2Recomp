@@ -177,6 +177,16 @@ bool GSDx11Vram::HasInFlightPull() const noexcept
     return false;
 }
 
+GSDx11PageSet GSDx11Vram::InFlightPages() const noexcept
+{
+    GSDx11PageSet out{};
+    for (uint32_t i = 0u; i < kStagingSlotCount; ++i)
+    {
+        if (slots_[i].inFlight) out.orWith(slots_[i].pages);
+    }
+    return out;
+}
+
 void GSDx11Vram::UnbindUav() const noexcept
 {
     if (!uavBound_ || device_ == nullptr || !device_->Ready()) return;

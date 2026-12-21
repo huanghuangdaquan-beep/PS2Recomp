@@ -58,6 +58,8 @@ public:
     bool PullGpuMaskedAsync(const GSDx11PageSet &mask) noexcept { return pullGpuAsyncInternal(&mask); }
     // Q1：显式查询是否仍有未收割的异步回拷槽（锁内调用）。
     bool HasInFlightPull() const noexcept;
+    // R7-7：返回所有在途异步槽页集并集（索引纹理采样前判重叠用）。
+    GSDx11PageSet InFlightPages() const noexcept;
 
     // P1-1：flush 前把 gpuBuf 复制一份只读镜像供 PS 采样（t1）。
     void CopyTextureMirror() noexcept;

@@ -57,6 +57,10 @@ public:
     uint32_t CurrentSlot() const noexcept { return currentSlot_; }
     uint32_t CurrentEpoch() const noexcept { return clutEpoch_; }
 
+    // R7-3：CSM1 最近一次上传的槽号/失效序号（CSM2 走独立游标，互不污染）。
+    uint32_t Csm1Slot() const noexcept { return csm1Slot_; }
+    uint32_t Csm1Epoch() const noexcept { return csm1Epoch_; }
+
 private:
     struct IdxTexKey
     {
@@ -107,6 +111,12 @@ private:
     std::array<uint32_t, kEntriesPerSlot> shadowClut_{};
     uint32_t currentSlot_ = 0;
     uint32_t clutEpoch_ = 1u;
+
+    // R7-3：CSM1 / CSM2 各自独立的上传游标与代次，避免 CSM2 绘制后切回 CSM1 错采临时槽。
+    uint32_t csm1Slot_ = 0;
+    uint32_t csm1Epoch_ = 0;
+    uint32_t csm2Slot_ = 0;
+    uint32_t csm2Epoch_ = 0;
 
     // CLD=2/3/4/5 依赖的硬件 CBP0 / CBP1 寄存器镜像
     uint32_t cbp0_ = 0;

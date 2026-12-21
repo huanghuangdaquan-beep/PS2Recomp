@@ -203,6 +203,47 @@ uint AddrLinearBytes(uint baseBlocks, uint bw64, uint x, uint y, uint bpp)
     return (baseBlocks * 256u + (y * stride + x) * bpp) & 0x3FFFFFu;
 }
 
+// R7-4：CT32/CT24 PS2 页/块/列 swizzle 地址，与 PixelStorageTraits<C32>::Address 对齐。
+// 表值取自 GSMem::BlockTableC32 / ColumnTable32（ps2_gs_memory.cpp）。
+static const uint kC32BlockTable[4][8] =
+{
+    {  0u,  1u,  4u,  5u, 16u, 17u, 20u, 21u },
+    {  2u,  3u,  6u,  7u, 18u, 19u, 22u, 23u },
+    {  8u,  9u, 12u, 13u, 24u, 25u, 28u, 29u },
+    { 10u, 11u, 14u, 15u, 26u, 27u, 30u, 31u }
+};
+static const uint kC32ColTable[8][8] =
+{
+    {  0u,  1u,  4u,  5u,  8u,  9u, 12u, 13u },
+    {  2u,  3u,  6u,  7u, 10u, 11u, 14u, 15u },
+    { 16u, 17u, 20u, 21u, 24u, 25u, 28u, 29u },
+    { 18u, 19u, 22u, 23u, 26u, 27u, 30u, 31u },
+    { 32u, 33u, 36u, 37u, 40u, 41u, 44u, 45u },
+    { 34u, 35u, 38u, 39u, 42u, 43u, 46u, 47u },
+    { 48u, 49u, 52u, 53u, 56u, 57u, 60u, 61u },
+    { 50u, 51u, 54u, 55u, 58u, 59u, 62u, 63u }
+};
+
+uint AddrC32Swizzle(uint baseBlocks, uint bw64, uint x, uint y)
+{
+    uint basePage = baseBlocks / 32u;
+    uint row = (y / 32u) * max(bw64, 1u);
+    uint col = x / 64u;
+    uint page = basePage + row + col;
+
+    uint block0 = baseBlocks % 32u;
+    uint px = x % 64u;
+    uint py = y % 32u;
+    uint yBlock = (py / 8u) % 4u;
+    uint xBlock = px / 8u;
+    uint blockId = kC32BlockTable[yBlock][xBlock];
+    uint colId = kC32ColTable[py % 8u][px % 8u];
+
+    uint slot = (block0 + blockId) * 64u + colId;
+    uint pixelAddr = page * 2048u + slot;
+    return (pixelAddr * 4u) & 0x3FFFFFu;
+}
+
 // 16-bit 原子半字 RMW（带 out 原值参数）
 void WriteVram16Atomic(uint byteAddr, uint val16)
 {

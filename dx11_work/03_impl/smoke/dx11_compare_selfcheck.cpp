@@ -1,8 +1,11 @@
-// round5 DX11 渲染级逐像素对比自检（独立于 runtime 构建，直构后端）。
+// round5-fix DX11 渲染级逐像素对比自检（独立于 runtime 构建，直构后端）。
 // 同一份 4MiB VRAM、同一组 GSBatch，分别喂 GSCpuBackend（参考）与 GSDx11Backend，
-// Submit -> Flush -> Present 后逐像素比较帧矩形 CT32 内容，打印每 Case 差异像素数/总数与首差异坐标。
+// Submit -> Flush -> Present 后逐像素比较帧矩形 CT32 内容。
+// R7-8：非零底色预填；同时比对 ReadVram(host) 与 SnapshotVram(snap)；区分 FALLBACK/PASS/DIFF；
+//       强制 enableCompare=true（同步回读比对）、asyncPull=false；无任何 GPU 放行时退出码 3。
+// R7-4 探针：统计 cpuOnly / dxOnly / bothDiffColor / bothSame 像素数与 cpuOnly、dxOnly bbox，
+//       首差异坐标与双方原始 RGBA，用于区分坐标/覆盖偏移与块级 swizzle 地址偏差。
 // 用例：A 纯色三角 / B CT32 纹理 / C T8+CLUT / D ABE 混合 / E xyoffset 非零 / F Z 写测。
-// 一致写 PASS；不一致如实列出；DX11 未放行（回退 CPU）的用例按 accepted/fallback 计数记录，不伪造通过。
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/dx11/gs_dx11_backend.h"
 #include "runtime/gs/dx11/gs_dx11_config.h"
@@ -12,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include <climits>
 
 namespace
 {
@@ -21,6 +25,8 @@ constexpr uint32_t kFbpBlocks = kFbp << 5u;
 constexpr uint32_t kFbw = 4u;
 constexpr uint32_t kWidth = kFbw * 64u;
 constexpr uint32_t kHeight = 256u;
+// 非零底色（packed 0xAABBGGRR）：0x20,0x40,0x60,0xFF
+constexpr uint32_t kBg = 0xFF604020u;
 
 GSPrimitiveBatch MakeBaseTriangle() noexcept
 {
@@ -82,38 +88,68 @@ GSPresentationRequest MakeRequest() noexcept
     return req;
 }
 
+struct Bbox
+{
+    int32_t minX = INT32_MAX, minY = INT32_MAX, maxX = INT32_MIN, maxY = INT32_MIN;
+    uint32_t count = 0u;
+    void Add(int32_t x, int32_t y) noexcept
+    {
+        minX = std::min(minX, x); minY = std::min(minY, y);
+        maxX = std::max(maxX, x); maxY = std::max(maxY, y);
+        ++count;
+    }
+};
+
 struct CompareResult
 {
     uint64_t total = 0u;
     uint64_t diff = 0u;
     uint32_t firstX = UINT32_MAX;
     uint32_t firstY = UINT32_MAX;
+    uint32_t firstCpu = 0u;
+    uint32_t firstDx = 0u;
     uint64_t accepted = 0u;
     uint64_t fallback = 0u;
     bool dxActive = false;
     bool dxLost = false;
+    uint64_t snapMismatch = 0u;
+    Bbox cpuOnly;
+    Bbox dxOnly;
+    uint64_t bothDiffColor = 0u;
+    uint64_t bothSame = 0u;
 };
+
+static inline const char *PackedName(uint32_t v) noexcept
+{
+    static char buf[32];
+    std::snprintf(buf, sizeof(buf), "0x%08X", v);
+    return buf;
+}
 
 CompareResult CompareCase(const char *tag, const GSPrimitiveBatch &batch)
 {
     CompareResult res{};
     GSPresentationRequest req = MakeRequest();
 
-    // ---- CPU 参考后端 ----
+    // ---- CPU 参考后端（非零底色预填）----
     std::vector<uint8_t> cpuVram(kVramBytes, 0u);
     GSCpuBackend cpuBackend;
     cpuBackend.Initialize(cpuVram.data(), static_cast<uint32_t>(cpuVram.size()));
+    cpuBackend.ClearFramebuffer(batch.state.context, kBg);
     cpuBackend.Submit(batch);
     cpuBackend.Flush();
     cpuBackend.Present(req);
 
-    // ---- DX11 后端 ----
+    // ---- DX11 后端（强制 enableCompare / 同步路径）----
     std::vector<uint8_t> dxVram(kVramBytes, 0u);
     GSDx11Config dxCfg = LoadGSDx11ConfigFromEnv();
     dxCfg.enableTextureSampling = true;
+    dxCfg.enableCompare = true;   // R7-8：回放比对口径，强制同步回读，不走异步
+    dxCfg.asyncPull = false;
     // enableClutSample / enableCsm2Clut 保持 env 默认（默认关，保守回退 CPU）
     GSDx11Backend dxBackend(dxCfg);
     dxBackend.Initialize(dxVram.data(), static_cast<uint32_t>(dxVram.size()));
+    dxBackend.ClearFramebuffer(batch.state.context, kBg);
     dxBackend.Submit(batch);
     dxBackend.Flush();
     dxBackend.Present(req);
@@ -123,20 +159,37 @@ CompareResult CompareCase(const char *tag, const GSPrimitiveBatch &batch)
     res.accepted = dxBackend.AcceptedCount();
     res.fallback = dxBackend.FallbackCount();
 
+    std::vector<uint8_t> snap;
+    dxBackend.SnapshotVram(snap);
+
     for (uint32_t y = 0u; y < kHeight; ++y)
     {
         for (uint32_t x = 0u; x < kWidth; ++x)
         {
             ++res.total;
             const uint32_t cpuPx = GSMem::ReadCT32(cpuVram.data(), kFbpBlocks, kFbw, x, y);
-            const uint32_t dxPx = dxBackend.ReadVram(GS_PSM_CT32, kFbpBlocks, kFbw, x, y);
-            if (cpuPx != dxPx)
+            const uint32_t dxHost = dxBackend.ReadVram(GS_PSM_CT32, kFbpBlocks, kFbw, x, y);
+            const uint32_t dxSnap = GSMem::ReadCT32(snap.data(), kFbpBlocks, kFbw, x, y);
+            if (dxHost != dxSnap) ++res.snapMismatch;
+
+            const bool cpuNonBg = cpuPx != kBg;
+            const bool dxNonBg = dxHost != kBg;
+            if (cpuNonBg && dxNonBg)
+            {
+                if (cpuPx == dxHost) ++res.bothSame; else ++res.bothDiffColor;
+            }
+            else if (cpuNonBg && !dxNonBg) res.cpuOnly.Add(static_cast<int32_t>(x), static_cast<int32_t>(y));
+            else if (!cpuNonBg && dxNonBg) res.dxOnly.Add(static_cast<int32_t>(x), static_cast<int32_t>(y));
+
+            if (cpuPx != dxHost)
             {
                 ++res.diff;
                 if (res.diff == 1u)
                 {
                     res.firstX = x;
                     res.firstY = y;
+                    res.firstCpu = cpuPx;
+                    res.firstDx = dxHost;
                 }
             }
         }
@@ -147,7 +200,18 @@ CompareResult CompareCase(const char *tag, const GSPrimitiveBatch &batch)
                 static_cast<unsigned long long>(res.accepted),
                 static_cast<unsigned long long>(res.fallback),
                 static_cast<unsigned long long>(res.diff), static_cast<unsigned long long>(res.total));
-    if (res.diff > 0u) std::printf(" firstDiff=(%u,%u)", res.firstX, res.firstY);
+    if (res.diff > 0u)
+        std::printf(" firstDiff=(%u,%u) cpu=%s dx=%s", res.firstX, res.firstY,
+                    PackedName(res.firstCpu), PackedName(res.firstDx));
+    std::printf(" | cpuOnly=%u dxOnly=%u bothDiffColor=%llu bothSame=%llu snapMismatch=%llu",
+                res.cpuOnly.count, res.dxOnly.count,
+                static_cast<unsigned long long>(res.bothDiffColor),
+                static_cast<unsigned long long>(res.bothSame),
+                static_cast<unsigned long long>(res.snapMismatch));
+    if (res.dxOnly.count > 0u)
+        std::printf(" dxOnlyBbox=[%d,%d..%d,%d]", res.dxOnly.minX, res.dxOnly.minY, res.dxOnly.maxX, res.dxOnly.maxY);
+    if (res.cpuOnly.count > 0u)
+        std::printf(" cpuOnlyBbox=[%d,%d..%d,%d]", res.cpuOnly.minX, res.cpuOnly.minY, res.cpuOnly.maxX, res.cpuOnly.maxY);
     std::printf(" -> %s\n", res.diff == 0u ? "PASS" : "DIFF");
     std::fflush(stdout);
     return res;
@@ -245,9 +309,13 @@ int main()
     const CompareResult e = CompareCase("E_xyOffset", MakeOffsetBatch());
     const CompareResult f = CompareCase("F_ZWrite", MakeZWriteBatch());
 
+    const uint64_t gpuAccepted = a.accepted + b.accepted + c.accepted + d.accepted + e.accepted + f.accepted;
     const bool allPass = (a.diff == 0u) && (b.diff == 0u) && (c.diff == 0u) &&
                          (d.diff == 0u) && (e.diff == 0u) && (f.diff == 0u);
-    std::printf("[dx11-compare] STATUS: %s\n", allPass ? "PASS" : "DIFF");
+
+    std::printf("[dx11-compare] STATUS: %s gpuAccepted=%llu\n", allPass ? "PASS" : "DIFF",
+                static_cast<unsigned long long>(gpuAccepted));
     std::fflush(stdout);
+    if (gpuAccepted == 0u) return 3;   // R7-8：没有任何 GPU 放行，自检不能当通过证据
     return allPass ? 0 : 4;
 }

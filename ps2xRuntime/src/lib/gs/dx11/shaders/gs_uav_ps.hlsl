@@ -215,7 +215,9 @@ void psMain(GsvIn pin)
     // 4. 混合（Cs/Cd/0/FIX；不支持组合已在准入层回退，此处保守默认）
     uint fbPsm = g_fbInfo.z;
     uint fbBpp = IsPsm16(fbPsm) ? 2u : 4u;
-    uint fbAddr = AddrLinearBytes(g_fbInfo.x, g_fbInfo.y, px, py, fbBpp);
+    uint fbAddr = (fbPsm == PSM_CT16 || fbPsm == PSM_CT16S)
+                      ? AddrLinearBytes(g_fbInfo.x, g_fbInfo.y, px, py, fbBpp)
+                      : AddrC32Swizzle(g_fbInfo.x, g_fbInfo.y, px, py);
     uint fbWord = g_vram[fbAddr >> 2u];
     uint rawDst = (fbBpp == 2u) ? ((fbWord >> ((fbAddr & 2u) * 8u)) & 0xFFFFu) : fbWord;
     uint4 dst = UnpackPsmColor(rawDst, fbPsm);

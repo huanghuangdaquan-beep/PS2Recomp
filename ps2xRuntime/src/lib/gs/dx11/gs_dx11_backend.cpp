@@ -472,6 +472,8 @@ void GSDx11Backend::Submit(const GSPrimitiveBatch &batch)
         {
             FlushPending();
             if (vram_) vram_->PullGpu();
+            // R7-6：CSM2 预检回拷后补设备粘性丢失检查。
+            if (device_ && !device_->Ready()) OnDeviceLost("Submit csm2 precheck device lost");
             clutOk = clutState_->EnsureCsm2ForDraw(
                 gs.tex0, st.texclut, static_cast<uint32_t>(vramWriteEpoch_), drawClutSlot, drawClutEpoch);
             if (clutOk)
@@ -480,8 +482,23 @@ void GSDx11Backend::Submit(const GSPrimitiveBatch &batch)
                 clutEpoch_ = drawClutEpoch;
             }
         }
+        else if (clutOk && gs.tex0.csm == 0u)
+        {
+            // R7-3：CSM1 绑定取 CLUT 模块自跟踪的 CSM1 槽/代次，不沿用可能被 CSM2 污染的游标。
+            drawClutSlot = clutState_->Csm1Slot();
+            drawClutEpoch = clutState_->Csm1Epoch();
+            clutSlotCursor_ = drawClutSlot;
+            clutEpoch_ = drawClutEpoch;
+        }
         if (clutOk)
         {
+            // R7-7：索引纹理读取前，若存在在途异步槽，先排干避免读到未回收旧 hostVram_。
+            if (vram_ && vram_->HasInFlightPull())
+            {
+                FlushPending();
+                vram_->PullGpu();
+                if (device_ && !device_->Ready()) OnDeviceLost("Submit index-tex drain device lost");
+            }
             clutOk = (clutState_->EnsureIndexedTexSrv(
                           gs.tex0, st.textureWidth, st.textureHeight, static_cast<uint32_t>(vramWriteEpoch_)) != nullptr);
         }
@@ -489,6 +506,8 @@ void GSDx11Backend::Submit(const GSPrimitiveBatch &batch)
         {
             FlushPending();
             if (vram_) vram_->PullGpu();
+            // R7-6：CLUT/索引纹理回退回拷后补设备粘性丢失检查。
+            if (device_ && !device_->Ready()) OnDeviceLost("Submit clut fallback device lost");
             ++fallbackCount_;
             if (cpu_) cpu_->Submit(batch);
             if (vram_) vram_->HostNewer().setAll();
@@ -588,6 +607,14 @@ void GSDx11Backend::BeginTransfer(const GSTransferCommand &command)
     }
     if (command.direction == 0u || command.direction == 2u)
     {
+        // R7-2：Host→Local 标全盘 hostNewer 前，先排干在途异步槽与残留 GPU 脏页，
+        // 否则随后 PushGpu 会用旧 hostVram_ 覆写并剔除未收割的显示页/离屏脏页。
+        if (vram_ && dxReady_ && !deviceLost_ &&
+            (vram_->HasInFlightPull() || !vram_->GpuColorPages().isEmpty() || !vram_->GpuZPages().isEmpty()))
+        {
+            vram_->PullGpu();
+            if (device_ && !device_->Ready()) OnDeviceLost("BeginTransfer device lost");
+        }
         if (vram_) vram_->HostNewer().setAll();
         ++vramWriteEpoch_;
         clutMemoValid_ = false;
@@ -600,6 +627,13 @@ void GSDx11Backend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::recursive_mutex> lock(mtx_);
     FlushPending();
+    // R7-2：整图上传前先排干在途异步槽与残留 GPU 脏页，避免旧 hostVram_ 覆写在途显示页。
+    if (vram_ && dxReady_ && !deviceLost_ &&
+        (vram_->HasInFlightPull() || !vram_->GpuColorPages().isEmpty() || !vram_->GpuZPages().isEmpty()))
+    {
+        vram_->PullGpu();
+        if (device_ && !device_->Ready()) OnDeviceLost("UploadImage device lost");
+    }
     if (cpu_) cpu_->UploadImage(data, sizeBytes);
     if (vram_) vram_->HostNewer().setAll();
     ++vramWriteEpoch_;
@@ -644,9 +678,18 @@ void GSDx11Backend::Sync(GSSyncReason reason)
         (reason == GSSyncReason::Finish || reason == GSSyncReason::LocalToHost ||
          reason == GSSyncReason::Presentation || reason == GSSyncReason::DebugReadback))
     {
-        vram_->PullGpu();
-        if (device_ && !device_->Ready()) OnDeviceLost("Sync device lost");
-        gpuWroteSinceSync_ = false;
+        // R7-1：只要存在在途异步槽或残留 GPU 脏页，Sync 都必须排干；不能只看 gpuWroteSinceSync_，
+        // 否则 Present 异步回读后未收割的槽与离屏脏页会被后续 Sync 跳过。
+        const bool needPull = gpuWroteSinceSync_ || vram_->HasInFlightPull() ||
+                              !vram_->GpuColorPages().isEmpty() || !vram_->GpuZPages().isEmpty();
+        if (needPull)
+        {
+            vram_->PullGpu();
+            if (device_ && !device_->Ready()) OnDeviceLost("Sync device lost");
+            // 仅在排干确认无在途槽且无残留脏页时才清标记；异步路径可能仍有在途槽，保留标记。
+            if (!vram_->HasInFlightPull() && vram_->GpuColorPages().isEmpty() && vram_->GpuZPages().isEmpty())
+                gpuWroteSinceSync_ = false;
+        }
     }
     if (cpu_) cpu_->Sync(reason);
 }
@@ -677,7 +720,13 @@ PresentationFrame GSDx11Backend::Present(const GSPresentationRequest &request)
                 else vram_->PullGpu();
             }
             if (device_ && !device_->Ready()) OnDeviceLost("Present device lost");
-            gpuWroteSinceSync_ = false;
+            // R7-1：异步回读或保留离屏脏页时不得清 gpuWroteSinceSync_；
+            // 仅同步路径且排干后无在途槽、无残留脏页才清标记。
+            if (!useAsyncPull && !config_.regionPresentPull &&
+                !vram_->HasInFlightPull() && vram_->GpuColorPages().isEmpty() && vram_->GpuZPages().isEmpty())
+            {
+                gpuWroteSinceSync_ = false;
+            }
         }
         if (vertexRing_) vertexRing_->EndFrame();
         if (constRing_) constRing_->EndFrame();
@@ -709,6 +758,7 @@ bool GSDx11Backend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
 uint32_t GSDx11Backend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
     std::lock_guard<std::recursive_mutex> lock(mtx_);
+    FlushPending();
     if (vram_ && dxReady_ && !deviceLost_)
     {
         vram_->PullGpu();
@@ -721,6 +771,8 @@ uint32_t GSDx11Backend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 uint32_t GSDx11Backend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
     std::lock_guard<std::recursive_mutex> lock(mtx_);
+    // R7-6：读回前先排空待提交批次，避免读到尚未落 GPU 的状态。
+    const_cast<GSDx11Backend*>(this)->FlushPending();
     // v2/A4：先 PullGpu 回拷 GPU 脏页，再走 cpu_ 的 PS2 swizzle 地址解析（vram_ 内线性偏移仅为占位）
     if (vram_ && dxReady_ && !deviceLost_)
     {
@@ -756,6 +808,8 @@ void GSDx11Backend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t
 void GSDx11Backend::SnapshotVram(std::vector<uint8_t> &out) const
 {
     std::lock_guard<std::recursive_mutex> lock(mtx_);
+    // R7-6：读回前先排空待提交批次，避免读到尚未落 GPU 的状态。
+    const_cast<GSDx11Backend*>(this)->FlushPending();
     // 一期 host VRAM 为权威：先 PullGpu 回拷 GPU 脏页，再交给 CPU 侧快照，避免拿到 GPU 副本偏差
     if (vram_ && dxReady_ && !deviceLost_)
     {

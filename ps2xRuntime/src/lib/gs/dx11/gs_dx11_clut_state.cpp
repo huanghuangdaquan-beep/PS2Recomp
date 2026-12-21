@@ -144,6 +144,10 @@ void GSDx11ClutState::Reset() noexcept
     currentSlot_ = 0u;
     ++clutEpoch_;
     hasUploadedAny_ = false;
+    csm1Slot_ = 0u;
+    csm1Epoch_ = 0u;
+    csm2Slot_ = 0u;
+    csm2Epoch_ = 0u;
     cbp0_ = 0u;
     cbp1_ = 0u;
     cbp0Valid_ = false;
@@ -206,6 +210,9 @@ bool GSDx11ClutState::UploadClutRow(uint32_t slot, const uint32_t *entries512) n
     if (!Ready() || device_ == nullptr || device_->Context() == nullptr || clutTex_ == nullptr)
         return false;
 
+    // R7-5：槽环回写到 CSM2 备忘录所在行时，备忘录已被覆写，必须失效。
+    if (csm2MemoValid_ && slot == csm2MemoSlot_) csm2MemoValid_ = false;
+
     D3D11_BOX box{};
     box.left = 0u;
     box.right = kEntriesPerSlot;
@@ -247,7 +254,8 @@ bool GSDx11ClutState::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
 
     if (!shouldLoad)
     {
-        // 若尚未上传过任何槽位，首次强制上传一次当前 shadowClut_，保证 GPU 槽位有效
+        // R7-3：CSM1 未加载（CLD=0/4/5 命中备忘录）时，返回 CSM1 自己的上次槽号；
+        // 不能沿用 currentSlot_，否则 CSM2 绘制后会错采 CSM2 临时槽。
         if (!hasUploadedAny_)
         {
             if (!UploadClutRow(currentSlot_, shadowClut_.data()))
@@ -255,9 +263,11 @@ bool GSDx11ClutState::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
                 MarkStickyFallback("Initial CLUT upload failed");
                 return false;
             }
+            csm1Slot_ = currentSlot_;
+            csm1Epoch_ = clutEpoch_;
         }
-        outSlot = currentSlot_;
-        outEpoch = clutEpoch_;
+        outSlot = csm1Slot_;
+        outEpoch = csm1Epoch_;
         return true;
     }
 
@@ -306,6 +316,8 @@ bool GSDx11ClutState::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
         MarkStickyFallback("UploadClutRow(CSM1) failed");
         return false;
     }
+    csm1Slot_ = currentSlot_;
+    csm1Epoch_ = clutEpoch_;
     outSlot = currentSlot_;
     outEpoch = clutEpoch_;
     return true;
@@ -317,7 +329,7 @@ bool GSDx11ClutState::EnsureCsm2ForDraw(const GSTex0Reg &tex0, const GSTexClutRe
     if (!Ready()) return false;
 
     const bool hit = csm2MemoValid_ &&
-                     csm2MemoEpoch_ == vramWriteEpoch &&
+                     csm2MemoEpoch_ == csm2Epoch_ &&
                      csm2MemoCbp_ == tex0.cbp &&
                      csm2MemoCpsm_ == tex0.cpsm &&
                      csm2MemoPsm_ == tex0.psm &&
@@ -327,7 +339,7 @@ bool GSDx11ClutState::EnsureCsm2ForDraw(const GSTex0Reg &tex0, const GSTexClutRe
     if (hit)
     {
         outSlot = csm2MemoSlot_;
-        outEpoch = clutEpoch_;
+        outEpoch = csm2Epoch_;
         return true;
     }
 
@@ -343,26 +355,27 @@ bool GSDx11ClutState::EnsureCsm2ForDraw(const GSTex0Reg &tex0, const GSTexClutRe
         csm2Row[i] = ReadClutEntryPacked(tex0.cpsm, tex0.cbp, bw, baseX + i, baseY);
     }
 
-    currentSlot_ = (currentSlot_ + 1u) % clutSlots_;
-    ++clutEpoch_;
-    if (!UploadClutRow(currentSlot_, csm2Row.data()))
+    // R7-3：CSM2 走独立游标，不占用 CSM1 currentSlot_；避免回环后 CSM1 错采临时槽。
+    csm2Slot_ = (csm2Slot_ + 1u) % clutSlots_;
+    ++csm2Epoch_;
+    if (!UploadClutRow(csm2Slot_, csm2Row.data()))
     {
         MarkStickyFallback("UploadClutRow(CSM2) failed");
         return false;
     }
 
     csm2MemoValid_ = true;
-    csm2MemoEpoch_ = vramWriteEpoch;
+    csm2MemoEpoch_ = csm2Epoch_;
     csm2MemoCbp_ = tex0.cbp;
     csm2MemoCpsm_ = tex0.cpsm;
     csm2MemoPsm_ = tex0.psm;
     csm2MemoCbw_ = texclut.cbw;
     csm2MemoCou_ = texclut.cou;
     csm2MemoCov_ = texclut.cov;
-    csm2MemoSlot_ = currentSlot_;
+    csm2MemoSlot_ = csm2Slot_;
 
-    outSlot = currentSlot_;
-    outEpoch = clutEpoch_;
+    outSlot = csm2Slot_;
+    outEpoch = csm2Epoch_;
     return true;
 }
 
