@@ -15,18 +15,69 @@ bool IsIndexedTexPsm(uint psm)
     return psm == PSM_T4 || psm == PSM_T8 || psm == PSM_T8H || psm == PSM_T4HL || psm == PSM_T4HH;
 }
 
+bool IsT4FamilyPsm(uint psm)
+{
+    return psm == PSM_T4 || psm == PSM_T4HL || psm == PSM_T4HH;
+}
+
 uint4 FetchIndexedTexel(uint2 tc)
 {
     uint psm = g_texInfo.z;
-    float rawIdx = g_texTex.Load(int3(int(tc.x), int(tc.y), 0)).r;
-    uint idx = uint(clamp(rawIdx * 255.0f + 0.5f, 0.0f, 255.0f));
-    if (psm == PSM_T4 || psm == PSM_T4HL || psm == PSM_T4HH)
+    uint cpsm = g_texClut.y;
+    uint csa = g_texClut.w;
+    bool isCsm2 = (g_flags.z & CLUT_FLAG_CSM2) != 0u;
+    bool useIdxTex = (g_flags.z & CLUT_FLAG_USE_IDXTEX) != 0u;
+
+    // 从 t2(R8_UINT) 精确读取 C++ GSMem 解码后的索引，无浮点舍入误差
+    uint rawIdx = useIdxTex
+                      ? g_idxTex.Load(int3(int(tc.x), int(tc.y), 0))
+                      : uint(clamp(g_texTex.Load(int3(int(tc.x), int(tc.y), 0)).r * 255.0f + 0.5f, 0.0f, 255.0f));
+
+    bool isT4 = IsT4FamilyPsm(psm);
+    bool isClut16 = (cpsm == PSM_CT16 || cpsm == PSM_CT16S);
+    uint idx = isT4 ? (rawIdx & 0xFu) : (rawIdx & 0xFFu);
+
+    if (!isCsm2)
     {
-        idx = (idx & 0xFu) + (g_texClut.w * 16u);
+        // CSM1：16-bit CLUT 为 512 项（csa 为 5-bit 0..31），32-bit CLUT 为 256 项
+        if (isClut16)
+        {
+            idx = (idx + ((csa & 0x1Fu) * 16u)) & 0x1FFu;
+        }
+        else if (isT4)
+        {
+            idx = (idx + ((csa & 0xFu) * 16u)) & 0xFFu;
+        }
+        else
+        {
+            idx = idx & 0xFFu;
+        }
     }
-    idx &= 0xFFu;
-    float4 c = g_clutTex.Load(int3(int(idx), int(g_flags.y), 0));
-    return uint4(clamp(c * 255.0f + 0.5f, 0.0f, 255.0f));
+    // CSM2：C++ 侧已按 cbw/cou/cov 提取到当前槽 [0..count-1]，直接用 idx 查表
+
+    uint packed = g_clutTex.Load(int3(int(idx), int(g_flags.y), 0));
+    uint4 col = uint4(packed & 0xFFu,
+                      (packed >> 8u) & 0xFFu,
+                      (packed >> 16u) & 0xFFu,
+                      (packed >> 24u) & 0xFFu);
+
+    // 按当前 TEXA(ta0/ta1/aem) 实时展开 16-bit / 24-bit CLUT Alpha
+    if (isClut16)
+    {
+        uint ta0 = g_alphaState.z & 0xFFu;
+        uint ta1 = (g_alphaState.z >> 8u) & 0xFFu;
+        bool aem = (g_flags.x & FLAG_AEM) != 0u;
+        bool rgbZero = (col.r == 0u && col.g == 0u && col.b == 0u);
+        col.a = (col.a != 0u) ? ta1 : ((aem && rgbZero) ? 0u : ta0);
+    }
+    else if (cpsm == PSM_CT24)
+    {
+        uint ta0 = g_alphaState.z & 0xFFu;
+        bool aem = (g_flags.x & FLAG_AEM) != 0u;
+        bool rgbZero = (col.r == 0u && col.g == 0u && col.b == 0u);
+        col.a = (aem && rgbZero) ? 0u : ta0;
+    }
+    return col;
 }
 
 uint4 SampleTex(float uCoord, float vCoord)
@@ -65,13 +116,18 @@ uint4 SampleTex(float uCoord, float vCoord)
     uint4 outCol = uint4(clamp(sampled * 255.0f + 0.5f, 0.0f, 255.0f));
     if (psm == PSM_CT24)
     {
-        outCol.a = g_alphaState.z & 0xFFu;
+        uint ta0 = g_alphaState.z & 0xFFu;
+        bool aem = (g_flags.x & FLAG_AEM) != 0u;
+        bool rgbZero = (outCol.r == 0u && outCol.g == 0u && outCol.b == 0u);
+        outCol.a = (aem && rgbZero) ? 0u : ta0;
     }
     else if (psm == PSM_CT16 || psm == PSM_CT16S)
     {
         uint ta0 = g_alphaState.z & 0xFFu;
         uint ta1 = (g_alphaState.z >> 8u) & 0xFFu;
-        outCol.a = (outCol.a >= 0x80u) ? ta1 : ta0;
+        bool aem = (g_flags.x & FLAG_AEM) != 0u;
+        bool rgbZero = (outCol.r == 0u && outCol.g == 0u && outCol.b == 0u);
+        outCol.a = (outCol.a >= 0x80u) ? ta1 : ((aem && rgbZero) ? 0u : ta0);
     }
     return outCol;
 }

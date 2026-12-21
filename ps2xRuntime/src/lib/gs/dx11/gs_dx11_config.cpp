@@ -142,10 +142,12 @@ GSDx11Config ParseAllConfigFromEnv()
     cfg.sameStateBatching = ParseBoolEnv("PS2X_DX11_SAME_STATE_BATCH", false);
     cfg.enableTextureSampling = ParseBoolEnv("PS2X_DX11_TEXTURE_SAMPLE", true);
     cfg.enableClutSample = ParseBoolEnv("PS2X_DX11_CLUT_SAMPLE", false);
+    cfg.enableCsm2Clut = ParseBoolEnv("PS2X_DX11_CLUT_CSM2", false);
     // agx round5 复核（P1-2）：混合双源/alpha>128 翻倍尚未真机逐像素实测，
     // 未实测前默认关，保守回退 CPU 混合；env PS2X_DX11_HW_BLEND=1 可显式开启。
     cfg.hwBlendOpen = ParseBoolEnv("PS2X_DX11_HW_BLEND", false);
     cfg.regionPresentPull = ParseBoolEnv("PS2X_DX11_REGION_PULL", true);
+    cfg.asyncPull = ParseBoolEnv("PS2X_DX11_ASYNC_PULL", false);
     cfg.statsLogging = ParseBoolEnv("PS2X_DX11_STATS", false);
     return cfg;
 }

@@ -24,6 +24,10 @@ static const uint FLAG_AEM       = 1u << 4u;
 static const uint FLAG_LINEAR    = 1u << 5u;
 static const uint FLAG_FST       = 1u << 6u;
 
+// g_flags.z 子标志
+static const uint CLUT_FLAG_CSM2       = 1u << 0u;
+static const uint CLUT_FLAG_USE_IDXTEX = 1u << 1u;
+
 cbuffer GsDrawCB : register(b0)
 {
     uint4  g_fbInfo;      // x=fbp(块号), y=fbw(64px单位), z=fbPsm, w=fbmsk
@@ -34,7 +38,7 @@ cbuffer GsDrawCB : register(b0)
     uint4  g_texClut;     // x=cbp, y=cpsm, z=cou, w=csa
     uint4  g_texClamp;    // x=wms|(wmt<<2), y=minu|(maxu<<16), z=minv|(maxv<<16), w=tex1.mmin
     uint4  g_alphaState;  // x=a|(b<<2)|(c<<4)|(d<<6), y=fix, z=ta0|(ta1<<8), w=tcc
-    uint4  g_flags;       // x=FLAG_* 打包位, y=clutRow, z=0, w=0
+    uint4  g_flags;       // x=FLAG_* 打包位, y=clutRow, z=CLUT_FLAG_*, w=0
     uint4  g_bbox;        // x=minX, y=minY, z=maxX, w=maxY
     uint4  g_mask[4];     // 16B 步长对齐掩码数组（禁止 uint[16]）
     float4 g_vPos[3];     // xy=屏幕坐标, z=q, w=fog
@@ -44,10 +48,11 @@ cbuffer GsDrawCB : register(b0)
 };
 
 RWStructuredBuffer<uint> g_vram : register(u0);
-Texture2D    g_clutTex    : register(t0);
-Texture2D    g_texTex     : register(t1);
-SamplerState g_sampPoint  : register(s0); // C++ 侧绑定最近邻采样器
-SamplerState g_sampLinear : register(s1); // C++ 侧绑定双线性采样器
+Texture2D<uint>          g_clutTex : register(t0); // 512 x clutSlots R32_UINT 环形 CLUT
+Texture2D                g_texTex  : register(t1); // 非索引纹理 SRV
+Texture2D<uint>          g_idxTex  : register(t2); // 索引纹理 R8_UINT（C++ 经 GSMem 解 swizzle）
+SamplerState             g_sampPoint  : register(s0);
+SamplerState             g_sampLinear : register(s1);
 
 struct VsInput
 {

@@ -1,5 +1,5 @@
 // File: ps2xRuntime/src/lib/gs/dx11/gs_dx11_vram.cpp
-// 版本：v2（第二轮补读同步；A1 步长 4u 保留；A4/A6 地址口径见下）
+// 版本：v3（Q1 双 staging + 双 D3D11_QUERY_EVENT 异步回读与强制同步收割）
 // v2/A4：host 侧 Read/WriteVram 已由后端委托 cpu_ swizzle 路径，本类内线性偏移仅为 UAV 侧占位；
 // v2/A6：M1 UAV 路径不写深度（PS 只写颜色 UAV）；写 Z 收窄到二期 HW_RT（SV_Depth=float(zv)/16777216.0）。
 // v1 来源：reply_12（r_2c6c945f7d7b2349/rc_09b9ba59a2af5f67）+ reply_26（A1，r_30a72e870a7b4206/rc_f9db10f56011582b）
@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <intrin.h>
 
 GSDx11Vram::~GSDx11Vram()
 {
@@ -75,13 +76,31 @@ bool GSDx11Vram::Initialize(uint8_t *hostVram, uint32_t vramSize, GSDx11Device &
     hr = dev->CreateShaderResourceView(texBuf_.Get(), &tsrvd, texSrv_.ReleaseAndGetAddressOf());
     if (FAILED(hr) || !texSrv_) { Shutdown(); return false; }
 
+    // Q1：创建双 staging 缓冲 + 双 D3D11_QUERY_EVENT 围栏，供跨帧非阻塞轮换回读。
     D3D11_BUFFER_DESC sd{};
     sd.ByteWidth = alignedSize;
     sd.Usage = D3D11_USAGE_STAGING;
     sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    hr = dev->CreateBuffer(&sd, nullptr, readStaging_.ReleaseAndGetAddressOf());
-    if (FAILED(hr) || !readStaging_) { Shutdown(); return false; }
 
+    D3D11_QUERY_DESC qd{};
+    qd.Query = D3D11_QUERY_EVENT;
+    qd.MiscFlags = 0u;
+
+    for (uint32_t i = 0u; i < kStagingSlotCount; ++i)
+    {
+        hr = dev->CreateBuffer(&sd, nullptr, slots_[i].staging.ReleaseAndGetAddressOf());
+        if (FAILED(hr) || !slots_[i].staging) { Shutdown(); return false; }
+
+        hr = dev->CreateQuery(&qd, slots_[i].eventQuery.ReleaseAndGetAddressOf());
+        if (FAILED(hr) || !slots_[i].eventQuery) { Shutdown(); return false; }
+
+        slots_[i].pages.clearAll();
+        slots_[i].inFlight = false;
+        slots_[i].seq = 0ull;
+    }
+
+    writeSlot_ = 0u;
+    nextSeq_ = 1ull;
     hostNewer_.clearAll();
     gpuColor_.clearAll();
     gpuZ_.clearAll();
@@ -92,28 +111,70 @@ bool GSDx11Vram::Initialize(uint8_t *hostVram, uint32_t vramSize, GSDx11Device &
 
 void GSDx11Vram::Reset() noexcept
 {
+    // Reset 后 hostVram_ 即将整块推送覆盖 gpuBuf_，所有在途异步槽均已过时，必须作废以免回写污染。
+    for (uint32_t i = 0u; i < kStagingSlotCount; ++i)
+    {
+        slots_[i].pages.clearAll();
+        slots_[i].inFlight = false;
+        slots_[i].seq = 0ull;
+    }
+    writeSlot_ = 0u;
     gpuColor_.clearAll();
     gpuZ_.clearAll();
     hostNewer_.setAll();
     PushGpu();
 }
 
+void GSDx11Vram::releaseStagingSlots() const noexcept
+{
+    for (uint32_t i = 0u; i < kStagingSlotCount; ++i)
+    {
+        slots_[i].eventQuery.Reset();
+        slots_[i].staging.Reset();
+        slots_[i].pages.clearAll();
+        slots_[i].inFlight = false;
+        slots_[i].seq = 0ull;
+    }
+    writeSlot_ = 0u;
+}
+
+void GSDx11Vram::handleDeviceLost(const char *stage, HRESULT hr) const noexcept
+{
+    // 失败槽立即释放 COM 资源不留泄漏，并走既有 MarkLost 粘性失活路径阻止继续排队。
+    releaseStagingSlots();
+    uavBound_ = false;
+    if (device_ != nullptr)
+    {
+        device_->MarkLost(false, stage, static_cast<long>(hr));
+    }
+}
+
 void GSDx11Vram::Shutdown() noexcept
 {
     if (device_ != nullptr && device_->Ready()) UnbindUav();
+    releaseStagingSlots();
     uav_.Reset();
     srv_.Reset();
     texSrv_.Reset();
     texBuf_.Reset();
-    readStaging_.Reset();
     gpuBuf_.Reset();
     hostVram_ = nullptr;
     vramSize_ = 0u;
     device_ = nullptr;
+    nextSeq_ = 1ull;
     hostNewer_.clearAll();
     gpuColor_.clearAll();
     gpuZ_.clearAll();
     uavBound_ = false;
+}
+
+bool GSDx11Vram::HasInFlightPull() const noexcept
+{
+    for (uint32_t i = 0u; i < kStagingSlotCount; ++i)
+    {
+        if (slots_[i].inFlight) return true;
+    }
+    return false;
 }
 
 void GSDx11Vram::UnbindUav() const noexcept
@@ -161,6 +222,16 @@ void GSDx11Vram::PushGpu() noexcept
         uploaded += (p - startPage);
     }
 
+    // Q1：主机新写入并推往 GPU 的页，必须从所有在途旧异步槽的页集中剔除，
+    // 防止旧帧 staging 稍后收割时把过期 GPU 数据覆写回 hostVram_。
+    for (uint32_t i = 0u; i < kStagingSlotCount; ++i)
+    {
+        if (slots_[i].inFlight)
+        {
+            slots_[i].pages.clearBits(hostNewer_);
+        }
+    }
+
     gpuColor_.clearBits(hostNewer_);
     gpuZ_.clearBits(hostNewer_);
     hostNewer_.clearAll();
@@ -177,23 +248,23 @@ void GSDx11Vram::CopyTextureMirror() noexcept
     ctx->CopyResource(texBuf_.Get(), gpuBuf_.Get());
 }
 
-void GSDx11Vram::pullGpuInternal(const GSDx11PageSet *mask) const noexcept
+bool GSDx11Vram::submitCopyToSlot(uint32_t slotIdx, const GSDx11PageSet &dirty, bool flushCtx) const noexcept
 {
-    GSDx11PageSet dirty = gpuColor_.unionWith(gpuZ_);
-    if (mask != nullptr) dirty = dirty.intersect(*mask);
-    if (!Ready() || dirty.isEmpty()) return;
+    if (!Ready() || dirty.isEmpty() || slotIdx >= kStagingSlotCount) return false;
     ID3D11DeviceContext *ctx = device_->Context();
-    if (ctx == nullptr) return;
+    if (ctx == nullptr) return false;
 
     UnbindUav();
 
+    StagingSlot &slot = slots_[slotIdx];
     const uint32_t maxPages = (vramSize_ + kGSDx11PageBytes - 1u) / kGSDx11PageBytes;
     if (dirty.count() >= maxPages)
     {
-        ctx->CopyResource(readStaging_.Get(), gpuBuf_.Get());
+        ctx->CopyResource(slot.staging.Get(), gpuBuf_.Get());
     }
     else
     {
+        // 只回拷连续脏页段，避免非全脏时搬运整块 4 MiB（节省 HD 4400 UMA 带宽）
         uint32_t p = 0u;
         while (p < maxPages)
         {
@@ -204,26 +275,108 @@ void GSDx11Vram::pullGpuInternal(const GSDx11PageSet *mask) const noexcept
             const uint32_t endByte = std::min(p * kGSDx11PageBytes, vramSize_);
             if (startByte >= endByte) continue;
             D3D11_BOX box{startByte, 0u, 0u, endByte, 1u, 1u};
-            ctx->CopySubresourceRegion(readStaging_.Get(), 0u, startByte, 0u, 0u, gpuBuf_.Get(), 0u, &box);
+            ctx->CopySubresourceRegion(slot.staging.Get(), 0u, startByte, 0u, 0u, gpuBuf_.Get(), 0u, &box);
         }
     }
 
+    // 在当前槽末尾插入 EVENT 围栏并翻转槽位；flushCtx 确保异步命令立即递交核显执行
+    ctx->End(slot.eventQuery.Get());
+    if (flushCtx) ctx->Flush();
+
+    slot.pages = dirty;
+    slot.inFlight = true;
+    slot.seq = nextSeq_++;
+    writeSlot_ = (slotIdx + 1u) % kStagingSlotCount;
+
+    // agx round5 复核（P1-5）：入队时只清掉本次实际提交拷贝的脏页，
+    // 离屏/未命中 mask 的脏页继续保留在 gpuColor_/gpuZ_ 中。
+    gpuColor_.clearBits(dirty);
+    gpuZ_.clearBits(dirty);
+    return true;
+}
+
+GSDx11Vram::HarvestResult GSDx11Vram::harvestSlot(uint32_t slotIdx, bool wait, bool &outCopied) const noexcept
+{
+    outCopied = false;
+    if (slotIdx >= kStagingSlotCount) return HarvestResult::Error;
+    StagingSlot &slot = slots_[slotIdx];
+    if (!slot.inFlight) return HarvestResult::Ready;
+    if (!Ready()) return HarvestResult::Error;
+
+    ID3D11DeviceContext *ctx = device_->Context();
+    if (ctx == nullptr) return HarvestResult::Error;
+
+    BOOL done = FALSE;
+    if (wait)
+    {
+        // 强制同步路径：不带 DONOTWAIT 等待 GPU 完成；不用 Sleep 避免违反低延迟红线
+        while (true)
+        {
+            HRESULT qhr = S_OK;
+            qhr = ctx->GetData(slot.eventQuery.Get(), &done, sizeof(done), 0u);
+            if (qhr == S_OK && done != FALSE) break;
+            if (FAILED(qhr))
+            {
+                handleDeviceLost("VramPullQuerySync", qhr);
+                return HarvestResult::Error;
+            }
+            YieldProcessor();
+        }
+    }
+    else
+    {
+        // 非阻塞路径：DONOTWAIT 探测，未就绪立即返回并保留槽位。
+        // 本机 SDK 10.0.22621 的 d3d11.h 未导出 D3D11_ASYNC_GETDATA_DONOTWAIT 常量，
+        // 该异步 GetData 标志位值为 1（D3D11_MAP_FLAG_DO_NOT_WAIT 同值口径）。
+        HRESULT qhr = S_OK;
+        qhr = ctx->GetData(slot.eventQuery.Get(), &done, sizeof(done), 1u);
+        if (qhr == S_FALSE || (qhr == S_OK && done == FALSE))
+        {
+            ++stats_.asyncPendingSkips;
+            return HarvestResult::Pending;
+        }
+        if (FAILED(qhr))
+        {
+            handleDeviceLost("VramPullQueryAsync", qhr);
+            return HarvestResult::Error;
+        }
+    }
+
+    // 排除已被 CPU 新写入但尚未 PushGpu 的页，避免旧 GPU 帧覆盖新主机数据
+    GSDx11PageSet effective = slot.pages;
+    effective.clearBits(hostNewer_);
+    if (effective.isEmpty())
+    {
+        slot.pages.clearAll();
+        slot.inFlight = false;
+        slot.seq = 0ull;
+        return HarvestResult::Ready;
+    }
+
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    const HRESULT hr = ctx->Map(readStaging_.Get(), 0u, D3D11_MAP_READ, 0u, &mapped);
+    const UINT mapFlags = wait ? 0u : D3D11_MAP_FLAG_DO_NOT_WAIT;
+    const HRESULT hr = ctx->Map(slot.staging.Get(), 0u, D3D11_MAP_READ, mapFlags, &mapped);
+    if (!wait && hr == DXGI_ERROR_WAS_STILL_DRAWING)
+    {
+        // 驱动事件已 signaled 但 staging 尚未解绑：非阻塞态保留槽位下帧再探，不判丢失
+        ++stats_.asyncPendingSkips;
+        return HarvestResult::Pending;
+    }
     if (FAILED(hr) || mapped.pData == nullptr)
     {
-        device_->MarkLost(false, "VramPullMapRead", static_cast<long>(hr));
-        return;
+        handleDeviceLost(wait ? "VramPullMapReadSync" : "VramPullMapReadAsync", hr);
+        return HarvestResult::Error;
     }
 
     const auto *src = static_cast<const uint8_t *>(mapped.pData);
+    const uint32_t maxPages = (vramSize_ + kGSDx11PageBytes - 1u) / kGSDx11PageBytes;
     uint32_t pulled = 0u;
     uint32_t p = 0u;
     while (p < maxPages)
     {
-        if (!dirty.test(p)) { ++p; continue; }
+        if (!effective.test(p)) { ++p; continue; }
         const uint32_t startPage = p;
-        while (p < maxPages && dirty.test(p)) ++p;
+        while (p < maxPages && effective.test(p)) ++p;
         const uint32_t startByte = startPage * kGSDx11PageBytes;
         const uint32_t endByte = std::min(p * kGSDx11PageBytes, vramSize_);
         if (startByte < endByte)
@@ -232,15 +385,112 @@ void GSDx11Vram::pullGpuInternal(const GSDx11PageSet *mask) const noexcept
             pulled += (p - startPage);
         }
     }
-    ctx->Unmap(readStaging_.Get(), 0u);
+    ctx->Unmap(slot.staging.Get(), 0u);
 
-    hostNewer_.clearBits(dirty);
-    // agx round5 复核（P1-5）：mask 区域回拷时只能清掉本次实际回拷的脏页，
-    // 离屏/未回拷脏页必须保留标记，避免后续切缓冲或 CPU 回退读取时丢画面/读到旧数据。
-    gpuColor_.clearBits(dirty);
-    gpuZ_.clearBits(dirty);
+    hostNewer_.clearBits(effective);
+    slot.pages.clearAll();
+    slot.inFlight = false;
+    slot.seq = 0ull;
+
     ++stats_.pullCalls;
     stats_.pullPages += pulled;
+    outCopied = (pulled > 0u);
+    return HarvestResult::Ready;
+}
+
+bool GSDx11Vram::harvestInOrder(bool wait, bool &outCopiedAny) const noexcept
+{
+    outCopiedAny = false;
+    // 收集所有在途槽并按提交序号 seq 升序排列，保证 hostVram_ 严格按时间顺序更新
+    uint32_t order[kStagingSlotCount]{};
+    uint32_t count = 0u;
+    for (uint32_t i = 0u; i < kStagingSlotCount; ++i)
+    {
+        if (slots_[i].inFlight) order[count++] = i;
+    }
+    if (count == 0u) return true;
+
+    if (count == 2u && slots_[order[0]].seq > slots_[order[1]].seq)
+    {
+        std::swap(order[0], order[1]);
+    }
+
+    if (wait && device_ != nullptr && device_->Context() != nullptr)
+    {
+        // 同步收割前刷出命令缓冲，确保在途 EVENT 能被 GPU 执行
+        device_->Context()->Flush();
+    }
+
+    for (uint32_t k = 0u; k < count; ++k)
+    {
+        bool copied = false;
+        const HarvestResult r = harvestSlot(order[k], wait, copied);
+        if (r == HarvestResult::Error) return false;
+        if (r == HarvestResult::Pending)
+        {
+            // 旧槽未就绪时停止探测更新的槽，防止逆序落盘
+            break;
+        }
+        if (copied) outCopiedAny = true;
+    }
+    return true;
+}
+
+void GSDx11Vram::pullGpuInternal(const GSDx11PageSet *mask) const noexcept
+{
+    if (!Ready()) return;
+
+    // 第一步：强制同步排干所有在途异步槽，确保此前已清脏页位的 GPU 写入全部落回 hostVram_
+    bool drainedAny = false;
+    if (!harvestInOrder(/*wait=*/true, drainedAny)) return;
+
+    // 第二步：计算剩余脏页（可选与 mask 求交），若为空则直接返回
+    GSDx11PageSet dirty = gpuColor_.unionWith(gpuZ_);
+    if (mask != nullptr) dirty = dirty.intersect(*mask);
+    if (dirty.isEmpty()) return;
+
+    const uint32_t slotIdx = writeSlot_;
+    if (!submitCopyToSlot(slotIdx, dirty, /*flushCtx=*/true)) return;
+
+    bool copied = false;
+    (void)harvestSlot(slotIdx, /*wait=*/true, copied);
+}
+
+bool GSDx11Vram::pullGpuAsyncInternal(const GSDx11PageSet *mask) const noexcept
+{
+    if (!Ready()) return false;
+
+    // 第一步：非阻塞探测并收割已 signaled 的旧槽（可能把上一帧结果显示到 hostVram_）
+    bool harvestedAny = false;
+    if (!harvestInOrder(/*wait=*/false, harvestedAny)) return false;
+    if (harvestedAny) ++stats_.asyncHarvestCalls;
+
+    // 第二步：仅把当前 脏页 ∩ mask 提交到空闲槽；双槽全忙则跳过提交，保留脏页下帧再探（绝不回拷整帧 4MiB）
+    GSDx11PageSet dirty = gpuColor_.unionWith(gpuZ_);
+    if (mask != nullptr) dirty = dirty.intersect(*mask);
+    if (dirty.isEmpty()) return harvestedAny;
+
+    uint32_t freeSlot = kStagingSlotCount;
+    for (uint32_t offset = 0u; offset < kStagingSlotCount; ++offset)
+    {
+        const uint32_t idx = (writeSlot_ + offset) % kStagingSlotCount;
+        if (!slots_[idx].inFlight)
+        {
+            freeSlot = idx;
+            break;
+        }
+    }
+    if (freeSlot == kStagingSlotCount)
+    {
+        ++stats_.asyncBusySkips;
+        return harvestedAny;
+    }
+
+    if (submitCopyToSlot(freeSlot, dirty, /*flushCtx=*/true))
+    {
+        ++stats_.asyncSubmitCalls;
+    }
+    return harvestedAny;
 }
 
 bool GSDx11Vram::ComputePixelOffset(uint32_t psm, uint32_t base, uint32_t bw,
@@ -312,6 +562,11 @@ void GSDx11Vram::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x,
     }
 
     const uint32_t page = GSDx11PageSet::pageOfOffset(off);
+    // 剔除在途异步槽中同一页，防止旧 GPU 数据回写覆盖本次主机写入
+    for (uint32_t i = 0u; i < kStagingSlotCount; ++i)
+    {
+        if (slots_[i].inFlight) slots_[i].pages.clear(page);
+    }
     hostNewer_.set(page);
     gpuColor_.clear(page);
     gpuZ_.clear(page);

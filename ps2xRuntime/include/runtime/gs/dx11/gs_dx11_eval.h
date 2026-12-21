@@ -98,6 +98,7 @@ struct GSDx11EvalContext
     bool enableHwBlend = false; // 一期默认 false，待实测风险闭环后再放开
     bool enableTextureSample = false; // R2-4：只读采样副本路径开关，默认 false
     bool enableClutSample = false;    // P1-1：CLUT 索引采样开关，默认关（调色板路径未验）
+    bool enableCsm2Clut = false;      // Q2：CSM2 硬件混合 CLUT 开关，默认关（保守回退 CPU）
     bool hasZ = false;
 
     uint32_t fbp = 0;

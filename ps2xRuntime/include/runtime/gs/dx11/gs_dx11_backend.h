@@ -21,6 +21,7 @@ class GSDx11Device;
 class GSDx11Vram;
 class GSDx11Shaders;
 class GSDx11RingBuffer;
+class GSDx11ClutState;
 
 class GSDx11Backend final : public GSRasterBackend
 {
@@ -73,6 +74,8 @@ private:
         GSPrimitiveBatch batch{};
         GSDx11BlendMapping blend{};
         GSDx11Bbox bbox{};
+        uint32_t clutSlot = 0u;  // 锁定提交时刻的 CLUT 槽号，禁止跨 CLUT 合批
+        uint32_t clutEpoch = 0u; // 锁定提交时刻的 CLUT 失效序号
     };
 
     bool TryInitializeDevice(uint8_t *vram, uint32_t vramSize) noexcept;
@@ -93,6 +96,7 @@ private:
     std::unique_ptr<GSDx11Shaders> shaders_;
     std::unique_ptr<GSDx11RingBuffer> vertexRing_;
     std::unique_ptr<GSDx11RingBuffer> constRing_;
+    std::unique_ptr<GSDx11ClutState> clutState_;
 
     std::vector<PendingBatch> pending_;
     GSDx11PageSet batchColorPages_{};
@@ -107,6 +111,7 @@ private:
     uint64_t vramWriteEpoch_ = 0ull;
     uint64_t clutMemoEpoch_ = 0ull;
     uint32_t clutSlotCursor_ = 0u;
+    uint32_t clutEpoch_ = 1u;
 
     uint64_t acceptedCount_ = 0ull;
     uint64_t fallbackCount_ = 0ull;

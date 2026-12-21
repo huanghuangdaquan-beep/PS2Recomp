@@ -57,6 +57,12 @@ bool IsIndexedTexPsm(uint8_t psm) noexcept
     }
 }
 
+bool IsSupportedClutPsm(uint8_t cpsm) noexcept
+{
+    return cpsm == GS_PSM_CT32 || cpsm == GS_PSM_CT24 ||
+           cpsm == GS_PSM_CT16 || cpsm == GS_PSM_CT16S;
+}
+
 uint32_t EffectiveFbMask(uint8_t psm, uint32_t fbmsk) noexcept
 {
     if (psm == GS_PSM_CT24) return fbmsk & 0x00FFFFFFu;
@@ -265,6 +271,20 @@ GSDx11EvalResult hwEvaluate(const GSPrimitiveBatch &batch, const GSDx11EvalConte
         if (gs.tex0.tbw == 0u || st.textureWidth == 0u || st.textureHeight == 0u ||
             (st.linearFilter && tex1.mmin >= 2u) || gs.tex0.tfx >= 2u)
             return Reject(GSDx11RejectReason::TexCfgBad);
+
+        // Q2 CLUT 准入：校验 CPSM 合法性与 CSM2 开关；CSM2 且 cbw==0 拒绝回退 CPU
+        if (IsIndexedTexPsm(gs.tex0.psm))
+        {
+            if (!IsSupportedClutPsm(gs.tex0.cpsm))
+                return Reject(GSDx11RejectReason::TexPsm);
+            if (gs.tex0.csm != 0u)
+            {
+                if (!ctx.enableCsm2Clut || st.texclut.cbw == 0u)
+                    return Reject(GSDx11RejectReason::TexCfgBad);
+            }
+            if (st.textureWidth > 1024u || st.textureHeight > 1024u)
+                return Reject(GSDx11RejectReason::TexCfgBad);
+        }
 
         const GSDx11PageSet texPages = EstimateTexPages(gs.tex0, st.textureWidth, st.textureHeight);
         if (texPages.intersects(ctx.gpuColorPages.unionWith(ctx.gpuZPages)))

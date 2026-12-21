@@ -411,6 +411,7 @@ endif()
 if(WIN32 AND PS2X_ENABLE_DX11)
     target_sources(ps2_runtime PRIVATE
         src/lib/gs/dx11/gs_dx11_backend.cpp
+        src/lib/gs/dx11/gs_dx11_clut_state.cpp
         src/lib/gs/dx11/gs_dx11_config.cpp
         src/lib/gs/dx11/gs_dx11_device.cpp
         src/lib/gs/dx11/gs_dx11_eval.cpp
