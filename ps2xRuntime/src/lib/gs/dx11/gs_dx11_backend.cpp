@@ -10,6 +10,8 @@
 #include "gs_dx11_vram.h"
 #include "runtime/gs/dx11/gs_dx11_regs.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/ps2_gs_memory.h"
+#include "runtime/ps2_memory.h"
 
 #include <bit>
 #include <cstdio>
@@ -60,62 +62,127 @@ GSDx11PageSet EstimateTargetPages(uint32_t baseBlocks, uint32_t fbw, uint8_t psm
     return GSDx11PageSet::pagesForRect(startByte, rows * strideBytes);
 }
 
-// R2-2：按 bbox 像素区间逐行估算脏页；每行只标 [minX, maxX+1) 覆盖到的 8K 页，
-// 不再按整行 fbw*64*bpp 标脏。PS2 块 swizzle 下这是保守上界（行内可能多标页，
-// 但不会像整行那样把整行 64px 宽区间都标脏）。
+// R2-2 / round2-fix P1-6：按 PS2 块 swizzle 地址逐像素求页交集。复用 GSMem::TargetPixelOffset
+// 与 GSCpuBackend 同一套页表；未支持 PSM 兜底线性占位（保守上界，宁可多标不漏标）。
 GSDx11PageSet EstimateTargetPagesPrecise(uint32_t baseBlocks, uint32_t fbw, uint8_t psm, const GSDx11Bbox &box) noexcept
 {
     GSDx11PageSet out{};
     if (!box.valid || fbw == 0u) return out;
+    const GSMem::PixelOffsetFn offset = GSMem::TargetPixelOffset(psm);
     const uint32_t bpp = (psm == GS_PSM_CT16 || psm == GS_PSM_CT16S || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S) ? 2u : 4u;
-    const uint32_t strideBytes = fbw * 64u * bpp;
-    const uint32_t baseByte = baseBlocks * 256u;
-    const int32_t minX = box.minX < 0 ? 0 : box.minX;
-    const int32_t maxX = box.maxX;
     for (int32_t y = box.minY; y <= box.maxY; ++y)
     {
         if (y < 0) continue;
-        const uint32_t rowByte = baseByte + static_cast<uint32_t>(y) * strideBytes;
-        if (rowByte >= kGSDx11VramBytes) continue;
-        const uint32_t lo = rowByte + static_cast<uint32_t>(minX) * bpp;
-        const uint32_t hi = rowByte + static_cast<uint32_t>(maxX + 1) * bpp;
-        if (hi <= lo) continue;
-        out.orWith(GSDx11PageSet::pagesForRect(lo, hi - lo));
+        for (int32_t x = box.minX; x <= box.maxX; ++x)
+        {
+            if (x < 0) continue;
+            uint32_t byteOff;
+            if (offset != nullptr)
+            {
+                byteOff = offset(baseBlocks, fbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+            }
+            else
+            {
+                byteOff = baseBlocks * 256u + static_cast<uint32_t>(y) * fbw * 64u * bpp +
+                          static_cast<uint32_t>(x) * bpp;
+            }
+            out.set(GSDx11PageSet::pageOfOffset(byteOff));
+        }
+    }
+    return out;
+}
+
+// P1-5：由 display1/2 与 dispfb1/2 计算显示矩形覆盖的 VRAM 页集（swizzle 地址口径）。
+GSDx11PageSet ComputeDisplayPages(const GSRegisters *regs) noexcept
+{
+    GSDx11PageSet out{};
+    if (regs == nullptr) return out;
+    for (int slot = 0; slot < 2; ++slot)
+    {
+        const uint64_t dispfb = slot == 0 ? regs->dispfb1 : regs->dispfb2;
+        const uint64_t display = slot == 0 ? regs->display1 : regs->display2;
+        const uint32_t fbp = static_cast<uint32_t>(dispfb & 0x1FFu);
+        const uint32_t fbw = static_cast<uint32_t>((dispfb >> 9) & 0x3Fu);
+        const uint32_t psm = static_cast<uint32_t>((dispfb >> 15) & 0x1Fu);
+        if (fbw == 0u) continue;
+        const uint32_t dw = static_cast<uint32_t>((display >> 32) & 0x0FFFu);
+        const uint32_t dh = static_cast<uint32_t>((display >> 44) & 0x07FFu);
+        const uint32_t magh = static_cast<uint32_t>((display >> 23) & 0x0Fu);
+        const uint32_t width = (dw + 1u) / (magh + 1u);
+        const uint32_t height = dh + 1u;
+        const GSMem::PixelOffsetFn offset = GSMem::TargetPixelOffset(psm);
+        for (uint32_t y = 0u; y < height && y < 1024u; ++y)
+        {
+            for (uint32_t x = 0u; x < width && x < 2048u; ++x)
+            {
+                uint32_t byteOff;
+                if (offset != nullptr)
+                    byteOff = offset(fbp, fbw, x, y);
+                else
+                    byteOff = fbp * 256u + y * fbw * 64u * 4u + x * 4u;
+                out.set(GSDx11PageSet::pageOfOffset(byteOff));
+            }
+        }
     }
     return out;
 }
 
 // R2-3：合批状态签名。连续图元该签名一致才合并进一次 Draw；任一 OM/纹理/混合状态
 // 不同即拆批（避免把两套 OM 状态混在一次 Draw 里）。
+// round2-fix P1-3：字段表与 FillCbFromBatch 实际打入 CB 的字段对齐，避免两份口径漂移。
 struct DrawStateSig
 {
-    uint32_t fbp = 0, fbw = 0, psm = 0, zbp = 0, zpsm = 0;
+    // 帧缓冲 / 深度目标
+    uint32_t fbp = 0, fbw = 0, psm = 0, fbmsk = 0, zbp = 0, zpsm = 0;
+    // 纹理基址/尺寸/CLUT 族
     uint32_t tex0Tbp0 = 0, tex0Tbw = 0, tex0Psm = 0, tex0Tw = 0, tex0Th = 0, tex0Csa = 0;
+    uint32_t tex0Tfx = 0, tex0Tcc = 0, tex0Cbp = 0, tex0Cpsm = 0, tex0Cou = 0, tex0Cld = 0, tex0Csm = 0;
+    // 纹理寻址 clamp
+    uint64_t clampPack = 0; // wms|(wmt<<2)|(minu<<8)|(maxu<<24)|(minv<<40)|(maxv<<56) 打包比较
+    // texa / tex1
+    uint32_t texaPack = 0;  // ta0|(ta1<<8)
     uint32_t tex1Mmin = 0;
+    // 混合 / prim 标志
     uint32_t alphaWord = 0, primWord = 0, flagsWord = 0;
     uint16_t scX0 = 0, scY0 = 0, scX1 = 0, scY1 = 0;
     uint8_t ztst = 0, zmask = 0, ate = 0, atst = 0, afail = 0;
+    // 测试/状态族：date/pabe/fba/dthe/fge/aa1/scanmsk
+    uint8_t date = 0, pabe = 0, fba = 0, dthe = 0, fge = 0, aa1 = 0, scanmsk = 0;
     bool operator==(const DrawStateSig &o) const noexcept
     {
-        return fbp == o.fbp && fbw == o.fbw && psm == o.psm && zbp == o.zbp && zpsm == o.zpsm &&
+        return fbp == o.fbp && fbw == o.fbw && psm == o.psm && fbmsk == o.fbmsk && zbp == o.zbp && zpsm == o.zpsm &&
                tex0Tbp0 == o.tex0Tbp0 && tex0Tbw == o.tex0Tbw && tex0Psm == o.tex0Psm &&
                tex0Tw == o.tex0Tw && tex0Th == o.tex0Th && tex0Csa == o.tex0Csa &&
-               tex1Mmin == o.tex1Mmin && alphaWord == o.alphaWord && primWord == o.primWord &&
-               flagsWord == o.flagsWord && scX0 == o.scX0 && scY0 == o.scY0 && scX1 == o.scX1 && scY1 == o.scY1 &&
-               ztst == o.ztst && zmask == o.zmask && ate == o.ate && atst == o.atst && afail == o.afail;
+               tex0Tfx == o.tex0Tfx && tex0Tcc == o.tex0Tcc && tex0Cbp == o.tex0Cbp && tex0Cpsm == o.tex0Cpsm &&
+               tex0Cou == o.tex0Cou && tex0Cld == o.tex0Cld && tex0Csm == o.tex0Csm &&
+               clampPack == o.clampPack && texaPack == o.texaPack && tex1Mmin == o.tex1Mmin &&
+               alphaWord == o.alphaWord && primWord == o.primWord && flagsWord == o.flagsWord &&
+               scX0 == o.scX0 && scY0 == o.scY0 && scX1 == o.scX1 && scY1 == o.scY1 &&
+               ztst == o.ztst && zmask == o.zmask && ate == o.ate && atst == o.atst && afail == o.afail &&
+               date == o.date && pabe == o.pabe && fba == o.fba && dthe == o.dthe && fge == o.fge &&
+               aa1 == o.aa1 && scanmsk == o.scanmsk;
     }
 };
 
 DrawStateSig MakeDrawStateSig(const GSPrimitiveBatch &batch) noexcept
-{    const auto &gs = batch.state.context;
+{
+    const auto &gs = batch.state.context;
     const GSDecodedTestReg test = DecodeTestReg(gs.test);
     const GSDecodedAlphaReg alpha = DecodeAlphaReg(gs.alpha);
+    const GSDecodedClampReg cl = DecodeClampReg(gs.clamp);
     const GSDecodedTex1Reg t1 = DecodeTex1Reg(gs.tex1);
     DrawStateSig s{};
-    s.fbp = gs.frame.fbp; s.fbw = gs.frame.fbw; s.psm = gs.frame.psm;
+    s.fbp = gs.frame.fbp; s.fbw = gs.frame.fbw; s.psm = gs.frame.psm; s.fbmsk = gs.frame.fbmsk;
     s.zbp = gs.zbuf.zbp; s.zpsm = gs.zbuf.psm;
     s.tex0Tbp0 = gs.tex0.tbp0; s.tex0Tbw = gs.tex0.tbw; s.tex0Psm = gs.tex0.psm;
     s.tex0Tw = gs.tex0.tw; s.tex0Th = gs.tex0.th; s.tex0Csa = gs.tex0.csa;
+    s.tex0Tfx = gs.tex0.tfx; s.tex0Tcc = gs.tex0.tcc;
+    s.tex0Cbp = gs.tex0.cbp; s.tex0Cpsm = gs.tex0.cpsm; s.tex0Cou = batch.state.texclut.cou;
+    s.tex0Cld = gs.tex0.cld; s.tex0Csm = gs.tex0.csm;
+    s.clampPack = static_cast<uint64_t>(cl.wms) | (static_cast<uint64_t>(cl.wmt) << 2u) |
+                  (static_cast<uint64_t>(cl.minu) << 8u) | (static_cast<uint64_t>(cl.maxu) << 24u) |
+                  (static_cast<uint64_t>(cl.minv) << 40u) | (static_cast<uint64_t>(cl.maxv) << 56u);
+    s.texaPack = static_cast<uint32_t>(batch.state.texa.ta0 | (batch.state.texa.ta1 << 8u));
     s.tex1Mmin = t1.mmin;
     s.alphaWord = static_cast<uint32_t>(alpha.a | (alpha.b << 2u) | (alpha.c << 4u) | (alpha.d << 6u) | (alpha.fix << 8u));
     const auto &pr = batch.state.prim;
@@ -127,6 +194,13 @@ DrawStateSig MakeDrawStateSig(const GSPrimitiveBatch &batch) noexcept
     s.scX0 = gs.scissor.x0; s.scY0 = gs.scissor.y0; s.scX1 = gs.scissor.x1; s.scY1 = gs.scissor.y1;
     s.ztst = test.ztst; s.zmask = gs.zbuf.zmask ? 1u : 0u;
     s.ate = test.ate ? 1u : 0u; s.atst = test.atst; s.afail = test.afail;
+    s.date = test.date ? 1u : 0u;
+    s.pabe = batch.state.pabe ? 1u : 0u;
+    s.fba = DecodeFbaReg(gs.fba) ? 1u : 0u;
+    s.dthe = DecodeDtheReg(batch.state.dthe) ? 1u : 0u;
+    s.fge = pr.fge ? 1u : 0u;
+    s.aa1 = pr.aa1 ? 1u : 0u;
+    s.scanmsk = DecodeScanmskReg(batch.state.scanmsk);
     return s;
 }
 
@@ -178,9 +252,10 @@ void FillCbFromBatch(GsDrawCbCpu &cb, const GSPrimitiveBatch &b, const GSDx11Bbo
 
 void FillVertsFromBatch(VsInputCpu *verts, const GSPrimitiveBatch &b) noexcept
 {
-    for (uint32_t k = 0u; k < 4u; ++k)
+    // P0-2：TRIANGLELIST 拓扑，每图元 3 顶点（v0,v1,v2），图元间不插入连接点。
+    for (uint32_t k = 0u; k < 3u; ++k)
     {
-        const auto &sv = b.vertices[k < 3u ? k : 2u];
+        const auto &sv = b.vertices[k];
         verts[k] = VsInputCpu{{sv.x, sv.y}, {float(sv.r), float(sv.g), float(sv.b), float(sv.a)},
                               {sv.s, sv.t}, sv.q, {sv.u, sv.v}, float(sv.fog), {float(sv.z), 0.0f}};
     }
@@ -306,6 +381,7 @@ void GSDx11Backend::PrepareEvalContext(GSDx11EvalContext &ctx, const GSPrimitive
     // PS2X_DX11_TEXTURE_SAMPLE=1 时放开，走已有 mapBlend 与纹理 PSM/重叠判定。
     ctx.enableHwBlend = config_.hwBlendOpen;
     ctx.enableTextureSample = config_.enableTextureSampling;
+    ctx.enableClutSample = config_.enableClutSample;
     // v2/A5：hasZ 与 eval 放行条件一致——ZMSK=1 且 ZTST==1(Always) 才算使用深度
     const GSDecodedTestReg ctxTest = DecodeTestReg(gs.test);
     ctx.hasZ = gs.zbuf.zmask && ctxTest.ztst == 1u;
@@ -337,8 +413,9 @@ void GSDx11Backend::Submit(const GSPrimitiveBatch &batch)
         return;
     }
 
-    // 未验批合批默认 OFF：先冲刷挂起图元保证严格保序
-    if (!config_.enableBatching && !pending_.empty()) FlushPending();
+    // P1-4 合批层级：累积由 sameStateBatching 独立控制（enableBatching 为总开关）。
+    // 两个开关都关时才每图元先冲刷挂起图元、保证严格保序；任一开启即累积进 pending_。
+    if (!config_.enableBatching && !config_.sameStateBatching && !pending_.empty()) FlushPending();
 
     GSDx11EvalContext evalCtx{};
     PrepareEvalContext(evalCtx, batch);
@@ -488,13 +565,19 @@ PresentationFrame GSDx11Backend::Present(const GSPresentationRequest &request)
     if (dxReady_ && !deviceLost_)
     {
         FlushPending();
-        // R2-5：自上次回拷以来没有 GPU 写入（无脏页）时跳过 PullGpu；存在 CPU 回退图元、
-        // ReadVram/Snapshot 或显示区域外脏页时，由对应路径主动 PullGpu。回拷仍按 vram_ 内
-        // 脏页子集进行（非整块 4 MiB）。触发条件：gpuWroteSinceSync_==true，或
-        // regionPresentPull=false（旧行为整块回拷）。
-        if (vram_ && (!config_.regionPresentPull || gpuWroteSinceSync_))
+        // P1-5：显示区域（display1/2 矩形）∩ GPU 脏页集再回拷；无 GPU 写（脏页空）则跳过。
+        // regionPresentPull=false 时回退整块脏页回拷（旧行为）。
+        if (vram_)
         {
-            vram_->PullGpu();
+            if (config_.regionPresentPull)
+            {
+                const GSDx11PageSet dispPages = ComputeDisplayPages(displayRegs_);
+                vram_->PullGpuMasked(dispPages);
+            }
+            else
+            {
+                vram_->PullGpu();
+            }
             gpuWroteSinceSync_ = false;
         }
         if (vertexRing_) vertexRing_->EndFrame();
@@ -530,7 +613,7 @@ uint32_t GSDx11Backend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint3
 {
     std::lock_guard<std::recursive_mutex> lock(mtx_);
     // v2/A4：先 PullGpu 回拷 GPU 脏页，再走 cpu_ 的 PS2 swizzle 地址解析（vram_ 内线性偏移仅为占位）
-    if (vram_ && dxReady_ && !deviceLost_) vram_->PullGpu();
+    if (vram_ && dxReady_ && !deviceLost_) { vram_->PullGpu(); gpuWroteSinceSync_ = false; }
     if (cpu_) cpu_->Flush();
     return cpu_ ? cpu_->ReadVram(psm, base, bw, x, y) : 0u;
 }
@@ -539,7 +622,7 @@ void GSDx11Backend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t
 {
     std::lock_guard<std::recursive_mutex> lock(mtx_);
     FlushPending();
-    if (vram_ && dxReady_ && !deviceLost_) vram_->PullGpu();
+    if (vram_ && dxReady_ && !deviceLost_) { vram_->PullGpu(); gpuWroteSinceSync_ = false; }
     // v2/A4：写路径同样经 cpu_ swizzle 落到 host VRAM，再整页标脏待 PushGpu
     if (cpu_) cpu_->WriteVram(psm, base, bw, x, y, value);
     if (vram_)
@@ -553,7 +636,7 @@ void GSDx11Backend::SnapshotVram(std::vector<uint8_t> &out) const
 {
     std::lock_guard<std::recursive_mutex> lock(mtx_);
     // 一期 host VRAM 为权威：先 PullGpu 回拷 GPU 脏页，再交给 CPU 侧快照，避免拿到 GPU 副本偏差
-    if (vram_ && dxReady_ && !deviceLost_) vram_->PullGpu();
+    if (vram_ && dxReady_ && !deviceLost_) { vram_->PullGpu(); gpuWroteSinceSync_ = false; }
     if (cpu_) cpu_->SnapshotVram(out);
 }
 
@@ -582,7 +665,7 @@ bool GSDx11Backend::BindAndDrawBatch(const PendingBatch &item) noexcept
     vram_->UnbindUav();
 
     GSDx11RingSlice vSlice{}, cSlice{};
-    if (!vertexRing_->Alloc(4u, vSlice)) return false;
+    if (!vertexRing_->Alloc(3u, vSlice)) return false;
     if (!constRing_->Alloc(1u, cSlice))
     {
         vertexRing_->UnmapSlice(vSlice);
@@ -635,12 +718,7 @@ bool GSDx11Backend::BindAndDrawBatch(const PendingBatch &item) noexcept
     std::memcpy(cSlice.mapped, &cb, sizeof(cb));
 
     auto *verts = static_cast<VsInputCpu *>(vSlice.mapped);
-    for (uint32_t k = 0u; k < 4u; ++k)
-    {
-        const auto &sv = b.vertices[k < 3u ? k : 2u];
-        verts[k] = VsInputCpu{{sv.x, sv.y}, {float(sv.r), float(sv.g), float(sv.b), float(sv.a)},
-                              {sv.s, sv.t}, sv.q, {sv.u, sv.v}, float(sv.fog), {float(sv.z), 0.0f}};
-    }
+    FillVertsFromBatch(verts, b);
 
     // D3D11 要求 Draw 前解除动态缓冲映射
     vertexRing_->UnmapSlice(vSlice);
@@ -649,7 +727,7 @@ bool GSDx11Backend::BindAndDrawBatch(const PendingBatch &item) noexcept
     const D3D11_VIEWPORT vp{0.0f, 0.0f, 2048.0f, 2048.0f, 0.0f, 1.0f};
     ctx->RSSetViewports(1u, &vp);
     ctx->IASetInputLayout(shaders_->Layout());
-    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     const UINT stride = sizeof(VsInputCpu);
     const UINT offset = vSlice.offset;
     ctx->IASetVertexBuffers(0u, 1u, &vSlice.buffer, &stride, &offset);
@@ -664,10 +742,15 @@ bool GSDx11Backend::BindAndDrawBatch(const PendingBatch &item) noexcept
     ctx->PSSetSamplers(0u, 1u, &pointSamp);
     ctx->PSSetSamplers(1u, 1u, &linSamp);
 
-    // 【实现待定】t0(CLUT Texture2D) 与 t1(独立只读纹理 Texture2D) 待纹理缓存层补齐；
-    // D3D11 禁止同一 vramBuf 同时绑 SRV 与 UAV，故 UAV 写入阶段不把 vram_->Srv() 绑至 t1
+    // P1-1：t1 绑只读纹理镜像（CopyResource 自 vram gpuBuf）；CLUT t0 仍空，
+    // enableClutSample 默认关，T8/T4 索引纹理继续回退 CPU。
     ID3D11ShaderResourceView *nullSrv = nullptr;
-    ctx->PSSetShaderResources(0u, 4u, &nullSrv); // R2-6：t0..t3 全清
+    ctx->PSSetShaderResources(0u, 4u, &nullSrv);
+    if (config_.enableTextureSampling && vram_->TexSrv() != nullptr)
+    {
+        ID3D11ShaderResourceView *texSrv = vram_->TexSrv();
+        ctx->PSSetShaderResources(1u, 1u, &texSrv);
+    }
 
     if (ID3D11BlendState *bs = shaders_->GetBlendState(item.blend); bs != nullptr)
     {
@@ -684,7 +767,7 @@ bool GSDx11Backend::BindAndDrawBatch(const PendingBatch &item) noexcept
     ctx->OMSetRenderTargetsAndUnorderedAccessViews(0u, nullptr, nullptr, 0u, 1u, &uav, nullptr);
     vram_->MarkUavBound(true);
 
-    ctx->Draw(4u, 0u); // 单图元 bbox 四边形，天然无 interlock 竞争
+    ctx->Draw(3u, 0u); // 单图元 3 顶点三角（TRIANGLELIST）
 
     // 绘制结束显式解绑 UAV 与 t0..t3 SRV，防止驱动状态粘连到下一批次
     vram_->UnbindUav();
@@ -701,7 +784,7 @@ bool GSDx11Backend::BindAndDrawGroup(const std::vector<PendingBatch> &items, siz
     if (ctx == nullptr) return false;
 
     const PendingBatch &first = items[start];
-    const uint32_t vertCount = 4u * static_cast<uint32_t>(count);
+    const uint32_t vertCount = 3u * static_cast<uint32_t>(count);
 
     GSDx11RingSlice vSlice{}, cSlice{};
     if (!vertexRing_->Alloc(vertCount, vSlice)) return false;
@@ -717,7 +800,7 @@ bool GSDx11Backend::BindAndDrawGroup(const std::vector<PendingBatch> &items, siz
 
     auto *verts = static_cast<VsInputCpu *>(vSlice.mapped);
     for (size_t i = 0u; i < count; ++i)
-        FillVertsFromBatch(verts + 4u * i, items[start + i].batch);
+        FillVertsFromBatch(verts + 3u * i, items[start + i].batch);
 
     // D3D11 要求 Draw 前解除动态缓冲映射
     vertexRing_->UnmapSlice(vSlice);
@@ -726,7 +809,7 @@ bool GSDx11Backend::BindAndDrawGroup(const std::vector<PendingBatch> &items, siz
     const D3D11_VIEWPORT vp{0.0f, 0.0f, 2048.0f, 2048.0f, 0.0f, 1.0f};
     ctx->RSSetViewports(1u, &vp);
     ctx->IASetInputLayout(shaders_->Layout());
-    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     const UINT stride = sizeof(VsInputCpu);
     const UINT offset = vSlice.offset;
     ctx->IASetVertexBuffers(0u, 1u, &vSlice.buffer, &stride, &offset);
@@ -741,9 +824,14 @@ bool GSDx11Backend::BindAndDrawGroup(const std::vector<PendingBatch> &items, siz
     ctx->PSSetSamplers(0u, 1u, &pointSamp);
     ctx->PSSetSamplers(1u, 1u, &linSamp);
 
-    // R2-6：t0..t3 全清，避免上一批 SRV 粘连；本期纹理采样副本未解锁，t1 仍不绑真实纹理。
+    // P1-1：t1 绑只读纹理镜像；CLUT t0 仍空。
     ID3D11ShaderResourceView *nullSrv = nullptr;
     ctx->PSSetShaderResources(0u, 4u, &nullSrv);
+    if (config_.enableTextureSampling && vram_->TexSrv() != nullptr)
+    {
+        ID3D11ShaderResourceView *texSrv = vram_->TexSrv();
+        ctx->PSSetShaderResources(1u, 1u, &texSrv);
+    }
 
     if (ID3D11BlendState *bs = shaders_->GetBlendState(first.blend); bs != nullptr)
     {
@@ -789,19 +877,40 @@ void GSDx11Backend::FlushPending() noexcept
     if (config_.batchFlushDrain)
     {
         if (cpu_) { cpu_->Flush(); cpu_->Sync(GSSyncReason::Finish); }
-        if (vram_) vram_->PushGpu();
+        if (vram_)
+        {
+            vram_->PushGpu();
+            vram_->CopyTextureMirror(); // P1-1：flush 边界同步只读纹理镜像
+        }
     }
 
     bool drewOk = true;
     if (config_.sameStateBatching)
     {
-        // R2-3：同状态签名连续图元合批进一次 Draw(4*n)，状态变化才拆批。
+        // R2-3：同状态签名连续图元合批进一次 Draw(3*n)（TRIANGLELIST），状态/重叠才拆批。
         size_t i = 0u;
         while (i < pending_.size())
         {
             const DrawStateSig key = MakeDrawStateSig(pending_[i].batch);
             size_t e = i + 1u;
-            while (e < pending_.size() && MakeDrawStateSig(pending_[e].batch) == key) ++e;
+            while (e < pending_.size())
+            {
+                if (MakeDrawStateSig(pending_[e].batch) != key) break;
+                // P0-3：仅 HW_RT（ROP/Early-Z 保序）允许跨重叠图元合批；UAV 软路径
+                // 新图元与当前批内任一已入队图元 bbox 相交即拆批（agx round5 复核：
+                // 仅判相邻会漏拆 A-C 跨接，必须与批内全部已有图元比较），保证后提交
+                // 图元覆盖前者的写序。
+                if (!config_.enableHwRt)
+                {
+                    bool conflict = false;
+                    for (size_t j = i; j < e; ++j)
+                    {
+                        if (bboxIntersects(pending_[j].bbox, pending_[e].bbox)) { conflict = true; break; }
+                    }
+                    if (conflict) break;
+                }
+                ++e;
+            }
             if (!BindAndDrawGroup(pending_, i, e - i))
             {
                 OnDeviceLost("BindAndDrawGroup failed");

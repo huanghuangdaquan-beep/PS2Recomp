@@ -1,0 +1,57 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+enum class GSGlPathMode : uint8_t
+{
+    CpuFallback = 0,
+    Auto = 1,
+    Fbo33 = 2,
+    // [待实测 / 未验证路径，默认 OFF] 依赖 GL 4.2+ ARB_shader_image_load_store 与 GLSL 430
+    Image43 = 3,
+};
+
+enum class GSGlFailTest : uint8_t
+{
+    None = 0,
+    Context = 1,
+    Shaders = 2,
+    RuntimeLoss = 3,
+};
+
+struct GSGlConfig
+{
+    // 能力分级：GL 4.6→4.3 逐级尝试（向下兼容至 GL 3.3 Core 基线）；GLSL 430（可选）/ GLSL 330（基线）；无硬件渲染器回退 CPU
+    GSGlPathMode requestedPath = GSGlPathMode::Fbo33;
+
+    // 环形 VBO 总容量（MiB），解析时 clamp 到 [2, 16] 且向上取 2 的幂
+    uint32_t ringBufferMiB = 4u;
+
+    // 单批最大顶点数，解析时 clamp 到 [300, 65532] 且向下取 3 的倍数
+    uint32_t maxBatchVertices = 12288u;
+
+    // 双 PBO 异步显示矩形读回（默认 ON；置 0 退回同步读回用于排障对照）
+    bool enablePboReadback = true;
+
+    // [待实测 / 未验证路径，默认 OFF] 上一帧 PBO 围栏未就绪时直接复用旧帧避免等待
+    bool pboNonBlocking = false;
+
+    // [待实测 / 未验证路径，默认 OFF] 需 GL_ARB_buffer_storage；实测未证明正收益前不翻默认
+    bool enablePersistentRing = false;
+
+    // [待实测 / 未验证路径，默认 OFF] 需核实仓库内 GSCpuBackend 的 GSZbufReg::zmask 位极性后方可开启
+    bool enableDepthTest = false;
+
+    // 诊断开关默认 OFF；关闭时热路径仅做单次 bool 读 + 预测分支，不做字符串扫描
+    bool enableDiagnostics = false;
+    uint32_t diagnosticsIntervalFrames = 120u;
+
+    // 故障注入探测钩子（PS2X_GL_FAIL_TEST=none|context|shaders|runtime_loss），默认关闭
+    GSGlFailTest failTest = GSGlFailTest::None;
+
+    // 可选外部 GLSL 覆盖目录（PS2X_GL_SHADER_DIR）；为空时使用内嵌着色器源码
+    std::string shaderOverrideDir;
+};
+
+GSGlConfig LoadGSGlConfigFromEnv();

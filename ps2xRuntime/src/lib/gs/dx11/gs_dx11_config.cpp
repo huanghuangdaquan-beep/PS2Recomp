@@ -138,8 +138,12 @@ GSDx11Config ParseAllConfigFromEnv()
     // round2 增量：新行为默认 ON，env 可回退（旧实现保留在分支里）
     cfg.batchFlushDrain = ParseBoolEnv("PS2X_DX11_BATCH_DRAIN", true);
     cfg.preciseDirtyPages = ParseBoolEnv("PS2X_DX11_PRECISE_PAGES", true);
-    cfg.sameStateBatching = ParseBoolEnv("PS2X_DX11_SAME_STATE_BATCH", true);
-    cfg.enableTextureSampling = ParseBoolEnv("PS2X_DX11_TEXTURE_SAMPLE", false);
+    // agx round5 复核（P1-4）：回放逐像素验证前合批保守默认关；env 置 1 可显式放开。
+    cfg.sameStateBatching = ParseBoolEnv("PS2X_DX11_SAME_STATE_BATCH", false);
+    cfg.enableTextureSampling = ParseBoolEnv("PS2X_DX11_TEXTURE_SAMPLE", true);
+    cfg.enableClutSample = ParseBoolEnv("PS2X_DX11_CLUT_SAMPLE", false);
+    // agx round5 复核（P1-2）：混合双源/alpha>128 翻倍尚未真机逐像素实测，
+    // 未实测前默认关，保守回退 CPU 混合；env PS2X_DX11_HW_BLEND=1 可显式开启。
     cfg.hwBlendOpen = ParseBoolEnv("PS2X_DX11_HW_BLEND", false);
     cfg.regionPresentPull = ParseBoolEnv("PS2X_DX11_REGION_PULL", true);
     cfg.statsLogging = ParseBoolEnv("PS2X_DX11_STATS", false);

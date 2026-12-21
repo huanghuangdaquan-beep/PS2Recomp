@@ -72,11 +72,13 @@ struct GSDx11Config
     bool preciseDirtyPages = true;
     // R2-3：同状态键连续图元合批进一次 Draw(4*n)，状态变化才 flush。
     //       PS2X_DX11_SAME_STATE_BATCH=0 回退逐图元 Draw。
-    bool sameStateBatching = true;
-    // R2-4：纹理采样只读副本（SRV）路径；二期解锁，默认 OFF，关闭时 tme 仍回退 CPU。
-    bool enableTextureSampling = false;  // PS2X_DX11_TEXTURE_SAMPLE: 0..1
-    // R2-4：放开混合门（走已有 mapBlend/blend state）；未验风险默认 OFF。
-    bool hwBlendOpen = false;           // PS2X_DX11_HW_BLEND: 0..1
+    bool sameStateBatching = false;   // PS2X_DX11_SAME_STATE_BATCH: 0..1（回放验证前保守默认关）
+    // R2-4：纹理采样只读副本（SRV）路径；round2-fix 默认 ON，关闭时 tme 仍回退 CPU。
+    bool enableTextureSampling = true;  // PS2X_DX11_TEXTURE_SAMPLE: 0..1
+    // R2-4：CLUT 256×1 查找表采样（T8/T4 索引）；round2-fix 仍默认 OFF（调色板路径未验）。
+    bool enableClutSample = false;      // PS2X_DX11_CLUT_SAMPLE: 0..1
+    // R2-4：放开混合门（走已有 mapBlend/blend state）；round2-fix 默认 ON，不支持组合仍回退。
+    bool hwBlendOpen = false;           // PS2X_DX11_HW_BLEND: 0..1（混合未实测前保守默认关）
     // R2-5：Present 仅回拷显示区域/无 GPU 脏页时跳过 PullGpu；PS2X_DX11_REGION_PULL=0 恢复整块回拷。
     bool regionPresentPull = true;
     // R2-6：PS2X_DX11_STATS=1 周期打印 accepted/fallback/reject 计数；默认 OFF。

@@ -75,6 +75,7 @@ enum class GSDx11RejectReason : uint8_t
     MixedState,
     BboxOverlap,
     TextureEnabled, // 补读同步/A2：t0/t1 纹理与 CLUT 缓存【实现待定】，一期暂拒回退 CPU
+    XyOffset,       // xyoffset 非零：变换层扣减（减号）未实现前回退 CPU
 };
 
 const char *RejectReasonName(GSDx11RejectReason reason) noexcept;
@@ -96,6 +97,7 @@ struct GSDx11EvalContext
     bool supportsDualSourceBlend = false;
     bool enableHwBlend = false; // 一期默认 false，待实测风险闭环后再放开
     bool enableTextureSample = false; // R2-4：只读采样副本路径开关，默认 false
+    bool enableClutSample = false;    // P1-1：CLUT 索引采样开关，默认关（调色板路径未验）
     bool hasZ = false;
 
     uint32_t fbp = 0;

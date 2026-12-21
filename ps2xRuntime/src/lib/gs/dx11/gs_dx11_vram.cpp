@@ -57,6 +57,24 @@ bool GSDx11Vram::Initialize(uint8_t *hostVram, uint32_t vramSize, GSDx11Device &
     hr = dev->CreateUnorderedAccessView(gpuBuf_.Get(), &uavd, uav_.ReleaseAndGetAddressOf());
     if (FAILED(hr) || !uav_) { Shutdown(); return false; }
 
+    // P1-1：只读纹理镜像（SRV-only，不含 UAV 绑定位），避免 gpuBuf 同绑 SRV/UAV 冲突。
+    D3D11_BUFFER_DESC tbd{};
+    tbd.ByteWidth = alignedSize;
+    tbd.Usage = D3D11_USAGE_DEFAULT;
+    tbd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    tbd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    tbd.StructureByteStride = 4u;
+    hr = dev->CreateBuffer(&tbd, nullptr, texBuf_.ReleaseAndGetAddressOf());
+    if (FAILED(hr) || !texBuf_) { Shutdown(); return false; }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC tsrvd{};
+    tsrvd.Format = DXGI_FORMAT_UNKNOWN;
+    tsrvd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    tsrvd.Buffer.FirstElement = 0u;
+    tsrvd.Buffer.NumElements = numElements;
+    hr = dev->CreateShaderResourceView(texBuf_.Get(), &tsrvd, texSrv_.ReleaseAndGetAddressOf());
+    if (FAILED(hr) || !texSrv_) { Shutdown(); return false; }
+
     D3D11_BUFFER_DESC sd{};
     sd.ByteWidth = alignedSize;
     sd.Usage = D3D11_USAGE_STAGING;
@@ -85,6 +103,8 @@ void GSDx11Vram::Shutdown() noexcept
     if (device_ != nullptr && device_->Ready()) UnbindUav();
     uav_.Reset();
     srv_.Reset();
+    texSrv_.Reset();
+    texBuf_.Reset();
     readStaging_.Reset();
     gpuBuf_.Reset();
     hostVram_ = nullptr;
@@ -148,9 +168,19 @@ void GSDx11Vram::PushGpu() noexcept
     stats_.pushPages += uploaded;
 }
 
-void GSDx11Vram::pullGpuInternal() const noexcept
+void GSDx11Vram::CopyTextureMirror() noexcept
 {
-    const GSDx11PageSet dirty = gpuColor_.unionWith(gpuZ_);
+    if (!Ready() || texBuf_ == nullptr || gpuBuf_ == nullptr) return;
+    ID3D11DeviceContext *ctx = device_->Context();
+    if (ctx == nullptr) return;
+    UnbindUav();
+    ctx->CopyResource(texBuf_.Get(), gpuBuf_.Get());
+}
+
+void GSDx11Vram::pullGpuInternal(const GSDx11PageSet *mask) const noexcept
+{
+    GSDx11PageSet dirty = gpuColor_.unionWith(gpuZ_);
+    if (mask != nullptr) dirty = dirty.intersect(*mask);
     if (!Ready() || dirty.isEmpty()) return;
     ID3D11DeviceContext *ctx = device_->Context();
     if (ctx == nullptr) return;
@@ -205,8 +235,10 @@ void GSDx11Vram::pullGpuInternal() const noexcept
     ctx->Unmap(readStaging_.Get(), 0u);
 
     hostNewer_.clearBits(dirty);
-    gpuColor_.clearAll();
-    gpuZ_.clearAll();
+    // agx round5 复核（P1-5）：mask 区域回拷时只能清掉本次实际回拷的脏页，
+    // 离屏/未回拷脏页必须保留标记，避免后续切缓冲或 CPU 回退读取时丢画面/读到旧数据。
+    gpuColor_.clearBits(dirty);
+    gpuZ_.clearBits(dirty);
     ++stats_.pullCalls;
     stats_.pullPages += pulled;
 }
@@ -239,7 +271,7 @@ bool GSDx11Vram::ComputePixelOffset(uint32_t psm, uint32_t base, uint32_t bw,
 uint32_t GSDx11Vram::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const noexcept
 {
     if (hostVram_ == nullptr || vramSize_ == 0u) return 0u;
-    pullGpuInternal();
+    pullGpuInternal(nullptr);
 
     uint32_t off = 0u, bpp = 0u;
     if (!ComputePixelOffset(psm, base, bw, x, y, vramSize_, off, bpp)) return 0u;
@@ -292,6 +324,6 @@ void GSDx11Vram::SnapshotVram(std::vector<uint8_t> &out) const
         out.clear();
         return;
     }
-    pullGpuInternal();
+    pullGpuInternal(nullptr);
     out.assign(hostVram_, hostVram_ + vramSize_);
 }

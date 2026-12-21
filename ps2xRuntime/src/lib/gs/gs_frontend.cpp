@@ -5,6 +5,7 @@
 #endif
 #if defined(PS2X_ENABLE_OPENGL)
 #include "runtime/gs/gl/gs_gl_backend.h"
+#include "runtime/gs/glhw/gs_gl_hw_backend.h"
 #endif
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
@@ -116,7 +117,7 @@ namespace
     {
 #if defined(PS2X_ENABLE_OPENGL)
         if (IsGlBackendRequestedFromEnv())
-            return CreateGSGlBackend(regs);
+            return CreateGSGlHwBackendFromEnv();
 #endif
 #if defined(PS2X_ENABLE_DX11)
         return CreateGSRasterBackendFromEnv(regs);
@@ -141,7 +142,7 @@ namespace
         }
 #endif
 #if defined(PS2X_ENABLE_OPENGL)
-        else if (auto *gl = dynamic_cast<GSGlBackend *>(backend); gl != nullptr)
+        else if (auto *gl = dynamic_cast<GSGlHwBackend *>(backend); gl != nullptr)
         {
             gl->SetDisplayRegisters(regs);
         }

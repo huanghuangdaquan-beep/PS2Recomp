@@ -57,6 +57,13 @@ struct GSDx11PageSet
         return out;
     }
 
+    constexpr GSDx11PageSet intersect(const GSDx11PageSet &other) const noexcept
+    {
+        GSDx11PageSet out{};
+        for (uint32_t i = 0; i < kGSDx11PageWords; ++i) out.words[i] = words[i] & other.words[i];
+        return out;
+    }
+
     constexpr void clearBits(const GSDx11PageSet &mask) noexcept
     {
         for (uint32_t i = 0; i < kGSDx11PageWords; ++i) words[i] &= ~mask.words[i];

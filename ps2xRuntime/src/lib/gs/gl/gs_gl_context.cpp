@@ -223,6 +223,7 @@ bool GSGlContext::LoadFunctions() noexcept
     bind((GlProc &)f.BlendFunc, "glBlendFunc");
     bind((GlProc &)f.DepthFunc, "glDepthFunc");
     bind((GlProc &)f.ColorMask, "glColorMask");
+    bind((GlProc &)f.ReadPixels, "glReadPixels");
 
     // Sync 入口可选：缺失不阻塞，GPU 路径仍可回退 CPU。
     bind((GlProc &)f.FenceSync, "glFenceSync");

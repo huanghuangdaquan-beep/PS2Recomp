@@ -81,6 +81,8 @@ struct GSGlFunctions
     void (*BlendFunc)(uint32_t srcFactor, uint32_t dstFactor) = nullptr;
     void (*DepthFunc)(uint32_t func) = nullptr;
     void (*ColorMask)(uint8_t r, uint8_t g, uint8_t b, uint8_t a) = nullptr;
+    void (*ReadPixels)(int32_t x, int32_t y, int32_t width, int32_t height, uint32_t format,
+                       uint32_t type, void *data) = nullptr;
 
     // Sync (可选；缺失时回退 CPU 路径，不阻塞)
     GlHandle (*FenceSync)(uint32_t condition, uint32_t flags) = nullptr;

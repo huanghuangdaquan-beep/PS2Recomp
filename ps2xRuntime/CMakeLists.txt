@@ -446,12 +446,22 @@ endif()
 option(PS2X_ENABLE_OPENGL "Build the experimental OpenGL GS raster backend" OFF)
 if(PS2X_ENABLE_OPENGL)
     target_sources(ps2_runtime PRIVATE
+        # round2 自有骨架（保留可编译；非 env=gl 选中路径）
         src/lib/gs/gl/gs_gl_backend.cpp
         src/lib/gs/gl/gs_gl_context.cpp
+        # agx GL 完整后端（glhw；PS2X_GS_BACKEND=gl 选中，初始化失败粘性回退 CPU）
+        src/lib/gs/glhw/gs_gl_hw_backend.cpp
+        src/lib/gs/glhw/gs_gl_config.cpp
+        src/lib/gs/glhw/gs_gl_device.cpp
+        src/lib/gs/glhw/gs_gl_vram.cpp
+        src/lib/gs/glhw/gs_gl_ring.cpp
+        src/lib/gs/glhw/gs_gl_state.cpp
+        src/lib/gs/glhw/gs_gl_shaders.cpp
     )
     target_include_directories(ps2_runtime
         PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/gl
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/glhw
     )
     target_compile_definitions(ps2_runtime PRIVATE PS2X_ENABLE_OPENGL=1)
     if(WIN32)

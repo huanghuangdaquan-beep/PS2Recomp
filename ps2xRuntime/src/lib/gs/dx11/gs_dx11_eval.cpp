@@ -20,7 +20,7 @@ constexpr const char *kReasonNames[] = {
     "ATE", "AFAIL_NOT_KEEP", "PABE", "FBA", "FGE", "DTHE", "COLCLAMP_MASK",
     "AA1", "ABE_UNSUPPORTED", "TEX_PSM", "TEX_CFG_BAD", "TEX_HW_OWNED_OVERLAP",
     "TEX_BATCH_OVERLAP", "DEGENERATE_OR_CULLED", "CAPABILITY_MISSING",
-    "MIXED_STATE", "BBOX_OVERLAP", "TEXTURE_ENABLED",
+    "MIXED_STATE", "BBOX_OVERLAP", "TEXTURE_ENABLED", "XY_OFFSET",
 };
 
 bool IsSupportedFbPsm(uint8_t psm, GSDx11PathMode mode) noexcept
@@ -39,6 +39,17 @@ bool IsSupportedTexPsm(uint8_t psm) noexcept
     switch (psm)
     {
     case GS_PSM_CT32: case GS_PSM_CT24: case GS_PSM_CT16: case GS_PSM_CT16S:
+    case GS_PSM_T8: case GS_PSM_T4: case GS_PSM_T8H: case GS_PSM_T4HL: case GS_PSM_T4HH:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsIndexedTexPsm(uint8_t psm) noexcept
+{
+    switch (psm)
+    {
     case GS_PSM_T8: case GS_PSM_T4: case GS_PSM_T8H: case GS_PSM_T4HL: case GS_PSM_T4HH:
         return true;
     default:
@@ -182,18 +193,27 @@ GSDx11EvalResult hwEvaluate(const GSPrimitiveBatch &batch, const GSDx11EvalConte
 
     const auto &st = batch.state;
     const auto &gs = st.context;
-    if (batch.vertexCount != 3u ||
-        (st.prim.type != GS_PRIM_TRIANGLE && st.prim.type != GS_PRIM_TRISTRIP && st.prim.type != GS_PRIM_TRIFAN))
+    // P0-2：准入只放 3 顶点三角族；STRIP/FAN/POINT/LINE/SPRITE 回退 CPU，
+    // 避免 TRIANGLELIST 拓扑下把非三角图元当三角发射产生杂散三角形。
+    if (batch.vertexCount != 3u || st.prim.type != GS_PRIM_TRIANGLE)
         return Reject(GSDx11RejectReason::PrimType);
 
     // R2-4：纹理采样只读副本路径未解锁（enableTextureSample=false）时，带纹理图元早拒并完整
     // 回退 GSCpuBackend，避免采样黑块；下方纹理 PSM/配置/页重叠检查保留为路径放开时的判定。
     if (st.prim.tme && !ctx.enableTextureSample)
         return Reject(GSDx11RejectReason::TextureEnabled);
+    // P1-1：CLUT 索引采样未解锁（enableClutSample=false）时，T8/T4 继续回退 CPU。
+    if (st.prim.tme && !ctx.enableClutSample && IsIndexedTexPsm(gs.tex0.psm))
+        return Reject(GSDx11RejectReason::TextureEnabled);
 
     if (gs.scissor.x0 > gs.scissor.x1 || gs.scissor.y0 > gs.scissor.y1 ||
         gs.scissor.x1 >= 2048u || gs.scissor.y1 >= 2048u)
         return Reject(GSDx11RejectReason::ScissorInvalid);
+
+    // agx round5 复核（P0-1）：xyoffset 须在变换层按减号扣减；该扣减未实现前，
+    // 非零 xyoffset 图元回退 CPU，避免顶点未平移导致出 NDC / 越界污染。
+    if (gs.xyoffset.ofx != 0u || gs.xyoffset.ofy != 0u)
+        return Reject(GSDx11RejectReason::XyOffset);
 
     if (gs.frame.fbw == 0u || !IsSupportedFbPsm(gs.frame.psm, ctx.mode)) return Reject(GSDx11RejectReason::FbPsm);
     if (EffectiveFbMask(gs.frame.psm, gs.frame.fbmsk) != 0u) return Reject(GSDx11RejectReason::FbMskNonzero);
