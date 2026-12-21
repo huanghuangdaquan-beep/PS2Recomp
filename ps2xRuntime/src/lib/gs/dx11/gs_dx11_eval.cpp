@@ -186,10 +186,9 @@ GSDx11EvalResult hwEvaluate(const GSPrimitiveBatch &batch, const GSDx11EvalConte
         (st.prim.type != GS_PRIM_TRIANGLE && st.prim.type != GS_PRIM_TRISTRIP && st.prim.type != GS_PRIM_TRIFAN))
         return Reject(GSDx11RejectReason::PrimType);
 
-    // A2（reply_26）：纹理缓存未落地【实现待定】，BindAndDrawBatch 当前 t0/t1 SRV 为 nullptr；
-    // 一期对带纹理图元早拒并完整回退 GSCpuBackend，避免采样黑块。下方纹理 PSM/配置/页重叠检查
-    // 保留为纹理路径后续放开时的判定（一期不可达）。
-    if (st.prim.tme)
+    // R2-4：纹理采样只读副本路径未解锁（enableTextureSample=false）时，带纹理图元早拒并完整
+    // 回退 GSCpuBackend，避免采样黑块；下方纹理 PSM/配置/页重叠检查保留为路径放开时的判定。
+    if (st.prim.tme && !ctx.enableTextureSample)
         return Reject(GSDx11RejectReason::TextureEnabled);
 
     if (gs.scissor.x0 > gs.scissor.x1 || gs.scissor.y0 > gs.scissor.y1 ||

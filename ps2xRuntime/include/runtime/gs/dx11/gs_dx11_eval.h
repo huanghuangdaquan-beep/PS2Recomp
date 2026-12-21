@@ -95,6 +95,7 @@ struct GSDx11EvalContext
     bool deviceLost = false;
     bool supportsDualSourceBlend = false;
     bool enableHwBlend = false; // 一期默认 false，待实测风险闭环后再放开
+    bool enableTextureSample = false; // R2-4：只读采样副本路径开关，默认 false
     bool hasZ = false;
 
     uint32_t fbp = 0;

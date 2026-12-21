@@ -134,6 +134,15 @@ GSDx11Config ParseAllConfigFromEnv()
     const uint32_t minRing = 16u * 1024u * 1024u;
     const uint32_t maxRing = 64u * 1024u * 1024u;
     cfg.ringBytes = ParseUintClampedEnv("PS2X_DX11_RING_BYTES", 32u * 1024u * 1024u, minRing, maxRing);
+
+    // round2 增量：新行为默认 ON，env 可回退（旧实现保留在分支里）
+    cfg.batchFlushDrain = ParseBoolEnv("PS2X_DX11_BATCH_DRAIN", true);
+    cfg.preciseDirtyPages = ParseBoolEnv("PS2X_DX11_PRECISE_PAGES", true);
+    cfg.sameStateBatching = ParseBoolEnv("PS2X_DX11_SAME_STATE_BATCH", true);
+    cfg.enableTextureSampling = ParseBoolEnv("PS2X_DX11_TEXTURE_SAMPLE", false);
+    cfg.hwBlendOpen = ParseBoolEnv("PS2X_DX11_HW_BLEND", false);
+    cfg.regionPresentPull = ParseBoolEnv("PS2X_DX11_REGION_PULL", true);
+    cfg.statsLogging = ParseBoolEnv("PS2X_DX11_STATS", false);
     return cfg;
 }
 } // namespace

@@ -3,6 +3,9 @@
 #if defined(PS2X_ENABLE_DX11)
 #include "runtime/gs/dx11/gs_dx11_backend.h"
 #endif
+#if defined(PS2X_ENABLE_OPENGL)
+#include "runtime/gs/gl/gs_gl_backend.h"
+#endif
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include <atomic>
@@ -111,6 +114,10 @@ namespace
 {
     std::unique_ptr<GSRasterBackend> CreateDefaultRasterBackend(const GSRegisters *regs)
     {
+#if defined(PS2X_ENABLE_OPENGL)
+        if (IsGlBackendRequestedFromEnv())
+            return CreateGSGlBackend(regs);
+#endif
 #if defined(PS2X_ENABLE_DX11)
         return CreateGSRasterBackendFromEnv(regs);
 #else
@@ -131,6 +138,12 @@ namespace
         else if (auto *dx = dynamic_cast<GSDx11Backend *>(backend); dx != nullptr)
         {
             dx->SetDisplayRegisters(regs);
+        }
+#endif
+#if defined(PS2X_ENABLE_OPENGL)
+        else if (auto *gl = dynamic_cast<GSGlBackend *>(backend); gl != nullptr)
+        {
+            gl->SetDisplayRegisters(regs);
         }
 #endif
     }

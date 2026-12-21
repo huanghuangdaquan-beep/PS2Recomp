@@ -529,28 +529,61 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     s_lastWidth = width;
     s_lastHeight = height;
 
-    std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
-    if (!s_scratch.empty() && width != 0u && height != 0u)
+    // P1 上传优化（digest R2-21..R2-27）：默认开；PS2X_UPLOAD_OPTIMIZE=0 回退旧的整帧清零+逐行拷。
+    // 热路径不读 env（静态一次性解析）。
+    static const bool s_uploadOptimize = [] {
+        const char *e = std::getenv("PS2X_UPLOAD_OPTIMIZE");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    static bool s_uploadBufferZeroed = true;
+
+    const bool directUpload = s_uploadOptimize && !s_scratch.empty() &&
+                              width == FB_WIDTH && height == FB_HEIGHT &&
+                              s_scratch.size() >= static_cast<size_t>(FB_WIDTH) * FB_HEIGHT * 4u;
+
+    if (directUpload)
+    {
+        // 行连续且满宽高：scratch 已是可直接上传的 RGBA，省一次全帧拷贝与清零。
+        UpdateTexture(tex, s_scratch.data());
+    }
+    else
     {
         const uint32_t copyWidth = std::min<uint32_t>(width, FB_WIDTH);
         const uint32_t copyHeight = std::min<uint32_t>(height, FB_HEIGHT);
         const size_t srcRowBytes = static_cast<size_t>(width) * 4u;
         const size_t dstRowBytes = static_cast<size_t>(FB_WIDTH) * 4u;
         const size_t copyRowBytes = static_cast<size_t>(copyWidth) * 4u;
-        for (uint32_t y = 0; y < copyHeight; ++y)
-        {
-            const size_t srcOffset = static_cast<size_t>(y) * srcRowBytes;
-            const size_t dstOffset = static_cast<size_t>(y) * dstRowBytes;
-            if (srcOffset + copyRowBytes > s_scratch.size() ||
-                dstOffset + copyRowBytes > s_uploadBuffer.size())
-            {
-                break;
-            }
-            std::memcpy(s_uploadBuffer.data() + dstOffset, s_scratch.data() + srcOffset, copyRowBytes);
-        }
-    }
 
-    UpdateTexture(tex, s_uploadBuffer.data());
+        if (!s_uploadOptimize || width != FB_WIDTH || !s_uploadBufferZeroed)
+        {
+            // 旧路径 / 非满宽 / 缓冲尚未清零：整帧清零（保守，避免右侧列残留旧帧）。
+            std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
+            s_uploadBufferZeroed = true;
+        }
+        if (!s_scratch.empty() && width != 0u && height != 0u)
+        {
+            for (uint32_t y = 0; y < copyHeight; ++y)
+            {
+                const size_t srcOffset = static_cast<size_t>(y) * srcRowBytes;
+                const size_t dstOffset = static_cast<size_t>(y) * dstRowBytes;
+                if (srcOffset + copyRowBytes > s_scratch.size() ||
+                    dstOffset + copyRowBytes > s_uploadBuffer.size())
+                {
+                    break;
+                }
+                std::memcpy(s_uploadBuffer.data() + dstOffset, s_scratch.data() + srcOffset, copyRowBytes);
+            }
+            // 满宽但高度不足时，仅清零尾部行（不再整帧清零）。
+            if (s_uploadOptimize && width == FB_WIDTH && copyHeight < FB_HEIGHT)
+            {
+                const size_t tailBegin = static_cast<size_t>(copyHeight) * dstRowBytes;
+                if (tailBegin < s_uploadBuffer.size())
+                    std::fill(s_uploadBuffer.begin() + tailBegin, s_uploadBuffer.end(), 0u);
+            }
+        }
+
+        UpdateTexture(tex, s_uploadBuffer.data());
+    }
     outWidth = width;
     outHeight = height;
     s_hasUploadedFrame = true;

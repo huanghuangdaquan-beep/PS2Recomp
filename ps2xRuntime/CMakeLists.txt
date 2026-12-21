@@ -440,6 +440,25 @@ if(MSVC)
     target_compile_options(ps2_runtime PRIVATE /utf-8)
 endif()
 
+# Experimental OpenGL GS raster backend (round2). Default OFF; at runtime still falls back
+# to GSCpuBackend unless PS2X_GS_BACKEND=gl (or PS2X_GS_GL=1). WGL context + own HGLRC on
+# WIN32; non-WIN32 context stubs report unavailable and delegate to CPU.
+option(PS2X_ENABLE_OPENGL "Build the experimental OpenGL GS raster backend" OFF)
+if(PS2X_ENABLE_OPENGL)
+    target_sources(ps2_runtime PRIVATE
+        src/lib/gs/gl/gs_gl_backend.cpp
+        src/lib/gs/gl/gs_gl_context.cpp
+    )
+    target_include_directories(ps2_runtime
+        PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/gl
+    )
+    target_compile_definitions(ps2_runtime PRIVATE PS2X_ENABLE_OPENGL=1)
+    if(WIN32)
+        target_link_libraries(ps2_runtime PRIVATE opengl32)
+    endif()
+endif()
+
 if(PS2X_ENABLE_RUNTIME_LOGS)
     target_compile_definitions(ps2_runtime PUBLIC
         PS2_RUNTIME_LOGS=1

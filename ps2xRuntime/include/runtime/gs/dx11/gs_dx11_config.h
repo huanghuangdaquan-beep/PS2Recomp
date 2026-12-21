@@ -62,6 +62,25 @@ struct GSDx11Config
     bool presentFallback = true;          // PS2X_GS_PRESENT_FALLBACK: 非黑像素≤256 时用上下文帧
     bool skipVk = false;                 // PS2X_DX11_SKIP_VK: 本项目无 VK，仅记录口径，不接 Vulkan
     uint32_t ringBytes = 32u * 1024u * 1024u; // PS2X_DX11_RING_BYTES: clamp 16..64 MiB，320B 对齐
+
+    // ---- round2 增量（digest R2-21..R2-81）：新行为默认 ON，env 可回退旧行为 ----
+    // R2-1：不在每图元 Flush/Sync/PushGpu，排空只在批边界做一次。
+    //       PS2X_DX11_BATCH_DRAIN=0 回退到旧的每图元排空（旧代码保留）。
+    bool batchFlushDrain = true;
+    // R2-2：脏页按 bbox 像素区间逐行估算，不再整行 fbw*64*bpp 标脏。
+    //       PS2X_DX11_PRECISE_PAGES=0 回退整行估算（旧 EstimateTargetPages 保留）。
+    bool preciseDirtyPages = true;
+    // R2-3：同状态键连续图元合批进一次 Draw(4*n)，状态变化才 flush。
+    //       PS2X_DX11_SAME_STATE_BATCH=0 回退逐图元 Draw。
+    bool sameStateBatching = true;
+    // R2-4：纹理采样只读副本（SRV）路径；二期解锁，默认 OFF，关闭时 tme 仍回退 CPU。
+    bool enableTextureSampling = false;  // PS2X_DX11_TEXTURE_SAMPLE: 0..1
+    // R2-4：放开混合门（走已有 mapBlend/blend state）；未验风险默认 OFF。
+    bool hwBlendOpen = false;           // PS2X_DX11_HW_BLEND: 0..1
+    // R2-5：Present 仅回拷显示区域/无 GPU 脏页时跳过 PullGpu；PS2X_DX11_REGION_PULL=0 恢复整块回拷。
+    bool regionPresentPull = true;
+    // R2-6：PS2X_DX11_STATS=1 周期打印 accepted/fallback/reject 计数；默认 OFF。
+    bool statsLogging = false;
 };
 
 const GSDx11Config &LoadGSDx11ConfigFromEnv();

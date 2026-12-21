@@ -58,6 +58,15 @@ public:
     void SnapshotVram(std::vector<uint8_t> &out) const override;
     GSTransferSnapshot GetTransferSnapshot() const override;
 
+    // R2-6：可观测性计数（只读快照，供面板/周期日志使用；默认不打印）
+    uint64_t AcceptedCount() const noexcept { return acceptedCount_; }
+    uint64_t FallbackCount() const noexcept { return fallbackCount_; }
+    uint64_t ClutSkipCount() const noexcept { return clutSkipCount_; }
+    uint64_t RejectCount(uint32_t reason) const noexcept
+    {
+        return reason < rejectCounts_.size() ? rejectCounts_[reason] : 0ull;
+    }
+
 private:
     struct PendingBatch
     {
@@ -70,7 +79,11 @@ private:
     void FlushPending() noexcept;
     void PrepareEvalContext(GSDx11EvalContext &ctx, const GSPrimitiveBatch &batch) const noexcept;
     bool BindAndDrawBatch(const PendingBatch &item) noexcept;
+    // R2-3：把同一状态签名的连续图元合批进一次 Draw(4*count)。失败返回 false，
+    // 调用方回退逐图元 Draw。
+    bool BindAndDrawGroup(const std::vector<PendingBatch> &items, size_t start, size_t count) noexcept;
     void OnDeviceLost(const char *reason) noexcept;
+    void MaybeLogStats() noexcept;
 
     GSDx11Config config_{};
     const GSRegisters *displayRegs_ = nullptr;
@@ -99,6 +112,8 @@ private:
     uint64_t fallbackCount_ = 0ull;
     uint64_t clutSkipCount_ = 0ull;
     std::array<uint64_t, 32> rejectCounts_{};
+    // R2-5：自上次回拷以来是否有 GPU 写入；无脏页时 Present 跳过 PullGpu。
+    mutable bool gpuWroteSinceSync_ = false;
     char lastError_[256]{};
 };
 
