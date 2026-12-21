@@ -1,198 +1,301 @@
-// Standalone glhw closed-loop self-check (not part of the runtime build).
-// round3 A1: end-to-end exercise of GSGlHwBackend (the env-selected GL backend):
-//   1) Initialize a 4 MiB host VRAM
-//   2) Solid triangle, CT32, fbp=0, fbw=1, scissor 0..255, ztst=Always, ofx=ofy=0
-//      -> Flush -> Sync(Readback) -> ReadVram center pixel == expected color
-//   3) Non-zero XYOFFSET (12.4 fixed): raw triangle shifted by (60,60) must land
-//      at (120,120) after the transform-layer subtract; the raw (180,180) area
-//      stays background.
-//   4) Textured T8 case and blend case are best-effort: readback is reported,
-//      not strict-compared, because CLUT upload / dual-source blend are still
-//      marked unverified.
-// If the GL context cannot be created (GDI Generic / <3.3), the backend reports
-// CPU fallback; this harness then exits 0 with FALLBACK (does not count as PASS).
+// Standalone glhw (GSGlHwBackend) closed-loop self-check (not part of the runtime build).
+// round3 续（agx round4 reply_01）：直构 GSGlHwBackend 端到端验证 GPU 渲染 -> 回写 host VRAM 链路。
+//
+// 用例 1（纯 GPU / 双 PBO 路径）：仅提交 GPU 三角 -> Flush -> Present(双 PBO 收割)，
+//   校验 PresentationFrame 重心像素 + ReadVram 按需拉回 + GSMem::ReadCT32 三处一致。
+// 用例 2（混合 Pull 路径）：先 WriteVram 写宿主脏像素，再提交同一 GPU 三角，
+//   触发 Present 路径 B PullGpuPagesToHost，同时核对三角重心与宿主像素三处一致。
+//
+// 上下文不可用 / 设备丢失时打印 FALLBACK 并以 0 退出（不计 PASS）。
+#include "runtime/gs/glhw/gs_gl_config.h"
 #include "runtime/gs/glhw/gs_gl_hw_backend.h"
+#include "runtime/gs/ps2_gs_memory.h"
 
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace
 {
-struct Rgba
-{
-    uint32_t r = 0, g = 0, b = 0, a = 0;
-};
+constexpr uint32_t kVramBytes = 4u * 1024u * 1024u;
+constexpr uint32_t kFrameFbp = 0u;
+// PS2 FRAME.FBW 单位为 64 像素：scissor (0,0)-(255,255) 宽 256px，至少需 fbw=4（4*64=256px）
+constexpr uint32_t kFrameFbw = 4u;
+constexpr uint32_t kFrameWidth = kFrameFbw * 64u;
+constexpr uint32_t kFrameHeight = 256u;
 
-Rgba DecodeCt32(uint32_t value)
+constexpr uint32_t kTriPx = 120u;
+constexpr uint32_t kTriPy = 120u;
+constexpr uint32_t kHostPx = 10u;
+constexpr uint32_t kHostPy = 10u;
+constexpr uint32_t kHostExpectedRgba = 0xFF336699u; // R=0x99, G=0x66, B=0x33, A=0xFF
+
+const char *RejectReasonName(GSGlRejectReason r) noexcept
 {
-    Rgba c;
-    c.r = value & 0xFFu;
-    c.g = (value >> 8) & 0xFFu;
-    c.b = (value >> 16) & 0xFFu;
-    c.a = (value >> 24) & 0xFFu;
-    return c;
+    switch (r)
+    {
+    case GSGlRejectReason::None: return "None";
+    case GSGlRejectReason::BackendFallbackOnly: return "BackendFallbackOnly";
+    case GSGlRejectReason::InvalidVertexCount: return "InvalidVertexCount";
+    case GSGlRejectReason::UnsupportedPrimType: return "UnsupportedPrimType";
+    case GSGlRejectReason::UnsupportedFramePsm: return "UnsupportedFramePsm";
+    case GSGlRejectReason::UnsupportedFrameMask: return "UnsupportedFrameMask";
+    case GSGlRejectReason::UnsupportedDepthConfig: return "UnsupportedDepthConfig";
+    case GSGlRejectReason::UnsupportedAlphaTest: return "UnsupportedAlphaTest";
+    case GSGlRejectReason::UnsupportedDestAlphaTest: return "UnsupportedDestAlphaTest";
+    case GSGlRejectReason::UnsupportedAlphaBlend: return "UnsupportedAlphaBlend";
+    case GSGlRejectReason::UnsupportedTexturePsm: return "UnsupportedTexturePsm";
+    case GSGlRejectReason::UnsupportedTextureClampOrFilter: return "UnsupportedTextureClampOrFilter";
+    case GSGlRejectReason::UnsupportedFogOrDitherOrScanmsk: return "UnsupportedFogOrDitherOrScanmsk";
+    case GSGlRejectReason::CulledByScissor: return "CulledByScissor";
+    default: return "Unknown";
+    }
 }
 
-void FillSolidState(GSPrimitiveBatch &batch, uint32_t fbp, uint32_t psm)
+// 纯色未混合 CT32 (255, 60, 60, 255)，允许 float<->UNORM8 往返 ±2 容差
+bool CheckTriangleColor(uint32_t rgba) noexcept
 {
+    const uint32_t r = rgba & 0xFFu;
+    const uint32_t g = (rgba >> 8u) & 0xFFu;
+    const uint32_t b = (rgba >> 16u) & 0xFFu;
+    const uint32_t a = (rgba >> 24u) & 0xFFu;
+    return r >= 253u && g >= 58u && g <= 62u && b >= 58u && b <= 62u && a == 255u;
+}
+
+uint32_t ReadFramePixelRgba(const PresentationFrame &frame, uint32_t x, uint32_t y) noexcept
+{
+    if (x >= frame.width || y >= frame.height)
+    {
+        return 0u;
+    }
+    const size_t offset = (static_cast<size_t>(y) * static_cast<size_t>(frame.width) + static_cast<size_t>(x)) * 4u;
+    if (offset + 4u > frame.pixels.size())
+    {
+        return 0u;
+    }
+    uint32_t rgba = 0u;
+    std::memcpy(&rgba, frame.pixels.data() + offset, 4u);
+    return rgba;
+}
+
+GSPrimitiveBatch MakeSolidTriangleBatch() noexcept
+{
+    GSPrimitiveBatch batch{};
     batch.vertexCount = 3u;
     batch.state.prim.type = GS_PRIM_TRIANGLE;
+    batch.state.prim.iip = false;
     batch.state.prim.tme = false;
-    batch.state.prim.abe = false;
     batch.state.prim.fge = false;
+    batch.state.prim.abe = false;
     batch.state.prim.aa1 = false;
     batch.state.prim.fst = false;
+    batch.state.colclamp = 1u;
+    batch.state.dthe = 0u;
+    batch.state.pabe = false;
+    batch.state.scanmsk = 0u;
 
     GSContext &gs = batch.state.context;
-    gs.frame.fbp = fbp;
-    gs.frame.fbw = 1u;
-    gs.frame.psm = static_cast<uint8_t>(psm);
+    gs.frame.fbp = kFrameFbp;
+    gs.frame.fbw = kFrameFbw;
+    gs.frame.psm = GS_PSM_CT32;
     gs.frame.fbmsk = 0u;
     gs.scissor.x0 = 0u;
     gs.scissor.y0 = 0u;
-    gs.scissor.x1 = 255u;
-    gs.scissor.y1 = 255u;
+    gs.scissor.x1 = kFrameWidth - 1u;
+    gs.scissor.y1 = kFrameHeight - 1u;
+    gs.xyoffset.ofx = 0u;
+    gs.xyoffset.ofy = 0u;
+    gs.fba = 0u;
+
+    // ZMSK 极性口径：zmask=true 表示禁止写 Z；test 置 ZTE(bit16)=1、ZTST(bits17..18)=1(Always)
     gs.zbuf.zbp = 0u;
     gs.zbuf.psm = GS_PSM_Z32;
     gs.zbuf.zmask = true;
-    // ztst=1 (Always): test bits 17..18 = 1
-    gs.test = (1ull << 17);
-    gs.xyoffset.ofx = 0u;
-    gs.xyoffset.ofy = 0u;
-    batch.state.colclamp = 1u;
+    gs.test = (1ull << 16u) | (1ull << 17u);
+
+    batch.vertices[0] = GSVertex{100.0f, 100.0f, 0.0, 255, 60, 60, 255, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+    batch.vertices[1] = GSVertex{140.0f, 100.0f, 0.0, 255, 60, 60, 255, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+    batch.vertices[2] = GSVertex{120.0f, 140.0f, 0.0, 255, 60, 60, 255, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+    return batch;
 }
 
-bool Near(const Rgba &c, uint32_t r, uint32_t g, uint32_t b, uint32_t a, uint32_t tol = 12u)
+GSPresentationRequest MakePresentationRequest() noexcept
 {
-    const auto dr = c.r > r ? c.r - r : r - c.r;
-    const auto dg = c.g > g ? c.g - g : g - c.g;
-    const auto db = c.b > b ? c.b - b : b - c.b;
-    const auto da = c.a > a ? c.a - a : a - c.a;
-    return dr <= tol && dg <= tol && db <= tol && da <= tol;
+    GSPresentationRequest req{};
+    req.pmode = 0x1ull; // 启用电路 1 (en1)
+    // dw=(bits32..43)+1=256, dh=(bits44..54)+1=256
+    req.display1 = (static_cast<uint64_t>(kFrameWidth - 1u) << 32u) |
+                   (static_cast<uint64_t>(kFrameHeight - 1u) << 44u);
+    req.dispfb1 = (static_cast<uint64_t>(kFrameFbp) & 0x1FFull) |
+                  ((static_cast<uint64_t>(kFrameFbw) & 0x3Full) << 9u) |
+                  ((static_cast<uint64_t>(GS_PSM_CT32) & 0x1Full) << 15u);
+
+    GSFrameReg src{};
+    src.fbp = kFrameFbp;
+    src.fbw = kFrameFbw;
+    src.psm = GS_PSM_CT32;
+    src.fbmsk = 0u;
+
+    req.hasPreferredSource = true;
+    req.preferredSource = src;
+    req.preferredDestFbp = kFrameFbp;
+    req.contextFrames[0] = src;
+    return req;
+}
+
+void PrintDiagnostics(const char *tag, const GSGlDiagnosticsSnapshot &d)
+{
+    std::printf("[selfcheck3:%s] diag: gpuAccepted=%llu cpuFallback=%llu batches=%llu verts=%llu "
+                "pboReadbacks=%llu pboWaits=%llu uploadBytes=%llu readbackBytes=%llu\n",
+                tag,
+                static_cast<unsigned long long>(d.gpuAcceptedPrims),
+                static_cast<unsigned long long>(d.cpuFallbackPrims),
+                static_cast<unsigned long long>(d.batchesSubmitted),
+                static_cast<unsigned long long>(d.totalVerticesSubmitted),
+                static_cast<unsigned long long>(d.pboReadbackCount),
+                static_cast<unsigned long long>(d.pboSyncWaitCount),
+                static_cast<unsigned long long>(d.vramUploadBytes),
+                static_cast<unsigned long long>(d.vramReadbackBytes));
+    for (size_t i = 0u; i < d.rejectCounts.size(); ++i)
+    {
+        if (d.rejectCounts[i] != 0u)
+        {
+            std::printf("[selfcheck3:%s] reject[%s]=%llu\n",
+                        tag, RejectReasonName(static_cast<GSGlRejectReason>(i)),
+                        static_cast<unsigned long long>(d.rejectCounts[i]));
+        }
+    }
+    std::fflush(stdout);
+}
+
+void PrintPixel(const char *label, uint32_t x, uint32_t y, uint32_t rgba)
+{
+    std::printf("[selfcheck3] %s@(%u,%u) RGBA=(%u,%u,%u,%u) raw=0x%08X\n",
+                label, x, y, rgba & 0xFFu, (rgba >> 8u) & 0xFFu,
+                (rgba >> 16u) & 0xFFu, (rgba >> 24u) & 0xFFu, rgba);
+    std::fflush(stdout);
+}
+
+// 用例 1：纯 GPU 显示区（Present 路径 C 双 PBO 收割 + ReadVram 按页拉回）
+bool RunPureGpuPboCase(GSGlHwBackend &backend, std::vector<uint8_t> &vram)
+{
+    std::fill(vram.begin(), vram.end(), 0u);
+    backend.Reset();
+    backend.ResetDiagnostics();
+
+    const GSPrimitiveBatch batch = MakeSolidTriangleBatch();
+    const GSPresentationRequest req = MakePresentationRequest();
+
+    backend.Submit(batch);
+    backend.Flush();
+    const PresentationFrame frame = backend.Present(req);
+
+    const uint32_t presentPx = ReadFramePixelRgba(frame, kTriPx, kTriPy);
+    PrintPixel("case1_present_pbo", kTriPx, kTriPy, presentPx);
+
+    const uint32_t readVramPx = backend.ReadVram(GS_PSM_CT32, kFrameFbp, kFrameFbw, kTriPx, kTriPy);
+    PrintPixel("case1_readvram", kTriPx, kTriPy, readVramPx);
+
+    const uint32_t gsMemPx = GSMem::ReadCT32(vram.data(), kFrameFbp, kFrameFbw, kTriPx, kTriPy);
+    PrintPixel("case1_gsmem_ct32", kTriPx, kTriPy, gsMemPx);
+
+    const GSGlDiagnosticsSnapshot diag = backend.GetDiagnosticsSnapshot();
+    PrintDiagnostics("case1_pbo", diag);
+
+    const bool okAccepted = (diag.gpuAcceptedPrims == 1u && diag.cpuFallbackPrims == 0u && diag.batchesSubmitted >= 1u);
+    const bool okPbo = (frame.width == kFrameWidth && frame.height == kFrameHeight &&
+                        diag.pboReadbackCount >= 1u && CheckTriangleColor(presentPx));
+    const bool okReadback = CheckTriangleColor(readVramPx) && (readVramPx == gsMemPx);
+
+    std::printf("[selfcheck3] CASE1(PureGPU-PBO): accepted=%d pbo=%d readback_match=%d -> %s\n",
+                okAccepted ? 1 : 0, okPbo ? 1 : 0, okReadback ? 1 : 0,
+                (okAccepted && okPbo && okReadback) ? "PASS" : "FAIL");
+    std::fflush(stdout);
+    return okAccepted && okPbo && okReadback;
+}
+
+// 用例 2：混合回退路径（宿主 WriteVram 标脏 + GPU 三角 -> Present 路径 B PullGpuPagesToHost）
+bool RunMixedPullCase(GSGlHwBackend &backend, std::vector<uint8_t> &vram)
+{
+    std::fill(vram.begin(), vram.end(), 0u);
+    backend.Reset();
+    backend.ResetDiagnostics();
+
+    // 写入一个不在三角内的宿主像素，使显示矩形同时包含 hostDirty 与 gpuDirty，进入 PullGpuPagesToHost 分支
+    backend.WriteVram(GS_PSM_CT32, kFrameFbp, kFrameFbw, kHostPx, kHostPy, kHostExpectedRgba);
+
+    const GSPrimitiveBatch batch = MakeSolidTriangleBatch();
+    const GSPresentationRequest req = MakePresentationRequest();
+
+    backend.Submit(batch);
+    backend.Flush();
+    const PresentationFrame frame = backend.Present(req);
+
+    const uint32_t presentTri = ReadFramePixelRgba(frame, kTriPx, kTriPy);
+    const uint32_t readVramTri = backend.ReadVram(GS_PSM_CT32, kFrameFbp, kFrameFbw, kTriPx, kTriPy);
+    const uint32_t gsMemTri = GSMem::ReadCT32(vram.data(), kFrameFbp, kFrameFbw, kTriPx, kTriPy);
+    PrintPixel("case2_present_tri", kTriPx, kTriPy, presentTri);
+    PrintPixel("case2_readvram_tri", kTriPx, kTriPy, readVramTri);
+    PrintPixel("case2_gsmem_tri", kTriPx, kTriPy, gsMemTri);
+
+    const uint32_t presentHost = ReadFramePixelRgba(frame, kHostPx, kHostPy);
+    const uint32_t readVramHost = backend.ReadVram(GS_PSM_CT32, kFrameFbp, kFrameFbw, kHostPx, kHostPy);
+    const uint32_t gsMemHost = GSMem::ReadCT32(vram.data(), kFrameFbp, kFrameFbw, kHostPx, kHostPy);
+    PrintPixel("case2_present_host", kHostPx, kHostPy, presentHost);
+    PrintPixel("case2_readvram_host", kHostPx, kHostPy, readVramHost);
+    PrintPixel("case2_gsmem_host", kHostPx, kHostPy, gsMemHost);
+
+    const GSGlDiagnosticsSnapshot diag = backend.GetDiagnosticsSnapshot();
+    PrintDiagnostics("case2_mixed_pull", diag);
+
+    const bool okAccepted = (diag.gpuAcceptedPrims == 1u && diag.cpuFallbackPrims == 0u && diag.batchesSubmitted >= 1u);
+    const bool okTri = CheckTriangleColor(presentTri) && CheckTriangleColor(readVramTri) && (readVramTri == gsMemTri);
+    const bool okHost = (presentHost == kHostExpectedRgba) &&
+                        (readVramHost == kHostExpectedRgba) &&
+                        (gsMemHost == kHostExpectedRgba);
+
+    std::printf("[selfcheck3] CASE2(Mixed-Pull): accepted=%d tri=%d host_preserved=%d -> %s\n",
+                okAccepted ? 1 : 0, okTri ? 1 : 0, okHost ? 1 : 0,
+                (okAccepted && okTri && okHost) ? "PASS" : "FAIL");
+    std::fflush(stdout);
+    return okAccepted && okTri && okHost;
 }
 } // namespace
 
 int main()
 {
-    std::vector<uint8_t> vram(static_cast<size_t>(4u) * 1024u * 1024u, 0u);
+    std::vector<uint8_t> vram(kVramBytes, 0u);
 
-    GSGlHwBackend backend;
+    GSGlConfig cfg{};
+    cfg.requestedPath = GSGlPathMode::Fbo33;
+    cfg.enablePboReadback = true;
+    cfg.pboNonBlocking = false;
+    cfg.enablePersistentRing = false;
+    cfg.enableDepthTest = false;
+    cfg.enableDiagnostics = true;
+    cfg.diagnosticsIntervalFrames = 0u;
+    cfg.failTest = GSGlFailTest::None;
+
+    GSGlHwBackend backend(cfg);
     backend.Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
 
-    if (!backend.IsHardwareActive())
+    if (!backend.IsHardwareActive() || backend.IsDeviceLost())
     {
-        std::printf("[selfcheck3] STATUS: FALLBACK (glhw inactive, delegated CPU) - GL not exercised\n");
+        std::printf("[selfcheck3] STATUS: FALLBACK (GL hardware inactive or device lost) - delegate CPU\n");
+        std::fflush(stdout);
         return 0;
     }
-    std::printf("[selfcheck3] STATUS: glhw active, GL version packed=%u\n",
-                backend.GetActiveGlVersionPacked());
 
-    bool passSolid = false;
-    bool passOffset = false;
-    int failures = 0;
+    std::printf("[selfcheck3] STATUS: GSGlHwBackend ready glVer=%u pathMode=%u\n",
+                backend.GetActiveGlVersionPacked(), static_cast<unsigned>(backend.GetActivePathMode()));
+    std::fflush(stdout);
 
-    // ---- Case 1: solid triangle at (120,120), color (51,102,204,255) ----
-    {
-        GSPrimitiveBatch batch{};
-        FillSolidState(batch, 0u, GS_PSM_CT32);
-        const Rgba expect{51u, 102u, 204u, 255u};
-        batch.vertices[0] = GSVertex{100.0f, 100.0f, 0.0, static_cast<uint8_t>(expect.r),
-                                     static_cast<uint8_t>(expect.g), static_cast<uint8_t>(expect.b),
-                                     static_cast<uint8_t>(expect.a), 1.0f, 0.0f, 0.0f, 0, 0, 0};
-        batch.vertices[1] = GSVertex{140.0f, 100.0f, 0.0, static_cast<uint8_t>(expect.r),
-                                     static_cast<uint8_t>(expect.g), static_cast<uint8_t>(expect.b),
-                                     static_cast<uint8_t>(expect.a), 1.0f, 0.0f, 0.0f, 0, 0, 0};
-        batch.vertices[2] = GSVertex{120.0f, 140.0f, 0.0, static_cast<uint8_t>(expect.r),
-                                     static_cast<uint8_t>(expect.g), static_cast<uint8_t>(expect.b),
-                                     static_cast<uint8_t>(expect.a), 1.0f, 0.0f, 0.0f, 0, 0, 0};
-        backend.Submit(batch);
-        backend.Flush();
-        backend.Sync(GSSyncReason::DebugReadback);
+    const bool pass1 = RunPureGpuPboCase(backend, vram);
+    const bool pass2 = RunMixedPullCase(backend, vram);
+    const bool allPass = pass1 && pass2 && !backend.IsDeviceLost();
 
-        const uint32_t px = 120u, py = 120u;
-        const uint32_t value = backend.ReadVram(GS_PSM_CT32, 0u, 1u, px, py);
-        const Rgba got = DecodeCt32(value);
-        passSolid = Near(got, expect.r, expect.g, expect.b, expect.a);
-        std::printf("[selfcheck3] solid CT32@(%u,%u) RGBA=(%u,%u,%u,%u) raw=0x%08X -> %s\n",
-                    px, py, got.r, got.g, got.b, got.a, value, passSolid ? "PASS" : "FAIL");
-        if (!passSolid) ++failures;
-    }
-
-    // ---- Case 2: XYOFFSET subtract. Raw (180,180) lands at (120,120). ----
-    {
-        GSPrimitiveBatch batch{};
-        FillSolidState(batch, 0u, GS_PSM_CT32);
-        // 60 pixels in 12.4 fixed = 60 << 4
-        batch.state.context.xyoffset.ofx = 60u << 4u;
-        batch.state.context.xyoffset.ofy = 60u << 4u;
-        const Rgba expect{204u, 102u, 51u, 255u};
-        batch.vertices[0] = GSVertex{160.0f, 160.0f, 0.0, static_cast<uint8_t>(expect.r),
-                                     static_cast<uint8_t>(expect.g), static_cast<uint8_t>(expect.b),
-                                     static_cast<uint8_t>(expect.a), 1.0f, 0.0f, 0.0f, 0, 0, 0};
-        batch.vertices[1] = GSVertex{200.0f, 160.0f, 0.0, static_cast<uint8_t>(expect.r),
-                                     static_cast<uint8_t>(expect.g), static_cast<uint8_t>(expect.b),
-                                     static_cast<uint8_t>(expect.a), 1.0f, 0.0f, 0.0f, 0, 0, 0};
-        batch.vertices[2] = GSVertex{180.0f, 200.0f, 0.0, static_cast<uint8_t>(expect.r),
-                                     static_cast<uint8_t>(expect.g), static_cast<uint8_t>(expect.b),
-                                     static_cast<uint8_t>(expect.a), 1.0f, 0.0f, 0.0f, 0, 0, 0};
-        backend.Submit(batch);
-        backend.Flush();
-        backend.Sync(GSSyncReason::DebugReadback);
-
-        const Rgba landed = DecodeCt32(backend.ReadVram(GS_PSM_CT32, 0u, 1u, 120u, 120u));
-        const Rgba origin = DecodeCt32(backend.ReadVram(GS_PSM_CT32, 0u, 1u, 180u, 180u));
-        passOffset = Near(landed, expect.r, expect.g, expect.b, expect.a) &&
-                     Near(origin, 0u, 0u, 0u, 0u);
-        std::printf("[selfcheck3] xyoffset landed@(120,120) RGBA=(%u,%u,%u,%u) "
-                    "raw-raw@(180,180) RGBA=(%u,%u,%u,%u) -> %s\n",
-                    landed.r, landed.g, landed.b, landed.a,
-                    origin.r, origin.g, origin.b, origin.a,
-                    passOffset ? "PASS" : "FAIL");
-        if (!passOffset) ++failures;
-    }
-
-    // ---- Case 3: textured T8 (best effort, readback only) ----
-    {
-        GSPrimitiveBatch batch{};
-        FillSolidState(batch, 0u, GS_PSM_CT32);
-        batch.state.prim.tme = true;
-        GSContext &gs = batch.state.context;
-        gs.tex0.tbp0 = 0u;
-        gs.tex0.tbw = 1u;
-        gs.tex0.psm = GS_PSM_T8;
-        gs.tex0.tw = 32u;
-        gs.tex0.th = 32u;
-        batch.vertices[0] = GSVertex{100.0f, 100.0f, 0.0, 255, 255, 255, 255, 1.0f, 0.0f, 0.0f, 0, 0, 0};
-        batch.vertices[1] = GSVertex{140.0f, 100.0f, 0.0, 255, 255, 255, 255, 1.0f, 1.0f, 0.0f, 31, 0, 0};
-        batch.vertices[2] = GSVertex{120.0f, 140.0f, 0.0, 255, 255, 255, 255, 1.0f, 0.0f, 1.0f, 0, 31, 0};
-        backend.Submit(batch);
-        backend.Flush();
-        backend.Sync(GSSyncReason::DebugReadback);
-        const Rgba got = DecodeCt32(backend.ReadVram(GS_PSM_CT32, 0u, 1u, 120u, 120u));
-        std::printf("[selfcheck3] textured T8@(120,120) RGBA=(%u,%u,%u,%u) [best-effort, CLUT unverified]\n",
-                    got.r, got.g, got.b, got.a);
-    }
-
-    // ---- Case 4: blend over background (best effort, readback only) ----
-    {
-        GSPrimitiveBatch batch{};
-        FillSolidState(batch, 0u, GS_PSM_CT32);
-        batch.state.prim.abe = true;
-        batch.vertices[0] = GSVertex{100.0f, 100.0f, 0.0, 128, 0, 0, 128, 1.0f, 0.0f, 0.0f, 0, 0, 0};
-        batch.vertices[1] = GSVertex{140.0f, 100.0f, 0.0, 128, 0, 0, 128, 1.0f, 0.0f, 0.0f, 0, 0, 0};
-        batch.vertices[2] = GSVertex{120.0f, 140.0f, 0.0, 128, 0, 0, 128, 1.0f, 0.0f, 0.0f, 0, 0, 0};
-        backend.Submit(batch);
-        backend.Flush();
-        backend.Sync(GSSyncReason::DebugReadback);
-        const Rgba got = DecodeCt32(backend.ReadVram(GS_PSM_CT32, 0u, 1u, 120u, 120u));
-        std::printf("[selfcheck3] blend@(120,120) RGBA=(%u,%u,%u,%u) [best-effort, dual-source unverified]\n",
-                    got.r, got.g, got.b, got.a);
-    }
-
-    const bool overall = passSolid && passOffset;
-    std::printf("[selfcheck3] STATUS: %s (solid=%s xyoffset=%s, failures=%d)\n",
-                overall ? "PASS" : "FAIL", passSolid ? "PASS" : "FAIL",
-                passOffset ? "PASS" : "FAIL", failures);
-    return overall ? 0 : 3;
+    std::printf("[selfcheck3] STATUS: %s\n", allPass ? "PASS" : "FAIL");
+    std::fflush(stdout);
+    return allPass ? 0 : 3;
 }

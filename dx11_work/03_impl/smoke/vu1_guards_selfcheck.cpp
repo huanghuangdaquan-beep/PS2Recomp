@@ -90,15 +90,21 @@ int main()
     Check(!ps2x::vu1::AreSpeculatedLanesSatisfied(0b1100u, 0b0011u), "unsatisfied lanes detected");
 
     // 5) UndoLog：记录两份 qword，改坏后逆序回滚应恢复原始字节。
-    std::array<uint8_t, 16> mem{};
-    for (uint8_t i = 0u; i < 16u; ++i) mem[i] = i;
+    // 注意：UndoLog 索引的是 16KB(1024 qword) VU1 数据内存，mem 必须按此尺寸分配，
+    // 否则 RecordBeforeWrite/Rollback 的 qwordIndex*16 寻址会越界栈内存。
+    std::array<uint8_t, ps2x::vu1::kVu1DataMemBytes> mem{};
+    for (uint32_t i = 0u; i < ps2x::vu1::kVu1DataMemBytes; ++i) mem[i] = static_cast<uint8_t>(i & 0xFFu);
     ps2x::vu1::Vu1QwordUndoLog log;
     log.BeginRun(2u);
-    log.RecordBeforeWrite(mem.data(), 10u);
-    log.RecordBeforeWrite(mem.data(), 20u);
-    mem[10] = 0x7Fu; mem[11] = 0x7Fu; mem[20] = 0x7Fu;
+    const uint32_t qA = 10u, qB = 20u;
+    const size_t offA = static_cast<size_t>(qA) * 16u;
+    const size_t offB = static_cast<size_t>(qB) * 16u;
+    const uint8_t origA = mem[offA], origB = mem[offB];
+    log.RecordBeforeWrite(mem.data(), qA);
+    log.RecordBeforeWrite(mem.data(), qB);
+    mem[offA] = 0x7Fu; mem[offA + 1] = 0x7Fu; mem[offB] = 0x7Fu;
     const bool rolled = log.RollbackAndReturnFalse(mem.data());
-    Check(!rolled && mem[10] == 10u && mem[20] == 20u, "undo log rollback restores bytes");
+    Check(!rolled && mem[offA] == origA && mem[offB] == origB, "undo log rollback restores bytes");
 
     const bool pass = g_failures == 0;
     std::printf("[vu1] STATUS: %s (failures=%d)\n", pass ? "PASS" : "FAIL", g_failures);

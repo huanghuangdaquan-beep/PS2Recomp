@@ -1,6 +1,8 @@
 #include "gs_gl_shaders.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <vector>
@@ -348,7 +350,18 @@ bool GSGlShaders::Initialize(GSGlDevice &device, const GSGlConfig &config)
     gl.GetIntegerv(kGlMaxDualSourceDrawBuffers, &maxDualSrc);
     supportsDualSourceBlend_ = (maxDualSrc >= 1);
 
+    // round3 Q2(c)：GLSL 分级 —— 支持 430 时默认走 430，否则降级 330；env PS2X_GL_FORCE_GLSL330=1
+    // 可强制压回 330 core（kill-switch，便于在 430 编译/驱动异常时回退）。
     usesGlsl430_ = device_->Caps().SupportsGlsl430();
+    {
+        const char *force330 = std::getenv("PS2X_GL_FORCE_GLSL330");
+        if (force330 != nullptr &&
+            (std::strcmp(force330, "1") == 0 || std::strcmp(force330, "true") == 0 ||
+             std::strcmp(force330, "TRUE") == 0 || std::strcmp(force330, "on") == 0))
+        {
+            usesGlsl430_ = false;
+        }
+    }
     const std::string versionHeader = usesGlsl430_ ? "#version 430 core\n" : "#version 330 core\n";
 
     std::string vsSrc;

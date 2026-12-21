@@ -1,5 +1,17 @@
-[selfcheck3] STATUS: glhw active, GL version packed=430
-[selfcheck3] solid CT32@(120,120) RGBA=(0,0,0,0) raw=0x00000000 -> FAIL
-[selfcheck3] xyoffset landed@(120,120) RGBA=(0,0,0,0) raw-raw@(180,180) RGBA=(0,0,0,0) -> FAIL
-[selfcheck3] textured T8@(120,120) RGBA=(0,0,0,0) [best-effort, CLUT unverified]
-[gs:prim] idx=0 type=3 tme=0 abe=1 fst=0 ctxt=0 fbp=0 fbw=1 psm=0x0 tex0=(tbp0=0 tbw=0 psm=0x0 tw=0 th=0 tcc=0 tfx=0 cbp=0 cpsm=0x0 csm=0 csa=0) texclut=(cbw=0 cou=0 cov=0) ofx=0 ofy=0 scissor=(0,0)-(255,255) test=0x20000 alpha=0x0 v0=(100,100) uv0=(0,0) stq0=(0,0,1) v1=(140,100) uv1=(0,0) stq1=(0,0,1) v2=(120,140) uv2=(0,0) stq2=(0,0,1) rgba0=(128,0,0,128) rgba1=(128,0,0,128) rgba2=(128,0,0,128)
+[GS-GL] Created offscreen WGL Core context 4.4.
+[GS-GL] Caps: GL 4.3 (4.3.0 - Build 20.19.15.4531) | Vendor='Intel' | Renderer='Intel(R) HD Graphics 4400' | GLSL='4.30 - Build 20.19.15.4531' | HW=1 | Adopted=0 | imageStore=1 | persistentMap=1 | texBarrier=1 | sRGB=1 | resetStatus=1 | maxTex=16384 | maxTBO=134217728
+[selfcheck3] STATUS: GSGlHwBackend ready glVer=430 pathMode=2
+[selfcheck3] case1_present_pbo@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3] case1_readvram@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3] case1_gsmem_ct32@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3:case1_pbo] diag: gpuAccepted=1 cpuFallback=0 batches=1 verts=3 pboReadbacks=1 pboWaits=1 uploadBytes=262144 readbackBytes=268544
+[selfcheck3] CASE1(PureGPU-PBO): accepted=1 pbo=1 readback_match=1 -> PASS
+[selfcheck3] case2_present_tri@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3] case2_readvram_tri@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3] case2_gsmem_tri@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3] case2_present_host@(10,10) RGBA=(153,102,51,255) raw=0xFF336699
+[selfcheck3] case2_readvram_host@(10,10) RGBA=(153,102,51,255) raw=0xFF336699
+[selfcheck3] case2_gsmem_host@(10,10) RGBA=(153,102,51,255) raw=0xFF336699
+[selfcheck3:case2_mixed_pull] diag: gpuAccepted=1 cpuFallback=0 batches=1 verts=3 pboReadbacks=1 pboWaits=1 uploadBytes=262144 readbackBytes=268544
+[selfcheck3] CASE2(Mixed-Pull): accepted=1 tri=1 host_preserved=1 -> PASS
+[selfcheck3] STATUS: PASS

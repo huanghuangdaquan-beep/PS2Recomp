@@ -1,1 +1,18 @@
-VU1_EXIT=-1073741819
+[vu1] main entered
+[vu1] idle entry accepted                        OK
+[vu1] xgkick active declines                     OK
+[vu1] branch pending declines                    OK
+[vu1] ebit declines                              OK
+[vu1] normal pair supported                      OK
+[vu1] branch not penultimate rejected            OK
+[vu1] branch in delay slot rejected              OK
+[vu1] branch with E-bit rejected                 OK
+[vu1] CLIP+FCSET same pair rejected              OK
+[vu1] upper/lower RW hazard rejected             OK
+[vu1] same VF lower mask suppressed to 0         OK
+[vu1] different VF lower mask kept               OK
+[vu1] VF00 never writable                        OK
+[vu1] speculated lanes satisfied                 OK
+[vu1] unsatisfied lanes detected                 OK
+[vu1] undo log rollback restores bytes           OK
+[vu1] STATUS: PASS (failures=0)

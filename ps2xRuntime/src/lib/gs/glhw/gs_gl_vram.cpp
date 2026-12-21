@@ -942,8 +942,9 @@ bool GSGlVram::TryHarvestPresentReadback(bool allowBlockingWait,
     }
 
     const GSGlProcs &gl = device_->Procs();
-    // 优先尝试收割上一帧槽位；若无则仅在允许阻塞时收割当前槽位
-    const uint32_t readSlotIdx = presentWriteSlot_;
+    // 优先尝试收割上一帧槽位；提交时写入 presentWriteSlot_ 后再翻转，故最近已提交槽位为 writeSlot^1。
+    // round3 续修正：原实现读 presentWriteSlot_ 本身（尚未提交的空槽），导致收割到全黑/未初始化 PBO。
+    const uint32_t readSlotIdx = presentWriteSlot_ ^ 1u;
     PresentPboSlot &slot = presentPbos_[readSlotIdx];
     if (!slot.inFlight || slot.fence == nullptr)
     {

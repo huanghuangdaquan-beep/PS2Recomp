@@ -1143,7 +1143,20 @@ PresentationFrame GSGlHwBackend::Present(const GSPresentationRequest &request)
         return frame;
     }
 
-    // 若非阻塞模式下首帧尚未收割到 PBO，安全回退到 cpu_->Present
+    // round3 Q1：阻塞模式（pboNonBlocking==false）下若 PBO 未收割到，必须先把显示区 GPU 脏页拉回
+    // hostVram_ 再委托 cpu_->Present，避免回退产出黑帧/旧帧；非阻塞首帧允许回退旧帧。
+    if (!cfg_.pboNonBlocking && !IsFallbackOnlyLocked() && vram_->HasGpuDirtyOverlap(dispPages))
+    {
+        GSGlScopedMakeCurrent guard(*ctx_);
+        if (guard.IsBound())
+        {
+            vram_->PullGpuPagesToHost(dispPages);
+        }
+        else
+        {
+            OnDeviceLostLocked("Present PBO-fallback PullGpuPagesToHost MakeCurrent failed");
+        }
+    }
     return cpu_->Present(request);
 }
 
@@ -1287,8 +1300,10 @@ uint32_t GSGlHwBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint3
 
     if (!IsFallbackOnlyLocked())
     {
+        // round3 Q1：ComputeGsPagesForRect 第一参数为块单位，与 EvaluateGlBatch/Present/Clear 的 fbp*32u 同口径；
+        // 漏乘 32u 会在 fbp!=0 时错算 32 倍、漏拉 GPU 脏页（fbp==0 时被掩盖）。
         const GSGlPageSet pixelPage = ComputeGsPagesForRect(
-            base, std::max(1u, bw), static_cast<uint8_t>(psm), x, y, x + 1u, y + 1u);
+            base * 32u, std::max(1u, bw), static_cast<uint8_t>(psm), x, y, x + 1u, y + 1u);
 
         if (pending_->active && pending_->touchedPages.Intersects(pixelPage))
         {
@@ -1301,6 +1316,10 @@ uint32_t GSGlHwBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint3
             {
                 // 经 per-RT fence + staging PBO 仅 resolve 命中页至 hostVram_
                 vram_->PullGpuPagesToHost(pixelPage);
+            }
+            else
+            {
+                const_cast<GSGlHwBackend *>(this)->OnDeviceLostLocked("ReadVram PullGpuPagesToHost MakeCurrent failed");
             }
         }
     }
@@ -1321,8 +1340,9 @@ void GSGlHwBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t
         return;
     }
 
+    // round3 Q1：base 为页号/块寄存器单位，统一换算为块单位（base * 32u），与其余路径同口径
     const GSGlPageSet pixelPage = ComputeGsPagesForRect(
-        base, std::max(1u, bw), static_cast<uint8_t>(psm), x, y, x + 1u, y + 1u);
+        base * 32u, std::max(1u, bw), static_cast<uint8_t>(psm), x, y, x + 1u, y + 1u);
 
     if (pending_->active && pending_->touchedPages.Intersects(pixelPage))
     {

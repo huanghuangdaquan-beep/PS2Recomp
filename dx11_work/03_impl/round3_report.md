@@ -245,3 +245,109 @@
 4. C1 把脏行簿记接到 Present 解码路径（行级复用 + 双槽），补 Present 微基准；C2 打开 AVX2 编译开关并实测开关差异；C3 补 UploadFrame 残影回归自检。
 5. 二分定位 VU1 自检 pre-main 崩溃；谓词库就绪后接 native entry 守卫。
 6. 真机挂 ELF 出帧验证。
+
+---
+
+# 13. round3 续：吸收 agx round4 回执（`02_agx/round4/live/`）
+
+> 接续第 1–12 章（旧内容保留未覆盖）。本轮先读 `live/reply_01.md`（Q1 GL 闭环定位）、`reply_02.md`/`reply_02_02r.md`（Q2 glhw 七项）、`reply_03.md`/`reply_03_03b.md`/`reply_03r.md`（Q3 batcher/合入）、`reply_04.md`/`reply_04_04r.md`/`reply_04_04r2.md`（Q4 tex_state/HLSL swizzle/CLUT）。
+
+## 13.1 Q1 glhw 闭环 P0 —— **已修，selfcheck3 双 Case PASS**
+
+### 根因与逐条修复（源码现状核对后落地）
+
+| # | 回执定位问题 | 落地修复 | 文件 |
+| --- | --- | --- | --- |
+| 1 | `ReadVram/WriteVram` 调 `ComputeGsPagesForRect` 第一参数漏乘 `*32u`（页→块换算，page→block）；fbp=0 时被掩盖，fbp≠0 必漏拉脏页 | `base * 32u` 传块单位，与 `EvaluateGlBatch/Present/Clear` 的 `fbp*32u` 同口径 | `gs_gl_hw_backend.cpp` |
+| 2 | `fbp != 0` 时漏拉脏页；`Present` 阻塞模式 PBO 收割失败回退前漏 `PullGpuPagesToHost`；深度门误放 GEQUAL/GREATER | 回退前先 `PullGpuPagesToHost(dispPages)`；深度门统一只放行 `zmask==true && (!zte || ztst==1)`，堵死 GEQUAL(2)/GREATER(3)/NEVER(0)；`ReadVram` 拉回失败 `OnDeviceLostLocked` 粘性失活 | `gs_gl_hw_backend.cpp`、`gs_gl_state.cpp` |
+| 3 | **关键根因（PBO 双槽槽位错位）**：`TryHarvestPresentReadback` 原读 `presentWriteSlot_`，但 submit 写入当前 writeSlot 后翻转，最近已提交槽位应为 `presentWriteSlot_ ^ 1u`；原代码收割到尚未提交的空槽 → 全黑/旧帧 | 收割槽位改 `presentWriteSlot_ ^ 1u` | `gs_gl_vram.cpp` |
+| 4 | `ReadVram` MakeCurrent 失败未失活；`WriteVram` 同口径换算 | 失败走 `OnDeviceLostLocked`；WriteVram 同步 `base*32u` | `gs_gl_hw_backend.cpp` |
+
+### 自检实测（`round3_selfcheck_gl3.txt`，真实输出）
+
+- **Case1（PureGPU-PBO）**：accepted=1、cpuFallback=0；present / ReadVram / `GSMem::ReadCT32` 三处 `@(120,120)` 像素一致 = `(255,60,60,255)`，raw `0xFF3C3CFF`；`CASE1(PureGPU-PBO): accepted=1 pbo=1 readback_match=1 -> PASS`。
+- **Case2（Mixed-Pull）**：accepted=1、cpuFallback=0；三角像素三处一致 `(255,60,60,255)`；宿主像素 `@(10,10)` = `(153,102,51,255)` raw `0xFF336699` 三处保留；`CASE2(Mixed-Pull): accepted=1 tri=1 host_preserved=1 -> PASS`。
+- diag：pboReadbacks=1、pboWaits=1、uploadBytes=262144、readbackBytes=268544；`STATUS: PASS`，exit 0。
+- 旁证：旧 WGL 直绘 `gl_selfcheck.exe` 仍 PASS（`round3_selfcheck_gl1.txt`）。
+
+### 回执中已核对但本轮未改的口径事实
+
+- PS2 `FRAME.FBW` 单位 64px；`TEST` 寄存器 ZTST 在 bits17..18、ZTE bit16、ATE bit0、AREF bits4..11；`zmask=true` 为本仓库"禁写 Z"极性。
+- `ComputeGsPagesForRect(baseBlocks,...)` 内部 `basePage=baseBlocks>>5`，1 页 = 32 块 = 8KB；其余调用点传 `fbp*32u`。
+- 老骨架 `gs/gl/gs_gl_backend.cpp` 存在 `ztst` 读错位（`>>4` 应为 `>>17`）+ zmask 极性反 + VS 未翻 Y 却按翻转读回的致命错位；老骨架已不在选择链，本轮未改其原文。
+- `vram.cpp` 回写 Y 方向翻转与 ReadPixels 翻转方向交叉验证：本轮回读在 FBO 不翻转 Y 约定下一致；反方向翻转链路待真机/回放对比复核。
+
+## 13.2 Q2 glhw 七项裁决落地状态
+
+| 项 | 裁决 | 本轮状态 |
+| --- | --- | --- |
+| a | xyoffset 12.4 除 16 扣减 + scissor 闭区间→GL 半开 +1 夹紧 | **部分**：xyoffset 扣减层第一轮已落（`>>4` 截断口径）；`PS2X_GL_XYOFFSET_TRUNC` 精确除 16 开关、scissor 半开 +1 夹紧 **未做**（自检用例 ofx=0/scissor 0..255，未覆盖边缘）。 |
+| b | strip/fan/SPRITE 展开 GL_TRIANGLES，开关默认 OFF | **未做**：仍只放行 TRIANGLE；拓扑展开 + 开关后置。 |
+| c | GLSL 430 失败降级 330 + `FORCE_GLSL330` 开关 | **部分**：430/330 分级本就按 `SupportsGlsl430` 选 330 降级；本轮新增 `PS2X_FORCE_GLSL330=1` kill-switch（`gs_gl_shaders.cpp`，强制 330 core）；430 编译失败后自动重试 330 的降级路径 **未做**。 |
+| d | 深度脏页/槽复用回写/解绑 | **部分**：深度误放已堵（13.1 #2）；深度附件同步、槽复用回写、解绑清理 **未做**。 |
+| e | PBO 双槽 + Fence 非阻塞探测 + 回放比对强制同步 | **部分**：双槽槽位错位已修（13.1 #3）；Fence 非阻塞探测沿用现有实现；回放比对强制同步未建。 |
+| f | 脏页合并 BufferSubData / 脏行增量上传 / R2T 屏障 / TextureFlush epoch / CLUT 局部刷 | **未做**（后置，依赖闭环先稳定）。 |
+| g | 隐藏窗口 HGLRC + 互斥 + 跨线程检测 + MakeCurrent 失败粘性降级 | **部分**：MakeCurrent 失败粘性失活已接（ReadVram/Present 回退路径）；独立 HGLRC、互斥、跨线程检测 **未做**。 |
+
+## 13.3 Q3 DX11 batcher / tex_state / CLUT —— **未合入（后置）**
+
+- **batcher**：UAV 软路径须改 `TRIANGLELIST`；独立三角 VB 直展 `Draw(3*N)` 不加 IB；实例化盒用静态 12B R16_UINT IB `{0,1,2,2,1,3}` + `DrawIndexedInstanced`；共存方案②新增 `useBatcherV2` / env `PS2X_DX11_BATCHER_V2` 默认 false 走现有 `FlushPending/BindAndDrawGroup`；`vertexRing_` 初始仅 256 顶点（够 85 三角），合入须按 `max(256, 3*batchMaxPrims)` 预留。本轮**未改 batcher**，开关与拆批口径对齐后置。
+- **tex_state / HLSL swizzle / CLUT**（reply_04）：回执定位 HLSL `FetchTexelRaw` 按线性 pitch 读、未走 `GSMem` Page→Block→Column 三级 swizzle；`tbw` 下限篡改；CLUT 解码绕过 swizzle 且硬编码 TEXA；索引纹理(T8/T4)/CSM2 CLUT/Z32/Z24 纹理缺默认关开关。架构裁决：`vramReadBuf_` 保持 4MiB 原生 swizzled 镜像 + `CopySubresourceRegion` 按 8KiB 脏页增量同步；HLSL 用整数闭式位分解复刻 `GSMem`；CLUT 升 512×1 `R32_UINT`；总纹理/T8T4/CSM2/Z32Z24 默认全 `false`。本轮**未接入**，待与 batcher 一批合入并补回放对比。
+- blend_depth / present(staging+QUERY_EVENT 异步) / stats / sync_safety：沿用第 B3 章后置状态，旧路径与开关保留。
+
+## 13.4 CPU 后置 —— **未切换（簿记已接线，解码复用/AVX2 未切）**
+
+- `gs_cpu_dirty_present` 脏行复用解码、AVX2 span 填充仍未切到 Present 路径（第 C1/C2 章状态不变）；`UploadFrame` 残影回归自检未建。本轮无 CPU 后端改动。
+
+## 13.5 VU1 —— **崩溃根因定位并修复，谓词自检 PASS；头文件已接 core**
+
+- **崩溃根因（修正第一轮"pre-main 静态初始化"判断）**：自检 harness 用 `std::array<uint8_t,16>` 充当 UndoLog 的 16KB VU1 数据内存；`RecordBeforeWrite(qwordIndex=10/20)` 按 `qwordIndex*16` 寻址越界（偏移 160/320 落在 16 字节栈数组外），`RollbackAndReturnFalse` 回滚时越界写栈 → 0xC0000005。并非库静态初始化/CRT 启动期问题（nolib 最小 TU 与带 lib 最小 TU 均正常退出）。
+- **修复**：自检 `mem` 改为 `std::array<uint8_t, kVu1DataMemBytes>`(16384)，按 qword 偏移记录/改坏/回滚；重编 `vu1_guards_selfcheck.exe` 全 16 项 OK，`STATUS: PASS (failures=0)`，exit 0（`round3_selfcheck_vu1.txt`）。
+- **入口守卫钩子（round4 Q7）**：`ps2_vu1_safety_guards.h` 已 include 进 `ps2_vu1_core.cpp`；`run()` 顶部加默认 OFF 的 native 门控钩子：`PS2X_VU1_NATIVE=1` 且 `Unit::VU1` 且 `!pipelinesPending()` 时，从权威状态采样 `Vu1EntryGuardState`（xgkick/branchPending/ebit/stopRequested/haltAfterDelaySlot），交 `ShouldDeclineNativeEntry` 判定；守卫未通过必须留在精确解释器。当前仓库无 native 翻译块，即使守卫通过也落入解释器循环，**不启用 UndoLog/并发守卫开销**；开关默认关闭，行为与现状一致。结构校验/lane 推测/UndoLog/通道掩码抑制预留 native 路径，现状不接线。
+- **CPU 头文件前向声明对齐（round4 Q7）**：`gs_cpu_backend.h` 对 `GSCpuDirtyPresentCache` 的前向声明由 `struct` 改为 `class`，与 `gs_cpu_dirty_present.h:156` 的 `class` 定义一致，消除 MSVC C4099 名称修饰隐患。
+- VIF1 两枚守卫头（`ps2_vif1_path2_guard.h` / `ps2_runtime_arbiter_guard.h`）按裁决**不接线、落树预留**；无异步 worker 下 FLUSH 系列 no-op 即精确同步语义，严禁自旋。
+
+## 13.6 本轮自检结果（续表）
+
+| 自检 | 产物 | 结果 |
+| --- | --- | --- |
+| `gl_selfcheck3.exe`（glhw 闭环双 Case） | `round3_selfcheck_gl3.txt` | **PASS**：Case1 PBO / Case2 Mixed-Pull 全过，三处像素一致 |
+| `gl_selfcheck_hw.exe`（agx 交付双 Case 自检） | `round3_selfcheck_hw.txt` | **PASS**：与 selfcheck3 同口径，Case1/Case2 三处像素一致，host 像素保留，exit 0 |
+| `vu1_guards_selfcheck.exe` | `round3_selfcheck_vu1.txt` | **PASS**：16/16 OK，failures=0 |
+| `gs_pages_selfcheck.exe` | `round3_selfcheck_pages.txt` | **PASS**（沿用） |
+| `dx11_selfcheck.exe` | `round3_selfcheck_dx11.txt` | **PASS**（设备 + shader 编译，沿用） |
+| `gs_compare_selfcheck.exe`（CPU vs DX11 vs glhw 逐像素） | 未建 | **未做**（阻塞：DX11 后端像素未独立跑通；对比待闭环后建立） |
+
+## 13.7 本轮删除审计 / 通用性
+
+- **删除审计**：`git status --short` 无 `D` 条目；`git diff --diff-filter=D` 为空；未删除/清空/覆盖任何既有文件、代码或产物。删除计数 = **0**。
+- **通用性**：本轮改动未引入游戏名/编号/固定 guest 地址/固定图元序列；GLSL 开关、PBO 槽位、脏页换算均按通用寄存器状态/PSM/bbox 计算；能力探测 + CPU 回退保留。
+- 本轮**无默认值由关放开为开**；`PS2X_GL_FORCE_GLSL330`、`PS2X_VU1_NATIVE` 均为新增可选 kill-switch（默认关）。
+
+## 13.8 四配置保留式增量重建（本轮最终，`round3_build_four.log`）
+
+| 配置 | DX11 | GL | 退出码 | 耗时(s) |
+| --- | --- | --- | --- | --- |
+| A | ON | OFF | 0 | 295.36 |
+| B | OFF | ON | 0 | 304.09 |
+| C | ON | ON | 0 | 359.51 |
+| D | OFF | OFF | 0 | 284.59 |
+
+- 四配置 `error C####` / `error LNK####` / `warning C####` 计数 = **0**（沿用既有基线 LNK4006/LNK4088 链接告警，无新增）。
+- 含本轮新增：VU1 入口守卫钩子、CPU 头 `class` 前向声明对齐、`PS2X_GL_FORCE_GLSL330` 开关；均在 A/B/C/D 下编译通过。
+
+## 13.9 round4 抽取补丁（`02_agx/round4/code/`）吸收清单
+
+| 回执 | 抽取落点 | 本轮吸收状态 |
+| --- | --- | --- |
+| Q1 | glhw Read/WriteVram `*32u`、Present 回退 Pull、深度门禁、PBO 槽位、CLUT swizzle、自检 `gl_selfcheck_hw.cpp` | **闭环已修 + 双自检 PASS**；CLUT 解码走 GSMem swizzle 仍未改（纹理路径，selfcheck 未覆盖） |
+| Q2 | xyoffset 12.4/16、strip/fan/SPRITE 展开、GLSL 降级 330、深度脏页、PBO+Fence、纹理增量、隐藏窗口 HGLRC | **部分**：GLSL 430→330 分级 + `PS2X_GL_FORCE_GLSL330` 开关已落；深度误放已堵；PBO 槽位错位已修；其余（拓扑展开/深度附件同步/增量上传/独立 HGLRC/线程互斥）未合入 |
+| Q3 | batcher STRIP→LIST + `PS2X_DX11_BATCHER_V2`（共存默认走现有 FlushPending/BindAndDrawGroup） | **未合入**：新 batcher 头/实现/continuation 片段未接入，默认路径不变 |
+| Q4 | HLSL 闭式 swizzle + CLUT 512×1 R32_UINT + tex_state | **未合入**：`tex_state.h/.cpp`、`tex_sample.hlsl` 片段未接入；DX11 纹理采样仍待回放对比 |
+| Q5 | 页号闭式求法（只多标不漏）+ `legacyPixelDirtyPages` | **未合入**：现有 Precise/Fast 估计器保留，等价性自检沿用 |
+| Q6 | 双 staging + 双 EVENT 查询非阻塞收割；同步路径强制收割 | **未合入**：`gs_dx11_vram.h/.cpp`、`gs_dx11_backend.cpp` 片段未接入 |
+| Q7 | VU1 入口守卫钩子；CPU 脏行缓存/AVX2 探针；VIF1/守卫头预留 | **部分**：VU1 入口守卫钩子已接（默认 OFF）；CPU 仅头文件前向声明对齐，脏行复用解码/AVX2 span 填充未切；VIF1 两枚守卫头不接线、落树预留 |
+
+- 未合入项均保留旧路径与既有开关；未建立 CPU↔GPU 逐像素回放对比前，DX11 硬件混合/合批/纹理路径保持保守默认关闭。
+
+

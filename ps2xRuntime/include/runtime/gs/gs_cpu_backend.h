@@ -18,7 +18,7 @@
 
 struct GSRegisters;
 
-namespace ps2x { namespace gs { namespace cpu { struct GSCpuDirtyPresentCache; } } }
+namespace ps2x { namespace gs { namespace cpu { class GSCpuDirtyPresentCache; } } }
 
 class GSCpuBackend final : public GSRasterBackend
 {

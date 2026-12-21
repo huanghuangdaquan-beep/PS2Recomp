@@ -3,6 +3,10 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
+// round3: 接入 VU1 安全守卫谓词头。当前 core 仍是精确解释器、尚无 native 编译入口，
+// 因此守卫暂不在热路径拦截；头文件随 TU 接入，待 native entry 落地后复用 ShouldDeclineNativeEntry。
+// 开关回退：删除此 include 即回到未接线状态。
+#include "ps2_vu1_safety_guards.h"
 
 #include <algorithm>
 #include <cfenv>
@@ -19,6 +23,43 @@ namespace
     constexpr uint8_t laneForComponent(uint32_t component)
     {
         return static_cast<uint8_t>(1u << (3u - component));
+    }
+
+    // round4 Q7：一次解析 VU1 native 总开关（默认 OFF，禁止热路径调用 getenv）。
+    bool IsVu1NativeEntryEnabledOnce() noexcept
+    {
+        static const bool enabled = []() noexcept -> bool
+        {
+            const char *raw = std::getenv("PS2X_VU1_NATIVE");
+            return raw != nullptr &&
+                   (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 ||
+                    std::strcmp(raw, "TRUE") == 0 || std::strcmp(raw, "on") == 0);
+        }();
+        return enabled;
+    }
+
+    // round4 Q7：一次解析 VU1 安全调试开关（默认均 OFF）。
+    const ps2x::vu1::Vu1SafetyDebugConfig &GetVu1SafetyDebugConfigOnce() noexcept
+    {
+        static const ps2x::vu1::Vu1SafetyDebugConfig cfg =
+            ps2x::vu1::LoadVu1SafetyDebugConfigFromEnvOnce();
+        return cfg;
+    }
+
+    // 从解释器权威状态实时采样 E.12 入口守卫，不维护冗余副本以防状态漂移。
+    ps2x::vu1::Vu1EntryGuardState BuildVu1EntryGuardState(bool xgkickActive,
+                                                          bool branchPending,
+                                                          bool ebit,
+                                                          bool stopRequested,
+                                                          bool haltAfterDelaySlot) noexcept
+    {
+        ps2x::vu1::Vu1EntryGuardState st{};
+        st.xgkickActive = xgkickActive;
+        st.branchPending = branchPending;
+        st.ebit = ebit;
+        st.stopRequested = stopRequested;
+        st.haltAfterDelaySlot = haltAfterDelaySlot;
+        return st;
     }
 }
 
@@ -1635,6 +1676,28 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
     const uint64_t budgetEnd = m_cycle + maxCycles;
     bool programEnded = false;
+
+    // round4 Q7：未来 native 块最小门控钩子。默认 OFF（PS2X_VU1_NATIVE=0），当前无 native 后端，
+    // 恒回退下方精确解释器循环；开关默认关闭 + 守卫未通过时不改变任何现有行为。
+    if (IsVu1NativeEntryEnabledOnce() && m_unit == Unit::VU1 && !pipelinesPending())
+    {
+        const ps2x::vu1::Vu1EntryGuardState guardState = BuildVu1EntryGuardState(
+            m_xgkick.active,
+            m_state.branchPending,
+            m_state.ebit,
+            m_stopRequested,
+            m_state.haltAfterDelaySlot);
+        const ps2x::vu1::Vu1SafetyDebugConfig &debugCfg = GetVu1SafetyDebugConfigOnce();
+        (void)debugCfg; // 待 native 块落地后绑定 Vu1Mem16KBConcurrencyGuard 与 Vu1QwordUndoLog 回滚闭环
+        // 守卫未通过（ShouldDeclineNativeEntry==true）时必须留在精确解释器；当前仓库尚未接入 native
+        // 翻译块，即使守卫通过也安全落入下方解释器循环，不启用 UndoLog 开销。
+        if (!ps2x::vu1::ShouldDeclineNativeEntry(guardState))
+        {
+            // 未来接入顺序：concurrencyGuard.TryEnter -> undoLog.BeginRun -> nativeBlock(..., &undoLog)
+            // -> bailout/forceFallbackReplay 时 RollbackAndReturnFalse，否则 Commit()，最后 Leave。
+        }
+    }
+
     while (m_cycle < budgetEnd && !m_stopRequested)
     {
         commitReadyPipelines();

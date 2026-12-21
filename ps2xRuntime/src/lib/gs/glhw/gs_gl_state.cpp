@@ -349,16 +349,9 @@ GSGlEvalResult EvaluateGlBatch(const GSPrimitiveBatch &batch,
     }
     // 遵守 E.13 / E.14：未核实 GSCpuBackend 的 GSZbufReg::zmask 位极性前，enableDepthTest 默认 OFF；
     // 禁止 DepthEnable=TRUE 时用常数 z=0 冒充深度测试。
-    if (!config.enableDepthTest)
-    {
-        // 仅允许 ZTEST=ALWAYS(1) 且不依赖真实深度写入的状态通过（具体 zmask 极性待核实，保守要求 zmask==true 对齐现仓库 dx11_eval）
-        if (!ctx.zbuf.zmask || (test.zte && test.ztst != 1u))
-        {
-            res.rejectReason = GSGlRejectReason::UnsupportedDepthConfig;
-            return res;
-        }
-    }
-    else if (test.zte && test.ztst > 3u)
+    // round3 Q1：反深度归一化与深度状态绑定完成前，即使开启 enableDepthTest 也绝不放行
+    // GEQUAL(2)/GREATER(3)/NEVER(0)，仅放行 zmask==true 且 (zte==0 || ztst==1(Always))。
+    if (!ctx.zbuf.zmask || (test.zte && test.ztst != 1u))
     {
         res.rejectReason = GSGlRejectReason::UnsupportedDepthConfig;
         return res;
