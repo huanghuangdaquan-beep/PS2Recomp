@@ -312,8 +312,10 @@ GSGlEvalResult EvaluateGlBatch(const GSPrimitiveBatch &batch,
     }
     // round3 A2：xyoffset 在变换层扣减（减号，12.4 定点 -> 像素 = 原始位域/16），
     // 与 GSCpuBackend::DrawTriangle 同一口径；不再因非零 xyoffset 一律回退 CPU。
-    const float ofxPx = static_cast<float>(ctx.xyoffset.ofx >> 4);
-    const float ofyPx = static_cast<float>(ctx.xyoffset.ofy >> 4);
+    // round6 R6-3：与 VS uniform 同口径用精确 float(ofx)*(1/16.0f)，不用 >>4 截断丢低 4 位小数；
+    // bbox 转整数像素时下方统一用 floor/ceil 夹紧 scissor。
+    const float ofxPx = static_cast<float>(ctx.xyoffset.ofx) * (1.0f / 16.0f);
+    const float ofyPx = static_cast<float>(ctx.xyoffset.ofy) * (1.0f / 16.0f);
 
     // 2) 帧缓冲格式与 fbmsk 校验
     if (ctx.frame.psm != GS_PSM_CT32 && ctx.frame.psm != GS_PSM_CT24)

@@ -1917,23 +1917,36 @@ void GSCpuBackend::SubmitNow(const GSPrimitiveBatch &batch)
             gsStats().texturedPrims.fetch_add(1u, std::memory_order_relaxed);
     }
     // round3 C1：记录本图元触及的行（脏行缓存；行级复用解码路径尚未切换）。
+    // round6 R6-6：扣减 xyoffset（12.4 定点，与 glhw 同口径 float*(1/16)），floor/ceil 取整，
+    // 并按 scissor.y0..y1 裁剪；不相交则跳过。base 按块单位（fbp<<5）传入，与 estimate/WriteVram 口径一致。
     if (m_dirtyPresent)
     {
-        int32_t yMin = std::numeric_limits<int32_t>::max();
-        int32_t yMax = std::numeric_limits<int32_t>::min();
+        const float ofyPx = static_cast<float>(batch.state.context.xyoffset.ofy) * (1.0f / 16.0f);
+        float rawMin = std::numeric_limits<float>::max();
+        float rawMax = std::numeric_limits<float>::lowest();
         for (uint32_t vi = 0u; vi < batch.vertexCount; ++vi)
         {
-            const int32_t y = static_cast<int32_t>(batch.vertices[vi].y);
-            yMin = std::min(yMin, y);
-            yMax = std::max(yMax, y);
+            const float screenY = static_cast<float>(batch.vertices[vi].y) - ofyPx;
+            rawMin = std::min(rawMin, screenY);
+            rawMax = std::max(rawMax, screenY);
         }
-        if (yMin <= yMax)
+        const int32_t scY0 = static_cast<int32_t>(batch.state.context.scissor.y0);
+        const int32_t scY1 = static_cast<int32_t>(batch.state.context.scissor.y1);
+        int32_t yMin = static_cast<int32_t>(std::floor(rawMin));
+        int32_t yMax = static_cast<int32_t>(std::ceil(rawMax));
+        if (yMax >= scY0 && yMin <= scY1)
         {
-            m_dirtyPresent->MarkFrameRowsDirty(batch.state.context.frame.fbp,
-                                               batch.state.context.frame.fbw,
-                                               batch.state.context.frame.psm,
-                                               static_cast<uint32_t>(std::max(0, yMin)),
-                                               static_cast<uint32_t>(std::max(0, yMax)));
+            yMin = std::max(yMin, scY0);
+            yMax = std::min(yMax, scY1);
+            if (yMin >= 0 && yMin <= yMax)
+            {
+                const uint32_t fbpBlocks = batch.state.context.frame.fbp << 5u;
+                m_dirtyPresent->MarkFrameRowsDirty(fbpBlocks,
+                                                   batch.state.context.frame.fbw,
+                                                   batch.state.context.frame.psm,
+                                                   static_cast<uint32_t>(yMin),
+                                                   static_cast<uint32_t>(yMax));
+            }
         }
     }
     if (RasterParticipants() > 1u)
@@ -3890,6 +3903,16 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         break;
     }
 
+    // round6 R6-6：Host→Local 上传整块目的矩形先按行记脏（WriteVramUnlocked 另按像素逐行兜底）。
+    // dbp 为页单位，MarkFrameRowsDirty 第一参数按块单位解释，先 <<5 换算。
+    if (m_dirtyPresent)
+    {
+        const uint32_t dbpBlocks = dbp << 5u;
+        const uint32_t bandY0 = m_transfer.trxpos.dsay;
+        const uint32_t bandY1 = bandY0 + m_transfer.trxreg.rrh - 1u;
+        m_dirtyPresent->MarkFrameRowsDirty(dbpBlocks, dbw, dpsm, bandY0, bandY1);
+    }
+
     if (bytesPerPixel != 0u)
     {
         auto writeDirectPixel = [&](const uint8_t *bytes)
@@ -4109,8 +4132,9 @@ bool GSCpuBackend::ClearFramebufferNow(const GSContext &context, uint32_t rgba)
         context.frame.psm != GS_PSM_CT16S)
         return false;
     // round3 C1：记录清屏触及的行（脏行缓存；行级复用解码路径尚未切换）。
+    // round6 R6-6：base 按块单位（fbp 已在上方 framePageBaseToBlock 转换）传入。
     if (m_dirtyPresent)
-        m_dirtyPresent->MarkFrameRowsDirty(context.frame.fbp, context.frame.fbw,
+        m_dirtyPresent->MarkFrameRowsDirty(fbp, context.frame.fbw,
                                            context.frame.psm, y0, y1);
     // WriteVramUnlocked snapshots the texture cache's live page before the first write to it. A row writes
     // exactly the pages of its span and the live page keeps its bytes until then, so checking every row up

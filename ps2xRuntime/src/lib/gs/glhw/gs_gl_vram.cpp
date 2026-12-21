@@ -942,54 +942,80 @@ bool GSGlVram::TryHarvestPresentReadback(bool allowBlockingWait,
     }
 
     const GSGlProcs &gl = device_->Procs();
-    // 优先尝试收割上一帧槽位；提交时写入 presentWriteSlot_ 后再翻转，故最近已提交槽位为 writeSlot^1。
-    // round3 续修正：原实现读 presentWriteSlot_ 本身（尚未提交的空槽），导致收割到全黑/未初始化 PBO。
-    const uint32_t readSlotIdx = presentWriteSlot_ ^ 1u;
-    PresentPboSlot &slot = presentPbos_[readSlotIdx];
-    if (!slot.inFlight || slot.fence == nullptr)
-    {
-        return false;
-    }
 
-    GSGlEnum waitRes = gl.ClientWaitSync(slot.fence, 0u, 0ull);
-    if (waitRes != gs_gl_const::kAlreadySignaled && waitRes != gs_gl_const::kConditionSatisfied)
+    // round6 R6-2：按阻塞/非阻塞分流收割双 PBO 槽。
+    // 提交侧：写入 presentWriteSlot_ 后翻转 -> presentWriteSlot_ 是上一帧旧槽（流水 1 帧后最可能就绪），
+    //         presentWriteSlot_^1u 是本帧刚提交槽（GPU 尚未完成）。
+    // 收割单个槽：非阻塞探 fence；就绪则映射拷贝并清 fence/inFlight。
+    auto harvestSlot = [&](PresentPboSlot &slot, bool blocking) -> bool
     {
-        if (!allowBlockingWait)
+        if (!slot.inFlight || slot.fence == nullptr)
         {
             return false;
         }
-        ++stats_.pboSyncWaits;
-        waitRes = gl.ClientWaitSync(slot.fence, gs_gl_const::kSyncFlushCommandsBit, kSyncWaitTimeoutNs);
+        GSGlEnum waitRes = gl.ClientWaitSync(slot.fence, 0u, 0ull);
         if (waitRes != gs_gl_const::kAlreadySignaled && waitRes != gs_gl_const::kConditionSatisfied)
         {
+            if (!blocking)
+            {
+                return false;
+            }
+            ++stats_.pboSyncWaits;
+            waitRes = gl.ClientWaitSync(slot.fence, gs_gl_const::kSyncFlushCommandsBit, kSyncWaitTimeoutNs);
+            if (waitRes != gs_gl_const::kAlreadySignaled && waitRes != gs_gl_const::kConditionSatisfied)
+            {
+                return false;
+            }
+        }
+
+        const uint32_t byteCount = slot.width * slot.height * 4u;
+        gl.BindBuffer(gs_gl_const::kPixelPackBuffer, slot.pbo);
+        const void *mapped = gl.MapBufferRange(gs_gl_const::kPixelPackBuffer, 0,
+                                               static_cast<GSGlSizeiptr>(byteCount), gs_gl_const::kMapReadBit);
+        if (mapped == nullptr)
+        {
+            gl.BindBuffer(gs_gl_const::kPixelPackBuffer, 0u);
+            device_->CheckAndHandleContextLoss();
             return false;
         }
-    }
 
-    const uint32_t byteCount = slot.width * slot.height * 4u;
-    gl.BindBuffer(gs_gl_const::kPixelPackBuffer, slot.pbo);
-    const void *mapped = gl.MapBufferRange(gs_gl_const::kPixelPackBuffer, 0,
-                                           static_cast<GSGlSizeiptr>(byteCount), gs_gl_const::kMapReadBit);
-    if (mapped == nullptr)
-    {
+        outRgbaPixels.resize(byteCount);
+        std::memcpy(outRgbaPixels.data(), mapped, byteCount);
+        gl.UnmapBuffer(gs_gl_const::kPixelPackBuffer);
         gl.BindBuffer(gs_gl_const::kPixelPackBuffer, 0u);
-        device_->CheckAndHandleContextLoss();
-        return false;
+
+        gl.DeleteSync(slot.fence);
+        slot.fence = nullptr;
+        slot.inFlight = false;
+
+        outWidth = slot.width;
+        outHeight = slot.height;
+        stats_.gpuToHostBytes += byteCount;
+        return true;
+    };
+
+    if (allowBlockingWait)
+    {
+        // 阻塞：收割本帧刚提交槽 ^1u；旧槽若仍在途，释放 fence 清零防泄漏。
+        PresentPboSlot &freshSlot = presentPbos_[presentWriteSlot_ ^ 1u];
+        PresentPboSlot &staleSlot = presentPbos_[presentWriteSlot_];
+        if (staleSlot.inFlight && staleSlot.fence != nullptr)
+        {
+            gl.DeleteSync(staleSlot.fence);
+            staleSlot.fence = nullptr;
+            staleSlot.inFlight = false;
+        }
+        return harvestSlot(freshSlot, true);
     }
 
-    outRgbaPixels.resize(byteCount);
-    std::memcpy(outRgbaPixels.data(), mapped, byteCount);
-    gl.UnmapBuffer(gs_gl_const::kPixelPackBuffer);
-    gl.BindBuffer(gs_gl_const::kPixelPackBuffer, 0u);
-
-    gl.DeleteSync(slot.fence);
-    slot.fence = nullptr;
-    slot.inFlight = false;
-
-    outWidth = slot.width;
-    outHeight = slot.height;
-    stats_.gpuToHostBytes += byteCount;
-    return true;
+    // 非阻塞：先收割上一帧旧槽（已完成读回优先回收）；旧槽为空再非阻塞探本帧新槽。
+    PresentPboSlot &oldSlot = presentPbos_[presentWriteSlot_];
+    if (harvestSlot(oldSlot, false))
+    {
+        return true;
+    }
+    PresentPboSlot &newSlot = presentPbos_[presentWriteSlot_ ^ 1u];
+    return harvestSlot(newSlot, false);
 }
 
 bool GSGlVram::HasGpuDirtyOverlap(const GSGlPageSet &pages) const noexcept

@@ -20,6 +20,9 @@ namespace
 {
 constexpr uint32_t kVramBytes = 4u * 1024u * 1024u;
 constexpr uint32_t kFrameFbp = 0u;
+// round6 R6-1/R6-7：非零 fbp 用例（页单位）；Read/WriteVram base 契约为块单位，先 <<5 换算。
+constexpr uint32_t kFrameFbpNonzero = 64u;
+constexpr uint32_t kFbpNonzeroBlocks = kFrameFbpNonzero << 5u;
 // PS2 FRAME.FBW 单位为 64 像素：scissor (0,0)-(255,255) 宽 256px，至少需 fbw=4（4*64=256px）
 constexpr uint32_t kFrameFbw = 4u;
 constexpr uint32_t kFrameWidth = kFrameFbw * 64u;
@@ -79,7 +82,7 @@ uint32_t ReadFramePixelRgba(const PresentationFrame &frame, uint32_t x, uint32_t
     return rgba;
 }
 
-GSPrimitiveBatch MakeSolidTriangleBatch() noexcept
+GSPrimitiveBatch MakeSolidTriangleBatch(uint32_t fbp, uint32_t ofx, uint32_t ofy) noexcept
 {
     GSPrimitiveBatch batch{};
     batch.vertexCount = 3u;
@@ -96,7 +99,7 @@ GSPrimitiveBatch MakeSolidTriangleBatch() noexcept
     batch.state.scanmsk = 0u;
 
     GSContext &gs = batch.state.context;
-    gs.frame.fbp = kFrameFbp;
+    gs.frame.fbp = fbp;
     gs.frame.fbw = kFrameFbw;
     gs.frame.psm = GS_PSM_CT32;
     gs.frame.fbmsk = 0u;
@@ -104,8 +107,8 @@ GSPrimitiveBatch MakeSolidTriangleBatch() noexcept
     gs.scissor.y0 = 0u;
     gs.scissor.x1 = kFrameWidth - 1u;
     gs.scissor.y1 = kFrameHeight - 1u;
-    gs.xyoffset.ofx = 0u;
-    gs.xyoffset.ofy = 0u;
+    gs.xyoffset.ofx = ofx;
+    gs.xyoffset.ofy = ofy;
     gs.fba = 0u;
 
     // ZMSK 极性口径：zmask=true 表示禁止写 Z；test 置 ZTE(bit16)=1、ZTST(bits17..18)=1(Always)
@@ -120,26 +123,26 @@ GSPrimitiveBatch MakeSolidTriangleBatch() noexcept
     return batch;
 }
 
-GSPresentationRequest MakePresentationRequest() noexcept
+GSPresentationRequest MakePresentationRequest(uint32_t fbp) noexcept
 {
     GSPresentationRequest req{};
     req.pmode = 0x1ull; // 启用电路 1 (en1)
     // dw=(bits32..43)+1=256, dh=(bits44..54)+1=256
     req.display1 = (static_cast<uint64_t>(kFrameWidth - 1u) << 32u) |
                    (static_cast<uint64_t>(kFrameHeight - 1u) << 44u);
-    req.dispfb1 = (static_cast<uint64_t>(kFrameFbp) & 0x1FFull) |
+    req.dispfb1 = (static_cast<uint64_t>(fbp) & 0x1FFull) |
                   ((static_cast<uint64_t>(kFrameFbw) & 0x3Full) << 9u) |
                   ((static_cast<uint64_t>(GS_PSM_CT32) & 0x1Full) << 15u);
 
     GSFrameReg src{};
-    src.fbp = kFrameFbp;
+    src.fbp = fbp;
     src.fbw = kFrameFbw;
     src.psm = GS_PSM_CT32;
     src.fbmsk = 0u;
 
     req.hasPreferredSource = true;
     req.preferredSource = src;
-    req.preferredDestFbp = kFrameFbp;
+    req.preferredDestFbp = fbp;
     req.contextFrames[0] = src;
     return req;
 }
@@ -184,8 +187,8 @@ bool RunPureGpuPboCase(GSGlHwBackend &backend, std::vector<uint8_t> &vram)
     backend.Reset();
     backend.ResetDiagnostics();
 
-    const GSPrimitiveBatch batch = MakeSolidTriangleBatch();
-    const GSPresentationRequest req = MakePresentationRequest();
+    const GSPrimitiveBatch batch = MakeSolidTriangleBatch(kFrameFbp, 0u, 0u);
+    const GSPresentationRequest req = MakePresentationRequest(kFrameFbp);
 
     backend.Submit(batch);
     backend.Flush();
@@ -225,8 +228,8 @@ bool RunMixedPullCase(GSGlHwBackend &backend, std::vector<uint8_t> &vram)
     // 写入一个不在三角内的宿主像素，使显示矩形同时包含 hostDirty 与 gpuDirty，进入 PullGpuPagesToHost 分支
     backend.WriteVram(GS_PSM_CT32, kFrameFbp, kFrameFbw, kHostPx, kHostPy, kHostExpectedRgba);
 
-    const GSPrimitiveBatch batch = MakeSolidTriangleBatch();
-    const GSPresentationRequest req = MakePresentationRequest();
+    const GSPrimitiveBatch batch = MakeSolidTriangleBatch(kFrameFbp, 0u, 0u);
+    const GSPresentationRequest req = MakePresentationRequest(kFrameFbp);
 
     backend.Submit(batch);
     backend.Flush();
@@ -261,6 +264,41 @@ bool RunMixedPullCase(GSGlHwBackend &backend, std::vector<uint8_t> &vram)
     std::fflush(stdout);
     return okAccepted && okTri && okHost;
 }
+
+// 用例 3：非零 base（fbp=64 页单位 -> 块单位 fbp<<5）的 Read/WriteVram 闭环（round6 R6-1）。
+// 不经过 GPU RT：直接宿主侧写两个像素，ReadVram 与 GSMem::ReadCT32 交叉核对，验证 base 口径不再 ×32 过换算。
+// 非零 fbp 的 GPU RT 回写、CT32 纹理采样、ABE 混合的端到端用例列入下一轮（见 round3_fix_report.md）。
+bool RunOffsetFbpCase(GSGlHwBackend &backend, std::vector<uint8_t> &vram)
+{
+    std::fill(vram.begin(), vram.end(), 0u);
+    backend.Reset();
+    backend.ResetDiagnostics();
+
+    // 宿主像素（base≠0，块单位），一像素取主机色，一像素取三角色
+    backend.WriteVram(GS_PSM_CT32, kFbpNonzeroBlocks, kFrameFbw, kHostPx, kHostPy, kHostExpectedRgba);
+    backend.WriteVram(GS_PSM_CT32, kFbpNonzeroBlocks, kFrameFbw, kTriPx, kTriPy, 0xFF3C3CFFu);
+
+    const uint32_t readVramHost = backend.ReadVram(GS_PSM_CT32, kFbpNonzeroBlocks, kFrameFbw, kHostPx, kHostPy);
+    const uint32_t gsMemHost = GSMem::ReadCT32(vram.data(), kFbpNonzeroBlocks, kFrameFbw, kHostPx, kHostPy);
+    const uint32_t readVramTri = backend.ReadVram(GS_PSM_CT32, kFbpNonzeroBlocks, kFrameFbw, kTriPx, kTriPy);
+    const uint32_t gsMemTri = GSMem::ReadCT32(vram.data(), kFbpNonzeroBlocks, kFrameFbw, kTriPx, kTriPy);
+    PrintPixel("case3_readvram_host", kHostPx, kHostPy, readVramHost);
+    PrintPixel("case3_gsmem_host", kHostPx, kHostPy, gsMemHost);
+    PrintPixel("case3_readvram_tri", kTriPx, kTriPy, readVramTri);
+    PrintPixel("case3_gsmem_tri", kTriPx, kTriPy, gsMemTri);
+
+    const GSGlDiagnosticsSnapshot diag = backend.GetDiagnosticsSnapshot();
+    PrintDiagnostics("case3_nonzero_base", diag);
+
+    const bool okHost = (readVramHost == kHostExpectedRgba) && (gsMemHost == kHostExpectedRgba);
+    const bool okTri = CheckTriangleColor(readVramTri) && (readVramTri == gsMemTri);
+
+    std::printf("[selfcheck3] CASE3(NonZero-Base): host_preserved=%d tri_match=%d -> %s\n",
+                okHost ? 1 : 0, okTri ? 1 : 0,
+                (okHost && okTri) ? "PASS" : "FAIL");
+    std::fflush(stdout);
+    return okHost && okTri;
+}
 } // namespace
 
 int main()
@@ -293,7 +331,8 @@ int main()
 
     const bool pass1 = RunPureGpuPboCase(backend, vram);
     const bool pass2 = RunMixedPullCase(backend, vram);
-    const bool allPass = pass1 && pass2 && !backend.IsDeviceLost();
+    const bool pass3 = RunOffsetFbpCase(backend, vram);
+    const bool allPass = pass1 && pass2 && pass3 && !backend.IsDeviceLost();
 
     std::printf("[selfcheck3] STATUS: %s\n", allPass ? "PASS" : "FAIL");
     std::fflush(stdout);

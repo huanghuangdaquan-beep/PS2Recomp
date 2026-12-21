@@ -116,7 +116,8 @@ struct DrawStateSig
     uint16_t xyOffX = 0, xyOffY = 0;
     uint32_t tex1Pack = 0; // lcm|mxl<<1|mmag<<4|mtba<<5|l<<6|k<<8（k 为有符号 12 位打包）
     uint32_t fogPack = 0;  // fogR|fogG<<8|fogB<<16
-    uint32_t dimx = 0, ctxt = 0;
+    uint64_t dimx = 0;     // round6 R6-4：DIMX 完整 64 位（16 个 4-bit 槽），不再截断为 32 位
+    uint32_t ctxt = 0;
     bool operator==(const DrawStateSig &o) const noexcept
     {
         return fbp == o.fbp && fbw == o.fbw && psm == o.psm && fbmsk == o.fbmsk && zbp == o.zbp && zpsm == o.zpsm &&
@@ -180,16 +181,17 @@ DrawStateSig MakeDrawStateSig(const GSPrimitiveBatch &batch) noexcept
     s.colclamp = DecodeColclampReg(batch.state.colclamp) ? 1u : 0u;
     s.xyOffX = gs.xyoffset.ofx;
     s.xyOffY = gs.xyoffset.ofy;
+    // round6 R6-4：mxl/l/k 显式掩码，避免上游脏高位污染相邻位；mmin 已单独存 tex1Mmin 入键比较。
     s.tex1Pack = static_cast<uint32_t>(t1.lcm ? 1u : 0u) |
-                  (static_cast<uint32_t>(t1.mxl) << 1u) |
+                  (static_cast<uint32_t>(t1.mxl & 0x7u) << 1u) |
                   (static_cast<uint32_t>(t1.mmag ? 1u : 0u) << 4u) |
                   (static_cast<uint32_t>(t1.mtba ? 1u : 0u) << 5u) |
-                  (static_cast<uint32_t>(t1.l) << 6u) |
-                  (static_cast<uint32_t>(static_cast<uint16_t>(t1.k)) << 8u);
+                  (static_cast<uint32_t>(t1.l & 0x3u) << 6u) |
+                  (static_cast<uint32_t>(static_cast<uint16_t>(t1.k & 0xFFFu)) << 8u);
     s.fogPack = static_cast<uint32_t>(batch.state.fogR) |
                 (static_cast<uint32_t>(batch.state.fogG) << 8u) |
                 (static_cast<uint32_t>(batch.state.fogB) << 16u);
-    s.dimx = static_cast<uint32_t>(batch.state.dimx);
+    s.dimx = batch.state.dimx;
     s.ctxt = pr.ctxt ? 1u : 0u;
     return s;
 }
@@ -429,17 +431,21 @@ void GSDx11Backend::Submit(const GSPrimitiveBatch &batch)
     pending_.push_back(PendingBatch{batch, bm, box});
 
     auto estimateColorPages = [&](const GSDx11Bbox &b) {
+        // round6 R6-1：frame.fbp 为页单位，estimate 第一参数按块单位（256B/块）解释，先 <<5 换算。
+        const uint32_t fbpBlocks = batch.state.context.frame.fbp << 5u;
         if (config_.preciseDirtyPages)
-            return EstimateTargetPagesPrecise(batch.state.context.frame.fbp, batch.state.context.frame.fbw,
+            return EstimateTargetPagesPrecise(fbpBlocks, batch.state.context.frame.fbw,
                                               batch.state.context.frame.psm, b);
-        return EstimateTargetPagesFast(batch.state.context.frame.fbp, batch.state.context.frame.fbw,
+        return EstimateTargetPagesFast(fbpBlocks, batch.state.context.frame.fbw,
                                         batch.state.context.frame.psm, b);
     };
     auto estimateZPages = [&](const GSDx11Bbox &b) {
+        // round6 R6-1：zbuf.zbp 为页单位，同样 <<5 转块单位再入 estimate。
+        const uint32_t zbpBlocks = batch.state.context.zbuf.zbp << 5u;
         if (config_.preciseDirtyPages)
-            return EstimateTargetPagesPrecise(batch.state.context.zbuf.zbp, batch.state.context.frame.fbw,
+            return EstimateTargetPagesPrecise(zbpBlocks, batch.state.context.frame.fbw,
                                               batch.state.context.zbuf.psm, b);
-        return EstimateTargetPagesFast(batch.state.context.zbuf.zbp, batch.state.context.frame.fbw,
+        return EstimateTargetPagesFast(zbpBlocks, batch.state.context.frame.fbw,
                                         batch.state.context.zbuf.psm, b);
     };
     batchColorPages_.orWith(estimateColorPages(box));

@@ -92,8 +92,11 @@ inline GSDx11PageSet EstimateTargetPagesFast(uint32_t baseBlocks, uint32_t fbw, 
     if (!box.valid || fbw == 0u) return out;
     const uint32_t pageW = FastPageWidth(psm);
     const uint32_t pageH = FastPageHeight(psm);
-    const uint32_t stridePages = std::max<uint32_t>(1u, (fbw * 64u) / pageW);
+    // round6 R6-5：stridePages 向上取整，避免 T8/T4 奇数 fbw 向下取整少算 1 页。
+    const uint32_t stridePages = std::max<uint32_t>(1u, (fbw * 64u + pageW - 1u) / pageW);
     const uint32_t basePage = (baseBlocks >> 5u) & (kGSDx11PageCount - 1u);
+    // round6 R6-5：baseBlocks 非 32 块对齐时，页内块偏移可能向 basePage+1 进位，额外置位相邻页防漏标。
+    const bool baseMisaligned = (baseBlocks & 31u) != 0u;
 
     const int32_t col0 = std::max(0, box.minX) / static_cast<int32_t>(pageW);
     const int32_t col1 = std::max(0, box.maxX) / static_cast<int32_t>(pageW);
@@ -107,13 +110,21 @@ inline GSDx11PageSet EstimateTargetPagesFast(uint32_t baseBlocks, uint32_t fbw, 
                                    static_cast<uint32_t>(tc)) &
                                   (kGSDx11PageCount - 1u);
             out.set(page);
+            if (baseMisaligned)
+            {
+                out.set((page + 1u) & (kGSDx11PageCount - 1u));
+            }
         }
     }
-    // 附加行线性上界，兜底瓦片 stride 口径与个别 PSM 布局不一致的情形（宁可多标不漏标）。
-    const uint32_t bpp = PagesEstimateBpp(psm);
-    const uint32_t strideBytes = fbw * 64u * bpp;
-    const uint32_t startByte = baseBlocks * 256u + static_cast<uint32_t>(std::max(0, box.minY)) * strideBytes;
-    const uint32_t rows = static_cast<uint32_t>(std::max(0, box.maxY) - std::max(0, box.minY) + 1);
-    out.orWith(GSDx11PageSet::pagesForRect(startByte, rows * strideBytes));
+    // round6 R6-8：行线性兜底仅在标准 PSM 寻址表缺失（TargetPixelOffset==nullptr）时启用；
+    // 标准 RT/Z 格式走瓦片网格即可严格 ⊇ Precise，避免整行宽线性区间造成近 1 倍过标。
+    if (GSMem::TargetPixelOffset(psm) == nullptr)
+    {
+        const uint32_t bpp = PagesEstimateBpp(psm);
+        const uint32_t strideBytes = fbw * 64u * bpp;
+        const uint32_t startByte = baseBlocks * 256u + static_cast<uint32_t>(std::max(0, box.minY)) * strideBytes;
+        const uint32_t rows = static_cast<uint32_t>(std::max(0, box.maxY) - std::max(0, box.minY) + 1);
+        out.orWith(GSDx11PageSet::pagesForRect(startByte, rows * strideBytes));
+    }
     return out;
 }

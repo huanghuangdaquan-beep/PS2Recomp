@@ -1300,10 +1300,11 @@ uint32_t GSGlHwBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint3
 
     if (!IsFallbackOnlyLocked())
     {
-        // round3 Q1：ComputeGsPagesForRect 第一参数为块单位，与 EvaluateGlBatch/Present/Clear 的 fbp*32u 同口径；
-        // 漏乘 32u 会在 fbp!=0 时错算 32 倍、漏拉 GPU 脏页（fbp==0 时被掩盖）。
+        // round6 R6-1：ReadVram/WriteVram 的 base 契约与 CPU 一致 = GSMem 块单位（256B/块），
+        // 直传 ComputeGsPagesForRect（其第一参数即 block 基址，basePage=base>>5）；不再 ×32u。
+        // fbp/zbp 属页单位，进入本函数前已由调用侧按帧缓冲寄存器换算。
         const GSGlPageSet pixelPage = ComputeGsPagesForRect(
-            base * 32u, std::max(1u, bw), static_cast<uint8_t>(psm), x, y, x + 1u, y + 1u);
+            base, std::max(1u, bw), static_cast<uint8_t>(psm), x, y, x + 1u, y + 1u);
 
         if (pending_->active && pending_->touchedPages.Intersects(pixelPage))
         {
@@ -1340,9 +1341,10 @@ void GSGlHwBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t
         return;
     }
 
-    // round3 Q1：base 为页号/块寄存器单位，统一换算为块单位（base * 32u），与其余路径同口径
+    // round6 R6-1：base 为 GSMem 块单位（与 CPU WriteVramUnlocked 直传一致），直传页集计算；
+    // 不再 ×32u（fbp/zbp 页单位换算只在帧缓冲/深度寄存器进页集路径做）。
     const GSGlPageSet pixelPage = ComputeGsPagesForRect(
-        base * 32u, std::max(1u, bw), static_cast<uint8_t>(psm), x, y, x + 1u, y + 1u);
+        base, std::max(1u, bw), static_cast<uint8_t>(psm), x, y, x + 1u, y + 1u);
 
     if (pending_->active && pending_->touchedPages.Intersects(pixelPage))
     {
