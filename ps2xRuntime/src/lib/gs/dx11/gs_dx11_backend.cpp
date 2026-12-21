@@ -9,6 +9,7 @@
 #include "gs_dx11_shaders.h"
 #include "gs_dx11_vram.h"
 #include "runtime/gs/dx11/gs_dx11_regs.h"
+#include "runtime/gs/dx11/gs_dx11_pages_estimate.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/ps2_memory.h"
@@ -52,45 +53,7 @@ struct alignas(16) GsDrawCbCpu
 static_assert(sizeof(GsDrawCbCpu) == 416u, "GsDrawCbCpu must match HLSL GsDrawCB (16B aligned)");
 static_assert(sizeof(GsDrawCbCpu) % 16u == 0u, "GsDrawCbCpu cbuffer size must be 16B aligned");
 
-GSDx11PageSet EstimateTargetPages(uint32_t baseBlocks, uint32_t fbw, uint8_t psm, const GSDx11Bbox &box) noexcept
-{
-    if (!box.valid || fbw == 0u) return {};
-    const uint32_t bpp = (psm == GS_PSM_CT16 || psm == GS_PSM_CT16S || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S) ? 2u : 4u;
-    const uint32_t strideBytes = fbw * 64u * bpp;
-    const uint32_t startByte = baseBlocks * 256u + static_cast<uint32_t>(box.minY) * strideBytes;
-    const uint32_t rows = static_cast<uint32_t>(box.maxY - box.minY + 1);
-    return GSDx11PageSet::pagesForRect(startByte, rows * strideBytes);
-}
-
-// R2-2 / round2-fix P1-6：按 PS2 块 swizzle 地址逐像素求页交集。复用 GSMem::TargetPixelOffset
-// 与 GSCpuBackend 同一套页表；未支持 PSM 兜底线性占位（保守上界，宁可多标不漏标）。
-GSDx11PageSet EstimateTargetPagesPrecise(uint32_t baseBlocks, uint32_t fbw, uint8_t psm, const GSDx11Bbox &box) noexcept
-{
-    GSDx11PageSet out{};
-    if (!box.valid || fbw == 0u) return out;
-    const GSMem::PixelOffsetFn offset = GSMem::TargetPixelOffset(psm);
-    const uint32_t bpp = (psm == GS_PSM_CT16 || psm == GS_PSM_CT16S || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S) ? 2u : 4u;
-    for (int32_t y = box.minY; y <= box.maxY; ++y)
-    {
-        if (y < 0) continue;
-        for (int32_t x = box.minX; x <= box.maxX; ++x)
-        {
-            if (x < 0) continue;
-            uint32_t byteOff;
-            if (offset != nullptr)
-            {
-                byteOff = offset(baseBlocks, fbw, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
-            }
-            else
-            {
-                byteOff = baseBlocks * 256u + static_cast<uint32_t>(y) * fbw * 64u * bpp +
-                          static_cast<uint32_t>(x) * bpp;
-            }
-            out.set(GSDx11PageSet::pageOfOffset(byteOff));
-        }
-    }
-    return out;
-}
+// 脏页估计两套实现见 gs_dx11_pages_estimate.h（Precise 逐像素 swizzle；Fast 页步长保守上界）。
 
 // P1-5：由 display1/2 与 dispfb1/2 计算显示矩形覆盖的 VRAM 页集（swizzle 地址口径）。
 GSDx11PageSet ComputeDisplayPages(const GSRegisters *regs) noexcept
@@ -148,6 +111,12 @@ struct DrawStateSig
     uint8_t ztst = 0, zmask = 0, ate = 0, atst = 0, afail = 0;
     // 测试/状态族：date/pabe/fba/dthe/fge/aa1/scanmsk
     uint8_t date = 0, pabe = 0, fba = 0, dthe = 0, fge = 0, aa1 = 0, scanmsk = 0;
+    // round3 B4：补齐此前漏入键的字段（与 CB 打包字段表共用同一真值，避免漂移）
+    uint8_t aref = 0, datm = 0, aem = 0, colclamp = 0;
+    uint16_t xyOffX = 0, xyOffY = 0;
+    uint32_t tex1Pack = 0; // lcm|mxl<<1|mmag<<4|mtba<<5|l<<6|k<<8（k 为有符号 12 位打包）
+    uint32_t fogPack = 0;  // fogR|fogG<<8|fogB<<16
+    uint32_t dimx = 0, ctxt = 0;
     bool operator==(const DrawStateSig &o) const noexcept
     {
         return fbp == o.fbp && fbw == o.fbw && psm == o.psm && fbmsk == o.fbmsk && zbp == o.zbp && zpsm == o.zpsm &&
@@ -160,7 +129,10 @@ struct DrawStateSig
                scX0 == o.scX0 && scY0 == o.scY0 && scX1 == o.scX1 && scY1 == o.scY1 &&
                ztst == o.ztst && zmask == o.zmask && ate == o.ate && atst == o.atst && afail == o.afail &&
                date == o.date && pabe == o.pabe && fba == o.fba && dthe == o.dthe && fge == o.fge &&
-               aa1 == o.aa1 && scanmsk == o.scanmsk;
+               aa1 == o.aa1 && scanmsk == o.scanmsk &&
+               aref == o.aref && datm == o.datm && aem == o.aem && colclamp == o.colclamp &&
+               xyOffX == o.xyOffX && xyOffY == o.xyOffY && tex1Pack == o.tex1Pack &&
+               fogPack == o.fogPack && dimx == o.dimx && ctxt == o.ctxt;
     }
 };
 
@@ -201,6 +173,24 @@ DrawStateSig MakeDrawStateSig(const GSPrimitiveBatch &batch) noexcept
     s.fge = pr.fge ? 1u : 0u;
     s.aa1 = pr.aa1 ? 1u : 0u;
     s.scanmsk = DecodeScanmskReg(batch.state.scanmsk);
+    // round3 B4：补齐漏键字段
+    s.aref = test.aref;
+    s.datm = test.datm ? 1u : 0u;
+    s.aem = batch.state.texa.aem ? 1u : 0u;
+    s.colclamp = DecodeColclampReg(batch.state.colclamp) ? 1u : 0u;
+    s.xyOffX = gs.xyoffset.ofx;
+    s.xyOffY = gs.xyoffset.ofy;
+    s.tex1Pack = static_cast<uint32_t>(t1.lcm ? 1u : 0u) |
+                  (static_cast<uint32_t>(t1.mxl) << 1u) |
+                  (static_cast<uint32_t>(t1.mmag ? 1u : 0u) << 4u) |
+                  (static_cast<uint32_t>(t1.mtba ? 1u : 0u) << 5u) |
+                  (static_cast<uint32_t>(t1.l) << 6u) |
+                  (static_cast<uint32_t>(static_cast<uint16_t>(t1.k)) << 8u);
+    s.fogPack = static_cast<uint32_t>(batch.state.fogR) |
+                (static_cast<uint32_t>(batch.state.fogG) << 8u) |
+                (static_cast<uint32_t>(batch.state.fogB) << 16u);
+    s.dimx = static_cast<uint32_t>(batch.state.dimx);
+    s.ctxt = pr.ctxt ? 1u : 0u;
     return s;
 }
 
@@ -442,15 +432,15 @@ void GSDx11Backend::Submit(const GSPrimitiveBatch &batch)
         if (config_.preciseDirtyPages)
             return EstimateTargetPagesPrecise(batch.state.context.frame.fbp, batch.state.context.frame.fbw,
                                               batch.state.context.frame.psm, b);
-        return EstimateTargetPages(batch.state.context.frame.fbp, batch.state.context.frame.fbw,
-                                   batch.state.context.frame.psm, b);
+        return EstimateTargetPagesFast(batch.state.context.frame.fbp, batch.state.context.frame.fbw,
+                                        batch.state.context.frame.psm, b);
     };
     auto estimateZPages = [&](const GSDx11Bbox &b) {
         if (config_.preciseDirtyPages)
             return EstimateTargetPagesPrecise(batch.state.context.zbuf.zbp, batch.state.context.frame.fbw,
                                               batch.state.context.zbuf.psm, b);
-        return EstimateTargetPages(batch.state.context.zbuf.zbp, batch.state.context.frame.fbw,
-                                   batch.state.context.zbuf.psm, b);
+        return EstimateTargetPagesFast(batch.state.context.zbuf.zbp, batch.state.context.frame.fbw,
+                                        batch.state.context.zbuf.psm, b);
     };
     batchColorPages_.orWith(estimateColorPages(box));
     // v2/A5：放行图元 zmask=1，深度页随 zmask 跟踪（只读 Z 测试已在 eval 门拒回 CPU）

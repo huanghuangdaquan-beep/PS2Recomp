@@ -8,6 +8,8 @@
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_log.h"
+#include "gs_cpu_dirty_present.h"
+#include "gs_cpu_opt_helpers.h"
 #include <atomic>
 #include <algorithm>
 #include <chrono>
@@ -1870,6 +1872,9 @@ void GSCpuBackend::InitializeNow(uint8_t *vram, uint32_t vramSize)
     ClearPendingUnlocked();
     m_vram = vram;
     m_vramSize = vramSize;
+    // round3 C2：CPUID 探测 AVX2（PS2X_CPU_AVX2=0 强制关；不使用 -march=native）。
+    const bool reqAvx2 = ps2x::gs::cpu::ParseCpuOptBoolEnvOnce("PS2X_CPU_AVX2", true);
+    m_cpuAvx2 = reqAvx2 && ps2x::gs::cpu::ProbeCpuAvx2Support();
     ResetUnlocked();
 }
 
@@ -1893,6 +1898,11 @@ void GSCpuBackend::ResetUnlocked()
     m_localToHostBuffer.clear();
     m_localToHostReadPos = 0u;
     m_uploadCarryBytes = 0u;
+    // round3 C1：重置脏行簿记（行级复用解码路径尚未切换，先保持旧整帧行为）。
+    if (!m_dirtyPresent)
+        m_dirtyPresent = std::make_unique<ps2x::gs::cpu::GSCpuDirtyPresentCache>();
+    m_dirtyPresent->ConfigureFromEnv();
+    m_dirtyPresent->InvalidateAll();
 }
 
 void GSCpuBackend::SubmitNow(const GSPrimitiveBatch &batch)
@@ -1905,6 +1915,26 @@ void GSCpuBackend::SubmitNow(const GSPrimitiveBatch &batch)
         gsStats().prims[batch.state.prim.type & 7u].fetch_add(1u, std::memory_order_relaxed);
         if (batch.state.prim.tme)
             gsStats().texturedPrims.fetch_add(1u, std::memory_order_relaxed);
+    }
+    // round3 C1：记录本图元触及的行（脏行缓存；行级复用解码路径尚未切换）。
+    if (m_dirtyPresent)
+    {
+        int32_t yMin = std::numeric_limits<int32_t>::max();
+        int32_t yMax = std::numeric_limits<int32_t>::min();
+        for (uint32_t vi = 0u; vi < batch.vertexCount; ++vi)
+        {
+            const int32_t y = static_cast<int32_t>(batch.vertices[vi].y);
+            yMin = std::min(yMin, y);
+            yMax = std::max(yMax, y);
+        }
+        if (yMin <= yMax)
+        {
+            m_dirtyPresent->MarkFrameRowsDirty(batch.state.context.frame.fbp,
+                                               batch.state.context.frame.fbw,
+                                               batch.state.context.frame.psm,
+                                               static_cast<uint32_t>(std::max(0, yMin)),
+                                               static_cast<uint32_t>(std::max(0, yMax)));
+        }
     }
     if (RasterParticipants() > 1u)
         QueuePrimitive(batch);
@@ -2077,6 +2107,8 @@ void GSCpuBackend::WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, u
         spanHasPage(pageSpan(base, bw, psm, x, y, x, y), livePage / GSMem::TexturePageCache::kPageSize))
         m_texturePageCache.Snapshot(m_vram);
     m_writeVramFuncs[psm & 0x3Fu](m_vram, base, bw, x, y, value);
+    if (m_dirtyPresent)
+        m_dirtyPresent->MarkSinglePixelDirty(psm, base, bw, x, y);
 }
 
 void GSCpuBackend::SnapshotVramNow(std::vector<uint8_t> &out) const
@@ -4076,6 +4108,10 @@ bool GSCpuBackend::ClearFramebufferNow(const GSContext &context, uint32_t rgba)
     if (context.frame.psm != GS_PSM_CT32 && context.frame.psm != GS_PSM_CT24 && context.frame.psm != GS_PSM_CT16 &&
         context.frame.psm != GS_PSM_CT16S)
         return false;
+    // round3 C1：记录清屏触及的行（脏行缓存；行级复用解码路径尚未切换）。
+    if (m_dirtyPresent)
+        m_dirtyPresent->MarkFrameRowsDirty(context.frame.fbp, context.frame.fbw,
+                                           context.frame.psm, y0, y1);
     // WriteVramUnlocked snapshots the texture cache's live page before the first write to it. A row writes
     // exactly the pages of its span and the live page keeps its bytes until then, so checking every row up
     // front is the same, and leaves the rows free to be written directly and in parallel.

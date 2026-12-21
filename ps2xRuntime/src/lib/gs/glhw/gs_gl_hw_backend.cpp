@@ -800,8 +800,9 @@ void GSGlHwBackend::FlushPendingLocked() const
     GSGlBatchUniformParams u{};
     u.rtWidth = static_cast<float>(rt->width);
     u.rtHeight = static_cast<float>(rt->height);
-    u.xyOffsetX = 0.0f;
-    u.xyOffsetY = 0.0f;
+    // A2：xyoffset 12.4 定点 -> 像素（/16），由 VS 对顶点做减号扣减；与 CPU 后端同口径。
+    u.xyOffsetX = static_cast<float>(k.xyOffX) * (1.0f / 16.0f);
+    u.xyOffsetY = static_cast<float>(k.xyOffY) * (1.0f / 16.0f);
     u.fst = k.fst;
     u.tme = k.tme;
     u.texPathKind = static_cast<uint32_t>(resolvedTex.pathKind);

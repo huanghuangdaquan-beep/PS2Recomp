@@ -110,6 +110,8 @@ struct GSGlBatchKey
     uint16_t scissorY0 = 0u;
     uint16_t scissorX1 = 0u;
     uint16_t scissorY1 = 0u;
+    uint16_t xyOffX = 0u; // XYOFFSET (12.4 定点，存原始位域；变换层按 /16 扣减)
+    uint16_t xyOffY = 0u;
     uint64_t fba = 0u;
     uint64_t scanmsk = 0u;
 

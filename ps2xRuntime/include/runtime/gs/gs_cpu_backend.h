@@ -4,6 +4,7 @@
 #include "runtime/gs/gs_texture_page_cache.h"
 
 #include <array>
+#include <memory>
 #include <atomic>
 #include <bitset>
 #include <condition_variable>
@@ -16,6 +17,8 @@
 #include <vector>
 
 struct GSRegisters;
+
+namespace ps2x { namespace gs { namespace cpu { struct GSCpuDirtyPresentCache; } } }
 
 class GSCpuBackend final : public GSRasterBackend
 {
@@ -415,4 +418,9 @@ private:
         std::function<void(uint32_t)> job;
     };
     InFlight m_inflight;
+
+    // round3 C1：脏行簿记缓存（行级复用尚未在 Present 解码路径切换，当前仅记录脏行）。
+    std::unique_ptr<ps2x::gs::cpu::GSCpuDirtyPresentCache> m_dirtyPresent;
+    // round3 C2：CPUID 探测到 AVX2（PS2X_CPU_AVX2=0 可强制关；不使用 -march=native）。
+    bool m_cpuAvx2 = false;
 };

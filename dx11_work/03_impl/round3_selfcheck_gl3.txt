@@ -1,0 +1,5 @@
+[selfcheck3] STATUS: glhw active, GL version packed=430
+[selfcheck3] solid CT32@(120,120) RGBA=(0,0,0,0) raw=0x00000000 -> FAIL
+[selfcheck3] xyoffset landed@(120,120) RGBA=(0,0,0,0) raw-raw@(180,180) RGBA=(0,0,0,0) -> FAIL
+[selfcheck3] textured T8@(120,120) RGBA=(0,0,0,0) [best-effort, CLUT unverified]
+[gs:prim] idx=0 type=3 tme=0 abe=1 fst=0 ctxt=0 fbp=0 fbw=1 psm=0x0 tex0=(tbp0=0 tbw=0 psm=0x0 tw=0 th=0 tcc=0 tfx=0 cbp=0 cpsm=0x0 csm=0 csa=0) texclut=(cbw=0 cou=0 cov=0) ofx=0 ofy=0 scissor=(0,0)-(255,255) test=0x20000 alpha=0x0 v0=(100,100) uv0=(0,0) stq0=(0,0,1) v1=(140,100) uv1=(0,0) stq1=(0,0,1) v2=(120,140) uv2=(0,0) stq2=(0,0,1) rgba0=(128,0,0,128) rgba1=(128,0,0,128) rgba2=(128,0,0,128)

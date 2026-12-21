@@ -219,6 +219,7 @@ bool GSGlBatchKey::operator==(const GSGlBatchKey &o) const noexcept
     return fbp == o.fbp && fbw == o.fbw && fpsm == o.fpsm && fbmsk == o.fbmsk &&
            scissorX0 == o.scissorX0 && scissorY0 == o.scissorY0 &&
            scissorX1 == o.scissorX1 && scissorY1 == o.scissorY1 &&
+           xyOffX == o.xyOffX && xyOffY == o.xyOffY &&
            fba == o.fba && scanmsk == o.scanmsk &&
            zbp == o.zbp && zpsm == o.zpsm && zte == o.zte && ztst == o.ztst && zmask == o.zmask &&
            ate == o.ate && atst == o.atst && aref == o.aref && afail == o.afail &&
@@ -309,12 +310,10 @@ GSGlEvalResult EvaluateGlBatch(const GSPrimitiveBatch &batch,
         res.rejectReason = GSGlRejectReason::InvalidVertexCount;
         return res;
     }
-    // agx round5 复核（P0-1）：xyoffset 变换层扣减未实现前，非零 xyoffset 回退 CPU。
-    if (ctx.xyoffset.ofx != 0u || ctx.xyoffset.ofy != 0u)
-    {
-        res.rejectReason = GSGlRejectReason::UnsupportedPrimType;
-        return res;
-    }
+    // round3 A2：xyoffset 在变换层扣减（减号，12.4 定点 -> 像素 = 原始位域/16），
+    // 与 GSCpuBackend::DrawTriangle 同一口径；不再因非零 xyoffset 一律回退 CPU。
+    const float ofxPx = static_cast<float>(ctx.xyoffset.ofx >> 4);
+    const float ofyPx = static_cast<float>(ctx.xyoffset.ofy >> 4);
 
     // 2) 帧缓冲格式与 fbmsk 校验
     if (ctx.frame.psm != GS_PSM_CT32 && ctx.frame.psm != GS_PSM_CT24)
@@ -398,16 +397,17 @@ GSGlEvalResult EvaluateGlBatch(const GSPrimitiveBatch &batch,
 
     // 7) 计算屏幕 bbox 并按 GSScissorReg 掩码精确裁剪/剔除
     const uint32_t vCount = isSprite ? 2u : 3u;
-    float minX = batch.vertices[0].x;
-    float maxX = batch.vertices[0].x;
-    float minY = batch.vertices[0].y;
-    float maxY = batch.vertices[0].y;
+    // A2：bbox 在 xyoffset 扣减后的屏幕坐标系中计算（与 CPU 后端一致），再按 scissor 掩码。
+    float minX = batch.vertices[0].x - ofxPx;
+    float maxX = batch.vertices[0].x - ofxPx;
+    float minY = batch.vertices[0].y - ofyPx;
+    float maxY = batch.vertices[0].y - ofyPx;
     for (uint32_t i = 1u; i < vCount; ++i)
     {
-        minX = std::min(minX, batch.vertices[i].x);
-        maxX = std::max(maxX, batch.vertices[i].x);
-        minY = std::min(minY, batch.vertices[i].y);
-        maxY = std::max(maxY, batch.vertices[i].y);
+        minX = std::min(minX, batch.vertices[i].x - ofxPx);
+        maxX = std::max(maxX, batch.vertices[i].x - ofxPx);
+        minY = std::min(minY, batch.vertices[i].y - ofyPx);
+        maxY = std::max(maxY, batch.vertices[i].y - ofyPx);
     }
 
     const int32_t scX0 = static_cast<int32_t>(ctx.scissor.x0);
@@ -449,6 +449,8 @@ GSGlEvalResult EvaluateGlBatch(const GSPrimitiveBatch &batch,
     k.scissorY0 = ctx.scissor.y0;
     k.scissorX1 = ctx.scissor.x1;
     k.scissorY1 = ctx.scissor.y1;
+    k.xyOffX = ctx.xyoffset.ofx;
+    k.xyOffY = ctx.xyoffset.ofy;
     k.fba = ctx.fba;
     k.scanmsk = st.scanmsk;
 

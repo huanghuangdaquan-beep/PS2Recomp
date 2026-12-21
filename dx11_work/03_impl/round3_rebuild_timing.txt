@@ -1,0 +1,11 @@
+# round3 增量重编计时（i3-4170 / 2C4T / MSVC 14.44 / Release / /m:4）
+# 四配置均为保留式 configure+build（复用 baseline_build，未清 CMakeCache/_deps）。
+# NOOP   = 当前缓存配置无改动增量（含 configure）；TOUCH = 触碰 gs_cpu_backend.cpp 后增量重编+重链接。
+# PCH 头改动本轮未实测；沿用 round2 口径：改 PCH 头约 263.86s（runner 目标 PCH，GS 后端头不在 PCH 内）。
+# sccache 未安装（where.exe sccache 无结果）；Unity build ON batch32；PCH ON；工程未显式 /MP。
+CONFIG=C(ON/ON) EXIT=0 ELAPSED_SEC=318.36
+CONFIG=A(ON/OFF) EXIT=0 ELAPSED_SEC=317.51
+CONFIG=B(OFF/ON) EXIT=0 ELAPSED_SEC=359.98
+CONFIG=D(OFF/OFF) EXIT=0 ELAPSED_SEC=338.65
+CONFIG=NOOP EXIT=0 ELAPSED_SEC=8.79
+CONFIG=TOUCH EXIT=0 ELAPSED_SEC=22.62
