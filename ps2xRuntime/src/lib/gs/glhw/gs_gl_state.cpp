@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 namespace
 {
@@ -292,20 +294,45 @@ GSGlEvalResult EvaluateGlBatch(const GSPrimitiveBatch &batch,
     GSGlEvalResult res{};
     const GSDrawState &st = batch.state;
     const GSContext &ctx = st.context;
-    // 准入收窄后仅 TRIANGLE 3 顶点可达；sprite/strip/fan 分支保留为不可达兜底，
-    // 此处恢复变量声明以兼容既有展开/bbox 代码路径。
     const bool isSprite = (st.prim.type == GS_PRIM_SPRITE);
 
+    // round4 拓扑展开（PS2X_GL_TOPO_EXPAND=0 可回退到只放行 TRIANGLE）：
+    // strip/fan/SPRITE 在准入侧展开为 GL_TRIANGLES 顶点流；展开后顶点数受 expandedVerts[6] 上限约束，
+    // 超出即保序回退 CPU。GL 侧 cull 已禁用（SetCullDisabled），绕序不影响可见性。
+    static const bool topoExpand = []() noexcept
+    {
+        const char *raw = std::getenv("PS2X_GL_TOPO_EXPAND");
+        if (raw != nullptr && (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0))
+            return false;
+        return true;
+    }();
+
     // 1) 图元类型与顶点数校验
-    // agx round5 复核（P0-1）：strip/fan/sprite 的几何展开与桥接尚未逐真机验证，
-    // 在展开确认前准入只放行单一 TRIANGLE 3 顶点；其余图元一律保序回退 CPU。
     const bool isTri = (st.prim.type == GS_PRIM_TRIANGLE);
-    if (!isTri)
+    const bool isStrip = (st.prim.type == GS_PRIM_TRISTRIP);
+    const bool isFan = (st.prim.type == GS_PRIM_TRIFAN);
+    if (!isTri && !(topoExpand && (isStrip || isFan || isSprite)))
     {
         res.rejectReason = GSGlRejectReason::UnsupportedPrimType;
         return res;
     }
-    if (batch.vertexCount != 3u)
+    if (isSprite)
+    {
+        if (batch.vertexCount != 2u)
+        {
+            res.rejectReason = GSGlRejectReason::InvalidVertexCount;
+            return res;
+        }
+    }
+    else if (isStrip || isFan)
+    {
+        if (batch.vertexCount < 3u || batch.vertexCount > 4u)
+        {
+            res.rejectReason = GSGlRejectReason::InvalidVertexCount;
+            return res;
+        }
+    }
+    else if (batch.vertexCount != 3u)
     {
         res.rejectReason = GSGlRejectReason::InvalidVertexCount;
         return res;
@@ -391,7 +418,7 @@ GSGlEvalResult EvaluateGlBatch(const GSPrimitiveBatch &batch,
     }
 
     // 7) 计算屏幕 bbox 并按 GSScissorReg 掩码精确裁剪/剔除
-    const uint32_t vCount = isSprite ? 2u : 3u;
+    const uint32_t vCount = batch.vertexCount;
     // A2：bbox 在 xyoffset 扣减后的屏幕坐标系中计算（与 CPU 后端一致），再按 scissor 掩码。
     float minX = batch.vertices[0].x - ofxPx;
     float maxX = batch.vertices[0].x - ofxPx;
@@ -506,7 +533,8 @@ GSGlEvalResult EvaluateGlBatch(const GSPrimitiveBatch &batch,
         k.texCacheEpoch = texCacheEpoch;
     }
 
-    // 9) 展开为三角形顶点（Sprite 2 顶点 -> 2 三角形 6 顶点；三角形 -> 3 顶点）
+    // 9) 展开为三角形顶点（SPRITE 2 顶点 -> 2 三角形 6 顶点；STRIP/FAN 3-4 顶点 -> 1-2 三角形；三角形 -> 3 顶点）
+    uint32_t expIdx = 0u;
     if (isSprite)
     {
         const GSVertex &v0 = batch.vertices[0];
@@ -526,22 +554,49 @@ GSGlEvalResult EvaluateGlBatch(const GSPrimitiveBatch &batch,
         bl.y = br.y;
         bl.t = br.t;
 
-        res.expandedVerts[0] = tl;
-        res.expandedVerts[1] = tr;
-        res.expandedVerts[2] = br;
-        res.expandedVerts[3] = tl;
-        res.expandedVerts[4] = br;
-        res.expandedVerts[5] = bl;
-        res.expandedVertCount = 6u;
+        res.expandedVerts[expIdx++] = tl;
+        res.expandedVerts[expIdx++] = tr;
+        res.expandedVerts[expIdx++] = br;
+        res.expandedVerts[expIdx++] = tl;
+        res.expandedVerts[expIdx++] = br;
+        res.expandedVerts[expIdx++] = bl;
+    }
+    else if (isStrip)
+    {
+        // 交替绕序：(0,1,2)；第二片 (2,1,3)。cull 已禁用，绕序仅作几何衔接。
+        const GSVertex &prov = batch.vertices[batch.vertexCount - 1u];
+        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[0], st, prov);
+        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[1], st, prov);
+        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[2], st, prov);
+        if (batch.vertexCount == 4u)
+        {
+            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[2], st, prov);
+            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[1], st, prov);
+            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[3], st, prov);
+        }
+    }
+    else if (isFan)
+    {
+        // 以 v0 为心：(0,1,2)；第二片 (0,2,3)。
+        const GSVertex &prov = batch.vertices[batch.vertexCount - 1u];
+        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[0], st, prov);
+        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[1], st, prov);
+        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[2], st, prov);
+        if (batch.vertexCount == 4u)
+        {
+            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[0], st, prov);
+            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[2], st, prov);
+            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[3], st, prov);
+        }
     }
     else
     {
         const GSVertex &prov = batch.vertices[2];
-        res.expandedVerts[0] = BuildVertex(batch.vertices[0], st, prov);
-        res.expandedVerts[1] = BuildVertex(batch.vertices[1], st, prov);
-        res.expandedVerts[2] = BuildVertex(batch.vertices[2], st, prov);
-        res.expandedVertCount = 3u;
+        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[0], st, prov);
+        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[1], st, prov);
+        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[2], st, prov);
     }
+    res.expandedVertCount = expIdx;
 
     res.accepted = true;
     res.rejectReason = GSGlRejectReason::None;

@@ -299,6 +299,71 @@ bool RunOffsetFbpCase(GSGlHwBackend &backend, std::vector<uint8_t> &vram)
     std::fflush(stdout);
     return okHost && okTri;
 }
+// round4 拓扑展开：基于纯色三角配置，覆盖图元类型/顶点数/顶点。
+GSPrimitiveBatch MakeTopoBatch(GSPrimType type, uint32_t count, const GSVertex *verts) noexcept
+{
+    GSPrimitiveBatch batch = MakeSolidTriangleBatch(0u, 0u, 0u);
+    batch.state.prim.type = type;
+    batch.vertexCount = count;
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        batch.vertices[i] = verts[i];
+    }
+    return batch;
+}
+
+// 拓扑用例通用：提交展开后的图元 -> Flush -> Present，校验重心像素三处一致。
+bool RunTopoCase(GSGlHwBackend &backend, std::vector<uint8_t> &vram,
+                 const char *tag, const GSPrimitiveBatch &batch)
+{
+    std::fill(vram.begin(), vram.end(), 0u);
+    backend.Reset();
+    backend.ResetDiagnostics();
+
+    const GSPresentationRequest req = MakePresentationRequest(kFrameFbp);
+    backend.Submit(batch);
+    backend.Flush();
+    const PresentationFrame frame = backend.Present(req);
+
+    const uint32_t presentPx = ReadFramePixelRgba(frame, kTriPx, kTriPy);
+    const uint32_t readVramPx = backend.ReadVram(GS_PSM_CT32, kFrameFbp, kFrameFbw, kTriPx, kTriPy);
+    const uint32_t gsMemPx = GSMem::ReadCT32(vram.data(), kFrameFbp, kFrameFbw, kTriPx, kTriPy);
+    PrintPixel(tag, kTriPx, kTriPy, presentPx);
+    PrintPixel("readvram", kTriPx, kTriPy, readVramPx);
+    PrintPixel("gsmem", kTriPx, kTriPy, gsMemPx);
+
+    const GSGlDiagnosticsSnapshot diag = backend.GetDiagnosticsSnapshot();
+    PrintDiagnostics(tag, diag);
+
+    const bool okAccepted = (diag.gpuAcceptedPrims >= 1u && diag.cpuFallbackPrims == 0u);
+    const bool okPx = CheckTriangleColor(presentPx) && CheckTriangleColor(readVramPx) && (readVramPx == gsMemPx);
+    std::printf("[selfcheck3] %s: accepted=%d pixel_match=%d -> %s\n", tag,
+                okAccepted ? 1 : 0, okPx ? 1 : 0, (okAccepted && okPx) ? "PASS" : "FAIL");
+    std::fflush(stdout);
+    return okAccepted && okPx;
+}
+
+// 用例 4：TRISTRIP 4 顶点 -> 2 三角形（round4 拓扑展开）。
+bool RunStripCase(GSGlHwBackend &backend, std::vector<uint8_t> &vram)
+{
+    GSVertex verts[4] = {
+        GSVertex{100.0f, 100.0f, 0.0, 255, 60, 60, 255, 1.0f, 0.0f, 0.0f, 0, 0, 0},
+        GSVertex{140.0f, 100.0f, 0.0, 255, 60, 60, 255, 1.0f, 0.0f, 0.0f, 0, 0, 0},
+        GSVertex{100.0f, 140.0f, 0.0, 255, 60, 60, 255, 1.0f, 0.0f, 0.0f, 0, 0, 0},
+        GSVertex{140.0f, 140.0f, 0.0, 255, 60, 60, 255, 1.0f, 0.0f, 0.0f, 0, 0, 0}};
+    return RunTopoCase(backend, vram, "CASE4(Strip-4v)",
+                       MakeTopoBatch(GS_PRIM_TRISTRIP, 4u, verts));
+}
+
+// 用例 5：SPRITE 2 顶点 -> 2 三角形 quad（round4 拓扑展开）。
+bool RunSpriteCase(GSGlHwBackend &backend, std::vector<uint8_t> &vram)
+{
+    GSVertex verts[2] = {
+        GSVertex{100.0f, 100.0f, 0.0, 255, 60, 60, 255, 1.0f, 0.0f, 0.0f, 0, 0, 0},
+        GSVertex{140.0f, 140.0f, 0.0, 255, 60, 60, 255, 1.0f, 0.0f, 0.0f, 0, 0, 0}};
+    return RunTopoCase(backend, vram, "CASE5(Sprite-2v)",
+                       MakeTopoBatch(GS_PRIM_SPRITE, 2u, verts));
+}
 } // namespace
 
 int main()
@@ -332,7 +397,9 @@ int main()
     const bool pass1 = RunPureGpuPboCase(backend, vram);
     const bool pass2 = RunMixedPullCase(backend, vram);
     const bool pass3 = RunOffsetFbpCase(backend, vram);
-    const bool allPass = pass1 && pass2 && pass3 && !backend.IsDeviceLost();
+    const bool pass4 = RunStripCase(backend, vram);
+    const bool pass5 = RunSpriteCase(backend, vram);
+    const bool allPass = pass1 && pass2 && pass3 && pass4 && pass5 && !backend.IsDeviceLost();
 
     std::printf("[selfcheck3] STATUS: %s\n", allPass ? "PASS" : "FAIL");
     std::fflush(stdout);
