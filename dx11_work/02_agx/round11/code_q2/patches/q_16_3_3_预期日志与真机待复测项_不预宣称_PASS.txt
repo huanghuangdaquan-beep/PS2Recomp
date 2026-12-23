@@ -1,0 +1,3 @@
+[GS-GL] probe MAX_DUAL_SOURCE_DRAW_BUFFERS(0x88FC)=1 dualSource=1
+  [selfcheck_b1_b8] B6_FlatStrip4: diff=0 -> PASS
+  [selfcheck_b1_b8] B5_B8_BlendAlpha: diff=0 dstAlpha=0x40 fixR=200 fallback=1 dualSrc=1 -> PASS

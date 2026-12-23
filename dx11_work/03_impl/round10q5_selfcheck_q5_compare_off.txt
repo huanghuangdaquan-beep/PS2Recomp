@@ -1,0 +1,10 @@
+[PASS] DepthTarget::RunSelfCheck
+[gs:prim] idx=0 type=3 tme=0 abe=0 fst=1 ctxt=0 fbp=32 fbw=4 psm=0x0 tex0=(tbp0=0 tbw=0 psm=0x0 tw=0 th=0 tcc=0 tfx=0 cbp=0 cpsm=0x0 csm=0 csa=0) texclut=(cbw=0 cou=0 cov=0) ofx=0 ofy=0 scissor=(0,0)-(255,255) test=0x30000 alpha=0x4000000068 v0=(10,10) uv0=(0,0) stq0=(0,1,0) v1=(120,20) uv1=(64,0) stq1=(0,1,1) v2=(20,120) uv2=(0,64) stq2=(1,1,0) rgba0=(220,60,40,128) rgba1=(40,200,80,128) rgba2=(50,90,230,128)
+[FAIL] A_Solid_ABE_MultiFBP         colorDiff=25699/65536 depthDiff=0/65536 accepted=3 fallback=0 cHash=aad5f5f9738742d1/37d02b1b5cf54ae3 zHash=cbf29ce484222325/cbf29ce484222325
+[FAIL] B_Textured_CT32              colorDiff=25/65536 depthDiff=0/65536 accepted=1 fallback=0 cHash=58c8c7e891c498e5/ec790cd205ee0de5 zHash=cbf29ce484222325/cbf29ce484222325
+[FAIL] C_Textured_CT16_TexaSwitch   colorDiff=215/65536 depthDiff=0/65536 accepted=2 fallback=0 cHash=66e0689a51917265/7c7de61c230fba65 zHash=cbf29ce484222325/cbf29ce484222325
+[FAIL] D_Indexed_T8_MultiClut       colorDiff=136/65536 depthDiff=0/65536 accepted=2 fallback=0 cHash=32c91e7eecf57731/7348041882e1ca1d zHash=cbf29ce484222325/cbf29ce484222325
+[FAIL] E_DepthWrite_Z24_Enabled     colorDiff=17792/65536 depthDiff=6487/65536 accepted=1 fallback=0 cHash=e03096b240bc373d/acfecdf383834157 zHash=30706dc568b2814c/454356350b512d20
+[FAIL] F1_DepthWrite_Z32_Enabled    colorDiff=17792/65536 depthDiff=17601/65536 accepted=1 fallback=0 cHash=e03096b240bc373d/acfecdf383834157 zHash=327e510b47d2c64c/a2a4b01ab3c33d05
+[PASS] F2_DepthWrite_Z32_DefaultOff colorDiff=0/65536 depthDiff=0/65536 accepted=0 fallback=1 cHash=e03096b240bc373d/e03096b240bc373d zHash=327e510b47d2c64c/327e510b47d2c64c
+Q5_COMPARE_OVERALL: FAIL

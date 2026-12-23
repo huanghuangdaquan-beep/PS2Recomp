@@ -1,0 +1,1 @@
+Select-String -Path "C:\Users\nb\Desktop\ps2recomp\dx11_work\ninja_build\build.ninja" -Pattern "sccache\.exe" | Select-Object -First 5

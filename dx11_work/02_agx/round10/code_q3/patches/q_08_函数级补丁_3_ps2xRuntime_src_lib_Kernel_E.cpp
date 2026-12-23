@@ -1,0 +1,1 @@
+m_runtime.fastDispatchTable().invalidateAll();

@@ -1,0 +1,1 @@
+[PASS] recomp_feedback_selfcheck: all 4 chains verified.

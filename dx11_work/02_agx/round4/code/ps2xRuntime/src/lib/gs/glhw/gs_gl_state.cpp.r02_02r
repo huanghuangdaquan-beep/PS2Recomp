@@ -1,0 +1,411 @@
+// 落点：ps2xRuntime/src/lib/gs/glhw/gs_gl_state.cpp 匿名 namespace 新增辅助 + 替换 EvaluateGlBatch / GSGlBatchQueue::Append
+namespace
+{
+inline bool IsDegenerateTri2D(const GSVertex &a, const GSVertex &b, const GSVertex &c) noexcept
+{
+    const float cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    return std::fabs(cross) <= 1.0e-6f;
+}
+
+inline uint32_t CountExpandedVertices(const GSPrimitiveBatch &batch) noexcept
+{
+    switch (batch.state.prim.type)
+    {
+    case GS_PRIM_TRIANGLE:
+        return (batch.vertexCount == 3u) ? 3u : 0u;
+    case GS_PRIM_TRIANGLESTRIP:
+    case GS_PRIM_TRIANGLEFAN:
+        return (batch.vertexCount >= 3u) ? ((batch.vertexCount - 2u) * 3u) : 0u;
+    case GS_PRIM_SPRITE:
+        return (batch.vertexCount >= 2u && (batch.vertexCount & 1u) == 0u)
+                   ? ((batch.vertexCount / 2u) * 6u)
+                   : 0u;
+    default:
+        return 0u;
+    }
+}
+} // namespace
+
+GSGlEvalResult EvaluateGlBatch(const GSPrimitiveBatch &batch,
+                               const GSGlConfig &config,
+                               uint8_t activeClutSlot,
+                               uint64_t clutEpoch,
+                               uint64_t texCacheEpoch) noexcept
+{
+    GSGlEvalResult res{};
+    const GSDrawState &st = batch.state;
+    const GSContext &ctx = st.context;
+    const uint8_t primType = st.prim.type;
+
+    // 1) 图元类型准入（默认 OFF 维持仅单一 TRIANGLE 3 顶点保守口径）
+    const bool isTri = (primType == GS_PRIM_TRIANGLE);
+    const bool isExpandedAllowed = config.enableExpandedPrims &&
+                                   (primType == GS_PRIM_TRIANGLESTRIP ||
+                                    primType == GS_PRIM_TRIANGLEFAN ||
+                                    primType == GS_PRIM_SPRITE);
+    if (!isTri && !isExpandedAllowed)
+    {
+        res.rejectReason = GSGlRejectReason::UnsupportedPrimType;
+        return res;
+    }
+    // SPRITE 在 FST=0 (STQ) 下保守回退 CPU
+    if (primType == GS_PRIM_SPRITE && !st.prim.fst)
+    {
+        res.rejectReason = GSGlRejectReason::UnsupportedPrimType;
+        return res;
+    }
+
+    const uint32_t worstCaseVerts = CountExpandedVertices(batch);
+    if (worstCaseVerts == 0u || worstCaseVerts > config.maxBatchVertices)
+    {
+        res.rejectReason = GSGlRejectReason::InvalidVertexCount;
+        return res;
+    }
+
+    if (ctx.xyoffset.ofx > 0xFFFFu || ctx.xyoffset.ofy > 0xFFFFu)
+    {
+        res.rejectReason = GSGlRejectReason::UnsupportedXyOffset;
+        return res;
+    }
+    const float ofxPx = config.xyOffsetTruncateInt
+                            ? static_cast<float>(ctx.xyoffset.ofx >> 4u)
+                            : (static_cast<float>(ctx.xyoffset.ofx) * (1.0f / 16.0f));
+    const float ofyPx = config.xyOffsetTruncateInt
+                            ? static_cast<float>(ctx.xyoffset.ofy >> 4u)
+                            : (static_cast<float>(ctx.xyoffset.ofy) * (1.0f / 16.0f));
+
+    // 2) 帧缓冲格式与 fbmsk 校验
+    if (ctx.frame.psm != GS_PSM_CT32 && ctx.frame.psm != GS_PSM_CT24)
+    {
+        res.rejectReason = GSGlRejectReason::UnsupportedFramePsm;
+        return res;
+    }
+    if (!MapFrameMaskToColorMask(ctx.frame.fbmsk, ctx.frame.psm, res.colorMaskBits))
+    {
+        res.rejectReason = GSGlRejectReason::UnsupportedFrameMask;
+        return res;
+    }
+
+    // 3) 特殊光栅特性保守检查
+    if (st.scanmsk != 0ull || st.dthe != 0ull || st.pabe || ctx.fba != 0ull || st.prim.aa1)
+    {
+        res.rejectReason = GSGlRejectReason::UnsupportedFogOrDitherOrScanmsk;
+        return res;
+    }
+
+    // 4) TEST 寄存器校验：ZMSK 极性以仓库 DX11 eval 为准（zmask==true 禁止深度写），
+    //    反深度归一化完成前禁放 GEQUAL(2) / GREATER(3)
+    const GSGlDecodedTest test = DecodeGsTestReg(ctx.test);
+    if (test.date)
+    {
+        res.rejectReason = GSGlRejectReason::UnsupportedDestAlphaTest;
+        return res;
+    }
+    if (test.ate && test.afail != 0u)
+    {
+        res.rejectReason = GSGlRejectReason::UnsupportedAlphaTest;
+        return res;
+    }
+    if (!config.enableDepthTest)
+    {
+        if (!ctx.zbuf.zmask || (test.zte && test.ztst != 1u))
+        {
+            res.rejectReason = GSGlRejectReason::UnsupportedDepthConfig;
+            return res;
+        }
+    }
+    else if (test.zte && test.ztst >= 2u)
+    {
+        res.rejectReason = GSGlRejectReason::UnsupportedDepthConfig;
+        return res;
+    }
+
+    // 5) Alpha 混合检查
+    const GSGlDecodedAlpha alpha = DecodeGsAlphaReg(ctx.alpha);
+    res.blend = MapGsAlphaBlend(st.prim.abe, alpha);
+    if (res.blend.kind == GSGlAlphaKind::Unsupported)
+    {
+        res.rejectReason = GSGlRejectReason::UnsupportedAlphaBlend;
+        return res;
+    }
+
+    // 6) 纹理配置检查
+    if (st.prim.tme)
+    {
+        const uint8_t psm = ctx.tex0.psm;
+        const bool psmOk = (psm == GS_PSM_CT32 || psm == GS_PSM_CT24 ||
+                            psm == GS_PSM_CT16 || psm == GS_PSM_CT16S ||
+                            psm == GS_PSM_T8 || psm == GS_PSM_T4 ||
+                            psm == GS_PSM_T8H || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH);
+        if (!psmOk)
+        {
+            res.rejectReason = GSGlRejectReason::UnsupportedTexturePsm;
+            return res;
+        }
+        const GSGlDecodedClamp clamp = DecodeGsClampReg(ctx.clamp);
+        if (clamp.wms > 1u || clamp.wmt > 1u)
+        {
+            res.rejectReason = GSGlRejectReason::UnsupportedTextureClampOrFilter;
+            return res;
+        }
+    }
+
+    // 7) 扣减 xyoffset 后计算 bbox 与 4096 边界安全检查
+    float minX = batch.vertices[0].x - ofxPx;
+    float maxX = minX;
+    float minY = batch.vertices[0].y - ofyPx;
+    float maxY = minY;
+    for (uint32_t i = 0u; i < batch.vertexCount; ++i)
+    {
+        const float px = batch.vertices[i].x - ofxPx;
+        const float py = batch.vertices[i].y - ofyPx;
+        if (!std::isfinite(px) || !std::isfinite(py) ||
+            std::fabs(px) > 4096.0f || std::fabs(py) > 4096.0f)
+        {
+            res.rejectReason = GSGlRejectReason::UnsupportedXyOffset;
+            return res;
+        }
+        minX = std::min(minX, px);
+        maxX = std::max(maxX, px);
+        minY = std::min(minY, py);
+        maxY = std::max(maxY, py);
+    }
+
+    if (ctx.scissor.x1 < ctx.scissor.x0 || ctx.scissor.y1 < ctx.scissor.y0)
+    {
+        res.rejectReason = GSGlRejectReason::CulledByScissor;
+        return res;
+    }
+
+    const int32_t scX0 = static_cast<int32_t>(ctx.scissor.x0);
+    const int32_t scY0 = static_cast<int32_t>(ctx.scissor.y0);
+    const int32_t scX1 = static_cast<int32_t>(ctx.scissor.x1) + 1;
+    const int32_t scY1 = static_cast<int32_t>(ctx.scissor.y1) + 1;
+
+    const int32_t bx0 = std::max(scX0, static_cast<int32_t>(std::floor(minX)));
+    const int32_t by0 = std::max(scY0, static_cast<int32_t>(std::floor(minY)));
+    const int32_t bx1 = std::min(scX1, static_cast<int32_t>(std::ceil(maxX)));
+    const int32_t by1 = std::min(scY1, static_cast<int32_t>(std::ceil(maxY)));
+
+    if (bx1 <= bx0 || by1 <= by0 || bx1 <= 0 || by1 <= 0)
+    {
+        res.rejectReason = GSGlRejectReason::CulledByScissor;
+        return res;
+    }
+
+    res.clippedBbox.x0 = static_cast<uint32_t>(std::max(0, bx0));
+    res.clippedBbox.y0 = static_cast<uint32_t>(std::max(0, by0));
+    res.clippedBbox.x1 = static_cast<uint32_t>(bx1);
+    res.clippedBbox.y1 = static_cast<uint32_t>(by1);
+
+    res.targetPages = ComputeGsPagesForRect(ctx.frame.fbp * 32u,
+                                            std::max(1u, ctx.frame.fbw),
+                                            ctx.frame.psm,
+                                            res.clippedBbox.x0,
+                                            res.clippedBbox.y0,
+                                            res.clippedBbox.x1,
+                                            res.clippedBbox.y1);
+
+    // 8) 填充完整状态键
+    GSGlBatchKey &k = res.key;
+    k.fbp = ctx.frame.fbp;
+    k.fbw = std::max(1u, ctx.frame.fbw);
+    k.fpsm = ctx.frame.psm;
+    k.fbmsk = ctx.frame.fbmsk;
+    k.scissorX0 = ctx.scissor.x0;
+    k.scissorY0 = ctx.scissor.y0;
+    k.scissorX1 = ctx.scissor.x1;
+    k.scissorY1 = ctx.scissor.y1;
+    k.xyOffX = ctx.xyoffset.ofx;
+    k.xyOffY = ctx.xyoffset.ofy;
+    k.fba = ctx.fba;
+    k.scanmsk = st.scanmsk;
+
+    k.zbp = ctx.zbuf.zbp;
+    k.zpsm = ctx.zbuf.psm;
+    k.zte = test.zte ? 1u : 0u;
+    k.ztst = test.ztst;
+    k.zmask = ctx.zbuf.zmask ? 1u : 0u;
+
+    k.ate = test.ate ? 1u : 0u;
+    k.atst = test.atst;
+    k.aref = test.aref;
+    k.afail = test.afail;
+    k.date = test.date ? 1u : 0u;
+    k.datm = test.datm ? 1u : 0u;
+    k.pabe = st.pabe ? 1u : 0u;
+
+    k.abe = st.prim.abe ? 1u : 0u;
+    k.alphaKind = res.blend.kind;
+    k.csel = alpha.a;
+    k.bsel = alpha.b;
+    k.asel = alpha.c;
+    k.dsel = alpha.d;
+    k.alphaFix = alpha.fix;
+    k.fge = st.prim.fge ? 1u : 0u;
+    k.fogR = st.fogR;
+    k.fogG = st.fogG;
+    k.fogB = st.fogB;
+    k.colclamp = st.colclamp;
+    k.dthe = st.dthe;
+    k.dimx = st.dimx;
+
+    k.iip = st.prim.iip ? 1u : 0u;
+    k.tme = st.prim.tme ? 1u : 0u;
+    k.fst = st.prim.fst ? 1u : 0u;
+    k.aa1 = st.prim.aa1 ? 1u : 0u;
+    k.linearFilter = st.linearFilter ? 1u : 0u;
+
+    if (st.prim.tme)
+    {
+        k.tbp0 = ctx.tex0.tbp0;
+        k.tbw = ctx.tex0.tbw;
+        k.tpsm = ctx.tex0.psm;
+        k.tw = ctx.tex0.tw;
+        k.th = ctx.tex0.th;
+        k.tcc = ctx.tex0.tcc;
+        k.tfx = ctx.tex0.tfx;
+        k.cbp = ctx.tex0.cbp;
+        k.cpsm = ctx.tex0.cpsm;
+        k.csm = ctx.tex0.csm;
+        k.csa = ctx.tex0.csa;
+        k.clamp = ctx.clamp;
+        k.ta0 = st.texa.ta0;
+        k.ta1 = st.texa.ta1;
+        k.aem = st.texa.aem ? 1u : 0u;
+        k.clutSlot = activeClutSlot;
+        k.clutEpoch = clutEpoch;
+        k.texCacheEpoch = texCacheEpoch;
+    }
+
+    // 9) 记录最坏展开顶点数供 CanAppend 容量检查；实际展开直写队列避免堆分配
+    res.expandedVertCount = worstCaseVerts;
+    res.accepted = true;
+    res.rejectReason = GSGlRejectReason::None;
+    return res;
+}
+
+void GSGlBatchQueue::Append(const GSPrimitiveBatch &batch, const GSGlEvalResult &eval)
+{
+    if (!active)
+    {
+        active = true;
+        key = eval.key;
+        blend = eval.blend;
+        colorMaskBits = eval.colorMaskBits;
+        batchBbox = eval.clippedBbox;
+        touchedPages = eval.targetPages;
+        primCount = 0u;
+    }
+    else
+    {
+        batchBbox.Expand(eval.clippedBbox);
+        touchedPages.UnionWith(eval.targetPages);
+    }
+
+    const GSDrawState &st = batch.state;
+    const uint8_t primType = st.prim.type;
+
+    if (primType == GS_PRIM_TRIANGLE)
+    {
+        const GSVertex &v0 = batch.vertices[0];
+        const GSVertex &v1 = batch.vertices[1];
+        const GSVertex &v2 = batch.vertices[2];
+        if (!IsDegenerateTri2D(v0, v1, v2))
+        {
+            vertices.push_back(BuildVertex(v0, st, v2));
+            vertices.push_back(BuildVertex(v1, st, v2));
+            vertices.push_back(BuildVertex(v2, st, v2));
+            ++primCount;
+        }
+        return;
+    }
+
+    if (primType == GS_PRIM_TRIANGLESTRIP)
+    {
+        for (uint32_t i = 0u; i + 2u < batch.vertexCount; ++i)
+        {
+            const bool odd = (i & 1u) != 0u;
+            const GSVertex &a = batch.vertices[odd ? (i + 1u) : i];
+            const GSVertex &b = batch.vertices[odd ? i : (i + 1u)];
+            const GSVertex &c = batch.vertices[i + 2u];
+            const GSVertex &prov = batch.vertices[i + 2u]; // Strip 末顶点为 provoking vertex
+            if (IsDegenerateTri2D(a, b, c))
+            {
+                continue;
+            }
+            vertices.push_back(BuildVertex(a, st, prov));
+            vertices.push_back(BuildVertex(b, st, prov));
+            vertices.push_back(BuildVertex(c, st, prov));
+            ++primCount;
+        }
+        return;
+    }
+
+    if (primType == GS_PRIM_TRIANGLEFAN)
+    {
+        const GSVertex &hub = batch.vertices[0];
+        for (uint32_t i = 0u; i + 2u < batch.vertexCount; ++i)
+        {
+            const GSVertex &b = batch.vertices[i + 1u];
+            const GSVertex &c = batch.vertices[i + 2u];
+            if (IsDegenerateTri2D(hub, b, c))
+            {
+                continue;
+            }
+            vertices.push_back(BuildVertex(hub, st, c));
+            vertices.push_back(BuildVertex(b, st, c));
+            vertices.push_back(BuildVertex(c, st, c));
+            ++primCount;
+        }
+        return;
+    }
+
+    if (primType == GS_PRIM_SPRITE)
+    {
+        for (uint32_t i = 0u; i + 1u < batch.vertexCount; i += 2u)
+        {
+            const GSVertex &v0 = batch.vertices[i];
+            const GSVertex &v1 = batch.vertices[i + 1u];
+            if (v0.x == v1.x || v0.y == v1.y)
+            {
+                continue;
+            }
+            // PS2 Sprite：颜色 RGBA、Z、Fog 全部取末顶点 v1，不受 IIP 影响
+            GSGlVertex tl = BuildVertex(v0, st, v1);
+            GSGlVertex br = BuildVertex(v1, st, v1);
+            tl.z = br.z;
+            tl.rgba = br.rgba;
+            tl.fogAndFlags = br.fogAndFlags;
+
+            GSGlVertex tr = tl;
+            tr.x = br.x;
+            tr.s = br.s;
+
+            GSGlVertex bl = tl;
+            bl.y = br.y;
+            bl.t = br.t;
+
+            vertices.push_back(tl);
+            vertices.push_back(tr);
+            vertices.push_back(br);
+            vertices.push_back(tl);
+            vertices.push_back(br);
+            vertices.push_back(bl);
+            primCount += 2u;
+        }
+    }
+}
+```
+
+---
+
+### c) GLSL 330 vs 430 能力分级探测与选择
+
+**裁决：需修正。** 现状缺少 Core/Compat 双路径扩展探测、`GL_MAX_TEXTURE_IMAGE_UNITS` / `GL_MAX_FRAGMENT_IMAGE_UNIFORMS` 限额检查、430 编译失败自动降级 330，以及 `PS2X_GL_FORCE_GLSL330` 降级开关。
+
+| 档位 | 触发前提 | 可用特性 | 缺失/失败降级目标 | HD4400 默认状态 |
+| :--- | :--- | :--- | :--- | :--- |
+| **430-ImageStore** | `requestedPath==Image43` + GL≥4.3 + `!forceGlsl330` + `ARB_shader_image_load_store` + `maxFragmentImageUnits>=1` + `maxTbo>=1M` | `r32ui` TBO `imageStore` | 任一项不满足 → **430-FBO / 330-FBO** | **OFF**（未验证路径，不假设可用） |
+| **430-FBO** | GL≥4.3 + `!forceGlsl330` + `maxTexImageUnits>=2` + `maxTexSize>=1024` | GLSL 430 core + FBO+PBO | `forceGlsl330=1` 或 430 编译失败 → **330-FBO** | 自动探测，失败无痛降 330 |
+| **330-FBO（基线）** | 硬件渲染器 + GL≥3.3 + `FenceSync` + `maxTexImageUnits>=2` + `maxTexSize>=1024` | GLSL 330 core + FBO+PBO + R8/CLUT | 软光栅或低于 3.3 → **CpuFallback** | **基线保底** |

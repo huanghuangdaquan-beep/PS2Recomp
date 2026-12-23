@@ -1,0 +1,21 @@
+=== RecompFeedback Synthetic Profiling Smoke ===
+frames=36000 window=60 promoted=12 cache_bytes=49152 (limit=2097152)
+convergence_frame=300 switches_per_3600=0 rollbacks=0
+frame_overhead_us: avg=4.02 p95=4.50 max=2174.10 (target<200.00)
+tick_segment_us: min=1.50 median=2.40 p95=4.40 p99=43.00 max=2173.70
+commit_segment_us: min=0.00 median=0.00 p95=0.10 p99=0.20 max=125.70
+process_cpu_total_us=156250 (user+kernel; wall=36000 frames)
+worker_idle_cpu_pct=0.00% (target~0%)
+top10_frame_cost_us: frame stage degraded committed tick_us commit_us overhead_us
+  #23964 mid   yes     no        tick=2173.70 commit=0.40 total=2174.10
+  #28653 late  no      no        tick=1709.10 commit=0.40 total=1709.50
+  #29862 late  no      no        tick=1378.20 commit=0.40 total=1378.60
+  #04666 early no      no        tick=1139.00 commit=0.50 total=1139.50
+  #01783 early no      no        tick=944.20 commit=0.40 total=944.60
+  #15720 mid   no      no        tick=925.90 commit=0.80 total=926.70
+  #17340 mid   no      no        tick=759.20 commit=0.40 total=759.60
+  #11378 early no      no        tick=627.80 commit=0.90 total=628.70
+  #26541 late  no      no        tick=520.80 commit=0.40 total=521.20
+  #19823 mid   no      no        tick=468.10 commit=0.00 total=468.10
+hash_run1=0x57A7EF4DEBB5E105 hash_run2=0x57A7EF4DEBB5E105 match=YES
+policy_guards=PASS status=PASS

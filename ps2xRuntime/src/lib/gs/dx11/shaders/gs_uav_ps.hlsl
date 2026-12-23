@@ -20,6 +20,59 @@ bool IsT4FamilyPsm(uint psm)
     return psm == PSM_T4 || psm == PSM_T4HL || psm == PSM_T4HH;
 }
 
+// Q5-②：将 double-single (hi, lo) 精确转为 32-bit 无符号整数，避免 zd.x + zd.y 在 float32 下截断 >24-bit Z32 尾数
+uint DsToUint32(float2 ds)
+{
+    if (ds.x < 0.0f || (ds.x == 0.0f && ds.y <= 0.0f)) return 0u;
+
+    if (ds.x >= 4294967296.0f)
+    {
+        if (ds.x > 4294967296.0f || ds.y >= -0.5f) return 0xFFFFFFFFu;
+        precise float negOff = floor(-ds.y + 0.5f);
+        uint subU = uint(max(negOff, 1.0f));
+        return (subU >= 0xFFFFFFFFu) ? 0u : (0xFFFFFFFFu - (subU - 1u));
+    }
+
+    uint hiU = uint(ds.x);
+    precise float fracPart = (ds.x - float(hiU)) + ds.y;
+    int loI = int(floor(fracPart + 0.5f));
+    if (loI < 0)
+    {
+        uint mag = uint(-loI);
+        return (hiU > mag) ? (hiU - mag) : 0u;
+    }
+    uint addU = uint(loI);
+    return (hiU > (0xFFFFFFFFu - addU)) ? 0xFFFFFFFFu : (hiU + addU);
+}
+
+uint4 ApplyNonIndexedTexAlpha(uint4 outCol, uint psm)
+{
+    if (psm == PSM_CT24)
+    {
+        uint ta0 = g_alphaState.z & 0xFFu;
+        bool aem = (g_flags.x & FLAG_AEM) != 0u;
+        bool rgbZero = (outCol.r == 0u && outCol.g == 0u && outCol.b == 0u);
+        outCol.a = (aem && rgbZero) ? 0u : ta0;
+    }
+    else if (psm == PSM_CT16 || psm == PSM_CT16S)
+    {
+        uint ta0 = g_alphaState.z & 0xFFu;
+        uint ta1 = (g_alphaState.z >> 8u) & 0xFFu;
+        bool aem = (g_flags.x & FLAG_AEM) != 0u;
+        bool rgbZero = (outCol.r == 0u && outCol.g == 0u && outCol.b == 0u);
+        outCol.a = (outCol.a >= 0x80u) ? ta1 : ((aem && rgbZero) ? 0u : ta0);
+    }
+    return outCol;
+}
+
+// R6-D2：按整数 texel 坐标读取已解 swizzle 的 R8G8B8A8_UNORM 纹理，不依赖槽位物理尺寸
+uint4 FetchNonIndexedTexel(uint2 tc, uint psm)
+{
+    float4 sampled = g_texTex.Load(int3(int(tc.x), int(tc.y), 0));
+    uint4 outCol = uint4(clamp(sampled * 255.0f + 0.5f, 0.0f, 255.0f));
+    return ApplyNonIndexedTexAlpha(outCol, psm);
+}
+
 uint4 FetchIndexedTexel(uint2 tc)
 {
     uint psm = g_texInfo.z;
@@ -108,28 +161,36 @@ uint4 SampleTex(float uCoord, float vCoord)
         return uint4(clamp(res + 0.5f, 0.0f, 255.0f));
     }
 
+    // R6-D2 门控路径（PS2X_DX11_TEX_MIRROR_LAYOUT=1）：整数 Load + 4-tap ClampWrap 双线性
+    if ((g_flags.x & FLAG_TEX_MIRROR_LAYOUT) != 0u)
+    {
+        if (!useLinear)
+        {
+            uint2 tc = ClampWrap(int2(int(floor(uCoord)), int(floor(vCoord))), dim);
+            return FetchNonIndexedTexel(tc, psm);
+        }
+        float fx = uCoord - 0.5f;
+        float fy = vCoord - 0.5f;
+        int x0 = int(floor(fx));
+        int y0 = int(floor(fy));
+        float ax = frac(fx);
+        float ay = frac(fy);
+        float4 c00 = float4(FetchNonIndexedTexel(ClampWrap(int2(x0, y0), dim), psm));
+        float4 c10 = float4(FetchNonIndexedTexel(ClampWrap(int2(x0 + 1, y0), dim), psm));
+        float4 c01 = float4(FetchNonIndexedTexel(ClampWrap(int2(x0, y0 + 1), dim), psm));
+        float4 c11 = float4(FetchNonIndexedTexel(ClampWrap(int2(x0 + 1, y0 + 1), dim), psm));
+        float4 res = lerp(lerp(c00, c10, ax), lerp(c01, c11, ax), ay);
+        return uint4(clamp(res + 0.5f, 0.0f, 255.0f));
+    }
+
+    // 现状路径（PS2X_DX11_TEX_MIRROR_LAYOUT=0 默认零改动）
     uint2 tc = ClampWrap(int2(int(floor(uCoord)), int(floor(vCoord))), dim);
     float2 uvNorm = (float2(tc) + 0.5f) / float2(dim);
     float4 sampled = useLinear
                          ? g_texTex.SampleLevel(g_sampLinear, uvNorm, 0.0f)
                          : g_texTex.SampleLevel(g_sampPoint, uvNorm, 0.0f);
     uint4 outCol = uint4(clamp(sampled * 255.0f + 0.5f, 0.0f, 255.0f));
-    if (psm == PSM_CT24)
-    {
-        uint ta0 = g_alphaState.z & 0xFFu;
-        bool aem = (g_flags.x & FLAG_AEM) != 0u;
-        bool rgbZero = (outCol.r == 0u && outCol.g == 0u && outCol.b == 0u);
-        outCol.a = (aem && rgbZero) ? 0u : ta0;
-    }
-    else if (psm == PSM_CT16 || psm == PSM_CT16S)
-    {
-        uint ta0 = g_alphaState.z & 0xFFu;
-        uint ta1 = (g_alphaState.z >> 8u) & 0xFFu;
-        bool aem = (g_flags.x & FLAG_AEM) != 0u;
-        bool rgbZero = (outCol.r == 0u && outCol.g == 0u && outCol.b == 0u);
-        outCol.a = (outCol.a >= 0x80u) ? ta1 : ((aem && rgbZero) ? 0u : ta0);
-    }
-    return outCol;
+    return ApplyNonIndexedTexAlpha(outCol, psm);
 }
 
 void psMain(GsvIn pin)
@@ -144,27 +205,54 @@ void psMain(GsvIn pin)
     float2 v0 = g_vPos[0].xy;
     float2 v1 = g_vPos[1].xy;
     float2 v2 = g_vPos[2].xy;
-    float area = (v1.x - v0.x) * (v2.y - v0.y) - (v1.y - v0.y) * (v2.x - v0.x);
-    if (area == 0.0f) discard;
 
-    float w1 = ((v2.x - v0.x) * (p.y - v0.y) - (v2.y - v0.y) * (p.x - v0.x)) / (-area);
-    float w2 = ((v1.x - v0.x) * (p.y - v0.y) - (v1.y - v0.y) * (p.x - v0.x)) / area;
-    float w0 = 1.0f - w1 - w2;
-    if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) discard;
+    float w0 = 0.0f;
+    float w1 = 0.0f;
+    float w2 = 0.0f;
+    if ((g_flags.x & FLAG_EDGE_COVERAGE) != 0u)
+    {
+        // R6-D1：逐行对齐 gs_cpu_backend.cpp DrawTriangle ——
+        // 1) 以 v2 为基准顶点求 denom，退化阈值 abs(denom) < 0.001f；
+        // 2) winding * invAbsDenom 乘法顺序求 w0/w1，w2 = 1 - w0 - w1；
+        // 3) kEdgeEpsilon = 1.0e-4f 内扩容差，消除贴边/接缝漏像素。
+        float denom = (v1.y - v2.y) * (v0.x - v2.x) + (v2.x - v1.x) * (v0.y - v2.y);
+        if (abs(denom) < 0.001f) discard;
 
-    // 双单精度 Z 重心插值 + 整数 Z 测试
+        float winding = (denom < 0.0f) ? -1.0f : 1.0f;
+        float invAbsDenom = 1.0f / abs(denom);
+        w0 = (((v1.y - v2.y) * (p.x - v2.x) + (v2.x - v1.x) * (p.y - v2.y)) * winding) * invAbsDenom;
+        w1 = (((v2.y - v0.y) * (p.x - v2.x) + (v0.x - v2.x) * (p.y - v2.y)) * winding) * invAbsDenom;
+        w2 = 1.0f - w0 - w1;
+        if (w0 < -1.0e-4f || w1 < -1.0e-4f || w2 < -1.0e-4f) discard;
+    }
+    else
+    {
+        // 现状路径（PS2X_DX11_EDGE_COVERAGE=0 默认零改动）
+        float area = (v1.x - v0.x) * (v2.y - v0.y) - (v1.y - v0.y) * (v2.x - v0.x);
+        if (area == 0.0f) discard;
+
+        w1 = ((v2.x - v0.x) * (p.y - v0.y) - (v2.y - v0.y) * (p.x - v0.x)) / (-area);
+        w2 = ((v1.x - v0.x) * (p.y - v0.y) - (v1.y - v0.y) * (p.x - v0.x)) / area;
+        w0 = 1.0f - w1 - w2;
+        if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) discard;
+    }
+
+    // 双单精度 Z 重心插值 + 整数 Z 测试：边容差负权重钳回 [0,1]，防止边界外推偏差
+    float wz1 = saturate(w1);
+    float wz2 = saturate(w2);
     float2 z0 = dsFromDoubles(g_vZBits[0].x, g_vZBits[0].y);
     float2 z1 = dsFromDoubles(g_vZBits[1].x, g_vZBits[1].y);
     float2 z2 = dsFromDoubles(g_vZBits[2].x, g_vZBits[2].y);
-    float2 zd = dsAdd(z0, dsAdd(dsMul(dsSub(z1, z0), float2(w1, 0.0f)),
-                                dsMul(dsSub(z2, z0), float2(w2, 0.0f))));
-    uint zv = uint(max(0.0f, (zd.x + zd.y) + 0.5f));
+    float2 zd = dsAdd(z0, dsAdd(dsMul(dsSub(z1, z0), float2(wz1, 0.0f)),
+                                dsMul(dsSub(z2, z0), float2(wz2, 0.0f))));
+    uint zv = DsToUint32(zd);
 
     uint zPsm = g_zInfo.y;
     uint zBpp = IsPsm16(zPsm) ? 2u : 4u;
-    uint zAddr = AddrLinearBytes(g_zInfo.x, g_fbInfo.y, px, py, zBpp);
+    // R6-D3：按 FLAG_SWIZZLE_Z32 分派 Z32/Z24 swizzle 或旧线性地址
+    uint zAddr = AddrZBufferBytes(g_zInfo.x, g_fbInfo.y, px, py, zPsm, g_flags.x);
     uint zWord = g_vram[zAddr >> 2u];
-    uint zOld = (zBpp == 2u) ? ((zWord >> ((zAddr & 2u) * 8u)) & 0xFFFFu)
+    uint zOld = (zBpp == 2u) ? ReadVram16(zAddr)
                              : ((zPsm == PSM_Z24) ? (zWord & 0x00FFFFFFu) : zWord);
     uint zMaskVal = (zBpp == 2u) ? 0xFFFFu : ((zPsm == PSM_Z24) ? 0x00FFFFFFu : 0xFFFFFFFFu);
     zv &= zMaskVal;
@@ -215,11 +303,10 @@ void psMain(GsvIn pin)
     // 4. 混合（Cs/Cd/0/FIX；不支持组合已在准入层回退，此处保守默认）
     uint fbPsm = g_fbInfo.z;
     uint fbBpp = IsPsm16(fbPsm) ? 2u : 4u;
-    uint fbAddr = (fbPsm == PSM_CT16 || fbPsm == PSM_CT16S)
-                      ? AddrLinearBytes(g_fbInfo.x, g_fbInfo.y, px, py, fbBpp)
-                      : AddrC32Swizzle(g_fbInfo.x, g_fbInfo.y, px, py);
+    // R6-D3：按 FLAG_SWIZZLE_C16 分派 CT16/CT16S swizzle 或旧线性地址
+    uint fbAddr = AddrColorBufferBytes(g_fbInfo.x, g_fbInfo.y, px, py, fbPsm, g_flags.x);
     uint fbWord = g_vram[fbAddr >> 2u];
-    uint rawDst = (fbBpp == 2u) ? ((fbWord >> ((fbAddr & 2u) * 8u)) & 0xFFFFu) : fbWord;
+    uint rawDst = (fbBpp == 2u) ? ReadVram16(fbAddr) : fbWord;
     uint4 dst = UnpackPsmColor(rawDst, fbPsm);
 
     uint4 outCol = src;

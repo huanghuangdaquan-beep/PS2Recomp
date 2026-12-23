@@ -106,8 +106,62 @@ struct GSCpuOptConfig
 {
     // New optimizations default OFF so legacy path stays default & trivially revertible.
     bool enableFastPageBitsetQueue = false; // PS2X_CPU_FAST_QUEUE=1
-    bool enableAvx2SpanFill = false;        // PS2X_CPU_AVX2=1 AND ProbeCpuAvx2Support()
+    bool enableAvx2Master = true;           // PS2X_CPU_AVX2=0 强制总闸关闭（默认 1）
+    bool enableAvx2Kernel = false;          // PS2X_CPU_AVX2_KERNEL=1 显式开启新内核（默认 0）
+    bool enableAvx2SpanFill = false;        // 最终生效 = master && kernel && ProbeCpuAvx2Support()
     uint32_t envRasterParticipants = 0u;    // PS2X_GS_RASTER_THREADS=<N> (0 = auto)
+};
+
+// 函数指针签名（基线 TU 仅持有函数指针，绝不编入 AVX2 intrinsic）
+using FillCt32Span32Fn = void (*)(uint32_t *dst, uint32_t count, uint32_t rgba) noexcept;
+using BlendLinearRgba8Span32Fn = void (*)(uint8_t *dstRgba,
+                                          const uint8_t *srcRgba,
+                                          uint32_t pixelCount,
+                                          uint8_t factor,
+                                          bool preserveDstAlpha) noexcept;
+
+// 标量对照实现（常驻基线 x86-64-v2 TU）
+inline void FillCt32Span32Scalar(uint32_t *dst, uint32_t count, uint32_t rgba) noexcept
+{
+    for (uint32_t i = 0u; i < count; ++i)
+        dst[i] = rgba;
+}
+
+inline void BlendLinearRgba8Span32Scalar(uint8_t *dstRgba,
+                                         const uint8_t *srcRgba,
+                                         uint32_t pixelCount,
+                                         uint8_t factor,
+                                         bool preserveDstAlpha) noexcept
+{
+    const uint32_t f = static_cast<uint32_t>(factor);
+    const uint32_t invF = 255u - f;
+    for (uint32_t i = 0u; i < pixelCount; ++i)
+    {
+        const uint8_t *s = srcRgba + i * 4u;
+        uint8_t *d = dstRgba + i * 4u;
+        d[0] = static_cast<uint8_t>((static_cast<uint32_t>(s[0]) * f + static_cast<uint32_t>(d[0]) * invF) / 255u);
+        d[1] = static_cast<uint8_t>((static_cast<uint32_t>(s[1]) * f + static_cast<uint32_t>(d[1]) * invF) / 255u);
+        d[2] = static_cast<uint8_t>((static_cast<uint32_t>(s[2]) * f + static_cast<uint32_t>(d[2]) * invF) / 255u);
+        d[3] = preserveDstAlpha ? d[3] : s[3];
+    }
+}
+
+#if defined(PS2X_HAS_AVX2_TU)
+// 定义在独立编译单元 src/lib/gs/gs_cpu_opt_avx2.cpp（per-file /arch:AVX2 或 -mavx2）
+void FillCt32Span32Avx2(uint32_t *dst, uint32_t count, uint32_t rgba) noexcept;
+void BlendLinearRgba8Span32Avx2(uint8_t *dstRgba,
+                                const uint8_t *srcRgba,
+                                uint32_t pixelCount,
+                                uint8_t factor,
+                                bool preserveDstAlpha) noexcept;
+#endif
+
+// 运行时分派表：默认全部指向标量回退
+struct GSCpuAvx2KernelTable
+{
+    bool usingAvx2 = false;
+    FillCt32Span32Fn fillCt32Span32 = &FillCt32Span32Scalar;
+    BlendLinearRgba8Span32Fn blendLinearRgba8Span32 = &BlendLinearRgba8Span32Scalar;
 };
 
 inline bool ParseCpuOptBoolEnvOnce(const char *name, bool defaultVal) noexcept
@@ -141,15 +195,31 @@ inline GSCpuOptConfig LoadCpuOptConfigFromEnvOnce() noexcept
 {
     GSCpuOptConfig cfg{};
     cfg.enableFastPageBitsetQueue = ParseCpuOptBoolEnvOnce("PS2X_CPU_FAST_QUEUE", false);
-    const bool reqAvx2 = ParseCpuOptBoolEnvOnce("PS2X_CPU_AVX2", false);
-#if defined(PS2X_COMPILED_WITH_AVX2)
-    cfg.enableAvx2SpanFill = reqAvx2 && ProbeCpuAvx2Support();
+    cfg.enableAvx2Master = ParseCpuOptBoolEnvOnce("PS2X_CPU_AVX2", true);
+    cfg.enableAvx2Kernel = ParseCpuOptBoolEnvOnce("PS2X_CPU_AVX2_KERNEL", false);
+#if defined(PS2X_HAS_AVX2_TU)
+    cfg.enableAvx2SpanFill = cfg.enableAvx2Master && cfg.enableAvx2Kernel && ProbeCpuAvx2Support();
 #else
-    (void)reqAvx2;
     cfg.enableAvx2SpanFill = false;
 #endif
     cfg.envRasterParticipants = ParseCpuOptU32EnvOnce("PS2X_GS_RASTER_THREADS", 0u, 8u);
     return cfg;
+}
+
+inline GSCpuAvx2KernelTable ResolveCpuAvx2KernelTable(bool enableAvx2) noexcept
+{
+    GSCpuAvx2KernelTable tbl{};
+#if defined(PS2X_HAS_AVX2_TU)
+    if (enableAvx2)
+    {
+        tbl.usingAvx2 = true;
+        tbl.fillCt32Span32 = &FillCt32Span32Avx2;
+        tbl.blendLinearRgba8Span32 = &BlendLinearRgba8Span32Avx2;
+    }
+#else
+    (void)enableAvx2;
+#endif
+    return tbl;
 }
 
 // Maps requested participant count to an UMA/2C4T-friendly raster worker count.

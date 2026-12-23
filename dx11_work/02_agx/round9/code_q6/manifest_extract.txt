@@ -1,0 +1,14 @@
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round9\code_q6\ps2xRuntime\include\runtime\recomp_runtime_gate.h <- FILE reply_06_06.md (2091B)
+q_01_阶段_S1_自检与熔断地基_无执行路径变更.cpp <- inline reply_06_06.md | 阶段 S1：自检与熔断地基（无执行路径变更） | 961B
+q_02_function_emitter_cpp_本机离线最小编译验证方式_不依.txt <- inline reply_06_06.md | `function_emitter.cpp` 本机离线最小编译验证方式（不依赖运行时 lib） | 914B
+q_03_阶段_S2_EE_快分派_去直线_PC_回写_安全点_闭合循环.cpp <- inline reply_06_06.md | 阶段 S2：EE 快分派（去直线 PC 回写 + 安全点 + 闭合循环） | 2597B
+q_04_阶段_S2_EE_快分派_去直线_PC_回写_安全点_闭合循环.cpp <- inline reply_06_06.md | 阶段 S2：EE 快分派（去直线 PC 回写 + 安全点 + 闭合循环） | 3198B
+q_05_阶段_S2_EE_快分派_去直线_PC_回写_安全点_闭合循环.cpp <- inline reply_06_06.md | 阶段 S2：EE 快分派（去直线 PC 回写 + 安全点 + 闭合循环） | 105B
+q_06_1_补完_S3_VU1_块级_Native_接续_ApplyVu1Fma.h <- inline reply_06_06r.md | 1. 补完 S3 VU1 块级 Native（接续 `ApplyVu1FmacStickyFlags` 至闭环落点） | 4276B
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round9\code_q6\ps2xRuntime\src\lib\vu\ps2_vu1_native_blocks.cpp <- FILE reply_06_06r.md (9668B)
+q_07_ps2_vu1_core_cpp_主循环接线与守卫回退口径.cpp <- inline reply_06_06r.md | `ps2_vu1_core.cpp` 主循环接线与守卫回退口径 | 1105B
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round9\code_q6\ps2xRuntime\tests\gs_dx11_batcher_v2_offscreen_test.cpp <- FILE reply_06_06r.md (12914B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round9\code_q6\ps2xRuntime\src\lib\gs\dx11\gs_dx11_present_helper.h <- FILE reply_06_06r.md (2334B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round9\code_q6\ps2xRuntime\src\lib\gs\dx11\gs_dx11_present_helper.cpp <- FILE reply_06_06r.md (6043B)
+q_08_2_2_D9_Present_Helper_落地_防重复拷贝_整帧_al.cpp <- inline reply_06_06r.md | 2.2 D9 Present Helper 落地（防重复拷贝 + 整帧 `alpha==0xFF` 直传 + 残余列/尾行清理） | 947B
+q_09_2_3_PS2X_FAST_ITER_Ninja_sccache_核对与.txt <- inline reply_06_06r.md | 2.3 `PS2X_FAST_ITER` + Ninja/sccache 核对与 T0–T3 采样口径 | 1294B

@@ -1,0 +1,69 @@
+round10b Q5 长 trace profiling 复核（本机 i3-4170 2C4T + HD4400 / 12GB）
+===========================================================
+
+数据来源：
+- 长 trace 36000 帧：smoke\recomp_feedback_profiling_long.cpp / .exe
+  日志：round10b_q5_selfcheck_long_trace.txt
+  注入：退化帧（IsDegradationFrame）抬高 fallbackCount=12 并 churn 8 个冷块；
+  其余帧与基线同口径；双跑确定性哈希比对。
+- 本次合入的内存/槽位滞留修复（recomp_feedback.cpp）：
+  1) ownedArtifacts_ 只增不减：淘汰/降级/代码失效摘出的产物现经
+     detachOwnedArtifact() 移入 retiredArtifacts_，下一个提交安全点释放；
+  2) 旧 codeEpoch 高命中槽位滞留：findOrInsertEntry 驱逐条件改为
+     “旧 epoch 槽位无条件可驱逐”，不再等 hitCount 衰减到 <4。
+- 只读 trace 采集器 recomp_feedback_trace.{h,cpp} 已作为独立模块编译进
+  ps2_runtime（默认关，未接热路径）；真机 trace 只读接口待下一轮挂钩 Present 帧边界。
+
+长 trace 实测（36000 帧，墙钟 385.6s，EXIT=0）：
+1. 初始收敛帧数：convergence_frame=300（断言上限 ≤600，达标）。
+2. 单帧开销：avg=5.47µs（目标 <25µs，达标）；p95=4.70µs（目标 <200µs，达标）；
+   max=9793.50µs（目标 <2000µs，未达标，单帧离群尖峰）。
+3. 后台 worker 空闲 CPU：idleCpuPercent=0.00%（目标 <1.0%，达标）。
+4. 产物缓存：promoted=12，cache_bytes=49152（上限 2097152 = 2 MiB，达标）。
+5. 切换/回滚：switches_per_3600=0，rollbacks=0（达标）；退化注入未触发策略抖动或回滚风暴。
+6. 确定性：hash_run1=0x57A7EF4DEBB5E105，hash_run2=0x57A7EF4DEBB5E105，match=YES；
+   策略守卫 policy_guards=PASS，status=PASS。
+
+残留风险（如实记录）：
+- 单帧 max 尖峰 9793.50µs（上一轮 2298.50µs）仍超 2000µs 红线；p95 稳定在 4.70µs，
+  尖峰集中在热点晋升/后台线程唤醒帧，疑似 Windows 线程调度与提交安全点排空抖动，
+  根因尚未定位到具体代码路径。本轮未对调度/唤醒做改动。
+- 合成 trace 未覆盖真机游戏高频 EE/VU1 调用下的 L3/UMA 占用；多渲染目标以遥测样本模拟。
+
+是否可默认开结论：
+- 已达标：收敛、avg、p95、worker CPU、缓存、切换回滚、确定性七项；修复后缓存稳定在
+  49152B，未随 36000 帧长跑膨胀。
+- 保留：max 尖峰未闭合，且缺真机 trace 占用数据。结论：保持 feedback 总闸与各
+  PS2X_FEEDBACK_* / PS2X_RECOMP_FAST_DISPATCH 默认 0；待真机长 trace 复核并压下
+  max 尖峰后再评估默认开启。
+
+round10c Q5 尖峰 top-N 定位复核（36000 帧，日志 round10c_q5_selfcheck_long_trace.txt，EXIT=0）
+===========================================================
+本轮在 profiling_long smoke 内加 FrameRec（frame/overhead/tick/commit/degraded/committed/stage），
+把帧内拆成 RecordFrameAndTick(tick) 与显式 CommitReadyPromotionsOnMainThread(commit) 两段计时并输出 top10。
+
+实测数字：
+- avg=5.85µs（<25µs 达标）；p95=4.70µs（<200µs 达标，未被带高）；max=21649.60µs（<2000µs 未达标）。
+- convergence_frame=300；promoted=12；cache_bytes=49152（≤2MiB 达标）；worker idle=0.00%；
+  switches=0；rollbacks=0；hash_run1=hash_run2=0x57A7EF4DEBB5E105 match=YES；policy_guards=PASS。
+
+top10 归属（tick_us / commit_us，是否退化注入帧 / committed）：
+- #28604 late  tick=21320.90 commit=328.70  deg=no committed=no
+- #31017 late  tick=17043.60 commit=0.30   deg=no committed=no
+- #22244 mid   tick=3180.60  commit=0.30   deg=no committed=no
+- #08820 early tick=2987.90  commit=0.70   deg=no committed=no
+- #25139 late  tick=2892.90  commit=0.30   deg=no committed=no
+- #27960 late  tick=1903.40  commit=0.50   deg=no committed=no
+- #26141 late  tick=1596.60  commit=0.40   deg=no committed=no
+- #26107 late  tick=1237.10  commit=0.30   deg=no committed=no
+- #28380 late  tick=1063.70  commit=0.40   deg=no committed=no
+- #23654 mid   tick=1018.20  commit=0.30   deg=no committed=no
+
+根因判定（如实记录）：
+- 尖峰全部落在 tick_us（RecordFrameAndTick 内部）；commit_us 仅 0.3–328.70µs，唯一 328.70µs 在 #28604。
+  无一是退化注入帧、无 committed 帧。
+- 候选路径：每 60 帧窗口聚合排序、每 300 帧 applyAgingDecay 扫 4096 槽、热点/驱逐扫描。
+- “后台线程唤醒 / 提交安全点排空抖动 → 排空改固定节拍（每 256 帧）”的假设被实测否证：
+  排空路径不在尖峰内，故本轮未改引擎排空 cadence（避免无依据改动哈希/行为）。
+- max 仍 >2000µs 未达标；单帧 21ms 量级离群更像 Windows 线程调度抢占（2C4T 机型），
+  需真机在负载下复测；p95/avg/缓存/worker/确定性其余七项保持达标。

@@ -1,0 +1,12 @@
+# 1) 配置与编译自检目标（按仓库现有 CMake 构建目录）
+cmake --build build --config Release --target gl_b1_b8_selfcheck
+
+# 2) 默认保守口径运行（PS2X_GL_DUAL_SRC_BLEND=0, PS2X_GL_PBO_CROSS_SOURCE_SYNC=0）
+$env:PS2X_GS_BACKEND = "gl"
+$env:PS2X_GL_DUAL_SRC_BLEND = "0"
+$env:PS2X_GL_PBO_CROSS_SOURCE_SYNC = "0"
+.\build\Release\gl_b1_b8_selfcheck.exe
+
+# 3) opt-in 复测组（验证跨源阻塞收割与双源探针行为）
+$env:PS2X_GL_PBO_CROSS_SOURCE_SYNC = "1"
+.\build\Release\gl_b1_b8_selfcheck.exe

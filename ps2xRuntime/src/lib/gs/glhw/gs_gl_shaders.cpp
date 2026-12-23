@@ -100,6 +100,7 @@ uniform vec4 u_fogAndZ;   // xyz=fogColor, w=zScale
 
 uniform sampler2D u_tex0;
 uniform sampler2D u_clutTex;
+uniform uint u_clutOffset;
 
 in vec2 v_uv;
 in vec4 v_color;
@@ -117,7 +118,9 @@ vec4 FetchPalettedTexel(ivec2 texDim, ivec2 coord)
 {
     ivec2 clampedCoord = clamp(coord, ivec2(0, 0), texDim - ivec2(1, 1));
     float idxNorm = texelFetch(u_tex0, clampedCoord, 0).r;
-    int clutIdx = int(clamp(floor(idxNorm * 255.0 + 0.5), 0.0, 255.0));
+    int rawIdx = int(clamp(floor(idxNorm * 255.0 + 0.5), 0.0, 255.0));
+    // B2：按 (rawIdx + csa * 16) & 0xFF 环绕，兼容 T4/T8 多段 CLUT 与 CLD=0 仅切 CSA
+    int clutIdx = (rawIdx + int(u_clutOffset)) & 255;
     return texelFetch(u_clutTex, ivec2(clutIdx, 0), 0);
 }
 
@@ -232,7 +235,10 @@ vec4 ShadeGsFragment(out bool shouldDiscard)
     }
     else
     {
-        shaded.rgb = fract(shaded.rgb);
+        // PS2 COLCLAMP=0 为 8 位无符号掩码 (val & 0xFF)：255 保持 255，256 才回绕为 0；
+        // 原 fract(color.rgb) 在 fract(1.0)==0.0 会把 R=255 错折为 0。
+        vec3 c255 = floor(shaded.rgb * 255.0 + 0.5);
+        shaded.rgb = mod(c255, 256.0) / 255.0;
     }
 
     bool alphaOk = EvaluateAlphaTest(shaded.a);
@@ -246,11 +252,7 @@ vec4 ShadeGsFragment(out bool shouldDiscard)
         }
     }
 
-    if (u_miscFlags.w != 0u)
-    {
-        // 对齐 PS2 0x80==1.0 混合倍率到 GL GL_SRC_ALPHA (0xFF==1.0)
-        shaded.a = clamp(shaded.a * (255.0 / 128.0), 0.0, 1.0);
-    }
+    // B5：不再就地翻倍 Alpha；index=0 写未缩放 Alpha，index=1 单独提供 2x 缩放 Alpha（双源时）
     return shaded;
 }
 )GLSL";
@@ -274,6 +276,35 @@ void main()
         gl_FragDepth = clamp((v_zDS.x + v_zDS.y) * u_fogAndZ.w, 0.0, 1.0);
     }
     o_color = outCol;
+}
+)GLSL";
+
+// -----------------------------------------------------------------------------
+// 双源混合 FBO 路径片元主体（index=0 未缩放 Alpha，index=1 2x 缩放 Alpha 供 GL_SRC1_ALPHA）
+// -----------------------------------------------------------------------------
+const char *kFragmentFboDualSrcMain = R"GLSL(
+layout(location = 0, index = 0) out vec4 o_color;
+layout(location = 0, index = 1) out vec4 o_blendFactor;
+
+void main()
+{
+    bool dropFrag = false;
+    vec4 outCol = ShadeGsFragment(dropFrag);
+    if (dropFrag)
+    {
+        discard;
+    }
+    if (u_miscFlags.z != 0u)
+    {
+        gl_FragDepth = clamp((v_zDS.x + v_zDS.y) * u_fogAndZ.w, 0.0, 1.0);
+    }
+    // B5：index=0 保留未缩放 Alpha 写入帧缓冲；index=1 单独提供 2x 缩放 Alpha 给 GL_SRC1_ALPHA
+    o_color = outCol;
+    float aByte = floor(clamp(outCol.a * 255.0 + 0.5, 0.0, 255.0));
+    float blendA = (u_miscFlags.w != 0u)
+        ? clamp(aByte * (1.0f / 128.0f), 0.0f, 1.0f)
+        : outCol.a;
+    o_blendFactor = vec4(outCol.rgb, blendA);
 }
 )GLSL";
 
@@ -349,6 +380,8 @@ bool GSGlShaders::Initialize(GSGlDevice &device, const GSGlConfig &config)
     GSGlInt maxDualSrc = 0;
     gl.GetIntegerv(kGlMaxDualSourceDrawBuffers, &maxDualSrc);
     supportsDualSourceBlend_ = (maxDualSrc >= 1);
+    std::fprintf(stderr, "[GS-GL] probe MAX_DUAL_SOURCE_DRAW_BUFFERS(0x88FC)=%d dualSource=%d\n",
+                 maxDualSrc, supportsDualSourceBlend_ ? 1 : 0);
 
     // round3 Q2(c)：GLSL 分级 —— 支持 430 时默认走 430，否则降级 330；env PS2X_GL_FORCE_GLSL330=1
     // 可强制压回 330 core（kill-switch，便于在 430 编译/驱动异常时回退）。
@@ -364,12 +397,16 @@ bool GSGlShaders::Initialize(GSGlDevice &device, const GSGlConfig &config)
     }
     const std::string versionHeader = usesGlsl430_ ? "#version 430 core\n" : "#version 330 core\n";
 
+    dualSourceActive_ = false;
     std::string vsSrc;
     std::string fsFboSrc;
+    bool usingOverride = false;
+    bool wantDualSrcFs = false;
     if (!config.shaderOverrideDir.empty() &&
         LoadOptionalOverrideFile(config.shaderOverrideDir, "gs_gl_vs.glsl", vsSrc) &&
         LoadOptionalOverrideFile(config.shaderOverrideDir, "gs_gl_fbo_fs.glsl", fsFboSrc))
     {
+        usingOverride = true;
         if (device_->IsDebugEnabled())
         {
             std::fprintf(stderr, "[GS-GL] Loaded override GLSL shaders from '%s'.\n",
@@ -379,11 +416,28 @@ bool GSGlShaders::Initialize(GSGlDevice &device, const GSGlConfig &config)
     else
     {
         vsSrc = versionHeader + kVertexShaderBody;
-        fsFboSrc = versionHeader + kFragmentCommonHelpers + kFragmentFboMain;
+        wantDualSrcFs = config.enableDualSourceBlend && supportsDualSourceBlend_;
+        fsFboSrc = versionHeader + kFragmentCommonHelpers +
+                   (wantDualSrcFs ? kFragmentFboDualSrcMain : kFragmentFboMain);
     }
 
+    bool useDualSrcFs = wantDualSrcFs;
     const GSGlUint vs = CompileShader(gs_gl_const::kVertexShader, vsSrc, "GSGlVS");
-    const GSGlUint fsFbo = CompileShader(gs_gl_const::kFragmentShader, fsFboSrc, "GSGlFboFS");
+    GSGlUint fsFbo = CompileShader(
+        gs_gl_const::kFragmentShader, fsFboSrc,
+        useDualSrcFs ? "GSGlFboDualSrcFS" : "GSGlFboFS");
+
+    if (fsFbo == 0u && useDualSrcFs && !usingOverride)
+    {
+        if (fsFbo != 0u)
+        {
+            gl.DeleteShader(fsFbo);
+        }
+        std::fprintf(stderr, "[GS-GL] Dual-source FS compile failed; falling back to single-source FBO shader.\n");
+        useDualSrcFs = false;
+        fsFboSrc = versionHeader + kFragmentCommonHelpers + kFragmentFboMain;
+        fsFbo = CompileShader(gs_gl_const::kFragmentShader, fsFboSrc, "GSGlFboFS_Fallback");
+    }
     if (vs == 0u || fsFbo == 0u)
     {
         if (vs != 0u)
@@ -398,14 +452,30 @@ bool GSGlShaders::Initialize(GSGlDevice &device, const GSGlConfig &config)
         return false;
     }
 
-    fboProgram_ = LinkProgram(vs, fsFbo, "GSGlFboProgram");
+    fboProgram_ = LinkProgram(
+        vs, fsFbo,
+        useDualSrcFs ? "GSGlFboDualSrcProgram" : "GSGlFboProgram");
     gl.DeleteShader(fsFbo);
+    if (fboProgram_ == 0u && useDualSrcFs && !usingOverride)
+    {
+        std::fprintf(stderr, "[GS-GL] Dual-source program link failed; falling back to single-source FBO program.\n");
+        useDualSrcFs = false;
+        const std::string fallbackFsSrc = versionHeader + kFragmentCommonHelpers + kFragmentFboMain;
+        const GSGlUint fallbackFs = CompileShader(
+            gs_gl_const::kFragmentShader, fallbackFsSrc, "GSGlFboFS_Fallback");
+        if (fallbackFs != 0u)
+        {
+            fboProgram_ = LinkProgram(vs, fallbackFs, "GSGlFboProgram_Fallback");
+            gl.DeleteShader(fallbackFs);
+        }
+    }
     if (fboProgram_ == 0u)
     {
         gl.DeleteShader(vs);
         Shutdown();
         return false;
     }
+    dualSourceActive_ = useDualSrcFs;
     QueryUniformLocs(fboProgram_, fboLocs_);
 
     // 绑定固定采样器单元：u_tex0 -> t0, u_clutTex -> t1
@@ -490,6 +560,7 @@ void GSGlShaders::Shutdown() noexcept
     imageLocs_ = GSGlUniformLocs{};
     usesGlsl430_ = false;
     supportsDualSourceBlend_ = false;
+    dualSourceActive_ = false;
     InvalidateUniformCache();
     device_ = nullptr;
 }
@@ -564,6 +635,10 @@ bool GSGlShaders::BindAndApplyUniforms(GSGlStateTracker &tracker,
         (forceAll || s.fbpBlocks != p.fbpBlocks || s.fbwUnits != p.fbwUnits || s.fpsm != p.fpsm))
     {
         gl.Uniform4ui(loc.uFrameInfo, p.fbpBlocks, p.fbwUnits, p.fpsm, 0u);
+    }
+    if (loc.uClutOffset >= 0 && (forceAll || s.clutCsaOffset != p.clutCsaOffset))
+    {
+        gl.Uniform1ui(loc.uClutOffset, p.clutCsaOffset);
     }
 
     lastUniformProgram_ = prog;
@@ -663,6 +738,7 @@ void GSGlShaders::QueryUniformLocs(GSGlUint program, GSGlUniformLocs &outLocs) c
     outLocs.uFrameInfo = gl.GetUniformLocation(program, "u_frameInfo");
     outLocs.uTex0 = gl.GetUniformLocation(program, "u_tex0");
     outLocs.uClutTex = gl.GetUniformLocation(program, "u_clutTex");
+    outLocs.uClutOffset = gl.GetUniformLocation(program, "u_clutOffset");
 }
 
 bool GSGlShaders::LoadOptionalOverrideFile(const std::string &dir,

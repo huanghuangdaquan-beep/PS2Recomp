@@ -1,0 +1,21 @@
+q_01_B1_非零_FBP_fbp_32u_寻址_纹理_Swizzle_解码.cpp <- inline reply_01_01.md | B1：非零 FBP `fbp*32u` 寻址 + 纹理 Swizzle 解码 | 8551B
+q_02_B2_CLUT_csa_16_256_环绕_按页写序号_pageWrit.cpp <- inline reply_01_01.md | B2：CLUT `csa*16` 256 环绕 + 按页写序号 `pageWriteEpoch_` 失效 | 345B
+q_03_B2_CLUT_csa_16_256_环绕_按页写序号_pageWrit.cpp <- inline reply_01_01.md | B2：CLUT `csa*16` 256 环绕 + 按页写序号 `pageWriteEpoch_` 失效 | 2709B
+q_04_B2_CLUT_csa_16_256_环绕_按页写序号_pageWrit.cpp <- inline reply_01_01.md | B2：CLUT `csa*16` 256 环绕 + 按页写序号 `pageWriteEpoch_` 失效 | 219B
+q_05_B2_CLUT_csa_16_256_环绕_按页写序号_pageWrit.cpp <- inline reply_01_01.md | B2：CLUT `csa*16` 256 环绕 + 按页写序号 `pageWriteEpoch_` 失效 | 1053B
+q_06_B3_目标页局部同步_采样源_RT_双_Pull.cpp <- inline reply_01_01.md | B3：目标页局部同步 + 采样源 RT 双 Pull | 106B
+q_07_B3_目标页局部同步_采样源_RT_双_Pull.cpp <- inline reply_01_01.md | B3：目标页局部同步 + 采样源 RT 双 Pull | 3341B
+q_08_B5_ABE_单_双源分路输出_不再就地翻倍_FIX_128_CPU_回.cpp <- inline reply_01_01.md | B5：ABE 单/双源分路输出（不再就地翻倍）+ `FIX > 128` CPU 回退 | 270B
+q_09_B5_ABE_单_双源分路输出_不再就地翻倍_FIX_128_CPU_回.cpp <- inline reply_01_01.md | B5：ABE 单/双源分路输出（不再就地翻倍）+ `FIX > 128` CPU 回退 | 3750B
+q_10_B5_ABE_单_双源分路输出_不再就地翻倍_FIX_128_CPU_回.cpp <- inline reply_01_01.md | B5：ABE 单/双源分路输出（不再就地翻倍）+ `FIX > 128` CPU 回退 | 1431B
+q_11_B6_按实际_bbox_高度申请_RT_4_顶点_Flat_Strip_.cpp <- inline reply_01_01.md | B6：按实际 bbox 高度申请 RT + 4 顶点 Flat Strip/Fan Provoking Vertex & Sprite STQ | 189B
+q_12_B6_按实际_bbox_高度申请_RT_4_顶点_Flat_Strip_.cpp <- inline reply_01_01.md | B6：按实际 bbox 高度申请 RT + 4 顶点 Flat Strip/Fan Provoking Vertex & Sprite STQ | 2704B
+q_13_B7_双_PBO_fbp_切换与_Path_B_交错无_fence_泄漏.cpp <- inline reply_01_01.md | B7：双 PBO `fbp` 切换与 Path B 交错无 fence 泄漏 / 无旧帧混入 | 133B
+q_14_B7_双_PBO_fbp_切换与_Path_B_交错无_fence_泄漏.cpp <- inline reply_01_01.md | B7：双 PBO `fbp` 切换与 Path B 交错无 fence 泄漏 / 无旧帧混入 | 1535B
+q_15_B8_StateTracker_SetBlend_影子缓存错判_外部上下.cpp <- inline reply_01_01.md | B8：`StateTracker::SetBlend` 影子缓存错判 + 外部上下文全量失效 | 398B
+q_16_1_补完_B8_GSGlStateTracker_InvalidateA.cpp <- inline reply_01_01r.md | 1. 补完 B8：`GSGlStateTracker::InvalidateAll()` / `SetBlend()` 与外部上下文全量失效 | 513B
+q_17_1_补完_B8_GSGlStateTracker_InvalidateA.cpp <- inline reply_01_01r.md | 1. 补完 B8：`GSGlStateTracker::InvalidateAll()` / `SetBlend()` 与外部上下文全量失效 | 2089B
+q_18_1_补完_B8_GSGlStateTracker_InvalidateA.cpp <- inline reply_01_01r.md | 1. 补完 B8：`GSGlStateTracker::InvalidateAll()` / `SetBlend()` 与外部上下文全量失效 | 818B
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round9\code_q1\ps2xRuntime\dx11_work\03_impl\smoke\gl_b1_b8_selfcheck.cpp <- FILE reply_01_01r.md (19689B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round9\code_q1\ps2xRuntime\dx11_work\03_impl\smoke\gl_b1_b8_main.cpp <- FILE reply_01_01r.md (170B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round9\code_q1\ps2xRuntime\dx11_work\03_impl\smoke\compile_gl_b1_b8.bat <- FILE reply_01_01r.md (1063B)

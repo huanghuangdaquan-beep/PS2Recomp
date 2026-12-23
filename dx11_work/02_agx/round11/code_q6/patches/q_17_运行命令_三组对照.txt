@@ -1,0 +1,13 @@
+# 1. 默认环境（alpha 归一化=开，dump=关）
+Remove-Item Env:PS2X_GL_* -ErrorAction SilentlyContinue
+.\build\Release\gl_b1_b8_selfcheck.exe
+
+# 2. 开启逐像素分类诊断（核实 B1/B3/B6 残差构成）
+$env:PS2X_GL_DUMP_DIFF="1"
+$env:PS2X_GL_DIAG="1"
+.\build\Release\gl_b1_b8_selfcheck.exe
+
+# 3. 双源显式开启 + GLSL330 降级对照
+$env:PS2X_GL_DUAL_SRC_BLEND="1"
+$env:PS2X_GL_FORCE_GLSL330="1"
+.\build\Release\gl_b1_b8_selfcheck.exe

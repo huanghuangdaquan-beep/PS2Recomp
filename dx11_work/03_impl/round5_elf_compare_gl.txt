@@ -1,0 +1,65 @@
+=== round5 ELF compare: backend=gl (PS2X_GS_BACKEND=gl) ===
+exe        : C:\Users\nb\Desktop\ps2recomp\dx11_work\baseline_build\ps2xRuntime\Release\ps2EntryRunner.exe
+elf        : C:\Users\nb\Desktop\ApeEscape3_Recomp\SCAJ_201.44
+compare    : False
+timeout    : 60s
+elapsed    : 60.09 s
+exit code  : -1
+timed out  : True
+------------------------------------------------------------
+----- stdout -----
+Using argv boot path
+INFO: Initializing raylib 5.5
+INFO: Platform backend: DESKTOP (GLFW)
+INFO: Supported raylib modules:
+INFO:     > rcore:..... loaded (mandatory)
+INFO:     > rlgl:...... loaded (mandatory)
+INFO:     > rshapes:... loaded (optional)
+INFO:     > rtextures:. loaded (optional)
+INFO:     > rtext:..... loaded (optional)
+INFO:     > rmodels:... loaded (optional)
+INFO:     > raudio:.... loaded (optional)
+INFO: DISPLAY: Device initialized successfully
+INFO:     > Display size: 1600 x 900
+INFO:     > Screen size:  640 x 448
+INFO:     > Render size:  640 x 448
+INFO:     > Viewport offsets: 0, 0
+INFO: GLAD: OpenGL extensions loaded successfully
+INFO: GL: Supported extensions count: 219
+INFO: GL: OpenGL device information:
+INFO:     > Vendor:   Intel
+INFO:     > Renderer: Intel(R) HD Graphics 4400
+INFO:     > Version:  3.3.0 - Build 20.19.15.4531
+INFO:     > GLSL:     3.30 - Build 20.19.15.4531
+INFO: GL: VAO extension detected, VAO functions loaded successfully
+INFO: GL: NPOT textures extension detected, full NPOT textures supported
+INFO: GL: DXT compressed textures supported
+INFO: GL: ETC2/EAC compressed textures supported
+INFO: PLATFORM: DESKTOP (GLFW - Win32): Initialized successfully
+INFO: TEXTURE: [ID 1] Texture loaded successfully (1x1 | R8G8B8A8 | 1 mipmaps)
+INFO: TEXTURE: [ID 1] Default texture loaded successfully
+INFO: SHADER: [ID 1] Vertex shader compiled successfully
+INFO: SHADER: [ID 2] Fragment shader compiled successfully
+INFO: SHADER: [ID 3] Program shader loaded successfully
+INFO: SHADER: [ID 3] Default shader loaded successfully
+INFO: RLGL: Render batch vertex buffers loaded successfully in RAM (CPU)
+INFO: RLGL: Render batch vertex buffers loaded successfully in VRAM (GPU)
+INFO: RLGL: Default OpenGL state initialized successfully
+INFO: TEXTURE: [ID 2] Texture loaded successfully (128x128 | GRAY_ALPHA | 1 mipmaps)
+INFO: FONT: Default font loaded successfully (224 glyphs)
+INFO: SYSTEM: Working Directory: C:\Users\nb\Desktop\ps2recomp\dx11_work\baseline_build\ps2xRuntime\Release
+INFO: AUDIO: Device initialized successfully
+INFO:     > Backend:       miniaudio | WASAPI
+INFO:     > Format:        32-bit IEEE Floating Point -> 32-bit IEEE Floating Point
+INFO:     > Channels:      2 -> 2
+INFO:     > Sample rate:   48000 -> 48000
+INFO:     > Periods size:  1440
+INFO: TIMER: Target time per frame: 16.667 milliseconds
+Loading segment: 0x100000 - 0x721080 (filesz: 0x5db9d0, memsz: 0x621080)
+Registered code region: 100000 - 6db9d0ELF file loaded successfully. Entry point: 0x100134Starting execution at address 0x100134INFO: TEXTURE: [ID 3] Texture loaded successfully (640x512 | R8G8B8A8 | 1 mipmaps)
+INFO: TEXTURE: [ID 4] Texture loaded successfully (512x128 | R8G8B8A8 | 1 mipmaps)
+INFO: STREAM: Initialized successfully (48000 Hz, 16 bit, Stereo)
+
+----- stderr -----
+[guest-branch:missing-target] kind=DirectJump op=EE scheduler source=0x100134 target=0x100134 pc=0x100134 ra=0x0 sp=0x1fffff0 gp=0x0 a0=0x0 a1=0x0 a2=0x0 a3=0x0 s0=0x0 s1=0x0 v0=0x0 v1=0x0 a0Readable=yes a0[0]=0x0 a0[4]=0x0 a0[8]=0x0 a0[c]=0x0 s0Readable=yes s0[0]=0x0 s0[4]=0x0 s0[8]=0x0 s0[c]=0x0 recordReadable=no record[0]=0x0 record[4]=0x0 record[8]=0x0 record[c]=0x0 vtableReadable=no vtbl[0]=0x0 vtbl[4]=0x0 vtbl[8]=0x0 vtbl[c]=0x0 codeRegion=yes policy=1 trace=(empty)
+

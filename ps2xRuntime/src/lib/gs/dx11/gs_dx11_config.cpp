@@ -149,6 +149,26 @@ GSDx11Config ParseAllConfigFromEnv()
     cfg.regionPresentPull = ParseBoolEnv("PS2X_DX11_REGION_PULL", true);
     cfg.asyncPull = ParseBoolEnv("PS2X_DX11_ASYNC_PULL", false);
     cfg.statsLogging = ParseBoolEnv("PS2X_DX11_STATS", false);
+    cfg.resolveTrace = ParseBoolEnv("PS2X_DX11_RESOLVE_TRACE", false);
+    // R6-D1：PS2X_DX11_EDGE_COVERAGE，默认 0(false)；显式置 1/true 时启用完整 bbox 四边形与 CPU 同口径重心容差
+    cfg.enableEdgeCoverage = ParseBoolEnv("PS2X_DX11_EDGE_COVERAGE", false);
+    // R6-D2/D3：三项新门控开关默认均关，保留旧路径零改动
+    cfg.enableTexMirrorLayout = ParseBoolEnv("PS2X_DX11_TEX_MIRROR_LAYOUT", false);
+    // round11 Q5：兼容测试脚本中的 PS2X_GS_SWIZZLE_C16 别名；默认仍为 false（显式 C16 实验）
+    cfg.enableSwizzleC16 = ParseBoolEnv("PS2X_DX11_SWIZZLE_C16",
+                                        ParseBoolEnv("PS2X_GS_SWIZZLE_C16", false));
+    cfg.enableSwizzleZ32 = ParseBoolEnv("PS2X_DX11_SWIZZLE_Z32", false);
+    cfg.enableZ32Depth = ParseBoolEnv("PS2X_DX11_Z32_DEPTH", false);
+    // R6-D5：增量镜像同步默认关；关时保持每次 flush 整块 CopyResource 零改动
+    cfg.incrementalTextureMirror = ParseBoolEnv("PS2X_DX11_INCREMENTAL_MIRROR", false);
+    // Q6：V2 batcher 子系统默认关；子开关默认 0（回执 swizzle 默认为 1，按本轮默认关约束下调）
+    cfg.useBatcherV2 = ParseBoolEnv("PS2X_DX11_BATCHER_V2", false);
+    cfg.useBatcherV2SpriteIb = ParseBoolEnv("PS2X_DX11_BATCHER_V2_SPRITE_IB", false);
+    cfg.useBatcherV2UavInst = ParseBoolEnv("PS2X_DX11_BATCHER_V2_UAV_INST", false);
+    cfg.useBatcherV2Swizzle = ParseBoolEnv("PS2X_DX11_TEX_SWIZZLE", false);
+    cfg.useBatcherV2MaxPrims = ParseUintClampedEnv("PS2X_DX11_BATCHER_V2_MAX_PRIMS", 256u, 1u, 1024u);
+    // D9：present helper 一期封装/自检，默认关
+    cfg.usePresentHelper = ParseBoolEnv("PS2X_DX11_PRESENT_HELPER", false);
     return cfg;
 }
 } // namespace

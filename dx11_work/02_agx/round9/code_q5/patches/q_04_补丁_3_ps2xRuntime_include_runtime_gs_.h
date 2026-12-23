@@ -1,0 +1,2 @@
+class GSDx11NonIndexedTexCache;
+class GSDx11DepthTarget;

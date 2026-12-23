@@ -1,0 +1,2 @@
+Assertion failed: st.maxChannelDiff == 0u && st.diffPixels == 0u, file C:\Users\nb\Desktop\ps2recomp\dx11_work\03_impl\smoke\test_mpeg_zero_copy_ab.cpp, line 400
+EXIT=-1073740791

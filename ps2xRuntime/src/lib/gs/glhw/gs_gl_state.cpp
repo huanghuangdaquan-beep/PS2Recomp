@@ -16,6 +16,8 @@ constexpr GSGlEnum kGlSrcAlpha = 0x0302u;
 constexpr GSGlEnum kGlOneMinusSrcAlpha = 0x0303u;
 constexpr GSGlEnum kGlConstantAlpha = 0x8003u;
 constexpr GSGlEnum kGlOneMinusConstantAlpha = 0x8004u;
+constexpr GSGlEnum kGlSrc1Alpha = 0x8589u;
+constexpr GSGlEnum kGlOneMinusSrc1Alpha = 0x88FBu;
 
 uint32_t PackRgba8(uint8_t r, uint8_t g, uint8_t b, uint8_t a) noexcept
 {
@@ -136,7 +138,8 @@ GSGlDecodedClamp DecodeGsClampReg(uint64_t clamp) noexcept
     return d;
 }
 
-GSGlBlendMapping MapGsAlphaBlend(bool abe, const GSGlDecodedAlpha &alpha) noexcept
+GSGlBlendMapping MapGsAlphaBlend(bool abe, const GSGlDecodedAlpha &alpha,
+                                 bool useDualSource) noexcept
 {
     GSGlBlendMapping m{};
     if (!abe)
@@ -145,29 +148,34 @@ GSGlBlendMapping MapGsAlphaBlend(bool abe, const GSGlDecodedAlpha &alpha) noexce
         return m;
     }
 
-    // PS2 混合公式：Cout = ((A - B) * C) >> 7 + D，其中 0=Cs, 1=Cd, 2=0；C 中 0=As, 1=Ad, 2=FIX
-    // 仅放行可与 GL 硬件混合精确等价的组合，其余全部标记 Unsupported 保序回退 CPU
-    const float fixNorm = std::clamp(static_cast<float>(alpha.fix) / 128.0f, 0.0f, 1.0f);
+    // B5：FIX > 128 在 PS2 上对应 >1.0 倍率，GL GL_CONSTANT_ALPHA 无法精确表达，必须回退 CPU
+    if (alpha.c == 2u && alpha.fix > 128u)
+    {
+        m.kind = GSGlAlphaKind::Unsupported;
+        return m;
+    }
+
+    const float fixNorm = static_cast<float>(alpha.fix) / 128.0f;
+    const GSGlEnum srcA = useDualSource ? kGlSrc1Alpha : kGlSrcAlpha;
+    const GSGlEnum invSrcA = useDualSource ? kGlOneMinusSrc1Alpha : kGlOneMinusSrcAlpha;
 
     if (alpha.a == 0u && alpha.b == 1u && alpha.c == 0u && alpha.d == 1u)
     {
-        // (Cs - Cd) * As + Cd
         m.kind = GSGlAlphaKind::SrcAlphaInvSrcAlpha;
         m.eqRgb = kGlFuncAdd;
         m.eqAlpha = kGlFuncAdd;
-        m.srcRgb = kGlSrcAlpha;
-        m.dstRgb = kGlOneMinusSrcAlpha;
+        m.srcRgb = srcA;
+        m.dstRgb = invSrcA;
         m.srcAlpha = kGlOne;
         m.dstAlpha = kGlZero;
         return m;
     }
     if (alpha.a == 0u && alpha.b == 2u && alpha.c == 0u && alpha.d == 1u)
     {
-        // Cs * As + Cd
         m.kind = GSGlAlphaKind::AdditiveSrcAlpha;
         m.eqRgb = kGlFuncAdd;
         m.eqAlpha = kGlFuncAdd;
-        m.srcRgb = kGlSrcAlpha;
+        m.srcRgb = srcA;
         m.dstRgb = kGlOne;
         m.srcAlpha = kGlOne;
         m.dstAlpha = kGlZero;
@@ -175,7 +183,6 @@ GSGlBlendMapping MapGsAlphaBlend(bool abe, const GSGlDecodedAlpha &alpha) noexce
     }
     if (alpha.a == 0u && alpha.b == 1u && alpha.c == 2u && alpha.d == 1u)
     {
-        // (Cs - Cd) * FIX + Cd
         m.kind = GSGlAlphaKind::FixAlphaBlend;
         m.eqRgb = kGlFuncAdd;
         m.eqAlpha = kGlFuncAdd;
@@ -188,7 +195,6 @@ GSGlBlendMapping MapGsAlphaBlend(bool abe, const GSGlDecodedAlpha &alpha) noexce
     }
     if (alpha.a == 0u && alpha.b == 2u && alpha.c == 2u && alpha.d == 1u)
     {
-        // Cs * FIX + Cd
         m.kind = GSGlAlphaKind::AdditiveFixAlpha;
         m.eqRgb = kGlFuncAdd;
         m.eqAlpha = kGlFuncAdd;
@@ -201,11 +207,10 @@ GSGlBlendMapping MapGsAlphaBlend(bool abe, const GSGlDecodedAlpha &alpha) noexce
     }
     if (alpha.a == 2u && alpha.b == 0u && alpha.c == 0u && alpha.d == 1u)
     {
-        // Cd - Cs * As
         m.kind = GSGlAlphaKind::ReverseSubSrcAlpha;
         m.eqRgb = kGlFuncReverseSubtract;
         m.eqAlpha = kGlFuncAdd;
-        m.srcRgb = kGlSrcAlpha;
+        m.srcRgb = srcA;
         m.dstRgb = kGlOne;
         m.srcAlpha = kGlOne;
         m.dstAlpha = kGlZero;
@@ -289,7 +294,8 @@ GSGlEvalResult EvaluateGlBatch(const GSPrimitiveBatch &batch,
                                const GSGlConfig &config,
                                uint8_t activeClutSlot,
                                uint64_t clutEpoch,
-                               uint64_t texCacheEpoch) noexcept
+                               uint64_t texCacheEpoch,
+                               bool dualSourceActive) noexcept
 {
     GSGlEvalResult res{};
     const GSDrawState &st = batch.state;
@@ -388,11 +394,35 @@ GSGlEvalResult EvaluateGlBatch(const GSPrimitiveBatch &batch,
 
     // 5) Alpha 混合检查
     const GSGlDecodedAlpha alpha = DecodeGsAlphaReg(ctx.alpha);
-    res.blend = MapGsAlphaBlend(st.prim.abe, alpha);
+    const bool writesAlpha = (res.colorMaskBits & 0x08u) != 0u;
+    const bool effectiveDualSrc = config.enableDualSourceBlend && dualSourceActive;
+    res.blend = MapGsAlphaBlend(st.prim.abe, alpha, effectiveDualSrc);
     if (res.blend.kind == GSGlAlphaKind::Unsupported)
     {
         res.rejectReason = GSGlRejectReason::UnsupportedAlphaBlend;
         return res;
+    }
+    const bool isSrcAlphaBlend = (res.blend.kind == GSGlAlphaKind::SrcAlphaInvSrcAlpha ||
+                                  res.blend.kind == GSGlAlphaKind::AdditiveSrcAlpha ||
+                                  res.blend.kind == GSGlAlphaKind::ReverseSubSrcAlpha);
+    // B5：CT32 写 Alpha 的 SrcAlpha* 混合在未开启双源混合时必须保序回退 CPU，防目的 Alpha 被翻倍破坏
+    if (isSrcAlphaBlend && writesAlpha && !effectiveDualSrc)
+    {
+        res.rejectReason = GSGlRejectReason::UnsupportedAlphaBlend;
+        return res;
+    }
+    // 未纹理化的固定 Alpha 混合中，PS2 源 Alpha>128 会得到 >1 的系数；
+    // GL 固定功能/双源输出会饱和到 1.0，无法逐像素等价，保持 CPU 回退。
+    if (isSrcAlphaBlend && !st.prim.tme)
+    {
+        for (uint32_t i = 0u; i < batch.vertexCount; ++i)
+        {
+            if (batch.vertices[i].a > 0x80u)
+            {
+                res.rejectReason = GSGlRejectReason::UnsupportedAlphaBlend;
+                return res;
+            }
+        }
     }
 
     // 6) 纹理配置检查
@@ -543,6 +573,14 @@ GSGlEvalResult EvaluateGlBatch(const GSPrimitiveBatch &batch,
 
         GSGlVertex tl = BuildVertex(v0, st, prov);
         GSGlVertex br = BuildVertex(v1, st, prov);
+        // B6：FST=0 的 2D Sprite 先按各自 q 归一化到线性 UV，避免 v0.q != v1.q 时 tr/bl 透视错位
+        if (!st.prim.fst)
+        {
+            if (std::abs(tl.q) > 1.0e-6f) { tl.s /= tl.q; tl.t /= tl.q; }
+            if (std::abs(br.q) > 1.0e-6f) { br.s /= br.q; br.t /= br.q; }
+            tl.q = 1.0f;
+            br.q = 1.0f;
+        }
         tl.z = br.z;
         tl.rgba = br.rgba;
 
@@ -563,30 +601,32 @@ GSGlEvalResult EvaluateGlBatch(const GSPrimitiveBatch &batch,
     }
     else if (isStrip)
     {
-        // 交替绕序：(0,1,2)；第二片 (2,1,3)。cull 已禁用，绕序仅作几何衔接。
-        const GSVertex &prov = batch.vertices[batch.vertexCount - 1u];
-        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[0], st, prov);
-        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[1], st, prov);
-        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[2], st, prov);
+        // B6：每片独立取自身末顶点作 provoking vertex（片 0 取 v2，片 1 取 v3）
+        const GSVertex &prov0 = batch.vertices[2];
+        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[0], st, prov0);
+        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[1], st, prov0);
+        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[2], st, prov0);
         if (batch.vertexCount == 4u)
         {
-            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[2], st, prov);
-            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[1], st, prov);
-            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[3], st, prov);
+            const GSVertex &prov1 = batch.vertices[3];
+            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[2], st, prov1);
+            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[1], st, prov1);
+            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[3], st, prov1);
         }
     }
     else if (isFan)
     {
-        // 以 v0 为心：(0,1,2)；第二片 (0,2,3)。
-        const GSVertex &prov = batch.vertices[batch.vertexCount - 1u];
-        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[0], st, prov);
-        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[1], st, prov);
-        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[2], st, prov);
+        // B6：片 0 取 v2，片 1 取 v3
+        const GSVertex &prov0 = batch.vertices[2];
+        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[0], st, prov0);
+        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[1], st, prov0);
+        res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[2], st, prov0);
         if (batch.vertexCount == 4u)
         {
-            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[0], st, prov);
-            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[2], st, prov);
-            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[3], st, prov);
+            const GSVertex &prov1 = batch.vertices[3];
+            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[0], st, prov1);
+            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[2], st, prov1);
+            res.expandedVerts[expIdx++] = BuildVertex(batch.vertices[3], st, prov1);
         }
     }
     else
@@ -615,8 +655,10 @@ void GSGlStateTracker::InvalidateAll() noexcept
     scissorValid_ = false;
     cullDisabledKnown_ = false;
     colorMaskValid_ = false;
-    blendValid_ = false;
+    blendEnableValid_ = false;
+    blendParamsValid_ = false;
     depthDisabledKnown_ = false;
+    constAlpha_ = -1.0f;
 }
 
 void GSGlStateTracker::UseProgram(const GSGlProcs &gl, GSGlUint program) noexcept
@@ -716,8 +758,11 @@ void GSGlStateTracker::SetColorMask(const GSGlProcs &gl, uint8_t maskBits) noexc
 
 void GSGlStateTracker::SetBlend(const GSGlProcs &gl, const GSGlBlendMapping &blend) noexcept
 {
-    const bool wantEnable = (blend.kind != GSGlAlphaKind::Disabled && blend.kind != GSGlAlphaKind::Unsupported);
-    if (!blendValid_ || blendEnabled_ != wantEnable)
+    const bool wantEnable = (blend.kind != GSGlAlphaKind::Disabled &&
+                             blend.kind != GSGlAlphaKind::Unsupported);
+
+    // 仅更新 GL_BLEND 开关，ABE=0 绝不置 blendParamsValid_=true
+    if (!blendEnableValid_ || blendEnabled_ != wantEnable)
     {
         if (wantEnable)
         {
@@ -728,17 +773,19 @@ void GSGlStateTracker::SetBlend(const GSGlProcs &gl, const GSGlBlendMapping &ble
             gl.Disable(gs_gl_const::kBlend);
         }
         blendEnabled_ = wantEnable;
+        blendEnableValid_ = true;
     }
 
     if (wantEnable)
     {
-        if (!blendValid_ || eqRgb_ != blend.eqRgb || eqAlpha_ != blend.eqAlpha)
+        // 首次开启混合或参数变化时强制下发方程、因子与 BlendColor
+        if (!blendParamsValid_ || eqRgb_ != blend.eqRgb || eqAlpha_ != blend.eqAlpha)
         {
             gl.BlendEquationSeparate(blend.eqRgb, blend.eqAlpha);
             eqRgb_ = blend.eqRgb;
             eqAlpha_ = blend.eqAlpha;
         }
-        if (!blendValid_ || srcRgb_ != blend.srcRgb || dstRgb_ != blend.dstRgb ||
+        if (!blendParamsValid_ || srcRgb_ != blend.srcRgb || dstRgb_ != blend.dstRgb ||
             srcAlpha_ != blend.srcAlpha || dstAlpha_ != blend.dstAlpha)
         {
             gl.BlendFuncSeparate(blend.srcRgb, blend.dstRgb, blend.srcAlpha, blend.dstAlpha);
@@ -747,13 +794,13 @@ void GSGlStateTracker::SetBlend(const GSGlProcs &gl, const GSGlBlendMapping &ble
             srcAlpha_ = blend.srcAlpha;
             dstAlpha_ = blend.dstAlpha;
         }
-        if (!blendValid_ || constAlpha_ != blend.constAlpha)
+        if (!blendParamsValid_ || constAlpha_ != blend.constAlpha)
         {
             gl.BlendColor(0.0f, 0.0f, 0.0f, blend.constAlpha);
             constAlpha_ = blend.constAlpha;
         }
+        blendParamsValid_ = true;
     }
-    blendValid_ = true;
 }
 
 void GSGlStateTracker::SetDepthDisabled(const GSGlProcs &gl) noexcept

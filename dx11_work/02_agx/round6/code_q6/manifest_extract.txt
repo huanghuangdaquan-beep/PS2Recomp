@@ -1,0 +1,8 @@
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q6\ps2xRuntime\src\lib\gs\dx11\shaders\gs_v2_common.hlsl <- FILE reply_06_06r.md (5563B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q6\ps2xRuntime\src\lib\gs\dx11\shaders\gs_v2_vs.hlsl <- FILE reply_06_06r.md (1425B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q6\ps2xRuntime\src\lib\gs\dx11\shaders\gs_v2_ps.hlsl <- FILE reply_06_06r.md (10557B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q6\ps2xRuntime\src\lib\gs\dx11\gs_dx11_batcher.h <- FILE reply_06_06r.md (7693B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q6\ps2xRuntime\src\lib\gs\dx11\gs_dx11_batcher.cpp <- FILE reply_06_06r.md (26766B)
+q_01_4_1_新配置项定义与读取落点.cpp <- inline reply_06_06r.md | 4.1 新配置项定义与读取落点 | 894B
+q_02_4_2_GSDx11Shaders_InitializeV2_落点.cpp <- inline reply_06_06r.md | 4.2 `GSDx11Shaders::InitializeV2()` 落点 | 2440B
+q_03_4_3_GSDx11Backend_挂载与_FlushBatcherV2.cpp <- inline reply_06_06r.md | 4.3 `GSDx11Backend` 挂载与 `FlushBatcherV2Locked()` 落点 | 6887B

@@ -1,0 +1,18 @@
+# 1. 编译 ps2xRuntime、离线缺库自检、MPEG 零拷贝逐像素 A/B 自检
+#    （在 ps2xRuntime/tests/CMakeLists.txt 中注册 test_mpeg_zero_copy_ab，链接 ps2xRuntime 与 FFmpeg）
+cmake --build build --config Release --target ps2xRuntime test_ffmpeg_degrade_offline test_mpeg_zero_copy_ab
+
+# 2. 运行离线逐像素 A/B + 环形池复用 + 故障注入 + 缺库降级单测
+.\build\Release\test_mpeg_zero_copy_ab.exe
+
+# 3. 缺库隔离复验（不删真实 DLL）
+$env:PS2X_FFMPEG_FORCE_MISSING_DLL = "swscale"
+$env:PS2X_MPEG_ZERO_COPY = "1"
+.\build\Release\test_ffmpeg_degrade_offline.exe
+Remove-Item Env:PS2X_FFMPEG_FORCE_MISSING_DLL
+
+# 4. 真实游戏/回放 A/B 校验运行开关（默认 0 无需任何环境变量）
+$env:PS2X_MPEG_ZERO_COPY = "1"
+$env:PS2X_MPEG_AB_VERIFY = "1"
+$env:PS2X_MPEG_PERF_LOG = "1"
+$env:PS2X_MPEG_POOL_CAPACITY = "4"

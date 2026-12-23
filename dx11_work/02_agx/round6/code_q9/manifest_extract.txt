@@ -1,0 +1,12 @@
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q9\ps2xRuntime\src\lib\Kernel\Stubs\iso_disc.h <- FILE reply_09.md (3476B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q9\ps2xRuntime\src\lib\Kernel\Stubs\iso_disc.cpp <- FILE reply_09.md (18398B)
+q_01_1_5_函数级补丁_CD_cpp_与底层桥接落点.cpp <- inline reply_09.md | 1.5 函数级补丁：`CD.cpp` 与底层桥接落点 | 111B
+q_02_1_5_函数级补丁_CD_cpp_与底层桥接落点.cpp <- inline reply_09.md | 1.5 函数级补丁：`CD.cpp` 与底层桥接落点 | 3756B
+q_03_1_5_函数级补丁_CD_cpp_与底层桥接落点.cpp <- inline reply_09.md | 1.5 函数级补丁：`CD.cpp` 与底层桥接落点 | 4274B
+q_04_1_5_函数级补丁_CD_cpp_与底层桥接落点.cpp <- inline reply_09.md | 1.5 函数级补丁：`CD.cpp` 与底层桥接落点 | 1091B
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q9\ps2xRuntime\src\lib\Kernel\Stubs\config_stub_registry.h <- FILE reply_09.md (2665B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q9\ps2xRuntime\src\lib\Kernel\Stubs\config_stub_registry.cpp <- FILE reply_09.md (14854B)
+q_05_2_5_函数级补丁_ps2_runtime_cpp_启动期挂接落点.cpp <- inline reply_09.md | 2.5 函数级补丁：`ps2_runtime.cpp` 启动期挂接落点 | 907B
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q9\ps2xRuntime\src\lib\Kernel\Stubs\runtime_probes.h <- FILE reply_09.md (2369B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q9\ps2xRuntime\src\lib\Kernel\Stubs\runtime_probes.cpp <- FILE reply_09.md (6929B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q9\ps2xRuntime\tests\iso_stub_smoke_test.cpp <- FILE reply_09.md (5990B)

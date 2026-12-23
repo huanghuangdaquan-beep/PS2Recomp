@@ -1,0 +1,16 @@
+[ee-table] main entered (headless, no initialize)
+[function-table] cannot replace guest PC 0x100000: outside generated dense table [0x0, 0x0)
+[ee-table] unknown address hasFunction=false            OK
+[ee-table] outside-table replaceFunction rejected       OK
+[ee-table] missing lookupFunction returns non-null stub OK
+Error: No exact recompiled function for guest PC 0x100000 tableBase=0x0 tableEnd=0x0 codeRegion=no trace=0x100000
+[guest-branch:missing-target] kind=IndirectJump op=dispatch source=0x0 target=0x100000 pc=0x100000 ra=0x0 sp=0x0 gp=0x0 a0=0x0 a1=0x0 a2=0x0 a3=0x0 s0=0x0 s1=0x0 v0=0x0 v1=0x0 a0Readable=no a0[0]=0x0 a0[4]=0x0 a0[8]=0x0 a0[c]=0x0 s0Readable=no s0[0]=0x0 s0[4]=0x0 s0[8]=0x0 s0[c]=0x0 recordReadable=no record[0]=0x0 record[4]=0x0 record[8]=0x0 record[c]=0x0 vtableReadable=no vtbl[0]=0x0 vtbl[4]=0x0 vtbl[8]=0x0 vtbl[c]=0x0 codeRegion=no policy=1 trace=0x100000
+[ee-table] ContinueToTarget leaves pc on targetPc       OK
+[guest-branch:missing-target] kind=DirectJump op=selfcheck-jump source=0x100010 target=0x100000 pc=0x100000 ra=0x0 sp=0x0 gp=0x0 a0=0x0 a1=0x0 a2=0x0 a3=0x0 s0=0x0 s1=0x0 v0=0x0 v1=0x0 a0Readable=no a0[0]=0x0 a0[4]=0x0 a0[8]=0x0 a0[c]=0x0 s0Readable=no s0[0]=0x0 s0[4]=0x0 s0[8]=0x0 s0[c]=0x0 recordReadable=no record[0]=0x0 record[4]=0x0 record[8]=0x0 record[c]=0x0 vtableReadable=no vtbl[0]=0x0 vtbl[4]=0x0 vtbl[8]=0x0 vtbl[c]=0x0 codeRegion=no policy=1 trace=0x100000
+[ee-table] DirectJump missing -> pc=targetPc return false OK
+[guest-branch:missing-target] kind=DirectCall op=selfcall-skip source=0x100010 target=0x100000 pc=0x100000 ra=0x0 sp=0x0 gp=0x0 a0=0x0 a1=0x0 a2=0x0 a3=0x0 s0=0x0 s1=0x0 v0=0x0 v1=0x0 a0Readable=no a0[0]=0x0 a0[4]=0x0 a0[8]=0x0 a0[c]=0x0 s0Readable=no s0[0]=0x0 s0[4]=0x0 s0[8]=0x0 s0[c]=0x0 recordReadable=no record[0]=0x0 record[4]=0x0 record[8]=0x0 record[c]=0x0 vtableReadable=no vtbl[0]=0x0 vtbl[4]=0x0 vtbl[8]=0x0 vtbl[c]=0x0 codeRegion=no policy=3 trace=0x100000
+[ee-table] SkipCallDebug call -> pc=fallthroughPc return true OK
+[guest-branch:missing-target] kind=DirectCall op=selfcall-cont source=0x100010 target=0x100000 pc=0x100000 ra=0x0 sp=0x0 gp=0x0 a0=0x0 a1=0x0 a2=0x0 a3=0x0 s0=0x0 s1=0x0 v0=0x0 v1=0x0 a0Readable=no a0[0]=0x0 a0[4]=0x0 a0[8]=0x0 a0[c]=0x0 s0Readable=no s0[0]=0x0 s0[4]=0x0 s0[8]=0x0 s0[c]=0x0 recordReadable=no record[0]=0x0 record[4]=0x0 record[8]=0x0 record[c]=0x0 vtableReadable=no vtbl[0]=0x0 vtbl[4]=0x0 vtbl[8]=0x0 vtbl[c]=0x0 codeRegion=no policy=1 trace=0x100000
+[ee-table] ContinueToTarget call -> pc=targetPc return false OK
+[ee-table] policy roundtrip readback matches            OK
+[ee-table] STATUS: PASS (failures=0)

@@ -1,0 +1,1 @@
+inline constexpr GSGlEnum kAlways = 0x0207u;

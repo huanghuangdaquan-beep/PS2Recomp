@@ -1,0 +1,1 @@
+namespace ps2x::vu1 { struct Vu1NativeRunStats; }

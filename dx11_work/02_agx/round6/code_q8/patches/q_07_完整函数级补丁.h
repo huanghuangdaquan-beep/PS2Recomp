@@ -1,0 +1,1 @@
+inline constexpr GSGlBitfield kFramebufferBarrierBit = 0x00000400u;

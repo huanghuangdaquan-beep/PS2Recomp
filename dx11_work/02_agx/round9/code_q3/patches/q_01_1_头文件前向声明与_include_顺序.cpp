@@ -1,0 +1,1 @@
+namespace ps2x::feedback { class RecompFeedbackEngine; }

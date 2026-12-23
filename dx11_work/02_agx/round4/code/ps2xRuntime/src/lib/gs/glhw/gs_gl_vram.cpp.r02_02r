@@ -1,0 +1,236 @@
+// 落点：ps2xRuntime/src/lib/gs/glhw/gs_gl_vram.cpp 实现 OnTextureFlush / PushHostDirtyPagesToTbo / 增量行带与 RT 冲突解析
+namespace
+{
+constexpr uint32_t kGsPageBytes = 8192u; // PS2 GS 每页 8 KiB，共 512 页 = 4 MiB
+constexpr uint32_t kGsTotalPages = 512u;
+
+inline uint32_t GsPageHeightForPsm(uint8_t psm) noexcept
+{
+    switch (psm)
+    {
+    case GS_PSM_CT32:
+    case GS_PSM_CT24:
+    case GS_PSM_T8H:
+    case GS_PSM_T4HL:
+    case GS_PSM_T4HH:
+        return 32u;
+    case GS_PSM_CT16:
+    case GS_PSM_CT16S:
+    case GS_PSM_T8:
+        return 64u;
+    case GS_PSM_T4:
+        return 128u;
+    default:
+        return 32u;
+    }
+}
+} // namespace
+
+void GSGlVram::OnTextureFlush() noexcept
+{
+    // 红线：TEXFLUSH 绝不可当 no-op；递增纪元迫使后续绑定重新核对脏页与 RT 重叠
+    ++texFlushEpoch_;
+}
+
+void GSGlVram::PushHostDirtyPagesToTbo(const GSGlPageSet &neededPages)
+{
+    if (device_ == nullptr || !device_->IsReady() || vramBuf_ == 0u || hostVram_ == nullptr)
+    {
+        return;
+    }
+
+    const GSGlPageSet dirty = hostNewer_.Intersect(neededPages);
+    if (dirty.Empty())
+    {
+        return;
+    }
+
+    const GSGlProcs &gl = device_->Procs();
+    gl.BindBuffer(gs_gl_const::kTextureBuffer, vramBuf_);
+
+    uint32_t page = 0u;
+    while (page < kGsTotalPages)
+    {
+        if (!dirty.Test(page))
+        {
+            ++page;
+            continue;
+        }
+        // 合并连续 8KiB GSMem 脏页为单次 BufferSubData，避免每批 4MiB 整块拷贝
+        const uint32_t runStart = page;
+        while (page < kGsTotalPages && dirty.Test(page))
+        {
+            ++page;
+        }
+        const uint32_t byteOffset = runStart * kGsPageBytes;
+        const uint32_t byteSize = (page - runStart) * kGsPageBytes;
+        if (byteOffset + byteSize <= vramSize_)
+        {
+            gl.BufferSubData(gs_gl_const::kTextureBuffer,
+                             static_cast<GSGlIntptr>(byteOffset),
+                             static_cast<GSGlSizeiptr>(byteSize),
+                             hostVram_ + byteOffset);
+            stats_.hostToGpuBytes += byteSize;
+        }
+    }
+
+    gl.BindBuffer(gs_gl_const::kTextureBuffer, 0u);
+    hostNewer_.ClearBits(dirty);
+}
+
+bool GSGlVram::ComputeDirtyTextureRowBand(const GSTex0Reg &tex0,
+                                          uint32_t texW,
+                                          uint32_t texH,
+                                          const GSGlPageSet &dirtyPages,
+                                          uint32_t &outY0,
+                                          uint32_t &outY1) const noexcept
+{
+    const uint32_t pageH = GsPageHeightForPsm(tex0.psm);
+    bool anyDirty = false;
+    uint32_t minY = texH;
+    uint32_t maxY = 0u;
+
+    for (uint32_t y = 0u; y < texH; y += pageH)
+    {
+        const uint32_t bandEnd = std::min(texH, y + pageH);
+        const GSGlPageSet bandPages = ComputeGsPagesForRect(tex0.tbp0,
+                                                            std::max<uint32_t>(1u, tex0.tbw),
+                                                            tex0.psm,
+                                                            0u, y, texW, bandEnd);
+        if (bandPages.Intersects(dirtyPages))
+        {
+            anyDirty = true;
+            minY = std::min(minY, y);
+            maxY = std::max(maxY, bandEnd);
+        }
+    }
+    if (!anyDirty)
+    {
+        return false;
+    }
+    outY0 = minY;
+    outY1 = maxY;
+    return true;
+}
+
+bool GSGlVram::SyncTextureHazardAndUploadDirect(const GSTex0Reg &tex0,
+                                                const GSTexaReg &texa,
+                                                uint32_t texW,
+                                                uint32_t texH,
+                                                const GSGlPageSet &texPages,
+                                                const GSGlRenderTarget *currentlyBoundDrawRt,
+                                                DirectTexEntry &entry,
+                                                GSGlResolvedTexture &outResolved)
+{
+    const GSGlProcs &gl = device_->Procs();
+
+    // 1) Render-to-Texture 写后读检查
+    for (auto &kv : rtCache_)
+    {
+        GSGlRenderTarget &rt = kv.second;
+        if (!rt.rtDirtyPages.Intersects(texPages))
+        {
+            continue;
+        }
+        const bool exactRtMatch = (tex0.tbp0 == rt.key.fbp * 32u) &&
+                                  (std::max<uint32_t>(1u, static_cast<uint32_t>(tex0.tbw)) == rt.key.fbw) &&
+                                  (tex0.psm == rt.key.psm) &&
+                                  (texW <= rt.width) && (texH <= rt.height);
+        if (exactRtMatch)
+        {
+            outResolved.pathKind = GSGlTexPathKind::RenderTargetSample;
+            outResolved.width = rt.width;
+            outResolved.height = rt.height;
+            if (&rt == currentlyBoundDrawRt)
+            {
+                // 严禁同一纹理同时绑读写：支持 TextureBarrier 则插屏障，否则拷贝到隔离副本
+                if (device_->Caps().hasTextureBarrier)
+                {
+                    outResolved.unit0Tex = rt.colorTex;
+                    outResolved.needsTextureBarrier = true;
+                }
+                else
+                {
+                    EnsureSelfSampleCopy(rt);
+                    gl.BindFramebuffer(gs_gl_const::kReadFramebuffer, rt.fbo);
+                    gl.BindTexture(gs_gl_const::kTexture2D, rt.selfSampleCopyTex);
+                    gl.CopyTexSubImage2D(gs_gl_const::kTexture2D, 0, 0, 0, 0, 0,
+                                         static_cast<GSGlSizei>(rt.width),
+                                         static_cast<GSGlSizei>(rt.height));
+                    outResolved.unit0Tex = rt.selfSampleCopyTex;
+                }
+            }
+            else
+            {
+                outResolved.unit0Tex = rt.colorTex;
+            }
+            ++stats_.rtSampleBinds;
+            return true;
+        }
+        // 跨 PSM 重解释或部分页重叠：仅拉回重叠页到 host VRAM
+        PullGpuPagesToHost(texPages);
+        ++stats_.reinterpretResolves;
+        break;
+    }
+
+    // 2) 按脏页交集决定是否上传（仅脏页非空时上传对应行带；未脏且纪元最新则零上传）
+    const GSGlPageSet dirtyPages = hostNewer_.Intersect(texPages);
+    const bool firstCreate = (entry.tex == 0u || entry.width != texW || entry.height != texH);
+    const bool needUpdate = firstCreate || !dirtyPages.Empty() || (entry.uploadedEpoch < texFlushEpoch_);
+
+    if (needUpdate)
+    {
+        if (firstCreate)
+        {
+            if (entry.tex == 0u)
+            {
+                gl.GenTextures(1, &entry.tex);
+            }
+            DecodeDirectRectToRgba8(tex0, texa, texW, texH, scratchRgba_);
+            gl.BindTexture(gs_gl_const::kTexture2D, entry.tex);
+            gl.TexImage2D(gs_gl_const::kTexture2D, 0, static_cast<GSGlInt>(gs_gl_const::kRgba8),
+                          static_cast<GSGlSizei>(texW), static_cast<GSGlSizei>(texH), 0,
+                          gs_gl_const::kRgba, gs_gl_const::kUnsignedByte, scratchRgba_.data());
+            entry.width = texW;
+            entry.height = texH;
+            entry.coveredPages = texPages;
+            stats_.hostToGpuBytes += static_cast<uint64_t>(texW) * texH * 4u;
+            ++stats_.directTexUploads;
+        }
+        else if (!dirtyPages.Empty())
+        {
+            uint32_t y0 = 0u;
+            uint32_t y1 = texH;
+            const bool useBand = enableIncrementalTexUpload_ &&
+                                 ComputeDirtyTextureRowBand(tex0, texW, texH, dirtyPages, y0, y1) &&
+                                 ((y1 - y0) * 4u <= texH * 3u);
+            const uint32_t bandY0 = useBand ? y0 : 0u;
+            const uint32_t bandH = useBand ? (y1 - y0) : texH;
+
+            DecodeDirectSubRectToRgba8(tex0, texa, texW, bandY0, bandH, scratchRgba_);
+            gl.BindTexture(gs_gl_const::kTexture2D, entry.tex);
+            gl.TexSubImage2D(gs_gl_const::kTexture2D, 0, 0, static_cast<GSGlInt>(bandY0),
+                             static_cast<GSGlSizei>(texW), static_cast<GSGlSizei>(bandH),
+                             gs_gl_const::kRgba, gs_gl_const::kUnsignedByte, scratchRgba_.data());
+            stats_.hostToGpuBytes += static_cast<uint64_t>(texW) * bandH * 4u;
+            ++stats_.directTexUploads;
+        }
+        entry.uploadedEpoch = std::max(hostWriteEpoch_, texFlushEpoch_);
+    }
+
+    outResolved.pathKind = GSGlTexPathKind::DirectColor;
+    outResolved.unit0Tex = entry.tex;
+    outResolved.width = entry.width;
+    outResolved.height = entry.height;
+    return true;
+}
+```
+
+---
+
+### g) GL 上下文线程安全：独立隐藏窗口 HGLRC + 互斥 / 固定线程
+
+**裁决：需修正（在 i3-4170 2C4T + HD4400 + raylib 5.5 下推荐“独立隐藏窗口 HGLRC + `mtx_` 互斥 + 离开作用域必释放”，而非专属工作线程；需补齐跨线程竞争检测与 `wglMakeCurrent` 失败粘性降级）。**
+
+- **取舍理由**：i3-4170 仅 2C4T，专属 GL 线程会在高频 `Sync`/`ReadVram`/CPU 回退边界引入唤醒延迟与 UMA 缓存行抖动；隐藏窗口 HGLRC 在 EE 线程仅于 `FlushPendingLocked` 短暂绑定并在析构时解绑为 `NULL`，raylib 主线程仅每帧 `Present` 短暂绑定并恢复 raylib 自身上下文，每帧跨线程切换仅约 2 次。
+- **锁序硬约束**：`mtx_` 必须在 `GSGlScopedMakeCurrent` 之前加锁、在其析构之后解锁；严禁持锁 `join` 外部线程。

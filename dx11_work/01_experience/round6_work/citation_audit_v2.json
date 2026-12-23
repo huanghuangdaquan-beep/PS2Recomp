@@ -1,0 +1,840 @@
+{
+ "summary": {
+  "total": 68,
+  "match": 68,
+  "line_offset": 0,
+  "mismatch": 0,
+  "code_files": 19,
+  "code_missing": []
+ },
+ "citations": [
+  {
+   "id": "S1",
+   "file": "selfcheck",
+   "cited_line": 2,
+   "keywords": [
+    "A_Solid",
+    "diff=253"
+   ],
+   "match": true,
+   "actual_line": 2,
+   "status": "match"
+  },
+  {
+   "id": "S2",
+   "file": "selfcheck",
+   "cited_line": 4,
+   "keywords": [
+    "B_Textured_CT32",
+    "bothDiffColor=547"
+   ],
+   "match": true,
+   "actual_line": 4,
+   "status": "match"
+  },
+  {
+   "id": "F1",
+   "file": "final",
+   "cited_line": 19,
+   "keywords": [
+    "A_Solid diff=253"
+   ],
+   "match": true,
+   "actual_line": 19,
+   "status": "match"
+  },
+  {
+   "id": "F2",
+   "file": "final",
+   "cited_line": 19,
+   "keywords": [
+    "B_CT32 diff=800"
+   ],
+   "match": true,
+   "actual_line": 19,
+   "status": "match"
+  },
+  {
+   "id": "F3",
+   "file": "final",
+   "cited_line": 38,
+   "keywords": [
+    "边覆盖 253"
+   ],
+   "match": true,
+   "actual_line": 38,
+   "status": "match"
+  },
+  {
+   "id": "F4",
+   "file": "final",
+   "cited_line": 38,
+   "keywords": [
+    "非索引 CT32 纹理镜像颜色 547"
+   ],
+   "match": true,
+   "actual_line": 38,
+   "status": "match"
+  },
+  {
+   "id": "F5",
+   "file": "final",
+   "cited_line": 38,
+   "keywords": [
+    "CT16/CT16S/Z32 swizzle 未移植"
+   ],
+   "match": true,
+   "actual_line": 38,
+   "status": "match"
+  },
+  {
+   "id": "F6",
+   "file": "final",
+   "cited_line": 17,
+   "keywords": [
+    "未做"
+   ],
+   "match": true,
+   "actual_line": 17,
+   "status": "match"
+  },
+  {
+   "id": "F7",
+   "file": "final",
+   "cited_line": 18,
+   "keywords": [
+    "未做"
+   ],
+   "match": true,
+   "actual_line": 17,
+   "status": "match"
+  },
+  {
+   "id": "F8",
+   "file": "final",
+   "cited_line": 25,
+   "keywords": [
+    "读侧复用未接线"
+   ],
+   "match": true,
+   "actual_line": 25,
+   "status": "match"
+  },
+  {
+   "id": "F9",
+   "file": "final",
+   "cited_line": 26,
+   "keywords": [
+    "未做"
+   ],
+   "match": true,
+   "actual_line": 17,
+   "status": "match"
+  },
+  {
+   "id": "F10",
+   "file": "final",
+   "cited_line": 27,
+   "keywords": [
+    "未做"
+   ],
+   "match": true,
+   "actual_line": 17,
+   "status": "match"
+  },
+  {
+   "id": "F11",
+   "file": "final",
+   "cited_line": 28,
+   "keywords": [
+    "阻断（已留证）"
+   ],
+   "match": true,
+   "actual_line": 28,
+   "status": "match"
+  },
+  {
+   "id": "F12",
+   "file": "final",
+   "cited_line": 28,
+   "keywords": [
+    "无 IsoDisc 光盘层"
+   ],
+   "match": true,
+   "actual_line": 28,
+   "status": "match"
+  },
+  {
+   "id": "F13",
+   "file": "final",
+   "cited_line": 71,
+   "keywords": [
+    "config 桩表注册"
+   ],
+   "match": true,
+   "actual_line": 71,
+   "status": "match"
+  },
+  {
+   "id": "F14",
+   "file": "final",
+   "cited_line": 33,
+   "keywords": [
+    "已修 R7-1..R7-8"
+   ],
+   "match": true,
+   "actual_line": 33,
+   "status": "match"
+  },
+  {
+   "id": "F15",
+   "file": "final",
+   "cited_line": 37,
+   "keywords": [
+    "已修"
+   ],
+   "match": true,
+   "actual_line": 16,
+   "status": "match"
+  },
+  {
+   "id": "F16",
+   "file": "final",
+   "cited_line": 39,
+   "keywords": [
+    "全部已修"
+   ],
+   "match": true,
+   "actual_line": 39,
+   "status": "match"
+  },
+  {
+   "id": "F17",
+   "file": "final",
+   "cited_line": 29,
+   "keywords": [
+    "Ninja"
+   ],
+   "match": true,
+   "actual_line": 29,
+   "status": "match"
+  },
+  {
+   "id": "Q3-1",
+   "file": "summary",
+   "cited_line": 25,
+   "keywords": [
+    "CopySubresourceRegion"
+   ],
+   "match": true,
+   "actual_line": 25,
+   "status": "match"
+  },
+  {
+   "id": "Q3-2",
+   "file": "summary",
+   "cited_line": 26,
+   "keywords": [
+    "mirrorDirty_"
+   ],
+   "match": true,
+   "actual_line": 26,
+   "status": "match"
+  },
+  {
+   "id": "Q3-3",
+   "file": "summary",
+   "cited_line": 27,
+   "keywords": [
+    "75%"
+   ],
+   "match": true,
+   "actual_line": 27,
+   "status": "match"
+  },
+  {
+   "id": "Q3-4",
+   "file": "summary",
+   "cited_line": 28,
+   "keywords": [
+    "PS2X_DX11_INCREMENTAL_MIRROR"
+   ],
+   "match": true,
+   "actual_line": 28,
+   "status": "match"
+  },
+  {
+   "id": "Q4-1",
+   "file": "summary",
+   "cited_line": 33,
+   "keywords": [
+    "VB 48B / CB 80B"
+   ],
+   "match": true,
+   "actual_line": 33,
+   "status": "match"
+  },
+  {
+   "id": "Q4-2",
+   "file": "summary",
+   "cited_line": 39,
+   "keywords": [
+    "48B/80B"
+   ],
+   "match": true,
+   "actual_line": 39,
+   "status": "match"
+  },
+  {
+   "id": "Q5-1",
+   "file": "summary",
+   "cited_line": 43,
+   "keywords": [
+    "FBO 深度附件"
+   ],
+   "match": true,
+   "actual_line": 43,
+   "status": "match"
+  },
+  {
+   "id": "Q5-2",
+   "file": "summary",
+   "cited_line": 44,
+   "keywords": [
+    "glTexSubImage2D"
+   ],
+   "match": true,
+   "actual_line": 44,
+   "status": "match"
+  },
+  {
+   "id": "Q5-3",
+   "file": "summary",
+   "cited_line": 45,
+   "keywords": [
+    "glFenceSync"
+   ],
+   "match": true,
+   "actual_line": 45,
+   "status": "match"
+  },
+  {
+   "id": "Q5-4",
+   "file": "summary",
+   "cited_line": 46,
+   "keywords": [
+    "HGLRC"
+   ],
+   "match": true,
+   "actual_line": 46,
+   "status": "match"
+  },
+  {
+   "id": "Q5-5",
+   "file": "summary",
+   "cited_line": 47,
+   "keywords": [
+    "ABE 走 GPU"
+   ],
+   "match": true,
+   "actual_line": 47,
+   "status": "match"
+  },
+  {
+   "id": "Q6-1",
+   "file": "summary",
+   "cited_line": 51,
+   "keywords": [
+    "PresentFromLocalMemory"
+   ],
+   "match": true,
+   "actual_line": 51,
+   "status": "match"
+  },
+  {
+   "id": "Q6-2",
+   "file": "summary",
+   "cited_line": 52,
+   "keywords": [
+    "gs_cpu_opt_avx2.cpp"
+   ],
+   "match": true,
+   "actual_line": 52,
+   "status": "match"
+  },
+  {
+   "id": "Q6-3",
+   "file": "summary",
+   "cited_line": 53,
+   "keywords": [
+    "UploadFrame"
+   ],
+   "match": true,
+   "actual_line": 53,
+   "status": "match"
+  },
+  {
+   "id": "V1",
+   "file": "verdict",
+   "cited_line": 59,
+   "keywords": [
+    "保持所有新默认开关为 0"
+   ],
+   "match": true,
+   "actual_line": 59,
+   "status": "match"
+  },
+  {
+   "id": "V2",
+   "file": "verdict",
+   "cited_line": 59,
+   "keywords": [
+    "不得扩大 GPU 路径默认启用面"
+   ],
+   "match": true,
+   "actual_line": 59,
+   "status": "match"
+  },
+  {
+   "id": "Dg1",
+   "file": "digest",
+   "cited_line": 64,
+   "keywords": [
+    "UpdateSubresource"
+   ],
+   "match": true,
+   "actual_line": 64,
+   "status": "match"
+  },
+  {
+   "id": "Dg2",
+   "file": "digest",
+   "cited_line": 70,
+   "keywords": [
+    "hostNewer_"
+   ],
+   "match": true,
+   "actual_line": 64,
+   "status": "match"
+  },
+  {
+   "id": "Dg3",
+   "file": "digest",
+   "cited_line": 82,
+   "keywords": [
+    "avgBatch 1.044"
+   ],
+   "match": true,
+   "actual_line": 82,
+   "status": "match"
+  },
+  {
+   "id": "Dg4",
+   "file": "digest",
+   "cited_line": 84,
+   "keywords": [
+    "状态键"
+   ],
+   "match": true,
+   "actual_line": 84,
+   "status": "match"
+  },
+  {
+   "id": "Dg5",
+   "file": "digest",
+   "cited_line": 88,
+   "keywords": [
+    "32MiB"
+   ],
+   "match": true,
+   "actual_line": 88,
+   "status": "match"
+  },
+  {
+   "id": "Dg6",
+   "file": "digest",
+   "cited_line": 90,
+   "keywords": [
+    "DYNAMIC_RING"
+   ],
+   "match": true,
+   "actual_line": 90,
+   "status": "match"
+  },
+  {
+   "id": "Dg7",
+   "file": "digest",
+   "cited_line": 114,
+   "keywords": [
+    "truncated"
+   ],
+   "match": true,
+   "actual_line": 114,
+   "status": "match"
+  },
+  {
+   "id": "Dg8",
+   "file": "digest",
+   "cited_line": 120,
+   "keywords": [
+    "自旋忙等"
+   ],
+   "match": true,
+   "actual_line": 120,
+   "status": "match"
+  },
+  {
+   "id": "Dg9",
+   "file": "digest",
+   "cited_line": 122,
+   "keywords": [
+    "持锁 join"
+   ],
+   "match": true,
+   "actual_line": 122,
+   "status": "match"
+  },
+  {
+   "id": "Dg10",
+   "file": "digest",
+   "cited_line": 132,
+   "keywords": [
+    "smode2_bq"
+   ],
+   "match": true,
+   "actual_line": 132,
+   "status": "match"
+  },
+  {
+   "id": "Dg11",
+   "file": "digest",
+   "cited_line": 140,
+   "keywords": [
+    "exact engine"
+   ],
+   "match": true,
+   "actual_line": 140,
+   "status": "match"
+  },
+  {
+   "id": "Dg12",
+   "file": "digest",
+   "cited_line": 146,
+   "keywords": [
+    "CLIP"
+   ],
+   "match": true,
+   "actual_line": 144,
+   "status": "match"
+  },
+  {
+   "id": "Dg13",
+   "file": "digest",
+   "cited_line": 156,
+   "keywords": [
+    "Fast VU"
+   ],
+   "match": true,
+   "actual_line": 156,
+   "status": "match"
+  },
+  {
+   "id": "Dg14",
+   "file": "digest",
+   "cited_line": 162,
+   "keywords": [
+    "VU1 当前不是主墙"
+   ],
+   "match": true,
+   "actual_line": 162,
+   "status": "match"
+  },
+  {
+   "id": "Dg15",
+   "file": "digest",
+   "cited_line": 172,
+   "keywords": [
+    "avgBatch=1.044"
+   ],
+   "match": true,
+   "actual_line": 80,
+   "status": "match"
+  },
+  {
+   "id": "Dg16",
+   "file": "digest",
+   "cited_line": 176,
+   "keywords": [
+    "常数 z=0"
+   ],
+   "match": true,
+   "actual_line": 176,
+   "status": "match"
+  },
+  {
+   "id": "Dg17",
+   "file": "digest",
+   "cited_line": 178,
+   "keywords": [
+    "双向拷贝"
+   ],
+   "match": true,
+   "actual_line": 178,
+   "status": "match"
+  },
+  {
+   "id": "Dg18",
+   "file": "digest",
+   "cited_line": 180,
+   "keywords": [
+    "SRV"
+   ],
+   "match": true,
+   "actual_line": 8,
+   "status": "match"
+  },
+  {
+   "id": "Dg19",
+   "file": "digest",
+   "cited_line": 184,
+   "keywords": [
+    "真实 bbox"
+   ],
+   "match": true,
+   "actual_line": 184,
+   "status": "match"
+  },
+  {
+   "id": "Dg20",
+   "file": "digest",
+   "cited_line": 194,
+   "keywords": [
+    "六处"
+   ],
+   "match": true,
+   "actual_line": 194,
+   "status": "match"
+  },
+  {
+   "id": "Dg21",
+   "file": "digest",
+   "cited_line": 220,
+   "keywords": [
+    "常数 z=0"
+   ],
+   "match": true,
+   "actual_line": 176,
+   "status": "match"
+  },
+  {
+   "id": "Dg22",
+   "file": "digest",
+   "cited_line": 228,
+   "keywords": [
+    "4.6"
+   ],
+   "match": true,
+   "actual_line": 38,
+   "status": "match"
+  },
+  {
+   "id": "Dg23",
+   "file": "digest",
+   "cited_line": 229,
+   "keywords": [
+    "march=native"
+   ],
+   "match": true,
+   "actual_line": 20,
+   "status": "match"
+  },
+  {
+   "id": "Dg24",
+   "file": "digest",
+   "cited_line": 230,
+   "keywords": [
+    "参数级"
+   ],
+   "match": true,
+   "actual_line": 230,
+   "status": "match"
+  },
+  {
+   "id": "Dg25",
+   "file": "digest",
+   "cited_line": 231,
+   "keywords": [
+    "std140"
+   ],
+   "match": true,
+   "actual_line": 26,
+   "status": "match"
+  },
+  {
+   "id": "Dg26",
+   "file": "digest",
+   "cited_line": 235,
+   "keywords": [
+    "帧率口径"
+   ],
+   "match": true,
+   "actual_line": 235,
+   "status": "match"
+  },
+  {
+   "id": "Dg27",
+   "file": "digest",
+   "cited_line": 56,
+   "keywords": [
+    "gs_backend.h"
+   ],
+   "match": true,
+   "actual_line": 56,
+   "status": "match"
+  },
+  {
+   "id": "Dg28",
+   "file": "digest",
+   "cited_line": 62,
+   "keywords": [
+    "UMA"
+   ],
+   "match": true,
+   "actual_line": 62,
+   "status": "match"
+  },
+  {
+   "id": "Dg29",
+   "file": "digest",
+   "cited_line": 182,
+   "keywords": [
+    "解绑泄漏"
+   ],
+   "match": true,
+   "actual_line": 182,
+   "status": "match"
+  },
+  {
+   "id": "C1",
+   "file": "sccache",
+   "cited_line": 41,
+   "keywords": [
+    "CLToolExe"
+   ],
+   "match": true,
+   "actual_line": 41,
+   "status": "match"
+  },
+  {
+   "id": "C2",
+   "file": "sccache",
+   "cited_line": 45,
+   "keywords": [
+    "Compile requests 0"
+   ],
+   "match": true,
+   "actual_line": 45,
+   "status": "match"
+  },
+  {
+   "id": "C3",
+   "file": "sccache",
+   "cited_line": 47,
+   "keywords": [
+    "Cache hits 0"
+   ],
+   "match": true,
+   "actual_line": 47,
+   "status": "match"
+  },
+  {
+   "id": "C4",
+   "file": "sccache",
+   "cited_line": 55,
+   "keywords": [
+    "Ninja"
+   ],
+   "match": true,
+   "actual_line": 55,
+   "status": "match"
+  }
+ ],
+ "code_check": [
+  {
+   "file": "ps2xRuntime\\src\\lib\\gs\\dx11\\gs_dx11_eval.cpp",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\src\\lib\\gs\\dx11\\gs_dx11_config.cpp",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_config.cpp",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\src\\lib\\gs\\gs_cpu_backend.cpp",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\src\\lib\\gs\\gs_cpu_dirty_present.h",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\src\\lib\\gs\\gs_cpu_opt_helpers.h",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\src\\lib\\ps2_runtime.cpp",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\src\\lib\\gs\\dx11\\shaders\\gs_uav_common.hlsl",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\src\\lib\\gs\\dx11\\shaders\\gs_uav_ps.hlsl",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_device.cpp",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_hw_backend.cpp",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_vram.cpp",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_vram.h",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_state.cpp",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\include\\runtime\\gs\\dx11\\gs_dx11_pages_estimate.h",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\src\\lib\\gs\\dx11\\gs_dx11_backend.cpp",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\src\\lib\\vu\\ps2_vu1_core.cpp",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\CMakeLists.txt",
+   "exists": true
+  },
+  {
+   "file": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\CD.cpp",
+   "exists": true
+  }
+ ]
+}

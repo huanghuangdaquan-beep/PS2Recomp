@@ -1,0 +1,2 @@
+$env:PS2X_GL_DUAL_SRC_BLEND = "1"
+   .\build\Release\gl_b1_b8_selfcheck.exe

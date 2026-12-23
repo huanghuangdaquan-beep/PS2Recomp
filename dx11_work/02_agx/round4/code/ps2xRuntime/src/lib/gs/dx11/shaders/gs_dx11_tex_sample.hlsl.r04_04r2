@@ -1,0 +1,78 @@
+float4 SampleGsTexture(float2 uvTexels, float2 stOverQ, float qVal)
+{
+    bool isFst = ((g_texFlags >> 2u) & 1u) != 0u;
+    bool isLinear = ((g_texFlags >> 3u) & 1u) != 0u;
+
+    float2 tc;
+    if (isFst)
+    {
+        // FST=1：直接使用 texel 空间 UV 坐标
+        tc = uvTexels;
+    }
+    else
+    {
+        // FST=0：透视除法 ST/Q 后乘以纹理尺寸
+        float safeQ = (abs(qVal) > 1e-6f) ? qVal : 1.0f;
+        float2 st = stOverQ / safeQ;
+        tc = st * float2(float(g_texWidth), float(g_texHeight));
+    }
+
+    if (!isLinear)
+    {
+        int2 p = int2(floor(tc));
+        return FetchTexelRaw(p.x, p.y);
+    }
+
+    // 双线性采样：中心偏移 -0.5 后对 2x2 邻域逐像素 swizzle 取样插值
+    float2 f = tc - 0.5f;
+    int2 p0 = int2(floor(f));
+    float2 fracPart = f - float2(p0);
+    float4 c00 = FetchTexelRaw(p0.x,      p0.y);
+    float4 c10 = FetchTexelRaw(p0.x + 1,  p0.y);
+    float4 c01 = FetchTexelRaw(p0.x,      p0.y + 1);
+    float4 c11 = FetchTexelRaw(p0.x + 1,  p0.y + 1);
+    return lerp(lerp(c00, c10, fracPart.x), lerp(c01, c11, fracPart.x), fracPart.y);
+}
+
+float4 ApplyGsTexFunction(float4 vertColor, float4 texColor)
+{
+    bool tcc = ((g_texFlags >> 1u) & 1u) != 0u;
+    float4 outColor;
+
+    // PS2 2x 调制缩放：(Cv * Ct) >> 7 => saturate(vert * tex * (255/128))
+    const float kPs2ModScale = 255.0f / 128.0f;
+
+    if (g_tfx == 0u)
+    {
+        // MODULATE
+        outColor.rgb = saturate(vertColor.rgb * texColor.rgb * kPs2ModScale);
+        outColor.a = tcc ? saturate(vertColor.a * texColor.a * kPs2ModScale) : vertColor.a;
+    }
+    else if (g_tfx == 1u)
+    {
+        // DECAL
+        outColor.rgb = texColor.rgb;
+        outColor.a = tcc ? texColor.a : vertColor.a;
+    }
+    else if (g_tfx == 2u)
+    {
+        // HIGHLIGHT
+        outColor.rgb = saturate(vertColor.rgb * texColor.rgb * kPs2ModScale + vertColor.aaa);
+        outColor.a = tcc ? saturate(vertColor.a + texColor.a) : vertColor.a;
+    }
+    else
+    {
+        // HIGHLIGHT2
+        outColor.rgb = saturate(vertColor.rgb * texColor.rgb * kPs2ModScale + vertColor.aaa);
+        outColor.a = tcc ? texColor.a : vertColor.a;
+    }
+    return outColor;
+}
+```
+
+---
+
+### 2. C++ 头文件补丁（`gs_dx11_tex_state.h`）
+
+- **落点 A**：替换常量 `kDx11ClutMaxEntries` 并紧随常量区插入 `GSDx11TexConfig` 与 `LoadDx11TexConfigFromEnv`。
+- **落点 B**：替换 `GSDx11TexRejectCode`、`GSDx11TexKey`、`GSDx11TexEvalInput`、`GSDx11TexSampleConstants`、自由函数声明与 `GSDx11ClutCache` 类声明；在 `GSDx11TexReadMirror` 的 `MarkPagesDirty` 下方插入三个失效方法声明。

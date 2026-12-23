@@ -1,0 +1,1 @@
+ps2x::ee::EeFastDispatchTable m_fastDispatchTable{};

@@ -1,0 +1,22 @@
+# 1) S2 最小分派表独立 Headless Smoke（无窗口/无 GPU/无 ELF）
+cl /std:c++20 /EHsc /W4 /O2 /I ps2xRuntime/include `
+   ps2xRuntime/src/lib/ee_fast_dispatch_table.cpp `
+   ps2xRuntime/tests/ee_fast_dispatch_smoke.cpp `
+   /Fe:build\ee_fast_dispatch_smoke.exe
+.\build\ee_fast_dispatch_smoke.exe
+
+# 2) 构建 ps2xRuntime 与全量 CTest
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release --target ps2xRuntime
+ctest --test-dir build -C Release --output-on-failure
+
+# 3) S3 VU1 离线开关矩阵 Smoke（默认 0 / native 开 / 强回放回滚闭环）
+$env:PS2X_VU1_NATIVE="0"; ctest --test-dir build -C Release -R "vu1" --output-on-failure
+$env:PS2X_VU1_NATIVE="1"; $env:PS2X_VU1_FORCE_FALLBACK_REPLAY="0"; ctest --test-dir build -C Release -R "vu1" --output-on-failure
+$env:PS2X_VU1_NATIVE="1"; $env:PS2X_VU1_FORCE_FALLBACK_REPLAY="1"; ctest --test-dir build -C Release -R "vu1" --output-on-failure
+Remove-Item Env:PS2X_VU1_NATIVE, Env:PS2X_VU1_FORCE_FALLBACK_REPLAY -ErrorAction SilentlyContinue
+
+# 4) D9 present helper 离线开关矩阵 Smoke
+$env:PS2X_DX11_PRESENT_HELPER="0"; ctest --test-dir build -C Release -R "dx11|present" --output-on-failure
+$env:PS2X_DX11_PRESENT_HELPER="1"; ctest --test-dir build -C Release -R "dx11|present" --output-on-failure
+Remove-Item Env:PS2X_DX11_PRESENT_HELPER -ErrorAction SilentlyContinue

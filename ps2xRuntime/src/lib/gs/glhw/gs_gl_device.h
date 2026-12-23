@@ -270,7 +270,8 @@ struct GSGlProcs
 class GSGlDevice;
 
 // -----------------------------------------------------------------------------
-// RAII 上下文绑定守卫：在持锁前提下临时绑定本设备 HGLRC，离开作用域恢复先前的 DC/RC
+// RAII 上下文绑定守卫：析构仅调用静态 RestoreCurrentStatic(prevDc_, prevRc_)，
+// 不持有/解引用 GSGlDevice*，彻底消除作用域内触发 OnDeviceLostLocked()->ctx_.reset() 后的堆 UAF。
 // -----------------------------------------------------------------------------
 class GSGlScopedMakeCurrent
 {
@@ -282,9 +283,9 @@ public:
     GSGlScopedMakeCurrent &operator=(const GSGlScopedMakeCurrent &) = delete;
 
     bool IsBound() const noexcept { return bound_; }
+    void Release() noexcept;
 
 private:
-    GSGlDevice *device_ = nullptr;
     void *prevDc_ = nullptr;
     void *prevRc_ = nullptr;
     bool changed_ = false;
@@ -334,7 +335,7 @@ private:
     friend class GSGlScopedMakeCurrent;
 
     bool MakeCurrentInternal(void *&outPrevDc, void *&outPrevRc, bool &outChanged) noexcept;
-    void RestoreCurrentInternal(void *prevDc, void *prevRc, bool changed) noexcept;
+    static void RestoreCurrentStatic(void *prevDc, void *prevRc, bool changed) noexcept;
 
     bool TryAdoptCurrentContext() noexcept;
     bool CreateOffscreenCoreContext() noexcept;

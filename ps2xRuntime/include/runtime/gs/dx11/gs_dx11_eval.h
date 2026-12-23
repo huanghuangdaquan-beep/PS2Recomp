@@ -76,6 +76,7 @@ enum class GSDx11RejectReason : uint8_t
     BboxOverlap,
     TextureEnabled, // 补读同步/A2：t0/t1 纹理与 CLUT 缓存【实现待定】，一期暂拒回退 CPU
     XyOffset,       // xyoffset 非零：变换层扣减（减号）未实现前回退 CPU
+    UnsupportedC16Layout, // round11 Q5：enableSwizzleC16=false 时 CT16/CT16S 线性地址与 CPU swizzle 不一致，显式拒收
 };
 
 const char *RejectReasonName(GSDx11RejectReason reason) noexcept;
@@ -99,6 +100,13 @@ struct GSDx11EvalContext
     bool enableTextureSample = false; // R2-4：只读采样副本路径开关，默认 false
     bool enableClutSample = false;    // P1-1：CLUT 索引采样开关，默认关（调色板路径未验）
     bool enableCsm2Clut = false;      // Q2：CSM2 硬件混合 CLUT 开关，默认关（保守回退 CPU）
+    // Q5：非索引解码槽 / I_Z32·Z24 深度写开关与就绪态（默认 false，不影响旧路径）
+    bool enableTexMirrorLayout = false;
+    bool nonIndexedTexReady = false;
+    bool enableZ32Depth = false;
+    bool enableSwizzleC16 = false; // round11 Q5：透传 GSDx11Config；默认 false 时拒收 CT16/CT16S 回退 CPU 精确 swizzle
+    bool depthTargetReady = false;
+    bool supportsD24S8 = false;
     bool hasZ = false;
 
     uint32_t fbp = 0;

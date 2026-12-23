@@ -1,0 +1,47 @@
+// 落点：ps2xRuntime/src/lib/gs/glhw/gs_gl_state.cpp 匿名 namespace 内（新增辅助函数）
+namespace
+{
+// 统一 12.4 定点 XYOFFSET 转像素口径，避免 bbox 与 VS uniform 不一致
+inline float DecodeGsXyOffsetPx(uint32_t raw12_4, bool truncateToInt) noexcept
+{
+    if (truncateToInt)
+    {
+        // 与采用 (ofx >> 4) 整像素截断的 CPU 路径对齐
+        return static_cast<float>(raw12_4 >> 4u);
+    }
+    // 标准 PS2 12.4 定点精确换算（保留 1/16 亚像素精度）
+    return static_cast<float>(raw12_4) * (1.0f / 16.0f);
+}
+
+// 计算 PS2 闭区间 SCISSOR 在 FBO 不翻转 Y 坐标系下的 glScissor 矩形
+inline bool ComputeClampedGlScissor(uint32_t scX0,
+                                    uint32_t scY0,
+                                    uint32_t scX1Inclusive,
+                                    uint32_t scY1Inclusive,
+                                    uint32_t rtWidth,
+                                    uint32_t rtHeight,
+                                    GSGlInt &outX,
+                                    GSGlInt &outY,
+                                    GSGlSizei &outW,
+                                    GSGlSizei &outH) noexcept
+{
+    if (scX1Inclusive < scX0 || scY1Inclusive < scY0 || rtWidth == 0u || rtHeight == 0u)
+    {
+        return false;
+    }
+    const uint32_t x0 = std::min(scX0, rtWidth);
+    const uint32_t y0 = std::min(scY0, rtHeight);
+    // PS2 SCISSOR 右下角为闭区间，转 GL 半开区间需 +1 并夹紧到 RT 尺寸
+    const uint32_t x1 = std::min(scX1Inclusive + 1u, rtWidth);
+    const uint32_t y1 = std::min(scY1Inclusive + 1u, rtHeight);
+    if (x1 <= x0 || y1 <= y0)
+    {
+        return false;
+    }
+    outX = static_cast<GSGlInt>(x0);
+    outY = static_cast<GSGlInt>(y0);
+    outW = static_cast<GSGlSizei>(x1 - x0);
+    outH = static_cast<GSGlSizei>(y1 - y0);
+    return true;
+}
+} // namespace

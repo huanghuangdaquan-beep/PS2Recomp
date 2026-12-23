@@ -1,0 +1,10 @@
+q3_01_落点_1_CMake_补丁_ps2xRuntime_CMakeLists_txt.cmake <- reply_03.md | 落点 1：CMake 补丁（`ps2xRuntime/CMakeLists.txt`，替换第 20–34 行） | 1305B
+q3_02_方案_A_完整_Configure_Build_命令_PowerShell_不删.ps1 <- reply_03.md | 方案 A 完整 Configure + Build 命令（PowerShell，不删任何缓存） | 1458B
+q3_03_完整_shim_脚本_建议落盘_dx11_work_03_impl_launch.cmd <- reply_03.md | 完整 shim 脚本（建议落盘：`dx11_work/03_impl/launch-cl.cmd`） | 1222B
+q3_04_方案_C_落法_1_MSBuild_命令行临时注入_不改_CMakeLists_.ps1 <- reply_03.md | 方案 C 落法 1：MSBuild 命令行临时注入（不改 CMakeLists.txt） | 735B
+q3_05_方案_C_落法_2_CMake_持久化_仅当显式开启_PS2X_ENABLE_V.cmake <- reply_03.md | 方案 C 落法 2：CMake 持久化（仅当显式开启 `PS2X_ENABLE_VS_SCCACHE_SHIM=ON` 时写入 `.vcxproj`） | 968B
+q3_06_4_LTO_GL_LTCG_门控修复_不改发布基线.cmake <- reply_03.md | 4. LTO / `/GL` / `/LTCG` 门控修复（不改发布基线） | 2508B
+q3_07_6_日常迭代脚本完整版_建议落盘_dx11_work_03_impl_dev_b.ps1 <- reply_03_03r.md | ②6 日常迭代脚本完整版（建议落盘：`dx11_work/03_impl/dev_build_ninja.ps1`） | 5283B
+q3_08_1_确认_sccache_真正被调用的判据与三步验收序列.ps1 <- reply_03_03r.md | 1. 确认 sccache 真正被调用的判据与三步验收序列 | 134B
+q3_09_2_计时口径_与现有_10_29s_4_08s_基线同口径对照.ps1 <- reply_03_03r.md | 2. 计时口径（与现有 10.29s / 4.08s 基线同口径对照） | 1225B
+q3_10_3_缓存失效键可靠性与_Non_cacheable_排障.ps1 <- reply_03_03r.md | 3. 缓存失效键可靠性与 `Non-cacheable` 排障 | 292B

@@ -1,0 +1,14 @@
+# 编译 runtime 与离线降级自检
+cmake --build build --config Release --target ps2xRuntime test_ffmpeg_degrade_offline
+
+# 场景 1：空目录隔离（不动磁盘真实 DLL，验证真实文件探针 + 全开关自动关闭 + BMP 魔数）
+$emptyDir = Join-Path $env:TEMP "ps2x_empty_ffmpeg_dir"
+New-Item -ItemType Directory -Force -Path $emptyDir | Out-Null
+$env:PS2X_FFMPEG_DIR = $emptyDir
+$env:PS2X_IPU_FFMPEG_DECODE = "1"
+$env:PS2X_MPEG_ZERO_COPY = "1"
+$env:PS2X_AUDIO_SWR_RESAMPLE = "1"
+$env:PS2X_AUDIO_SWR_AB_VERIFY = "1"
+$env:PS2X_RECORD_MP4 = "1"
+$env:PS2X_RECORD_THREADS = "8"
+.\build\Release\test_ffmpeg_degrade_offline.exe

@@ -1,0 +1,42 @@
+// gs_cpu_backend.cpp lines 4640-4700 (round11 audit supplement)
+            if (!pmode.slbg)
+                for (uint32_t y = 0; y < height2; ++y)
+                    std::memcpy(result.pixels.data() + y * kHostFrameWidth * 4u, crt2.data() + y * kHostFrameWidth * 4u, width2 * 4u);
+            for (uint32_t y = 0; y < height1; ++y)
+                for (uint32_t x = 0; x < width1; ++x)
+                {
+                    const uint8_t *src = crt1.data() + (y * kHostFrameWidth + x) * 4u;
+                    uint8_t *dst = result.pixels.data() + (y * kHostFrameWidth + x) * 4u;
+                    const uint32_t factor = pmode.mmod ? pmode.alp : std::min<uint32_t>(255u, static_cast<uint32_t>(src[3]) * 2u);
+                    dst[0] = blendPresentationChannel(src[0], dst[0], factor);
+                    dst[1] = blendPresentationChannel(src[1], dst[1], factor);
+                    dst[2] = blendPresentationChannel(src[2], dst[2], factor);
+                    dst[3] = pmode.amod ? dst[3] : src[3];
+                }
+            normalizePresentationAlpha(result.pixels, result.width, result.height);
+            result.displayFbp = displayFrame1.fbp;
+            result.sourceFbp = selected1.fbp;
+            const uint64_t elapsedNs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            recordDirtyPresentStats(true, result.height, decodedRowsTotal, elapsedNs);
+            return result;
+        }
+    }
+
+    const GSFrameReg &displayFrame = valid1 ? displayFrame1 : displayFrame2;
+    const GSDisplayReadOrigin &origin = valid1 ? origin1 : origin2;
+    result.width = valid1 ? width1 : width2;
+    result.height = valid1 ? height1 : height2;
+    GSFrameReg selected = displayFrame;
+    if (!copySource(displayFrame, origin, result.width, result.height, true, false, true, selected, result.pixels, result.usedPreferred))
+        return {};
+    // 单 CRT 路径 preserveAlpha=false 已在 CopyFrameToHostRgba 中把解码行 alpha 置 255，干净行沿用上帧 255。
+    if (decodedFullFrame)
+        normalizePresentationAlpha(result.pixels, result.width, result.height);
+    result.displayFbp = displayFrame.fbp;
+    result.sourceFbp = selected.fbp;
+    const uint64_t elapsedNs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    recordDirtyPresentStats(decodedFullFrame, result.height, decodedRowsTotal, elapsedNs);
+    return result;
+}

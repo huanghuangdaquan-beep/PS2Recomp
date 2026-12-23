@@ -7,6 +7,7 @@ set INC=%ROOT%\ps2xRuntime\include
 set SRINC=%ROOT%\ps2xRuntime\src\lib\gs
 set RT_LIB=%ROOT%\dx11_work\baseline_build\ps2xRuntime\Release\ps2_runtime.lib
 set SMOKE=%ROOT%\dx11_work\03_impl\smoke
+set FFMPEG=%ROOT%\dx11_work\baseline_build\ThirdParty\ffmpeg-prefix\src\ffmpeg_external\bin
 
 set MSVC=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207
 set SDK=C:\Program Files (x86)\Windows Kits\10\Lib\10.0.22621.0
@@ -16,5 +17,6 @@ cl /nologo /std:c++20 /EHsc /MD /utf-8 /I "%INC%" /I "%SRINC%" ^
    /Fe:"%SMOKE%\cpu_present_selfcheck.exe" ^
    /Fo:"%SMOKE%\cpu_present_selfcheck.obj" ^
    "%SMOKE%\cpu_present_selfcheck.cpp" ^
-   "%RT_LIB%"
+   "%RT_LIB%" ^
+   "%FFMPEG%\avcodec.lib" "%FFMPEG%\avformat.lib" "%FFMPEG%\avutil.lib" "%FFMPEG%\swscale.lib" "%FFMPEG%\swresample.lib"
 endlocal

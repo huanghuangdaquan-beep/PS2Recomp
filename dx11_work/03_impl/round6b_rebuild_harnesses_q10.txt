@@ -1,0 +1,19 @@
+=== harness rebuild 2026-12-22T16:54:07.4810835+08:00 ===
+dx11_selfcheck.cpp
+EXIT=0 compile_dx11.bat
+gs_compare_selfcheck.cpp
+EXIT=0 compile_compare.bat
+cpu_present_selfcheck.cpp
+EXIT=0 compile_cpu_present.bat
+gs_pages_selfcheck.cpp
+EXIT=0 compile_pages.bat
+gl_selfcheck_hw.cpp
+EXIT=0 compile_selfcheck_hw.bat
+gl_selfcheck2.cpp
+EXIT=0 compile_selfcheck2.bat
+gl_selfcheck3.cpp
+EXIT=0 compile_selfcheck3.bat
+vu1_guards_selfcheck.cpp
+EXIT=0 compile_vu1.bat
+dx11_compare_selfcheck.cpp
+EXIT=0 compile_dx11_compare.bat

@@ -5,6 +5,8 @@
 // v1 来源：reply_12（r_2c6c945f7d7b2349/rc_09b9ba59a2af5f67）+ reply_26（A1，r_30a72e870a7b4206/rc_f9db10f56011582b）
 #include "gs_dx11_vram.h"
 
+#include "runtime/gs/ps2_gs_memory.h"
+
 #include <algorithm>
 #include <cstring>
 #include <intrin.h>
@@ -24,14 +26,14 @@ bool GSDx11Vram::Initialize(uint8_t *hostVram, uint32_t vramSize, GSDx11Device &
 
     hostVram_ = hostVram;
     vramSize_ = std::min(vramSize, kGSDx11VramBytes);
+    alignedSize_ = (vramSize_ + 15u) & ~15u;
     device_ = &device;
 
-    const uint32_t alignedSize = (vramSize_ + 15u) & ~15u;
-    const uint32_t numElements = alignedSize / 4u; // A1：对齐 HLSL RWStructuredBuffer<uint>（4B 步长）
+    const uint32_t numElements = alignedSize_ / 4u; // A1：对齐 HLSL RWStructuredBuffer<uint>（4B 步长）
 
     // 4 MiB 结构化 VRAM 缓冲（uint 元素，供 UAV 光栅读写与 SRV 纹理采样）
     D3D11_BUFFER_DESC bd{};
-    bd.ByteWidth = alignedSize;
+    bd.ByteWidth = alignedSize_;
     bd.Usage = D3D11_USAGE_DEFAULT;
     bd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
     bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
@@ -60,7 +62,7 @@ bool GSDx11Vram::Initialize(uint8_t *hostVram, uint32_t vramSize, GSDx11Device &
 
     // P1-1：只读纹理镜像（SRV-only，不含 UAV 绑定位），避免 gpuBuf 同绑 SRV/UAV 冲突。
     D3D11_BUFFER_DESC tbd{};
-    tbd.ByteWidth = alignedSize;
+    tbd.ByteWidth = alignedSize_;
     tbd.Usage = D3D11_USAGE_DEFAULT;
     tbd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     tbd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
@@ -78,7 +80,7 @@ bool GSDx11Vram::Initialize(uint8_t *hostVram, uint32_t vramSize, GSDx11Device &
 
     // Q1：创建双 staging 缓冲 + 双 D3D11_QUERY_EVENT 围栏，供跨帧非阻塞轮换回读。
     D3D11_BUFFER_DESC sd{};
-    sd.ByteWidth = alignedSize;
+    sd.ByteWidth = alignedSize_;
     sd.Usage = D3D11_USAGE_STAGING;
     sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 
@@ -104,9 +106,38 @@ bool GSDx11Vram::Initialize(uint8_t *hostVram, uint32_t vramSize, GSDx11Device &
     hostNewer_.clearAll();
     gpuColor_.clearAll();
     gpuZ_.clearAll();
+    // R6-D5：新建 texBuf_ 内容未定义，强制首帧全量铺满。
+    mirrorDirty_.setAll();
+    mirrorNeedsFullSync_ = true;
     uavBound_ = false;
     stats_ = GSDx11VramStats{};
     return true;
+}
+
+void GSDx11Vram::SetSwizzleFlags(bool enableSwizzleC16, bool enableSwizzleZ32) noexcept
+{
+    enableSwizzleC16_ = enableSwizzleC16;
+    enableSwizzleZ32_ = enableSwizzleZ32;
+}
+
+void GSDx11Vram::SetIncrementalMirror(bool enable) noexcept
+{
+    incrementalMirror_ = enable;
+}
+
+void GSDx11Vram::InvalidateTextureMirror() noexcept
+{
+    mirrorDirty_.setAll();
+    mirrorNeedsFullSync_ = true;
+}
+
+void GSDx11Vram::NoteGpuWrites(const GSDx11PageSet &colorPages, const GSDx11PageSet &zPages) noexcept
+{
+    // R6-D5：GPU 写入同时记入回读页集与镜像脏页集；PullGpu 只清前者，CopyTextureMirror 只清后者。
+    gpuColor_.orWith(colorPages);
+    gpuZ_.orWith(zPages);
+    mirrorDirty_.orWith(colorPages);
+    mirrorDirty_.orWith(zPages);
 }
 
 void GSDx11Vram::Reset() noexcept
@@ -122,6 +153,8 @@ void GSDx11Vram::Reset() noexcept
     gpuColor_.clearAll();
     gpuZ_.clearAll();
     hostNewer_.setAll();
+    // R6-D5：Reset 后强制下次镜像同步走整块 CopyResource，防止残留旧帧 texBuf_ 数据。
+    InvalidateTextureMirror();
     PushGpu();
 }
 
@@ -142,6 +175,9 @@ void GSDx11Vram::handleDeviceLost(const char *stage, HRESULT hr) const noexcept
 {
     // 失败槽立即释放 COM 资源不留泄漏，并走既有 MarkLost 粘性失活路径阻止继续排队。
     releaseStagingSlots();
+    // R6-D5：标记镜像失效，防止后续恢复态误走增量。
+    mirrorDirty_.setAll();
+    mirrorNeedsFullSync_ = true;
     uavBound_ = false;
     if (device_ != nullptr)
     {
@@ -160,11 +196,14 @@ void GSDx11Vram::Shutdown() noexcept
     gpuBuf_.Reset();
     hostVram_ = nullptr;
     vramSize_ = 0u;
+    alignedSize_ = 0u;
     device_ = nullptr;
     nextSeq_ = 1ull;
     hostNewer_.clearAll();
     gpuColor_.clearAll();
     gpuZ_.clearAll();
+    mirrorDirty_.clearAll();
+    mirrorNeedsFullSync_ = true;
     uavBound_ = false;
 }
 
@@ -187,24 +226,40 @@ GSDx11PageSet GSDx11Vram::InFlightPages() const noexcept
     return out;
 }
 
+void GSDx11Vram::DiscardInFlightPages(const GSDx11PageSet &pages) const noexcept
+{
+    if (pages.isEmpty()) return;
+    for (uint32_t i = 0u; i < kStagingSlotCount; ++i)
+    {
+        if (slots_[i].inFlight)
+        {
+            slots_[i].pages.clearBits(pages);
+        }
+    }
+}
+
 void GSDx11Vram::UnbindUav() const noexcept
 {
-    if (!uavBound_ || device_ == nullptr || !device_->Ready()) return;
+    if (device_ == nullptr || !device_->Ready()) return;
     ID3D11DeviceContext *ctx = device_->Context();
     if (ctx == nullptr) return;
 
-    // 解绑 OM UAV 槽位避免在绑定态下更新缓冲；懒重绑由后端在下次 Draw 前做
-    ID3D11RenderTargetView *rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-    ID3D11DepthStencilView *dsv = nullptr;
-    ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
-    ID3D11UnorderedAccessView *nullUav = nullptr;
-    ctx->OMSetRenderTargetsAndUnorderedAccessViews(0u, nullptr, dsv, 0u, 1u, &nullUav, nullptr);
-    for (auto *rtv : rtvs) { if (rtv != nullptr) rtv->Release(); }
-    if (dsv != nullptr) dsv->Release();
+    if (uavBound_)
+    {
+        // 解绑 OM UAV 槽位避免在绑定态下更新缓冲；懒重绑由后端在下次 Draw 前做
+        ID3D11RenderTargetView *rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+        ID3D11DepthStencilView *dsv = nullptr;
+        ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+        ID3D11UnorderedAccessView *nullUav = nullptr;
+        ctx->OMSetRenderTargetsAndUnorderedAccessViews(0u, nullptr, dsv, 0u, 1u, &nullUav, nullptr);
+        for (auto *rtv : rtvs) { if (rtv != nullptr) rtv->Release(); }
+        if (dsv != nullptr) dsv->Release();
+        uavBound_ = false;
+    }
 
-    ID3D11ShaderResourceView *nullSrv = nullptr;
-    ctx->PSSetShaderResources(0u, 1u, &nullSrv);
-    uavBound_ = false;
+    // R6-D5：同步解绑 t0 与 t1（texSrv_），避免对 texBuf_ 执行 CopySubresourceRegion 时仍挂在 PS SRV 槽。
+    ID3D11ShaderResourceView *nullSrvs[2]{nullptr, nullptr};
+    ctx->PSSetShaderResources(0u, 2u, nullSrvs);
 }
 
 void GSDx11Vram::PushGpu() noexcept
@@ -242,6 +297,9 @@ void GSDx11Vram::PushGpu() noexcept
         }
     }
 
+    // R6-D5：Host→Local 上传改写了 gpuBuf_，清 hostNewer_ 前并入 mirrorDirty_，
+    // 确保后续 CopyTextureMirror 将最新上传页同步至 texBuf_。
+    mirrorDirty_.orWith(hostNewer_);
     gpuColor_.clearBits(hostNewer_);
     gpuZ_.clearBits(hostNewer_);
     hostNewer_.clearAll();
@@ -249,13 +307,120 @@ void GSDx11Vram::PushGpu() noexcept
     stats_.pushPages += uploaded;
 }
 
-void GSDx11Vram::CopyTextureMirror() noexcept
+bool GSDx11Vram::buildMirrorCopyRuns(uint32_t maxPages,
+                                     std::array<MirrorByteRange, kMaxMirrorIncrementalRuns> &outRuns,
+                                     uint32_t &outRunCount,
+                                     uint32_t &outCopiedPages) const noexcept
+{
+    outRunCount = 0u;
+    outCopiedPages = 0u;
+
+    uint32_t p = 0u;
+    while (p < maxPages)
+    {
+        if (!mirrorDirty_.test(p)) { ++p; continue; }
+        const uint32_t startPage = p;
+        // 仅当物理页号连续（字节区间首尾紧接）时合并为同一拷贝段
+        while (p < maxPages && mirrorDirty_.test(p)) ++p;
+
+        if (outRunCount >= kMaxMirrorIncrementalRuns)
+        {
+            // 连续段过多（>32）：回退整块 CopyResource，避免碎片化调用开销反超
+            return false;
+        }
+
+        const uint32_t startByte = startPage * kGSDx11PageBytes;
+        const uint32_t rawEnd = std::min(p * kGSDx11PageBytes, vramSize_);
+        // StructuredBuffer<uint> 要求 D3D11_BOX 左右边界为 4B 倍数且不越出 alignedSize_
+        const uint32_t endByte = std::min((rawEnd + 3u) & ~3u, alignedSize_);
+
+        if (startByte >= endByte || (startByte & 3u) != 0u || (endByte & 3u) != 0u || endByte > alignedSize_)
+        {
+            return false;
+        }
+
+        outRuns[outRunCount++] = MirrorByteRange{startByte, endByte};
+        outCopiedPages += (p - startPage);
+    }
+    return true;
+}
+
+void GSDx11Vram::updateMirrorIncremental(ID3D11DeviceContext *ctx,
+                                         const std::array<MirrorByteRange, kMaxMirrorIncrementalRuns> &runs,
+                                         uint32_t runCount,
+                                         uint32_t copiedPages) noexcept
+{
+    // 1D StructuredBuffer 仅沿 X 轴指定字节范围 [startByte, endByte)，DstX = startByte
+    for (uint32_t i = 0u; i < runCount; ++i)
+    {
+        const D3D11_BOX srcBox{runs[i].startByte, 0u, 0u, runs[i].endByte, 1u, 1u};
+        ctx->CopySubresourceRegion(texBuf_.Get(), 0u, runs[i].startByte, 0u, 0u,
+                                   gpuBuf_.Get(), 0u, &srcBox);
+    }
+
+    // 仅清 mirrorDirty_，绝不触碰 gpuColor_/gpuZ_/hostNewer_
+    mirrorDirty_.clearAll();
+    ++stats_.mirrorIncrCopies;
+    stats_.mirrorCopiedPages += copiedPages;
+    stats_.mirrorCopyRegions += runCount;
+}
+
+void GSDx11Vram::CopyTextureMirror(bool forceFull) noexcept
 {
     if (!Ready() || texBuf_ == nullptr || gpuBuf_ == nullptr) return;
     ID3D11DeviceContext *ctx = device_->Context();
     if (ctx == nullptr) return;
+
+    const uint32_t maxPages = (vramSize_ + kGSDx11PageBytes - 1u) / kGSDx11PageBytes;
+    if (maxPages == 0u || alignedSize_ == 0u) return;
+
+    // R6-D5：增量开启且已完成首帧全量、镜像脏页为空时直接跳过（0 字节流量）
+    if (!forceFull && incrementalMirror_ && !mirrorNeedsFullSync_ && mirrorDirty_.isEmpty())
+    {
+        ++stats_.mirrorSkipped;
+        return;
+    }
+
+    // 拷贝前解绑 u0 与 t0/t1，确保 gpuBuf_/texBuf_ 无绑定态冲突
     UnbindUav();
-    ctx->CopyResource(texBuf_.Get(), gpuBuf_.Get());
+
+    const uint32_t dirtyPages = mirrorDirty_.count();
+    // 开关关 / 首帧或失效全量 / 强制全量 / 脏页占比 >= 75% → 走整块 CopyResource
+    const bool useFull = forceFull || !incrementalMirror_ || mirrorNeedsFullSync_ ||
+                         dirtyPages >= maxPages || (dirtyPages * 4u >= maxPages * 3u);
+
+    std::array<MirrorByteRange, kMaxMirrorIncrementalRuns> runs{};
+    uint32_t runCount = 0u;
+    uint32_t copiedPages = 0u;
+
+    bool doIncremental = !useFull;
+    if (doIncremental)
+    {
+        if (!buildMirrorCopyRuns(maxPages, runs, runCount, copiedPages))
+        {
+            doIncremental = false;
+        }
+        else if (runCount == 0u)
+        {
+            // 防御兜底：dirtyPages>0 但所有置位均超出 maxPages 时直接清位返回
+            mirrorDirty_.clearAll();
+            ++stats_.mirrorSkipped;
+            return;
+        }
+    }
+
+    if (!doIncremental)
+    {
+        ctx->CopyResource(texBuf_.Get(), gpuBuf_.Get());
+        mirrorDirty_.clearAll();
+        mirrorNeedsFullSync_ = false;
+        ++stats_.mirrorFullCopies;
+        stats_.mirrorCopiedPages += maxPages;
+        ++stats_.mirrorCopyRegions;
+        return;
+    }
+
+    updateMirrorIncremental(ctx, runs, runCount, copiedPages);
 }
 
 bool GSDx11Vram::submitCopyToSlot(uint32_t slotIdx, const GSDx11PageSet &dirty, bool flushCtx) const noexcept
@@ -504,10 +669,11 @@ bool GSDx11Vram::pullGpuAsyncInternal(const GSDx11PageSet *mask) const noexcept
 }
 
 bool GSDx11Vram::ComputePixelOffset(uint32_t psm, uint32_t base, uint32_t bw,
-                                    uint32_t x, uint32_t y, uint32_t vramSize,
-                                    uint32_t &outOffset, uint32_t &outBpp) noexcept
+                                     uint32_t x, uint32_t y, uint32_t vramSize,
+                                     uint32_t &outOffset, uint32_t &outBpp) const noexcept
 {
-    switch (psm)
+    const uint32_t maskedPsm = psm & 0x3Fu;
+    switch (maskedPsm)
     {
     case GS_PSM_CT32: case GS_PSM_CT24: case GS_PSM_Z32: case GS_PSM_Z24:
         outBpp = 4u;
@@ -518,8 +684,26 @@ bool GSDx11Vram::ComputePixelOffset(uint32_t psm, uint32_t base, uint32_t bw,
     default:
         return false; // 未支持 PSM 安全返回
     }
-    // 【台账 A6】线性地址占位；完整 PS2 页/块 swizzle 口径以 GSCpuBackend 为准。
-    // 【台账 A4】Read/WriteVram 一期应在 PullGpu 后转调 cpu_ 的 swizzle 路径并标 HostNewer，当前占位待修。
+
+    // R6-D3：CT32/CT24 始终对齐 CPU Oracle 页/块/列 swizzle；
+    // CT16/CT16S 与 Z32/Z24 仅在对应开关开启时走 Oracle，关时保留旧线性占位口径。
+    const bool useSwizzle =
+        (maskedPsm == GS_PSM_CT32 || maskedPsm == GS_PSM_CT24) ||
+        ((maskedPsm == GS_PSM_CT16 || maskedPsm == GS_PSM_CT16S) && enableSwizzleC16_) ||
+        ((maskedPsm == GS_PSM_Z32 || maskedPsm == GS_PSM_Z24) && enableSwizzleZ32_);
+
+    if (useSwizzle)
+    {
+        if (const GSMem::PixelOffsetFn fn = GSMem::TargetPixelOffset(maskedPsm); fn != nullptr)
+        {
+            const uint64_t byteOff = fn(base, bw, x, y);
+            if (byteOff + outBpp > vramSize) return false;
+            outOffset = static_cast<uint32_t>(byteOff);
+            return true;
+        }
+    }
+
+    // 线性地址占位（旧口径；开关关闭时行为零改动）
     const uint32_t stridePx = (bw == 0u ? 1u : bw) * 64u;
     const uint64_t byteOff = static_cast<uint64_t>(base) * 256ull +
                              (static_cast<uint64_t>(y) * stridePx + x) * outBpp;

@@ -370,6 +370,7 @@ function(ps2x_stage_ffmpeg_runtime_dlls target_name)
         COMMAND "${CMAKE_COMMAND}"
         "-Dsource_dir=${PS2X_FFMPEG_BIN_DIR}"
         "-Ddest_dir=$<TARGET_FILE_DIR:${target_name}>"
+        "-Dnotice_file=${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES_FFMPEG.txt"
         -P "${PS2X_COPY_FFMPEG_DLLS_SCRIPT}"
         VERBATIM
     )
@@ -381,9 +382,17 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_audio.cpp
     src/lib/ps2_audio_vag.cpp
     src/lib/ps2_audio_stream.cpp
+    src/lib/ps2_ffmpeg_config.cpp
+    src/lib/ps2_ipu_ffmpeg.cpp
+    src/lib/ps2_mpeg_frame_pool.cpp
+    src/lib/ps2_audio_resampler.cpp
+    src/lib/ps2_audio_output_remapper.cpp
+    src/lib/ps2_recorder.cpp
     src/lib/gs/ps2_gs_memory.cpp
+    src/lib/gs/gs_capture_hook.cpp
     src/lib/gs/gs_frontend.cpp
     src/lib/gs/gs_cpu_backend.cpp
+    src/lib/gs/gs_cpu_opt_avx2.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_memory.cpp
     src/lib/ps2_ipu.cpp
@@ -391,12 +400,32 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_rom_device.cpp
     src/lib/ps2_vfs.cpp
     src/lib/ps2_runtime.cpp
+    src/lib/recomp_feedback.cpp
+    src/lib/recomp_feedback_trace.cpp
+    src/lib/ee_fast_dispatch_table.cpp
     src/lib/ps2_vif1_interpreter.cpp
     src/lib/vu/ps2_vu1_core.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
+    src/lib/vu/ps2_vu1_native_blocks.cpp
     src/lib/games_database.cpp
 )
+
+# R6-D8: 独立 AVX2 编译单元，仅对 gs_cpu_opt_avx2.cpp 启用 AVX2，其余 TU 维持 x86-64-v2 基线。
+# 不开启全局 /arch:AVX2 或 -march=native；AVX2 内核经函数指针在探针+双开关通过后才调用。
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|i[3-6]86|x86)$")
+    target_compile_definitions(ps2_runtime PRIVATE PS2X_HAS_AVX2_TU=1)
+    set_source_files_properties(src/lib/gs/gs_cpu_opt_avx2.cpp PROPERTIES
+        SKIP_UNITY_BUILD_INCLUSION TRUE
+        COMPILE_DEFINITIONS "PS2X_COMPILED_WITH_AVX2=1")
+    if(MSVC)
+        set_source_files_properties(src/lib/gs/gs_cpu_opt_avx2.cpp PROPERTIES
+            COMPILE_OPTIONS "/arch:AVX2")
+    else()
+        set_source_files_properties(src/lib/gs/gs_cpu_opt_avx2.cpp PROPERTIES
+            COMPILE_OPTIONS "-mavx2")
+    endif()
+endif()
 
 # Experimental DX11 GS raster backend. Code is compiled only on WIN32; at runtime the
 # backend still defaults to GSCpuBackend unless PS2X_GS_BACKEND=dx11 (or the
@@ -415,9 +444,14 @@ if(WIN32 AND PS2X_ENABLE_DX11)
         src/lib/gs/dx11/gs_dx11_config.cpp
         src/lib/gs/dx11/gs_dx11_device.cpp
         src/lib/gs/dx11/gs_dx11_eval.cpp
+        src/lib/gs/dx11/gs_dx11_non_indexed_tex.cpp
+        src/lib/gs/dx11/gs_dx11_depth_target.cpp
         src/lib/gs/dx11/gs_dx11_ring.cpp
         src/lib/gs/dx11/gs_dx11_shaders.cpp
         src/lib/gs/dx11/gs_dx11_vram.cpp
+        src/lib/gs/dx11/gs_dx11_hwrt_resolve.cpp
+        src/lib/gs/dx11/gs_dx11_batcher.cpp
+        src/lib/gs/dx11/gs_dx11_present_helper.cpp
     )
     target_include_directories(ps2_runtime
         PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -430,6 +464,9 @@ if(WIN32 AND PS2X_ENABLE_DX11)
         ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/dx11/shaders/gs_uav_common.hlsl
         ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/dx11/shaders/gs_uav_vs.hlsl
         ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/dx11/shaders/gs_uav_ps.hlsl
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/dx11/shaders/gs_v2_common.hlsl
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/dx11/shaders/gs_v2_vs.hlsl
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/dx11/shaders/gs_v2_ps.hlsl
     )
     # HLSL files are staged beside the executable via a POST_BUILD hook on ps2EntryRunner
     # (added later in this file), matching GSDx11Shaders::LocateShaderDir() lookup order.
@@ -684,6 +721,11 @@ if(WIN32 AND PS2X_ENABLE_FFMPEG)
         FILES_MATCHING
         PATTERN "*.dll"
     )
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES_FFMPEG.txt")
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES_FFMPEG.txt"
+            DESTINATION bin
+        )
+    endif()
 endif()
 
 install(DIRECTORY include/

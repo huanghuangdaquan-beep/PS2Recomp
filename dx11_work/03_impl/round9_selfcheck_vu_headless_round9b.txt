@@ -1,0 +1,78 @@
+[vu-headless] main entered (headless, no window/audio)
+[vu-headless] zero-program deterministic hash                OK
+[vu-headless] zero snapshot hash=0x8e50b4dfd6f1eeeb cycles=65536 pc=0x00000000
+[vu-headless] zero cycles bounded                            OK
+[vu-headless] zero pc inside code                            OK
+[vu-headless] VU Q reset to 1.0                              OK
+[vu-headless] deterministic snapshot hash                    OK
+[vu-headless] cycles bounded                                 OK
+[vu-headless] pc stays inside code memory                    OK
+[vu-headless] VF0 constant channels preserved                OK
+[vu-headless] V01_FMAC_accumulate vf3=(6,12,20,30) acc=(0,0,0,0) mac=0x00000000 hash=0xa09a9ce27b49a006
+[vu-headless] deterministic snapshot hash                    OK
+[vu-headless] cycles bounded                                 OK
+[vu-headless] pc stays inside code memory                    OK
+[vu-headless] VF0 constant channels preserved                OK
+[vu-headless] V02_StickyKeep mac=0x00000000 status=0x00000000 hash=0x4d6d7fb90cb6ef6b
+[vu-headless] deterministic snapshot hash                    OK
+[vu-headless] cycles bounded                                 OK
+[vu-headless] pc stays inside code memory                    OK
+[vu-headless] VF0 constant channels preserved                OK
+[vu-headless] V03_CLIP_history clip=0x00555555 hash=0x2760c8139925c936
+[vu-headless] deterministic snapshot hash                    OK
+[vu-headless] cycles bounded                                 OK
+[vu-headless] pc stays inside code memory                    OK
+[vu-headless] VF0 constant channels preserved                OK
+[vu-headless] delay-slot ADD vf4 lanes match                 OK
+[vu-headless] V04_DelaySlot vf4=(3,3,3,3) branchPending=0 target=0x18 delay=0 hash=0x4b55c407404adf9e
+[VU1 reserved lower] cycle=0 pc=0x0 instruction=0x80030bc1
+[VU1 reserved lower] cycle=0 pc=0x0 instruction=0x80030bc1
+[vu-headless] deterministic snapshot hash                    OK
+[vu-headless] cycles bounded                                 OK
+[vu-headless] pc stays inside code memory                    OK
+[vu-headless] VF0 constant channels preserved                OK
+[vu-headless] V05_RawCollision vf3=(0,0,0,0) hash=0x2d206d469928801f
+[vu-headless] deterministic snapshot hash                    OK
+[vu-headless] cycles bounded                                 OK
+[vu-headless] pc stays inside code memory                    OK
+[vu-headless] VF0 constant channels preserved                OK
+[vu-headless] V06_VIBranchWrap pc=0x3c00 branchPending=0 target=0x2000 cycles=65536 hash=0xd5566fc3fd083ca5
+[vu-headless] deterministic snapshot hash                    OK
+[vu-headless] cycles bounded                                 OK
+[vu-headless] pc stays inside code memory                    OK
+[vu-headless] VF0 constant channels preserved                OK
+[vu-headless] MULq vf3 = vf1*q                               OK
+[vu-headless] ADDi vf4 = vf1+i                               OK
+[vu-headless] V07_QPI_scalar vf3=(7,7,7,7) vf4=(7,7,7,7) q=1 i=0 p=0 hash=0x830a716686bb51eb
+[vu-headless] deterministic snapshot hash                    OK
+[vu-headless] cycles bounded                                 OK
+[vu-headless] pc stays inside code memory                    OK
+[vu-headless] VF0 constant channels preserved                OK
+[vu-headless] V08_FtoiItof vf2=(1.09262e+09,1.09366e+09,1.09471e+09,1.09576e+09) vf3 raw=(10,11,12,13) hash=0x9e66aa5dd320ff4a
+[VU1 reserved lower] cycle=0 pc=0x0 instruction=0x80000f81
+[VU1 reserved lower] cycle=0 pc=0x0 instruction=0x80000f81
+[VU1 reserved lower] cycle=0 pc=0x0 instruction=0x80000ec0
+[vu-headless] deterministic snapshot hash                    OK
+[vu-headless] cycles bounded                                 OK
+[vu-headless] pc stays inside code memory                    OK
+[vu-headless] VF0 constant channels preserved                OK
+[vu-headless] V09_EFU p=0 status=0x00000000 hash=0x520fa52dcb73df68
+[VU1 reserved lower] cycle=0 pc=0x0 instruction=0x80000ec0
+[vu-headless] deterministic snapshot hash                    OK
+[vu-headless] cycles bounded                                 OK
+[vu-headless] pc stays inside code memory                    OK
+[vu-headless] VF0 constant channels preserved                OK
+[vu-headless] V10_XGKICK cycles=0 hash=0xf258e44d0b012168
+[vu-headless] deterministic snapshot hash                    OK
+[vu-headless] cycles bounded                                 OK
+[vu-headless] pc stays inside code memory                    OK
+[vu-headless] VF0 constant channels preserved                OK
+[vu-headless] V11_BoundaryFloat vf3=(0,-2,2.35099e-38,0) vf4=(5,-1,2,3) mac=0x00000040 status=0x000000c2 hash=0x7f7db13399e21ba0
+[vu-headless] deterministic snapshot hash                    OK
+[vu-headless] cycles bounded                                 OK
+[vu-headless] pc stays inside code memory                    OK
+[vu-headless] VF0 constant channels preserved                OK
+[vu-headless] unwritten Z lane preserved                     OK
+[vu-headless] unwritten W lane preserved                     OK
+[vu-headless] V12_ClipOverlay vf3=(2,2,9,9) clip=0x00000000 hash=0xecabf8ef79585f1b
+[vu-headless] STATUS: PASS (failures=0)

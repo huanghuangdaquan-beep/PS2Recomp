@@ -1,0 +1,80 @@
+=== round5 sccache 复测（阶段 C）计时与统计  20261221_194401 ===
+source root : C:\Users\nb\Desktop\ps2recomp
+build dir   : C:\Users\nb\Desktop\ps2recomp\dx11_work\baseline_build
+target      : ps2EntryRunner  config=Release  jobs=/m:4
+generator   : Visual Studio 17 2022 (x64)
+cmake       : 4.4.4
+sccache     : C:\Users\nb\AppData\Local\Microsoft\WinGet\Packages\Mozilla.sccache_Microsoft.Winget.Source_8wekyb3d8bbwe\sccache-v0.18.0-x86_64-pc-windows-msvc\sccache.exe
+sccache ver : 0.18.0
+cache dir   : C:\Users\nb\AppData\Local\Mozilla\sccache\cache  (Max 10 GiB)
+
+预备动作:
+  - sccache --zero-stats （仅清零计数器，不删缓存文件）
+  - touch（只改时间戳、不改内容/语义）:
+      ps2xRuntime/src/lib/gs/glhw/gs_gl_hw_backend.cpp
+  - cl.exe 不在当前 shell PATH；为本次包装尝试把
+      C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64
+    加入进程 PATH（未持久化、未写系统配置）
+
+--- 路线 a: MSBuild CLToolExe/CLToolPath 包装 ---
+命令:
+  cmake --build dx11_work\baseline_build --config Release --target ps2EntryRunner `
+        -- /m:4 /p:CLToolExe=sccache.exe /p:CLToolPath="<sccache dir>"
+结果: exit=1 （包装失败，编译未真正开始；未单独计时，从日志看 ≈2s）
+日志: round5_sccache_build_measure2_20261221_194401.log
+原始报错（逐行）:
+  适用于 .NET Framework MSBuild 版本 17.14.60+43b635718
+  Checking File Globs
+  1>Checking Build System
+  Building Custom Rule C:/Users/nb/Desktop/ps2recomp/ps2xRuntime/CMakeLists.txt
+  sccache : error : failed to execute compile [C:\Users\nb\Desktop\ps2recomp\dx11_work\baseline_build\_deps\raylib-build\raylib\external\glfw\src\glfw.vcxproj]
+    sccache: caused by: cannot find binary path
+
+原因判定:
+  MSBuild 把编译器可执行名整体替换为 sccache.exe，命令行里丢失了 cl.exe 这个编译器 token；
+  sccache 启动后无法定位后端编译器，报 "cannot find binary path"。
+  纯二进制替换路线在 VS 生成器下不通；需要显式 shim（sccache cl.exe %*）才能保留编译器名。
+
+--- 恢复: 普通 MSBuild 构建（不带包装）---
+命令: cmake --build baseline_build --config Release --target ps2EntryRunner -- /m:4
+[restore1] exit=0 elapsed=10.29 s  log=round5_sccache_build_restore1_20261221_194508.log
+  （重编 glfw 库 + 被 touch 的 gs_gl_hw_backend.cpp 1 个 TU + 重新链接 runner；
+    既有警告 LNK4006 / LNK4088 /FORCE，非本轮引入）
+[noop2]   exit=0 elapsed=4.08 s  log=round5_sccache_build_noop2_20261221_194525.log
+  （真 no-op：无 TU 编译，仅 MSBuild 遍历工程 + 重链接）
+
+构建后产物核验:
+  exe : C:\Users\nb\Desktop\ps2recomp\dx11_work\baseline_build\ps2xRuntime\Release\ps2EntryRunner.exe
+  size: 2,770,432 B   mtime: 2026/12/22 3:45:17
+  无残留 ps2EntryRunner 进程。
+
+--- sccache stats（最终，复测结束后）---
+Compile requests                      0
+Compile requests executed             0
+Cache hits                            0
+Cache misses                          0
+Cache hits rate                       -
+Cache timeouts                        0
+Cache read errors                     0
+Forced recaches                       0
+Cache write errors                    0
+Cache errors                          0
+Compilations                          0
+Compilation failures                  0
+Non-cacheable compilations            0
+Non-cacheable calls                   0
+Non-compilation calls                 0
+Unsupported compiler calls            0
+Average cache write               0.000 s
+Average compiler                  0.000 s
+Average cache read hit            0.000 s
+Failed distributed compilations       0
+Cache location                  Local disk: "C:\Users\nb\AppData\Local\Mozilla\sccache\cache"
+Base directories                (none)
+Use direct/preprocessor mode?   yes
+Version (client)                0.18.0
+Max cache size                       10 GiB
+
+--- 冷热耗时对比 ---
+路线 a 包装未进入编译，sccache 全程 0 请求；冷/热缓存命中耗时本轮无法得出有效数字。
+普通增量构建参照: 恢复构建(1 TU 重编+链接) 10.29s；no-op(仅遍历+链接) 4.08s。

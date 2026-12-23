@@ -121,8 +121,17 @@ GSGlConfig LoadGSGlConfigFromEnv()
 
     cfg.enablePboReadback = GetEnvBool("PS2X_GL_PBO_READBACK", true);
     cfg.pboNonBlocking = GetEnvBool("PS2X_GL_PBO_NONBLOCK", false);
+    cfg.pboCrossSourceBlockingHarvest = GetEnvBool("PS2X_GL_PBO_CROSS_SOURCE_SYNC", false);
     cfg.enablePersistentRing = GetEnvBool("PS2X_GL_PERSISTENT_RING", false);
     cfg.enableDepthTest = GetEnvBool("PS2X_GL_ENABLE_DEPTH", false);
+
+    // 新增开关默认全部 OFF，保持保守回退口径
+    cfg.enableDualSourceBlend = GetEnvBool("PS2X_GL_DUAL_SRC_BLEND", false);
+    cfg.enableFullRtHostSync = GetEnvBool("PS2X_GL_FULL_RT_SYNC", false);
+    // round11 Q1/Q2：默认归一化显示 alpha；置 1 保留 PBO 原始 alpha（alpha 混合契约测试）
+    cfg.presentKeepRawAlpha = GetEnvBool("PS2X_GL_PRESENT_KEEP_ALPHA", false);
+    const uint32_t maxTex = GetEnvU32("PS2X_GL_MAX_TEX_CACHE", 0u, 0u, 4096u);
+    cfg.maxCachedTextures = (maxTex >= 64u) ? maxTex : 0u;
 
     cfg.enableDiagnostics = GetEnvBool("PS2X_GL_DIAG", false) || GetEnvBool("PS2X_GL_DEBUG", false);
     cfg.diagnosticsIntervalFrames = GetEnvU32("PS2X_GL_DIAG_INTERVAL", 120u, 10u, 3600u);

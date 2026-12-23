@@ -1,0 +1,151 @@
+[vu-headless] main entered (headless, no window/audio)
+[vu-headless] V00_ZeroBaseline         zero-program deterministic hash            PASS
+[vu-headless] V00_ZeroBaseline         zero cycles bounded                        PASS
+[vu-headless] V00_ZeroBaseline         zero pc inside code                        PASS
+[vu-headless] V00_ZeroBaseline         VU Q reset to 1.0                          PASS
+[vu-headless] V00_ZeroBaseline hash=0x8e50b4dfd6f1eeeb cycles=65536 pc=0x0000
+[vu-headless] V01_FMAC_AccChain        oracle dual-run SnapshotHash match         PASS
+[vu-headless] V01_FMAC_AccChain        cycles bounded                             PASS
+[vu-headless] V01_FMAC_AccChain        pc aligned & inside code                   PASS
+[vu-headless] V01_FMAC_AccChain        VF0=(0,0,0,1) constant preserved           PASS
+[vu-headless] V01_FMAC_AccChain        VI0=0 constant preserved                   PASS
+[vu-headless] V01_FMAC_AccChain        ADD vf3=(6,8,10,12)                        PASS
+[vu-headless] V01_FMAC_AccChain        MUL vf4=(5,12,21,32)                       PASS
+[vu-headless] V01_FMAC_AccChain        MULA->MADDA ACC=(5.5,15,28.5,46)           PASS
+[vu-headless] V01_FMAC_AccChain        MADD vf6=(8,24,46,74)                      PASS
+[vu-headless] V01_FMAC_AccChain        clean positive FMAC mac/status=0           PASS
+[vu-headless] V01_FMAC_AccChain cycles=8 pc=0x0038 hash=0xa69c4a7025edf48f
+[vu-headless] V02_FMAC_StickyEdge      oracle dual-run SnapshotHash match         PASS
+[vu-headless] V02_FMAC_StickyEdge      cycles bounded                             PASS
+[vu-headless] V02_FMAC_StickyEdge      pc aligned & inside code                   PASS
+[vu-headless] V02_FMAC_StickyEdge      VF0=(0,0,0,1) constant preserved           PASS
+[vu-headless] V02_FMAC_StickyEdge      VI0=0 constant preserved                   PASS
+[vu-headless] V02_FMAC_StickyEdge      overflow/underflow/Inf/NaN clamped lanes   PASS
+[vu-headless] V02_FMAC_StickyEdge      subsequent clean ADD vf4=(2,2,2,2)         PASS
+[vu-headless] V02_FMAC_StickyEdge      clean ADD clears current mac               PASS
+[vu-headless] V02_FMAC_StickyEdge      clean ADD clears current status[3:0]       PASS
+[vu-headless] V02_FMAC_StickyEdge      sticky ZS|SS|US|OS (0x3C0) preserved       PASS
+[vu-headless] V02_FMAC_StickyEdge mac=0x0000 status=0x03c0 hash=0x5ebb09f0f23af066
+[vu-headless] V03_CLIP_FcsetMask       oracle dual-run SnapshotHash match         PASS
+[vu-headless] V03_CLIP_FcsetMask       cycles bounded                             PASS
+[vu-headless] V03_CLIP_FcsetMask       pc aligned & inside code                   PASS
+[vu-headless] V03_CLIP_FcsetMask       VF0=(0,0,0,1) constant preserved           PASS
+[vu-headless] V03_CLIP_FcsetMask       VI0=0 constant preserved                   PASS
+[vu-headless] V03_CLIP_FcsetMask       ADD.xy writes X/Y and preserves Z/W        PASS
+[vu-headless] V03_CLIP_FcsetMask       clip stays within 24-bit width             PASS
+[vu-headless] V03_CLIP_FcsetMask       FCSET 0x15 shifted left by 12 bits         PASS
+[vu-headless] V03_CLIP_FcsetMask       CLIP #1 out-of-bounds bits set             PASS
+[vu-headless] V03_CLIP_FcsetMask       CLIP #2 in-bounds bits cleared             PASS
+[vu-headless] V03_CLIP_FcsetMask       FCGET vi2 matches clip[11:0]               PASS
+[vu-headless] V03_CLIP_FcsetMask clip=0x015540 vi2=0x0540 hash=0x6e55117b463b7279
+[vu-headless] V04_FtoiItof_ViVf        oracle dual-run SnapshotHash match         PASS
+[vu-headless] V04_FtoiItof_ViVf        cycles bounded                             PASS
+[vu-headless] V04_FtoiItof_ViVf        pc aligned & inside code                   PASS
+[vu-headless] V04_FtoiItof_ViVf        VF0=(0,0,0,1) constant preserved           PASS
+[vu-headless] V04_FtoiItof_ViVf        VI0=0 constant preserved                   PASS
+[vu-headless] V04_FtoiItof_ViVf        FTOI0 truncates to (10,-3,0,128)           PASS
+[vu-headless] V04_FtoiItof_ViVf        ITOF0 reconstructs (10,-3,0,128)           PASS
+[vu-headless] V04_FtoiItof_ViVf        MFIR(-42)->ITOF0 yields -42.0f             PASS
+[vu-headless] V04_FtoiItof_ViVf        MTIR reads truncated vf2.x -> vi2=10       PASS
+[vu-headless] V04_FtoiItof_ViVf vi2=10 vf6.x=-42 hash=0xbe99fcb57b4a8793
+[vu-headless] V05_MaxMini_I            oracle dual-run SnapshotHash match         PASS
+[vu-headless] V05_MaxMini_I            cycles bounded                             PASS
+[vu-headless] V05_MaxMini_I            pc aligned & inside code                   PASS
+[vu-headless] V05_MaxMini_I            VF0=(0,0,0,1) constant preserved           PASS
+[vu-headless] V05_MaxMini_I            VI0=0 constant preserved                   PASS
+[vu-headless] V05_MaxMini_I            I-bit loads I=2.5f                         PASS
+[vu-headless] V05_MaxMini_I            MAX vf3=(4,-2,10,0)                        PASS
+[vu-headless] V05_MaxMini_I            MINI vf4=(1,-5,3,-0.5)                     PASS
+[vu-headless] V05_MaxMini_I            MAXi vf5=(2.5,2.5,10,2.5)                  PASS
+[vu-headless] V05_MaxMini_I            MINIi vf6=(1,-5,2.5,0)                     PASS
+[vu-headless] V05_MaxMini_I i=2.5 hash=0x76ec83e891a58506
+[vu-headless] V06_BranchDelaySlot      oracle dual-run SnapshotHash match         PASS
+[vu-headless] V06_BranchDelaySlot      cycles bounded                             PASS
+[vu-headless] V06_BranchDelaySlot      pc aligned & inside code                   PASS
+[vu-headless] V06_BranchDelaySlot      VF0=(0,0,0,1) constant preserved           PASS
+[vu-headless] V06_BranchDelaySlot      VI0=0 constant preserved                   PASS
+[vu-headless] V06_BranchDelaySlot      branch delay-slot ADD vf4 committed        PASS
+[vu-headless] V06_BranchDelaySlot      skipped pair vf5 untouched                 PASS
+[vu-headless] V06_BranchDelaySlot      branch target MUL vf6 committed            PASS
+[vu-headless] V06_BranchDelaySlot      E-bit delay-slot ADD vf7 committed         PASS
+[vu-headless] V06_BranchDelaySlot      branch & halt flags cleared after stop     PASS
+[vu-headless] V06_BranchDelaySlot      pc advances to 0x28 after E-bit delay slot PASS
+[vu-headless] V06_BranchDelaySlot pc=0x0028 cycles=7 hash=0xf8d0ba4538f74375
+[vu-headless] V07_UpperLowerSuppress   oracle dual-run SnapshotHash match         PASS
+[vu-headless] V07_UpperLowerSuppress   cycles bounded                             PASS
+[vu-headless] V07_UpperLowerSuppress   pc aligned & inside code                   PASS
+[vu-headless] V07_UpperLowerSuppress   VF0=(0,0,0,1) constant preserved           PASS
+[vu-headless] V07_UpperLowerSuppress   VI0=0 constant preserved                   PASS
+[vu-headless] V07_UpperLowerSuppress   upper MUL wins; lower MFIR suppressed      PASS
+[vu-headless] V07_UpperLowerSuppress   non-colliding MFIR writes vf4=999          PASS
+[vu-headless] V07_UpperLowerSuppress vf3.x=6 vf4.x_bits=999 hash=0x10669327449f0cad
+[vu-headless] V08_ViBranchBackupWrap   oracle dual-run SnapshotHash match         PASS
+[vu-headless] V08_ViBranchBackupWrap   cycles bounded                             PASS
+[vu-headless] V08_ViBranchBackupWrap   pc aligned & inside code                   PASS
+[vu-headless] V08_ViBranchBackupWrap   VF0=(0,0,0,1) constant preserved           PASS
+[vu-headless] V08_ViBranchBackupWrap   VI0=0 constant preserved                   PASS
+[vu-headless] V08_ViBranchBackupWrap   IADDIU committed vi1=5                     PASS
+[vu-headless] V08_ViBranchBackupWrap   IBEQ delay-slot vf3=(3,3,3,3)              PASS
+[vu-headless] V08_ViBranchBackupWrap   IBEQ used backup vi1=0 and skipped Pair 4  PASS
+[vu-headless] V08_ViBranchBackupWrap   IBNE wrapped to 0x3FF8 and ran vf5=(2,2,2,2) PASS
+[vu-headless] V08_ViBranchBackupWrap   E-bit wrapped 0x3FF8->0x0000->0x0008       PASS
+[vu-headless] V08_ViBranchBackupWrap vi1=5 pc=0x0008 cycles=9 hash=0x3f520fbddafdc329
+[gs:gif] idx=0 size=16 nloop=0 flg=0 nreg=1 ctx0fbp=0 ctx1fbp=0
+[gs:gif] idx=1 size=16 nloop=0 flg=0 nreg=1 ctx0fbp=0 ctx1fbp=0
+[gs:gif] idx=2 size=16 nloop=0 flg=0 nreg=1 ctx0fbp=0 ctx1fbp=0
+[gs:gif] idx=3 size=16 nloop=0 flg=0 nreg=1 ctx0fbp=0 ctx1fbp=0
+[vu-headless] V09_XGKICK_TopItop       oracle dual-run SnapshotHash match         PASS
+[vu-headless] V09_XGKICK_TopItop       cycles bounded                             PASS
+[VU1 reserved upper] cycle=1 pc=0x8 instruction=0x1e208f0
+[vu-headless] V09_XGKICK_TopItop       pc aligned & inside code                   PASS
+[vu-headless] V09_XGKICK_TopItop       VF0=(0,0,0,1) constant preserved           PASS
+[vu-headless] V09_XGKICK_TopItop       VI0=0 constant preserved                   PASS
+[vu-headless] V09_XGKICK_TopItop       top/itop state preserved                   PASS
+[vu-headless] V09_XGKICK_TopItop       XTOP/XITOP load vi3/vi4                    PASS
+[vu-headless] V09_XGKICK_TopItop       XGKICK drained cleanly with bounded cycles PASS
+[vu-headless] V09_XGKICK_TopItop top=0x120 itop=0x55 cycles=6 hash=0xa11880f9ed7e7dc3
+[vu-headless] V10_QPI_ScalarPipe       reset Q=1.0, P=0.0, I=0.0, R=0x3F800000    PASS
+[vu-headless] V10_QPI_ScalarPipe       oracle dual-run SnapshotHash match         PASS
+[vu-headless] V10_QPI_ScalarPipe       cycles bounded                             PASS
+[vu-headless] V10_QPI_ScalarPipe       pc aligned & inside code                   PASS
+[vu-headless] V10_QPI_ScalarPipe       VF0=(0,0,0,1) constant preserved           PASS
+[vu-headless] V10_QPI_ScalarPipe       VI0=0 constant preserved                   PASS
+[vu-headless] V10_QPI_ScalarPipe       I=3.5f                                     PASS
+[vu-headless] V10_QPI_ScalarPipe       DIV Q=10/4=2.5f                            PASS
+[vu-headless] V10_QPI_ScalarPipe       MULq vf3.x=25.0f                           PASS
+[vu-headless] V10_QPI_ScalarPipe       ERCPR P~=0.25f                             PASS
+[vu-headless] V10_QPI_ScalarPipe       MFP forwards P to vf4.x                    PASS
+[vu-headless] V10_QPI_ScalarPipe       clean DIV leaves D/I flags=0               PASS
+[vu-headless] V10_QPI_ScalarPipe       WAITQ+WAITP respected FDIV(7)+EFU(12) latency PASS
+[vu-headless] V10_QPI_ScalarPipe q=2.5 p=0.25 i=3.5 cycles=26 hash=0x40daecc1b425d785
+[VU1 reserved upper] cycle=1 pc=0x8 instruction=0x1e208f0
+[vu-headless] V11_FdivEfu_Edge         oracle dual-run SnapshotHash match         PASS
+[vu-headless] V11_FdivEfu_Edge         cycles bounded                             PASS
+[vu-headless] V11_FdivEfu_Edge         pc aligned & inside code                   PASS
+[vu-headless] V11_FdivEfu_Edge         VF0=(0,0,0,1) constant preserved           PASS
+[vu-headless] V11_FdivEfu_Edge         VI0=0 constant preserved                   PASS
+[vu-headless] V11_FdivEfu_Edge         Q normalized finite (no Inf/NaN)           PASS
+[vu-headless] V11_FdivEfu_Edge         P normalized finite (no Inf/NaN)           PASS
+[vu-headless] V11_FdivEfu_Edge         FDIV sticky D/I bits (0xC00) set           PASS
+[vu-headless] V11_FdivEfu_Edge q=2 p=1.84467e+19 status=0x0c10 hash=0xc80ae95270d083e5
+[vu-headless] V12a_ReservedUpper       oracle dual-run SnapshotHash match         PASS
+[vu-headless] V12a_ReservedUpper       cycles bounded                             PASS
+[vu-headless] V12a_ReservedUpper       pc aligned & inside code                   PASS
+[vu-headless] V12a_ReservedUpper       VF0=(0,0,0,1) constant preserved           PASS
+[vu-headless] V12a_ReservedUpper       VI0=0 constant preserved                   PASS
+[vu-headless] V12a_ReservedUpper       halted cleanly at reserved upper pc=0x08   PASS
+[vu-headless] V12a_ReservedUpper       post-reserved pair not executed            PASS
+[vu-headless] V12a_ReservedUpper       reserved upper stops with bounded cycles   PASS
+[vu-headless] V12a_ReservedUpper pc=0x0008 cycles=1 hash=0x68be8e93b860bb2b
+[VU1 reserved lower] cycle=1 pc=0x8 instruction=0xfe000000
+[VU1 reserved lower] cycle=1 pc=0x8 instruction=0xfe000000
+[vu-headless] V12b_ReservedLower       oracle dual-run SnapshotHash match         PASS
+[vu-headless] V12b_ReservedLower       cycles bounded                             PASS
+[vu-headless] V12b_ReservedLower       pc aligned & inside code                   PASS
+[vu-headless] V12b_ReservedLower       VF0=(0,0,0,1) constant preserved           PASS
+[vu-headless] V12b_ReservedLower       VI0=0 constant preserved                   PASS
+[vu-headless] V12b_ReservedLower       halted cleanly at reserved lower pc=0x08   PASS
+[vu-headless] V12b_ReservedLower       post-reserved pair not executed            PASS
+[vu-headless] V12b_ReservedLower       reserved lower stops with bounded cycles   PASS
+[vu-headless] V12b_ReservedLower pc=0x0008 cycles=1 hash=0x68be8e93b860bb2b
+[vu-headless] STATUS: PASS (failures=0)

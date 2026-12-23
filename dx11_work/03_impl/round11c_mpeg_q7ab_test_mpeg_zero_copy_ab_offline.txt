@@ -1,0 +1,5 @@
+=== test_mpeg_zero_copy_ab_offline.exe ===
+[LAYER1:OfflinePureBufferAndStateMachine] PASS
+[INFO] Built with PS2X_MPEG_AB_OFFLINE_ONLY=1; Layer 2 FFmpeg integration skipped.
+[SKIP/TODO] sceMpegGetPictureRAW8 / RAW8xy remain TODO_NAMED in HEAD; excluded from verified scope.
+EXIT=0

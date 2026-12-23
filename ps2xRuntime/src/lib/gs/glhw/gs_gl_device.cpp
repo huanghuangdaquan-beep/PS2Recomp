@@ -224,17 +224,25 @@ bool AssignProc(const GSGlDevice &device, const char *name, FnPtr &outFn) noexce
 // GSGlScopedMakeCurrent
 // -----------------------------------------------------------------------------
 GSGlScopedMakeCurrent::GSGlScopedMakeCurrent(GSGlDevice &device) noexcept
-    : device_(&device)
 {
-    bound_ = device_->MakeCurrentInternal(prevDc_, prevRc_, changed_);
+    bound_ = device.MakeCurrentInternal(prevDc_, prevRc_, changed_);
 }
 
 GSGlScopedMakeCurrent::~GSGlScopedMakeCurrent() noexcept
 {
-    if (device_ != nullptr && changed_)
+    Release();
+}
+
+void GSGlScopedMakeCurrent::Release() noexcept
+{
+    if (changed_)
     {
-        device_->RestoreCurrentInternal(prevDc_, prevRc_, changed_);
+        GSGlDevice::RestoreCurrentStatic(prevDc_, prevRc_, changed_);
+        changed_ = false;
     }
+    prevDc_ = nullptr;
+    prevRc_ = nullptr;
+    bound_ = false;
 }
 
 // -----------------------------------------------------------------------------
@@ -467,7 +475,7 @@ bool GSGlDevice::MakeCurrentInternal(void *&outPrevDc, void *&outPrevRc, bool &o
 #endif
 }
 
-void GSGlDevice::RestoreCurrentInternal(void *prevDc, void *prevRc, bool changed) noexcept
+void GSGlDevice::RestoreCurrentStatic(void *prevDc, void *prevRc, bool changed) noexcept
 {
 #ifndef _WIN32
     (void)prevDc;
@@ -1025,7 +1033,15 @@ void GSGlDevice::CleanupPlatformHandles() noexcept
         }
         if (hwnd_ != nullptr)
         {
-            DestroyWindow(static_cast<HWND>(hwnd_));
+            // Win32 DestroyWindow 具有线程亲和性：非创建线程改投递 WM_CLOSE 避免静默失败泄漏 HWND
+            if (std::this_thread::get_id() == ownerThreadId_)
+            {
+                DestroyWindow(static_cast<HWND>(hwnd_));
+            }
+            else
+            {
+                PostMessageW(static_cast<HWND>(hwnd_), WM_CLOSE, 0, 0);
+            }
         }
     }
 

@@ -114,6 +114,7 @@ bool GSGlVram::Initialize(GSGlDevice &device, const GSGlConfig &config, uint8_t 
     hostVram_ = hostVram;
     vramSize_ = kGsVramSizeBytes;
     enablePboReadback_ = config.enablePboReadback;
+    enableFullRtHostSync_ = config.enableFullRtHostSync;
 
     // 写回路径分级：ImageStore 仅在显式请求 Image43 且设备支持 GL 4.2+ imageLoadStore 时启用
     if (config.requestedPath == GSGlPathMode::Image43 && device_->Caps().hasImageLoadStore)
@@ -184,6 +185,8 @@ bool GSGlVram::Initialize(GSGlDevice &device, const GSGlConfig &config, uint8_t 
     clutDirty_ = true;
     clutEpoch_ = 1u;
     hostWriteEpoch_ = 1u;
+    pageWriteEpoch_.fill(1u);
+    texFlushEpoch_ = 0u;
     presentWriteSlot_ = 0u;
 
     if (device_->CheckAndHandleContextLoss())
@@ -308,9 +311,56 @@ void GSGlVram::Reset()
     hostNewer_.SetAll();
     gpuNewer_.Clear();
     ++hostWriteEpoch_;
+    pageWriteEpoch_.fill(hostWriteEpoch_);
+    texFlushEpoch_ = hostWriteEpoch_;
     ++clutEpoch_;
     clutDirty_ = true;
     presentWriteSlot_ = 0u;
+}
+
+void GSGlVram::StampPageWriteEpochs(const GSGlPageSet &pages, uint64_t epoch) noexcept
+{
+    for (uint32_t w = 0u; w < pages.words.size(); ++w)
+    {
+        uint64_t bits = pages.words[w];
+        while (bits != 0ull)
+        {
+#ifdef _MSC_VER
+            unsigned long bit = 0;
+            _BitScanForward64(&bit, bits);
+            const uint32_t p = (w << 6u) + static_cast<uint32_t>(bit);
+#else
+            const uint32_t p = (w << 6u) + static_cast<uint32_t>(__builtin_ctzll(bits));
+#endif
+            pageWriteEpoch_[p] = epoch;
+            bits &= (bits - 1ull);
+        }
+    }
+}
+
+uint64_t GSGlVram::MaxPageWriteEpoch(const GSGlPageSet &pages) const noexcept
+{
+    uint64_t maxEp = texFlushEpoch_;
+    for (uint32_t w = 0u; w < pages.words.size(); ++w)
+    {
+        uint64_t bits = pages.words[w];
+        while (bits != 0ull)
+        {
+#ifdef _MSC_VER
+            unsigned long bit = 0;
+            _BitScanForward64(&bit, bits);
+            const uint32_t p = (w << 6u) + static_cast<uint32_t>(bit);
+#else
+            const uint32_t p = (w << 6u) + static_cast<uint32_t>(__builtin_ctzll(bits));
+#endif
+            if (pageWriteEpoch_[p] > maxEp)
+            {
+                maxEp = pageWriteEpoch_[p];
+            }
+            bits &= (bits - 1ull);
+        }
+    }
+    return maxEp;
 }
 
 void GSGlVram::MarkHostDirtyPages(const GSGlPageSet &pages) noexcept
@@ -322,6 +372,7 @@ void GSGlVram::MarkHostDirtyPages(const GSGlPageSet &pages) noexcept
     hostNewer_.UnionWith(pages);
     gpuNewer_.Subtract(pages);
     ++hostWriteEpoch_;
+    StampPageWriteEpochs(pages, hostWriteEpoch_); // 独立记录每页写序号，不受 hostNewer_ 清理影响
 }
 
 void GSGlVram::MarkHostDirtyAll() noexcept
@@ -329,6 +380,7 @@ void GSGlVram::MarkHostDirtyAll() noexcept
     hostNewer_.SetAll();
     gpuNewer_.Clear();
     ++hostWriteEpoch_;
+    pageWriteEpoch_.fill(hostWriteEpoch_);
 }
 
 void GSGlVram::MarkRtDirtyRect(GSGlRenderTarget &rt, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) noexcept
@@ -371,6 +423,7 @@ void GSGlVram::OnTextureFlush() noexcept
 {
     // TEXFLUSH 绝不当 no-op：推进 epoch，强迫下次纹理采样重新检查 RT 写后读与直接/调色板缓存有效性
     ++hostWriteEpoch_;
+    texFlushEpoch_ = hostWriteEpoch_;
 }
 
 void GSGlVram::UpdateClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut, const uint32_t *rgba256)
@@ -393,7 +446,7 @@ GSGlRenderTarget *GSGlVram::AcquireRenderTarget(const GSFrameReg &frame, uint32_
     }
 
     const uint32_t rtWidth = std::max(64u, std::max(1u, frame.fbw) * 64u);
-    const uint32_t rtHeight = std::clamp(AlignUp(std::max(256u, minHeight), 32u), 256u, 1024u);
+    const uint32_t rtHeight = std::clamp(AlignUp(std::max(32u, minHeight), 32u), 32u, 1024u);
     const GSGlRtKey key{frame.fbp, std::max(1u, frame.fbw), frame.psm};
 
     auto it = rtCache_.find(key);
@@ -462,7 +515,8 @@ bool GSGlVram::AttachDepthForZbp(GSGlRenderTarget &rt, uint32_t zbp, uint8_t zps
     for (uint32_t i = 0; i < GSGlRenderTarget::kMaxDepthSlots; ++i)
     {
         GSGlDepthSlot &slot = rt.depthSlots[i];
-        if (slot.valid && slot.zbp == zbp && slot.zpsm == zpsm && slot.depthTex != 0u)
+        if (slot.valid && slot.zbp == zbp && slot.zpsm == zpsm && slot.depthTex != 0u &&
+            slot.width == rt.width && slot.height == rt.height)
         {
             slot.lastUsedTick = ++useTick_;
             if (rt.activeDepthSlot != i)
@@ -504,6 +558,14 @@ bool GSGlVram::AttachDepthForZbp(GSGlRenderTarget &rt, uint32_t zbp, uint8_t zps
     }
 
     GSGlDepthSlot &slot = rt.depthSlots[targetSlot];
+    const bool sizeMismatch = (slot.depthTex != 0u) &&
+                              (slot.width != rt.width || slot.height != rt.height);
+    if (sizeMismatch)
+    {
+        // 复用槽尺寸与当前 RT 不符：先删除旧深度纹理，重建后避免旧尺寸深度残留
+        gl.DeleteTextures(1, &slot.depthTex);
+        slot.depthTex = 0u;
+    }
     if (slot.depthTex == 0u)
     {
         gl.GenTextures(1, &slot.depthTex);
@@ -520,6 +582,8 @@ bool GSGlVram::AttachDepthForZbp(GSGlRenderTarget &rt, uint32_t zbp, uint8_t zps
                       static_cast<GSGlSizei>(rt.width), static_cast<GSGlSizei>(rt.height), 0,
                       kGlDepthComponent, gs_gl_const::kFloat, nullptr);
         gl.BindTexture(gs_gl_const::kTexture2D, 0u);
+        slot.width = rt.width;
+        slot.height = rt.height;
     }
 
     slot.zbp = zbp;
@@ -604,6 +668,8 @@ bool GSGlVram::ResolveAndBindTexture(const GSTex0Reg &tex0,
                                   (std::max<uint32_t>(1u, tex0.tbw) == overlappingRt->key.fbw);
         if (exactRtMatch)
         {
+            // B3：先把 host 脏页同步回 RT 纹理，避免自采时读到未回写的旧像素
+            SyncHostDirtyToRenderTarget(*overlappingRt);
             // 路径 3：直接采样 RT 纹理；若正在写入同一 RT，有 TextureBarrier 则插屏障，否则 blit 到隔离副本
             GSGlUint sampleTex = overlappingRt->colorTex;
             if (overlappingRt == currentlyBoundDrawRt)
@@ -668,8 +734,8 @@ bool GSGlVram::ResolveAndBindTexture(const GSTex0Reg &tex0,
     {
         const GSGlPaletteTexKey key{tex0.tbp0, tex0.tbw, tex0.psm, tex0.tw, tex0.th};
         PaletteTexEntry &entry = paletteTexCache_[key];
-        const bool needUpload = (entry.indexTex == 0u) ||
-                                (entry.uploadedEpoch < hostWriteEpoch_ && hostNewer_.Intersects(texPages));
+        const uint64_t requiredEpoch = MaxPageWriteEpoch(texPages);
+        const bool needUpload = (entry.indexTex == 0u) || (entry.uploadedEpoch < requiredEpoch);
         if (entry.indexTex == 0u)
         {
             gl.GenTextures(1, &entry.indexTex);
@@ -691,7 +757,7 @@ bool GSGlVram::ResolveAndBindTexture(const GSTex0Reg &tex0,
             gl.TexImage2D(gs_gl_const::kTexture2D, 0, static_cast<GSGlInt>(kGlR8),
                           static_cast<GSGlSizei>(texW), static_cast<GSGlSizei>(texH), 0,
                           kGlRed, gs_gl_const::kUnsignedByte, scratchR8_.data());
-            entry.uploadedEpoch = hostWriteEpoch_;
+            entry.uploadedEpoch = requiredEpoch;
             ++stats_.paletteTexUploads;
             stats_.hostToGpuBytes += scratchR8_.size();
         }
@@ -726,8 +792,8 @@ bool GSGlVram::ResolveAndBindTexture(const GSTex0Reg &tex0,
     const GSGlDirectTexKey key{tex0.tbp0, tex0.tbw, tex0.psm, tex0.tw, tex0.th,
                                texa.ta0, texa.ta1, static_cast<uint8_t>(texa.aem ? 1u : 0u)};
     DirectTexEntry &entry = directTexCache_[key];
-    const bool needUpload = (entry.tex == 0u) ||
-                            (entry.uploadedEpoch < hostWriteEpoch_ && hostNewer_.Intersects(texPages));
+    const uint64_t requiredEpoch = MaxPageWriteEpoch(texPages);
+    const bool needUpload = (entry.tex == 0u) || (entry.uploadedEpoch < requiredEpoch);
     if (entry.tex == 0u)
     {
         gl.GenTextures(1, &entry.tex);
@@ -751,7 +817,7 @@ bool GSGlVram::ResolveAndBindTexture(const GSTex0Reg &tex0,
         gl.TexImage2D(gs_gl_const::kTexture2D, 0, static_cast<GSGlInt>(gs_gl_const::kRgba8),
                       static_cast<GSGlSizei>(texW), static_cast<GSGlSizei>(texH), 0,
                       gs_gl_const::kRgba, gs_gl_const::kUnsignedByte, scratchRgba_.data());
-        entry.uploadedEpoch = hostWriteEpoch_;
+        entry.uploadedEpoch = requiredEpoch;
         ++stats_.directTexUploads;
         stats_.hostToGpuBytes += scratchRgba_.size();
     }
@@ -922,6 +988,7 @@ bool GSGlVram::SubmitAsyncPresentReadback(GSGlRenderTarget &rt, uint32_t width, 
 
     slot.width = clampedW;
     slot.height = clampedH;
+    slot.sourceFbp = rt.key.fbp;
     slot.fence = gl.FenceSync(gs_gl_const::kSyncGpuCommandsComplete, 0u);
     slot.inFlight = (slot.fence != nullptr);
     gl.Flush();
@@ -931,11 +998,44 @@ bool GSGlVram::SubmitAsyncPresentReadback(GSGlRenderTarget &rt, uint32_t width, 
     return slot.inFlight;
 }
 
+void GSGlVram::DiscardPendingPresentReadbacks() noexcept
+{
+    if (device_ == nullptr || device_->IsDeviceLost())
+    {
+        for (PresentPboSlot &slot : presentPbos_)
+        {
+            slot.fence = nullptr;
+            slot.inFlight = false;
+            slot.sourceFbp = 0xFFFFFFFFu;
+        }
+        return;
+    }
+    const GSGlProcs &gl = device_->Procs();
+    for (PresentPboSlot &slot : presentPbos_)
+    {
+        if (slot.fence != nullptr && gl.DeleteSync != nullptr)
+        {
+            gl.DeleteSync(slot.fence);
+        }
+        slot.fence = nullptr;
+        slot.inFlight = false;
+        slot.width = 0u;
+        slot.height = 0u;
+        slot.sourceFbp = 0xFFFFFFFFu;
+    }
+}
+
 bool GSGlVram::TryHarvestPresentReadback(bool allowBlockingWait,
+                                         uint32_t sourceFbp,
                                          uint32_t &outWidth,
                                          uint32_t &outHeight,
-                                         std::vector<uint8_t> &outRgbaPixels)
+                                         std::vector<uint8_t> &outRgbaPixels,
+                                         bool *outCrossSourceDiscarded)
 {
+    if (outCrossSourceDiscarded != nullptr)
+    {
+        *outCrossSourceDiscarded = false;
+    }
     if (device_ == nullptr || !device_->IsReady())
     {
         return false;
@@ -951,6 +1051,21 @@ bool GSGlVram::TryHarvestPresentReadback(bool allowBlockingWait,
     {
         if (!slot.inFlight || slot.fence == nullptr)
         {
+            return false;
+        }
+        // B7 + G3：跨源（fbp 已切换）的旧帧读回槽立即销毁 fence 并清槽，防止 fence 泄漏与后续回灌
+        if (slot.sourceFbp != sourceFbp)
+        {
+            gl.DeleteSync(slot.fence);
+            slot.fence = nullptr;
+            slot.inFlight = false;
+            slot.width = 0u;
+            slot.height = 0u;
+            slot.sourceFbp = 0xFFFFFFFFu;
+            if (outCrossSourceDiscarded != nullptr)
+            {
+                *outCrossSourceDiscarded = true;
+            }
             return false;
         }
         GSGlEnum waitRes = gl.ClientWaitSync(slot.fence, 0u, 0ull);
@@ -1004,6 +1119,9 @@ bool GSGlVram::TryHarvestPresentReadback(bool allowBlockingWait,
             gl.DeleteSync(staleSlot.fence);
             staleSlot.fence = nullptr;
             staleSlot.inFlight = false;
+            staleSlot.width = 0u;
+            staleSlot.height = 0u;
+            staleSlot.sourceFbp = 0xFFFFFFFFu;
         }
         return harvestSlot(freshSlot, true);
     }
@@ -1039,15 +1157,56 @@ void GSGlVram::SyncHostDirtyToRenderTarget(GSGlRenderTarget &rt)
     }
 
     const GSGlProcs &gl = device_->Procs();
-    DecodeHostVramRectToRgba8(rt, 0u, 0u, rt.width, rt.height, scratchRgba_);
     gl.PixelStorei(kGlUnpackAlignment, 4);
     gl.BindTexture(gs_gl_const::kTexture2D, rt.colorTex);
-    gl.TexSubImage2D(gs_gl_const::kTexture2D, 0, 0, 0,
-                     static_cast<GSGlSizei>(rt.width), static_cast<GSGlSizei>(rt.height),
-                     gs_gl_const::kRgba, gs_gl_const::kUnsignedByte, scratchRgba_.data());
+
+    // 排障开关：仅在显式开启且 RT 无 GPU 脏页时允许整张 RT 上传，避免覆盖前一次 GPU 像素
+    if (enableFullRtHostSync_ && !rt.rtDirtyPages.Any())
+    {
+        DecodeHostVramRectToRgba8(rt, 0u, 0u, rt.width, rt.height, scratchRgba_);
+        gl.TexSubImage2D(gs_gl_const::kTexture2D, 0, 0, 0,
+                         static_cast<GSGlSizei>(rt.width), static_cast<GSGlSizei>(rt.height),
+                         gs_gl_const::kRgba, gs_gl_const::kUnsignedByte, scratchRgba_.data());
+        stats_.hostToGpuBytes += scratchRgba_.size();
+    }
+    else
+    {
+        // B3：仅按命中的 8KB 页子矩形上传，严格保护同 RT 上其他页的 GPU 绘制像素
+        const GSGlPageGeom geom = GetGsPageGeom(rt.key.psm);
+        const uint32_t stridePx = std::max(1u, rt.key.fbw) * 64u;
+        const uint32_t pagesPerRow = std::max(1u, (stridePx + geom.pageWidthPx - 1u) / geom.pageWidthPx);
+        const uint32_t basePage = rt.key.fbp & (kGsTotalPages - 1u);
+        const uint32_t numPx = (rt.width + geom.pageWidthPx - 1u) / geom.pageWidthPx;
+        const uint32_t numPy = (rt.height + geom.pageHeightPx - 1u) / geom.pageHeightPx;
+
+        for (uint32_t py = 0u; py < numPy; ++py)
+        {
+            const uint32_t y0 = py * geom.pageHeightPx;
+            const uint32_t y1 = std::min(rt.height, y0 + geom.pageHeightPx);
+            const uint32_t rowBase = basePage + py * pagesPerRow;
+            for (uint32_t px = 0u; px < numPx; ++px)
+            {
+                const uint32_t pageIdx = (rowBase + px) & (kGsTotalPages - 1u);
+                if (!dirty.Test(pageIdx))
+                {
+                    continue;
+                }
+                const uint32_t x0 = px * geom.pageWidthPx;
+                const uint32_t x1 = std::min(rt.width, x0 + geom.pageWidthPx);
+                const uint32_t pw = x1 - x0;
+                const uint32_t ph = y1 - y0;
+                DecodeHostVramRectToRgba8(rt, x0, y0, pw, ph, scratchRgba_);
+                gl.TexSubImage2D(gs_gl_const::kTexture2D, 0,
+                                 static_cast<GSGlInt>(x0), static_cast<GSGlInt>(y0),
+                                 static_cast<GSGlSizei>(pw), static_cast<GSGlSizei>(ph),
+                                 gs_gl_const::kRgba, gs_gl_const::kUnsignedByte, scratchRgba_.data());
+                stats_.hostToGpuBytes += scratchRgba_.size();
+            }
+        }
+    }
+
     gl.BindTexture(gs_gl_const::kTexture2D, 0u);
     hostNewer_.Subtract(dirty);
-    stats_.hostToGpuBytes += scratchRgba_.size();
 }
 
 void GSGlVram::ResolveRenderTargetToHost(GSGlRenderTarget &rt)
@@ -1101,9 +1260,15 @@ void GSGlVram::ResolveRenderTargetToHost(GSGlRenderTarget &rt)
 
     const void *mapped = gl.MapBufferRange(gs_gl_const::kPixelPackBuffer, 0,
                                            static_cast<GSGlSizeiptr>(byteCount), gs_gl_const::kMapReadBit);
+    GSGlPageSet writtenPages;
     if (mapped != nullptr)
     {
         EncodeRgba8RectToHostVram(rt, x0, y0, w, h, static_cast<const uint8_t *>(mapped));
+        // G1：RT→host 写回后，host 页已被 GPU 像素覆盖；标 hostNewer_，强制后续纹理采样按最新 host
+        // 内容重新上传，避免旧缓存 GPU 纹理倒灌；gpuNewer_ 已在下方剔除这些页。
+        writtenPages = ComputeGsPagesForRect(rt.key.fbp * 32u, rt.key.fbw, rt.key.psm,
+                                                                x0, y0, x0 + w, y0 + h);
+        hostNewer_.UnionWith(writtenPages);
         gl.UnmapBuffer(gs_gl_const::kPixelPackBuffer);
         stats_.gpuToHostBytes += byteCount;
     }
@@ -1119,6 +1284,7 @@ void GSGlVram::ResolveRenderTargetToHost(GSGlRenderTarget &rt)
     rt.rtDirtyPages.Clear();
     rt.dirtyMinX = rt.dirtyMinY = rt.dirtyMaxX = rt.dirtyMaxY = 0u;
     ++hostWriteEpoch_;
+    StampPageWriteEpochs(writtenPages, hostWriteEpoch_);
 }
 
 void GSGlVram::DestroyRenderTarget(GSGlRenderTarget &rt) noexcept
@@ -1186,31 +1352,50 @@ void GSGlVram::DecodeDirectRectToRgba8(const GSTex0Reg &tex0,
 {
     outRgba.resize(static_cast<size_t>(width) * height * 4u);
     const uint32_t bw = std::max<uint32_t>(1u, tex0.tbw);
+    using namespace GSMem;
 
+    // 统一走 GSMem 块内 swizzle 解码，tbp0 单位为 256B 块，与 GSCpuBackend 完全同口径
     for (uint32_t y = 0u; y < height; ++y)
     {
         for (uint32_t x = 0u; x < width; ++x)
         {
             uint8_t *dst = &outRgba[(static_cast<size_t>(y) * width + x) * 4u];
-            if (tex0.psm == GS_PSM_CT32)
+            switch (tex0.psm)
             {
-                const uint32_t off = LinearWordAddr32(tex0.tbp0, bw, x, y);
-                std::memcpy(dst, hostVram_ + off, 4u);
+            case GS_PSM_CT32:
+            {
+                const uint32_t v = ReadCT32(hostVram_, tex0.tbp0, bw, x, y);
+                dst[0] = static_cast<uint8_t>(v & 0xFFu);
+                dst[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+                dst[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+                dst[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+                break;
             }
-            else if (tex0.psm == GS_PSM_CT24)
+            case GS_PSM_CT24:
             {
-                const uint32_t off = LinearWordAddr32(tex0.tbp0, bw, x, y);
-                dst[0] = hostVram_[off + 0u];
-                dst[1] = hostVram_[off + 1u];
-                dst[2] = hostVram_[off + 2u];
+                const uint32_t v = ReadCT24(hostVram_, tex0.tbp0, bw, x, y);
+                dst[0] = static_cast<uint8_t>(v & 0xFFu);
+                dst[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+                dst[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
                 dst[3] = (texa.aem && dst[0] == 0u && dst[1] == 0u && dst[2] == 0u) ? 0u : texa.ta0;
+                break;
             }
-            else
+            case GS_PSM_CT16:
             {
-                const uint32_t off = LinearWordAddr16(tex0.tbp0, bw, x, y);
-                uint16_t raw = 0u;
-                std::memcpy(&raw, hostVram_ + off, 2u);
+                const uint16_t raw = static_cast<uint16_t>(ReadCT16(hostVram_, tex0.tbp0, bw, x, y));
                 ExpandCt16ToRgba8(raw, texa, dst);
+                break;
+            }
+            case GS_PSM_CT16S:
+            {
+                const uint16_t raw = static_cast<uint16_t>(ReadCT16S(hostVram_, tex0.tbp0, bw, x, y));
+                ExpandCt16ToRgba8(raw, texa, dst);
+                break;
+            }
+            default:
+                dst[0] = dst[1] = dst[2] = 0u;
+                dst[3] = 0x80u;
+                break;
             }
         }
     }
@@ -1223,36 +1408,34 @@ void GSGlVram::DecodePalettedRectToR8(const GSTex0Reg &tex0,
 {
     outIndices.resize(static_cast<size_t>(width) * height);
     const uint32_t bw = std::max<uint32_t>(1u, tex0.tbw);
+    using namespace GSMem;
 
+    // 调色板索引全部走 GSMem swizzle 读取，避免 T8/T4/T8H/T4HL/T4HH 与 CPU 错位
     for (uint32_t y = 0u; y < height; ++y)
     {
         for (uint32_t x = 0u; x < width; ++x)
         {
             uint8_t idx = 0u;
-            if (tex0.psm == GS_PSM_T8)
+            switch (tex0.psm)
             {
-                idx = hostVram_[LinearByteAddr8(tex0.tbp0, bw, x, y)];
-            }
-            else if (tex0.psm == GS_PSM_T4)
-            {
-                const uint32_t byteOff = LinearByteAddr8(tex0.tbp0, bw, x >> 1u, y);
-                const uint8_t b = hostVram_[byteOff];
-                idx = (x & 1u) ? static_cast<uint8_t>((b >> 4u) & 0x0Fu) : static_cast<uint8_t>(b & 0x0Fu);
-            }
-            else if (tex0.psm == GS_PSM_T8H)
-            {
-                const uint32_t off = LinearWordAddr32(tex0.tbp0, bw, x, y);
-                idx = hostVram_[off + 3u];
-            }
-            else if (tex0.psm == GS_PSM_T4HL)
-            {
-                const uint32_t off = LinearWordAddr32(tex0.tbp0, bw, x, y);
-                idx = static_cast<uint8_t>(hostVram_[off + 3u] & 0x0Fu);
-            }
-            else if (tex0.psm == GS_PSM_T4HH)
-            {
-                const uint32_t off = LinearWordAddr32(tex0.tbp0, bw, x, y);
-                idx = static_cast<uint8_t>((hostVram_[off + 3u] >> 4u) & 0x0Fu);
+            case GS_PSM_T8:
+                idx = static_cast<uint8_t>(ReadP8(hostVram_, tex0.tbp0, bw, x, y) & 0xFFu);
+                break;
+            case GS_PSM_T4:
+                idx = static_cast<uint8_t>(ReadP4(hostVram_, tex0.tbp0, bw, x, y) & 0x0Fu);
+                break;
+            case GS_PSM_T8H:
+                idx = static_cast<uint8_t>(ReadP8H(hostVram_, tex0.tbp0, bw, x, y) & 0xFFu);
+                break;
+            case GS_PSM_T4HL:
+                idx = static_cast<uint8_t>(ReadP4HL(hostVram_, tex0.tbp0, bw, x, y) & 0x0Fu);
+                break;
+            case GS_PSM_T4HH:
+                idx = static_cast<uint8_t>(ReadP4HH(hostVram_, tex0.tbp0, bw, x, y) & 0x0Fu);
+                break;
+            default:
+                idx = 0u;
+                break;
             }
             outIndices[static_cast<size_t>(y) * width + x] = idx;
         }
@@ -1266,9 +1449,9 @@ void GSGlVram::EncodeRgba8RectToHostVram(const GSGlRenderTarget &rt,
                                          uint32_t h,
                                          const uint8_t *rgbaPixels)
 {
-    // agx round5 复核（P0-1）：写回 host VRAM 必须走 GSMem 的 8×8 块 swizzle LUT，
-    // 不得用线性偏移；bp=fbp、bw=fbw 与仓库 GSCpuBackend 口径一致。
+    // B1：rt.key.fbp 为页号（8KB），GSMem 接受块号（256B），必须乘 32u 对齐非零 FBP
     using namespace GSMem;
+    const uint32_t baseBlocks = rt.key.fbp * 32u;
     for (uint32_t row = 0u; row < h; ++row)
     {
         for (uint32_t col = 0u; col < w; ++col)
@@ -1283,20 +1466,20 @@ void GSGlVram::EncodeRgba8RectToHostVram(const GSGlRenderTarget &rt,
             switch (rt.key.psm)
             {
             case GS_PSM_CT32:
-                WriteCT32(hostVram_, rt.key.fbp, rt.key.fbw, gx, gy,
+                WriteCT32(hostVram_, baseBlocks, rt.key.fbw, gx, gy,
                           r | (g << 8u) | (b << 16u) | (a << 24u));
                 break;
             case GS_PSM_CT24:
-                WriteCT24(hostVram_, rt.key.fbp, rt.key.fbw, gx, gy,
+                WriteCT24(hostVram_, baseBlocks, rt.key.fbw, gx, gy,
                           r | (g << 8u) | (b << 16u));
                 break;
             case GS_PSM_CT16:
-                WriteCT16(hostVram_, rt.key.fbp, rt.key.fbw, gx, gy,
+                WriteCT16(hostVram_, baseBlocks, rt.key.fbw, gx, gy,
                           PackRgba8ToCt16(static_cast<uint8_t>(r), static_cast<uint8_t>(g),
                                           static_cast<uint8_t>(b), static_cast<uint8_t>(a)));
                 break;
             case GS_PSM_CT16S:
-                WriteCT16S(hostVram_, rt.key.fbp, rt.key.fbw, gx, gy,
+                WriteCT16S(hostVram_, baseBlocks, rt.key.fbw, gx, gy,
                            PackRgba8ToCt16(static_cast<uint8_t>(r), static_cast<uint8_t>(g),
                                             static_cast<uint8_t>(b), static_cast<uint8_t>(a)));
                 break;
@@ -1316,6 +1499,7 @@ void GSGlVram::DecodeHostVramRectToRgba8(const GSGlRenderTarget &rt,
 {
     outRgba.resize(static_cast<size_t>(w) * h * 4u);
     using namespace GSMem;
+    const uint32_t baseBlocks = rt.key.fbp * 32u; // B1：页号转块号
     const GSTexaReg defaultTexa{0x80u, false, 0x80u};
 
     for (uint32_t row = 0u; row < h; ++row)
@@ -1329,7 +1513,7 @@ void GSGlVram::DecodeHostVramRectToRgba8(const GSGlRenderTarget &rt,
             {
             case GS_PSM_CT32:
             {
-                const uint32_t v = ReadCT32(hostVram_, rt.key.fbp, rt.key.fbw, gx, gy);
+                const uint32_t v = ReadCT32(hostVram_, baseBlocks, rt.key.fbw, gx, gy);
                 dst[0] = static_cast<uint8_t>(v & 0xFFu);
                 dst[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
                 dst[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
@@ -1338,7 +1522,7 @@ void GSGlVram::DecodeHostVramRectToRgba8(const GSGlRenderTarget &rt,
             }
             case GS_PSM_CT24:
             {
-                const uint32_t v = ReadCT24(hostVram_, rt.key.fbp, rt.key.fbw, gx, gy);
+                const uint32_t v = ReadCT24(hostVram_, baseBlocks, rt.key.fbw, gx, gy);
                 dst[0] = static_cast<uint8_t>(v & 0xFFu);
                 dst[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
                 dst[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
@@ -1347,13 +1531,13 @@ void GSGlVram::DecodeHostVramRectToRgba8(const GSGlRenderTarget &rt,
             }
             case GS_PSM_CT16:
             {
-                const uint16_t raw = static_cast<uint16_t>(ReadCT16(hostVram_, rt.key.fbp, rt.key.fbw, gx, gy));
+                const uint16_t raw = static_cast<uint16_t>(ReadCT16(hostVram_, baseBlocks, rt.key.fbw, gx, gy));
                 ExpandCt16ToRgba8(raw, defaultTexa, dst);
                 break;
             }
             case GS_PSM_CT16S:
             {
-                const uint16_t raw = static_cast<uint16_t>(ReadCT16S(hostVram_, rt.key.fbp, rt.key.fbw, gx, gy));
+                const uint16_t raw = static_cast<uint16_t>(ReadCT16S(hostVram_, baseBlocks, rt.key.fbw, gx, gy));
                 ExpandCt16ToRgba8(raw, defaultTexa, dst);
                 break;
             }

@@ -45,6 +45,9 @@ struct GSGlBatchUniformParams
     uint32_t fbwUnits = 1u;
     uint32_t fpsm = 0u;
     uint32_t pad0 = 0u;
+
+    // B2：(tex0.csa & 0x1Fu) * 16u，供片元 CLUT 256 环绕寻址
+    uint32_t clutCsaOffset = 0u;
 };
 
 struct GSGlUniformLocs
@@ -59,6 +62,7 @@ struct GSGlUniformLocs
     GSGlInt uFrameInfo = -1;      // uvec4(fbpBlocks, fbwUnits, fpsm, 0)
     GSGlInt uTex0 = -1;
     GSGlInt uClutTex = -1;
+    GSGlInt uClutOffset = -1;
 };
 
 // -----------------------------------------------------------------------------
@@ -84,6 +88,7 @@ public:
     bool HasImageStoreProgram() const noexcept { return imageProgram_ != 0u; }
     bool UsesGlsl430() const noexcept { return usesGlsl430_; }
     bool SupportsDualSourceBlend() const noexcept { return supportsDualSourceBlend_; }
+    bool IsDualSourceActive() const noexcept { return dualSourceActive_; }
 
     GSGlUint ProgramForMode(GSGlWriteMode mode) const noexcept;
 
@@ -108,6 +113,7 @@ private:
 
     bool usesGlsl430_ = false;
     bool supportsDualSourceBlend_ = false;
+    bool dualSourceActive_ = false;
 
     // 参数级 uniform 影子缓存（按 program 分别失效）
     GSGlUint lastUniformProgram_ = 0u;

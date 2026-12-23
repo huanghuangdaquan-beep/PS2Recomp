@@ -1,0 +1,15 @@
+[2026-12-22 18:59:44] N=01 attempt=1 handshake/empty/1060 errBytes=94 replyBytes=106 wait=34s
+[2026-12-22 19:00:21] N=01 attempt=2 handshake/empty/1060 errBytes=94 replyBytes=106 wait=38s
+[2026-12-22 19:01:02] N=01 attempt=3 handshake/empty/1060 errBytes=94 replyBytes=106 wait=42s
+[2026-12-22 19:01:47] N=01 attempt=4 handshake/empty/1060 errBytes=94 replyBytes=106 wait=46s
+[2026-12-22 19:02:36] N=01 attempt=5 handshake/empty/1060 errBytes=94 replyBytes=106 wait=50s
+[2026-12-22 19:03:28] N=01 attempt=6 handshake/empty/1060 errBytes=94 replyBytes=106 wait=54s
+[2026-12-22 19:04:25] N=01 attempt=7 handshake/empty/1060 errBytes=94 replyBytes=106 wait=58s
+[2026-12-22 19:05:26] N=01 attempt=8 handshake/empty/1060 errBytes=94 replyBytes=106 wait=62s
+[2026-12-22 22:24:59] N=03 attempt=1 handshake/empty/1060 errBytes=251 replyBytes=305 wait=34s
+[2026-12-22 22:26:13] N=03 attempt=2 handshake/empty/1060 errBytes=251 replyBytes=305 wait=38s
+[2026-12-22 22:27:37] N=03 attempt=3 handshake/empty/1060 errBytes=251 replyBytes=305 wait=42s
+[2026-12-22 22:29:06] N=03 attempt=4 handshake/empty/1060 errBytes=251 replyBytes=305 wait=46s
+[2026-12-22 22:30:39] N=03 attempt=5 handshake/empty/1060 errBytes=251 replyBytes=305 wait=50s
+[2026-12-22 22:32:11] N=03 attempt=6 handshake/empty/1060 errBytes=251 replyBytes=305 wait=54s
+[2026-12-22 22:33:45] N=03 attempt=7 handshake/empty/1060 errBytes=251 replyBytes=305 wait=58s

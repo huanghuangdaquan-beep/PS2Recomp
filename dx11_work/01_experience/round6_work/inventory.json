@@ -1,0 +1,2261 @@
+{
+ "summary": {
+  "total_files": 350,
+  "total_bytes": 20857666,
+  "total_lines": 161438,
+  "groups": {
+   ".github": {
+    "n": 1,
+    "bytes": 2097,
+    "lines": 80
+   },
+   "CMakeLists.txt": {
+    "n": 1,
+    "bytes": 3677,
+    "lines": 108
+   },
+   "android": {
+    "n": 6,
+    "bytes": 3377,
+    "lines": 117
+   },
+   "ps2xAnalyzer": {
+    "n": 15,
+    "bytes": 12218977,
+    "lines": 5582
+   },
+   "ps2xIOP": {
+    "n": 64,
+    "bytes": 558174,
+    "lines": 14300
+   },
+   "ps2xRecomp": {
+    "n": 46,
+    "bytes": 650278,
+    "lines": 15685
+   },
+   "ps2xRuntime": {
+    "n": 1,
+    "bytes": 24003,
+    "lines": 691
+   },
+   "ps2xRuntime/CopyFfmpegDlls.cmake": {
+    "n": 1,
+    "bytes": 878,
+    "lines": 24
+   },
+   "ps2xRuntime/ReleaseMode.cmake": {
+    "n": 1,
+    "bytes": 3385,
+    "lines": 84
+   },
+   "ps2xRuntime/ThreadNaming.h": {
+    "n": 1,
+    "bytes": 1413,
+    "lines": 53
+   },
+   "ps2xRuntime/game_overrides.h": {
+    "n": 1,
+    "bytes": 2523,
+    "lines": 55
+   },
+   "ps2xRuntime/games_database.h": {
+    "n": 1,
+    "bytes": 86,
+    "lines": 4
+   },
+   "ps2xRuntime/lib": {
+    "n": 124,
+    "bytes": 2262465,
+    "lines": 60946
+   },
+   "ps2xRuntime/main.cpp": {
+    "n": 1,
+    "bytes": 8251,
+    "lines": 250
+   },
+   "ps2xRuntime/module": {
+    "n": 5,
+    "bytes": 3476825,
+    "lines": 27024
+   },
+   "ps2xRuntime/ps2_call_list.h": {
+    "n": 1,
+    "bytes": 32204,
+    "lines": 704
+   },
+   "ps2xRuntime/ps2_debug_panel.h": {
+    "n": 1,
+    "bytes": 592,
+    "lines": 25
+   },
+   "ps2xRuntime/ps2_host_backend.h": {
+    "n": 1,
+    "bytes": 37,
+    "lines": 3
+   },
+   "ps2xRuntime/ps2_log.h": {
+    "n": 1,
+    "bytes": 7608,
+    "lines": 227
+   },
+   "ps2xRuntime/ps2_runtime.h": {
+    "n": 1,
+    "bytes": 22121,
+    "lines": 557
+   },
+   "ps2xRuntime/ps2_runtime_calls.h": {
+    "n": 1,
+    "bytes": 2389,
+    "lines": 86
+   },
+   "ps2xRuntime/ps2_runtime_macros.h": {
+    "n": 1,
+    "bytes": 47809,
+    "lines": 1114
+   },
+   "ps2xRuntime/ps2_stubs.h": {
+    "n": 1,
+    "bytes": 394,
+    "lines": 18
+   },
+   "ps2xRuntime/ps2_syscalls.h": {
+    "n": 1,
+    "bytes": 1454,
+    "lines": 35
+   },
+   "ps2xRuntime/runner": {
+    "n": 1,
+    "bytes": 444,
+    "lines": 7
+   },
+   "ps2xRuntime/runtime": {
+    "n": 33,
+    "bytes": 185972,
+    "lines": 5228
+   },
+   "ps2xRuntime/types.h": {
+    "n": 1,
+    "bytes": 813,
+    "lines": 33
+   },
+   "ps2xStudio": {
+    "n": 7,
+    "bytes": 71663,
+    "lines": 1855
+   },
+   "ps2xTest": {
+    "n": 28,
+    "bytes": 1259292,
+    "lines": 26346
+   },
+   "vita": {
+    "n": 2,
+    "bytes": 8465,
+    "lines": 197
+   }
+  }
+ },
+ "rows": [
+  {
+   "path": ".github\\workflows\\build.yml",
+   "bytes": 2097,
+   "lines": 80,
+   "sha12": "1ec3d823ce47"
+  },
+  {
+   "path": "CMakeLists.txt",
+   "bytes": 3677,
+   "lines": 108,
+   "sha12": "70ac2c6c39a1"
+  },
+  {
+   "path": "android\\app\\build.gradle",
+   "bytes": 1647,
+   "lines": 59,
+   "sha12": "2f4e3f16091d"
+  },
+  {
+   "path": "android\\app\\src\\main\\AndroidManifest.xml",
+   "bytes": 980,
+   "lines": 27,
+   "sha12": "65b9f0afaad3"
+  },
+  {
+   "path": "android\\build.gradle",
+   "bytes": 76,
+   "lines": 3,
+   "sha12": "6413d9a9ff2c"
+  },
+  {
+   "path": "android\\gradle.properties",
+   "bytes": 137,
+   "lines": 4,
+   "sha12": "0dbe4e6584ec"
+  },
+  {
+   "path": "android\\gradle\\wrapper\\gradle-wrapper.properties",
+   "bytes": 257,
+   "lines": 7,
+   "sha12": "d5c23e3dcdf3"
+  },
+  {
+   "path": "android\\settings.gradle",
+   "bytes": 280,
+   "lines": 17,
+   "sha12": "81c4ebd3374d"
+  },
+  {
+   "path": "ps2xAnalyzer\\CMakeLists.txt",
+   "bytes": 1471,
+   "lines": 58,
+   "sha12": "e705619e5f10"
+  },
+  {
+   "path": "ps2xAnalyzer\\include\\ps2recomp\\analysis_passes.h",
+   "bytes": 1227,
+   "lines": 33,
+   "sha12": "2ac7b3794877"
+  },
+  {
+   "path": "ps2xAnalyzer\\include\\ps2recomp\\elf_analysis_context.h",
+   "bytes": 994,
+   "lines": 33,
+   "sha12": "f11905a84b61"
+  },
+  {
+   "path": "ps2xAnalyzer\\include\\ps2recomp\\elf_analyzer.h",
+   "bytes": 6311,
+   "lines": 154,
+   "sha12": "72c8d5fa51d6"
+  },
+  {
+   "path": "ps2xAnalyzer\\include\\ps2recomp\\function_classifier.h",
+   "bytes": 938,
+   "lines": 31,
+   "sha12": "0aaf5b921762"
+  },
+  {
+   "path": "ps2xAnalyzer\\include\\ps2recomp\\sce_symbol_database_data.h",
+   "bytes": 12076420,
+   "lines": 1484,
+   "sha12": "d15c87068269"
+  },
+  {
+   "path": "ps2xAnalyzer\\include\\ps2recomp\\sce_symbol_scanner.h",
+   "bytes": 865,
+   "lines": 39,
+   "sha12": "772eecf58eee"
+  },
+  {
+   "path": "ps2xAnalyzer\\include\\ps2recomp\\toml_generator.h",
+   "bytes": 1169,
+   "lines": 39,
+   "sha12": "440d48b92cb3"
+  },
+  {
+   "path": "ps2xAnalyzer\\src\\analysis_passes.cpp",
+   "bytes": 13997,
+   "lines": 446,
+   "sha12": "ee7dc3f63c6c"
+  },
+  {
+   "path": "ps2xAnalyzer\\src\\analyzer_main.cpp",
+   "bytes": 2246,
+   "lines": 73,
+   "sha12": "9abe7cfc84b7"
+  },
+  {
+   "path": "ps2xAnalyzer\\src\\elf_analysis_context.cpp",
+   "bytes": 2447,
+   "lines": 83,
+   "sha12": "57201177d696"
+  },
+  {
+   "path": "ps2xAnalyzer\\src\\elf_analyzer.cpp",
+   "bytes": 66615,
+   "lines": 1861,
+   "sha12": "0ad3a5dd341a"
+  },
+  {
+   "path": "ps2xAnalyzer\\src\\function_classifier.cpp",
+   "bytes": 7692,
+   "lines": 218,
+   "sha12": "7866df560411"
+  },
+  {
+   "path": "ps2xAnalyzer\\src\\sce_symbol_scanner.cpp",
+   "bytes": 28088,
+   "lines": 793,
+   "sha12": "c43f9c379a09"
+  },
+  {
+   "path": "ps2xAnalyzer\\src\\toml_generator.cpp",
+   "bytes": 8497,
+   "lines": 237,
+   "sha12": "6b10a2ae5915"
+  },
+  {
+   "path": "ps2xIOP\\CMakeLists.txt",
+   "bytes": 3115,
+   "lines": 84,
+   "sha12": "21292009f4b1"
+  },
+  {
+   "path": "ps2xIOP\\include\\ps2x\\iop\\iop_host.h",
+   "bytes": 4661,
+   "lines": 142,
+   "sha12": "ce5b74359ae0"
+  },
+  {
+   "path": "ps2xIOP\\include\\ps2x\\iop\\iop_subsystem.h",
+   "bytes": 2193,
+   "lines": 52,
+   "sha12": "8ebce8bca5a7"
+  },
+  {
+   "path": "ps2xIOP\\include\\ps2x\\iop\\iop_types.h",
+   "bytes": 3581,
+   "lines": 155,
+   "sha12": "82347943f99c"
+  },
+  {
+   "path": "ps2xIOP\\include\\ps2x\\iop\\ps2_path.h",
+   "bytes": 837,
+   "lines": 35,
+   "sha12": "e22aee8d89ee"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\core\\iop_cpu.cpp",
+   "bytes": 18053,
+   "lines": 503,
+   "sha12": "d2281f3416d5"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\core\\iop_cpu.h",
+   "bytes": 1235,
+   "lines": 42,
+   "sha12": "4b1b6a1dc99c"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\core\\iop_kernel.cpp",
+   "bytes": 28222,
+   "lines": 804,
+   "sha12": "4559dae9166a"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\core\\iop_kernel.h",
+   "bytes": 4743,
+   "lines": 125,
+   "sha12": "e730b49dd8be"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\core\\iop_memory.cpp",
+   "bytes": 18656,
+   "lines": 499,
+   "sha12": "81747459ffc3"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\core\\iop_memory.h",
+   "bytes": 7564,
+   "lines": 176,
+   "sha12": "8b48d9e7959f"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\core\\iop_sio2.cpp",
+   "bytes": 20666,
+   "lines": 625,
+   "sha12": "fcc358293a68"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\core\\iop_sio2.h",
+   "bytes": 4593,
+   "lines": 125,
+   "sha12": "3f51a5550578"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\core\\iop_spu2.cpp",
+   "bytes": 25412,
+   "lines": 669,
+   "sha12": "fb4c33e9a508"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\core\\iop_spu2.h",
+   "bytes": 5848,
+   "lines": 149,
+   "sha12": "1b90c7912793"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_cdvd.cpp",
+   "bytes": 29690,
+   "lines": 782,
+   "sha12": "69b25d537443"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_cdvd.h",
+   "bytes": 919,
+   "lines": 43,
+   "sha12": "ad99f69cdc69"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_dmacman.cpp",
+   "bytes": 5547,
+   "lines": 164,
+   "sha12": "f5c92cdc626e"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_dmacman.h",
+   "bytes": 910,
+   "lines": 29,
+   "sha12": "b8b309ad3ce7"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_format.cpp",
+   "bytes": 4058,
+   "lines": 108,
+   "sha12": "0e2d3a50058a"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_format.h",
+   "bytes": 570,
+   "lines": 16,
+   "sha12": "fc8d52e2f044"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_heaplib.cpp",
+   "bytes": 1428,
+   "lines": 54,
+   "sha12": "263ec598efc8"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_heaplib.h",
+   "bytes": 358,
+   "lines": 20,
+   "sha12": "290c91e1f2e6"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_imports.cpp",
+   "bytes": 8315,
+   "lines": 228,
+   "sha12": "4468cc454258"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_imports.h",
+   "bytes": 2160,
+   "lines": 63,
+   "sha12": "4f33b25b945d"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_intrman.cpp",
+   "bytes": 3659,
+   "lines": 113,
+   "sha12": "f5b156face89"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_intrman.h",
+   "bytes": 782,
+   "lines": 33,
+   "sha12": "54b08ea657fa"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_ioman.cpp",
+   "bytes": 2772,
+   "lines": 91,
+   "sha12": "9edf6470865a"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_ioman.h",
+   "bytes": 658,
+   "lines": 32,
+   "sha12": "78cfb6dfa869"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_loadcore.cpp",
+   "bytes": 1892,
+   "lines": 65,
+   "sha12": "b9a6729827aa"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_loadcore.h",
+   "bytes": 448,
+   "lines": 22,
+   "sha12": "1c664e079cc9"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_stdio.cpp",
+   "bytes": 3371,
+   "lines": 94,
+   "sha12": "ec4a14135d1c"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_stdio.h",
+   "bytes": 435,
+   "lines": 26,
+   "sha12": "0976150d5e53"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_sysclib.cpp",
+   "bytes": 13795,
+   "lines": 384,
+   "sha12": "3a57cbd3b66f"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_sysclib.h",
+   "bytes": 358,
+   "lines": 20,
+   "sha12": "f302652fb24e"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_sysmem.cpp",
+   "bytes": 2206,
+   "lines": 72,
+   "sha12": "2af338f863ed"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_sysmem.h",
+   "bytes": 437,
+   "lines": 26,
+   "sha12": "fb0da5cc5813"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_timrman.cpp",
+   "bytes": 17733,
+   "lines": 481,
+   "sha12": "cceb457454a9"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_timrman.h",
+   "bytes": 2256,
+   "lines": 67,
+   "sha12": "969b7f4456da"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_vblank.cpp",
+   "bytes": 1342,
+   "lines": 42,
+   "sha12": "d67a8fa97ea3"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\imports\\iop_vblank.h",
+   "bytes": 379,
+   "lines": 20,
+   "sha12": "6a750b439a86"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\iop_emulator.cpp",
+   "bytes": 40564,
+   "lines": 1019,
+   "sha12": "7d02c5f7cde5"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\iop_emulator.h",
+   "bytes": 2029,
+   "lines": 50,
+   "sha12": "62c915f5c9dd"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\iop_emulator_const.h",
+   "bytes": 763,
+   "lines": 15,
+   "sha12": "bcc15f306586"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\services\\iop_module_loader.cpp",
+   "bytes": 26583,
+   "lines": 622,
+   "sha12": "5777ece2e7bf"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\services\\iop_module_loader.h",
+   "bytes": 2086,
+   "lines": 56,
+   "sha12": "fccdf6e16b33"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\services\\iop_rpc.cpp",
+   "bytes": 14227,
+   "lines": 372,
+   "sha12": "8641dee8c64f"
+  },
+  {
+   "path": "ps2xIOP\\src\\emulator\\services\\iop_rpc.h",
+   "bytes": 3033,
+   "lines": 81,
+   "sha12": "0e1e410fe1fa"
+  },
+  {
+   "path": "ps2xIOP\\src\\iop_module_manager.cpp",
+   "bytes": 5404,
+   "lines": 180,
+   "sha12": "a3a7cf522233"
+  },
+  {
+   "path": "ps2xIOP\\src\\iop_module_manager.h",
+   "bytes": 1473,
+   "lines": 49,
+   "sha12": "0b7b60a4f4be"
+  },
+  {
+   "path": "ps2xIOP\\src\\iop_service.h",
+   "bytes": 1295,
+   "lines": 48,
+   "sha12": "18e6f4d3c8d5"
+  },
+  {
+   "path": "ps2xIOP\\src\\iop_subsystem.cpp",
+   "bytes": 9465,
+   "lines": 282,
+   "sha12": "6505ff17e4dd"
+  },
+  {
+   "path": "ps2xIOP\\src\\module_factories.h",
+   "bytes": 285,
+   "lines": 10,
+   "sha12": "4ff2fe27889f"
+  },
+  {
+   "path": "ps2xIOP\\src\\modules\\dbcman.cpp",
+   "bytes": 5115,
+   "lines": 138,
+   "sha12": "d71196de1ca9"
+  },
+  {
+   "path": "ps2xIOP\\src\\modules\\libsd.cpp",
+   "bytes": 1879,
+   "lines": 69,
+   "sha12": "50aab8745014"
+  },
+  {
+   "path": "ps2xIOP\\src\\modules\\mcserv.cpp",
+   "bytes": 16293,
+   "lines": 404,
+   "sha12": "a19c4d789e52"
+  },
+  {
+   "path": "ps2xIOP\\src\\ps2_path.cpp",
+   "bytes": 4151,
+   "lines": 123,
+   "sha12": "a08c10844509"
+  },
+  {
+   "path": "ps2xIOP\\src\\rpc_reply.h",
+   "bytes": 702,
+   "lines": 22,
+   "sha12": "653e21136d7e"
+  },
+  {
+   "path": "ps2xIOP\\tests\\iop_compat_test_support.h",
+   "bytes": 8741,
+   "lines": 239,
+   "sha12": "2bc2d0051433"
+  },
+  {
+   "path": "ps2xIOP\\tests\\iop_compatibility_tests.cpp",
+   "bytes": 15051,
+   "lines": 315,
+   "sha12": "355ce0234d42"
+  },
+  {
+   "path": "ps2xIOP\\tests\\iop_emulator_tests.cpp",
+   "bytes": 74725,
+   "lines": 1501,
+   "sha12": "3973307bcd9d"
+  },
+  {
+   "path": "ps2xIOP\\tests\\iop_import_tests.cpp",
+   "bytes": 47005,
+   "lines": 969,
+   "sha12": "78be15a502a4"
+  },
+  {
+   "path": "ps2xIOP\\tests\\iop_import_version_tests.cpp",
+   "bytes": 9121,
+   "lines": 196,
+   "sha12": "5eaef0892304"
+  },
+  {
+   "path": "ps2xIOP\\tests\\iop_spu2_tests.cpp",
+   "bytes": 12327,
+   "lines": 260,
+   "sha12": "1a63d960d977"
+  },
+  {
+   "path": "ps2xRecomp\\CMakeLists.txt",
+   "bytes": 3334,
+   "lines": 138,
+   "sha12": "d4dc481dfb22"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\Emitters\\control_flow_emitter.h",
+   "bytes": 3320,
+   "lines": 86,
+   "sha12": "e39e4f6d02a2"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\Emitters\\function_emitter.h",
+   "bytes": 557,
+   "lines": 25,
+   "sha12": "82b771f27d18"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\Emitters\\function_table_emitter.h",
+   "bytes": 593,
+   "lines": 26,
+   "sha12": "5d617cb9f803"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\Translators\\cop0_translator.h",
+   "bytes": 450,
+   "lines": 22,
+   "sha12": "93ff1a409597"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\Translators\\fpu_translator.h",
+   "bytes": 445,
+   "lines": 22,
+   "sha12": "ae62b339dde6"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\Translators\\instruction_translator.h",
+   "bytes": 1280,
+   "lines": 35,
+   "sha12": "996481647bc7"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\Translators\\mmi_translator.h",
+   "bytes": 445,
+   "lines": 22,
+   "sha12": "37f2c2f7afcb"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\Translators\\regimm_translator.h",
+   "bytes": 460,
+   "lines": 22,
+   "sha12": "9710d3d27366"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\Translators\\special_translator.h",
+   "bytes": 465,
+   "lines": 22,
+   "sha12": "24cc59b55338"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\Translators\\vu_translator.h",
+   "bytes": 440,
+   "lines": 22,
+   "sha12": "ad75bf481566"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\code_generator.h",
+   "bytes": 11573,
+   "lines": 208,
+   "sha12": "80c39350a903"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\codegen_helpers.h",
+   "bytes": 1031,
+   "lines": 37,
+   "sha12": "22c783742224"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\config_manager.h",
+   "bytes": 640,
+   "lines": 28,
+   "sha12": "d0e17951de9b"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\control_flow_analyzer.h",
+   "bytes": 1517,
+   "lines": 43,
+   "sha12": "eb65e55c19e4"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\control_flow_utils.h",
+   "bytes": 990,
+   "lines": 35,
+   "sha12": "ea735834de83"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\elf_parser.h",
+   "bytes": 2395,
+   "lines": 66,
+   "sha12": "1a44d56a26f1"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\gif_dma_kick_analyzer.h",
+   "bytes": 2185,
+   "lines": 62,
+   "sha12": "f827a8c22424"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\instructions.h",
+   "bytes": 33106,
+   "lines": 804,
+   "sha12": "6586fcef980f"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\ps2_recompiler.h",
+   "bytes": 4342,
+   "lines": 101,
+   "sha12": "0c55c249d20d"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\r5900_decoder.h",
+   "bytes": 2121,
+   "lines": 59,
+   "sha12": "b1b84dd06f40"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\recompiler_reporter.h",
+   "bytes": 3640,
+   "lines": 97,
+   "sha12": "af761979e054"
+  },
+  {
+   "path": "ps2xRecomp\\include\\ps2recomp\\types.h",
+   "bytes": 6238,
+   "lines": 197,
+   "sha12": "f33027cc08de"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\code_generator.cpp",
+   "bytes": 10542,
+   "lines": 308,
+   "sha12": "974cf3866fae"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\config_manager.cpp",
+   "bytes": 15846,
+   "lines": 370,
+   "sha12": "1ed558343210"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\control_flow_analyzer.cpp",
+   "bytes": 21863,
+   "lines": 500,
+   "sha12": "5ef35edd5ea6"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\control_flow_emitter.cpp",
+   "bytes": 21141,
+   "lines": 582,
+   "sha12": "81a51e13b331"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\cop0_translator.cpp",
+   "bytes": 8771,
+   "lines": 167,
+   "sha12": "b88a07211b02"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\elf_parser.cpp",
+   "bytes": 110255,
+   "lines": 2895,
+   "sha12": "978d440612ad"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\fpu_translator.cpp",
+   "bytes": 9166,
+   "lines": 148,
+   "sha12": "ac5b9b162b5f"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\function_emitter.cpp",
+   "bytes": 9409,
+   "lines": 239,
+   "sha12": "a1e3267a8f81"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\function_table_emitter.cpp",
+   "bytes": 6251,
+   "lines": 176,
+   "sha12": "f6b1dc7129e3"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\gif_dma_kick_analyzer.cpp",
+   "bytes": 12196,
+   "lines": 374,
+   "sha12": "86b1ad431498"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\instruction_translator.cpp",
+   "bytes": 19746,
+   "lines": 359,
+   "sha12": "324ab2311da3"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\jump_table_switch_emitter.cpp",
+   "bytes": 1333,
+   "lines": 46,
+   "sha12": "031fb924331e"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\mmi_translation_helpers.cpp",
+   "bytes": 32043,
+   "lines": 608,
+   "sha12": "28d5d4cb2501"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\mmi_translator.cpp",
+   "bytes": 10039,
+   "lines": 140,
+   "sha12": "7ad11e44b206"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\ps2_recompiler.cpp",
+   "bytes": 100683,
+   "lines": 2560,
+   "sha12": "3f6f60614003"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\r5900_decoder.cpp",
+   "bytes": 34247,
+   "lines": 1066,
+   "sha12": "f212f588cc68"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\recompiler_reporter.cpp",
+   "bytes": 9445,
+   "lines": 243,
+   "sha12": "4386e5289412"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\regimm_translator.cpp",
+   "bytes": 2671,
+   "lines": 57,
+   "sha12": "15c42883c27b"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\special_translator.cpp",
+   "bytes": 12026,
+   "lines": 189,
+   "sha12": "58fea838ce23"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\vu_translation_helpers.cpp",
+   "bytes": 47870,
+   "lines": 887,
+   "sha12": "5968e7323f8d"
+  },
+  {
+   "path": "ps2xRecomp\\src\\lib\\vu_translator.cpp",
+   "bytes": 19290,
+   "lines": 399,
+   "sha12": "cc037e7e0fe3"
+  },
+  {
+   "path": "ps2xRecomp\\src\\runner\\main.cpp",
+   "bytes": 1229,
+   "lines": 53,
+   "sha12": "f0083149f6ab"
+  },
+  {
+   "path": "ps2xRecomp\\tools\\ghidra\\ExportPS2Functions.java",
+   "bytes": 52649,
+   "lines": 1140,
+   "sha12": "fca0bcea321b"
+  },
+  {
+   "path": "ps2xRuntime\\CMakeLists.txt",
+   "bytes": 24003,
+   "lines": 691,
+   "sha12": "aa3cd39cdc51"
+  },
+  {
+   "path": "ps2xRuntime\\cmake\\CopyFfmpegDlls.cmake",
+   "bytes": 878,
+   "lines": 24,
+   "sha12": "79a58b76f079"
+  },
+  {
+   "path": "ps2xRuntime\\cmake\\ReleaseMode.cmake",
+   "bytes": 3385,
+   "lines": 84,
+   "sha12": "8cf40a835da5"
+  },
+  {
+   "path": "ps2xRuntime\\include\\ThreadNaming.h",
+   "bytes": 1413,
+   "lines": 53,
+   "sha12": "03b3fe6fc198"
+  },
+  {
+   "path": "ps2xRuntime\\include\\game_overrides.h",
+   "bytes": 2523,
+   "lines": 55,
+   "sha12": "8b75c01a68da"
+  },
+  {
+   "path": "ps2xRuntime\\include\\games_database.h",
+   "bytes": 86,
+   "lines": 4,
+   "sha12": "e74e2a085839"
+  },
+  {
+   "path": "ps2xRuntime\\include\\ps2_call_list.h",
+   "bytes": 32204,
+   "lines": 704,
+   "sha12": "8a683e6a08ab"
+  },
+  {
+   "path": "ps2xRuntime\\include\\ps2_debug_panel.h",
+   "bytes": 592,
+   "lines": 25,
+   "sha12": "1e9e9cc98c5f"
+  },
+  {
+   "path": "ps2xRuntime\\include\\ps2_host_backend.h",
+   "bytes": 37,
+   "lines": 3,
+   "sha12": "34649f37d19d"
+  },
+  {
+   "path": "ps2xRuntime\\include\\ps2_log.h",
+   "bytes": 7608,
+   "lines": 227,
+   "sha12": "623c44cb6079"
+  },
+  {
+   "path": "ps2xRuntime\\include\\ps2_runtime.h",
+   "bytes": 22121,
+   "lines": 557,
+   "sha12": "e0aa422865db"
+  },
+  {
+   "path": "ps2xRuntime\\include\\ps2_runtime_calls.h",
+   "bytes": 2389,
+   "lines": 86,
+   "sha12": "e1c0e222ef0e"
+  },
+  {
+   "path": "ps2xRuntime\\include\\ps2_runtime_macros.h",
+   "bytes": 47809,
+   "lines": 1114,
+   "sha12": "136e835f482b"
+  },
+  {
+   "path": "ps2xRuntime\\include\\ps2_stubs.h",
+   "bytes": 394,
+   "lines": 18,
+   "sha12": "22b99cbe1fe4"
+  },
+  {
+   "path": "ps2xRuntime\\include\\ps2_syscalls.h",
+   "bytes": 1454,
+   "lines": 35,
+   "sha12": "ec805e36188e"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\ee_scheduler.h",
+   "bytes": 14879,
+   "lines": 464,
+   "sha12": "083e1feeb5d7"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\dx11\\gs_dx11_backend.h",
+   "bytes": 5507,
+   "lines": 126,
+   "sha12": "caeb83ea26bc"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\dx11\\gs_dx11_config.h",
+   "bytes": 6756,
+   "lines": 108,
+   "sha12": "2982d2bbb4cc"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\dx11\\gs_dx11_eval.h",
+   "bytes": 4925,
+   "lines": 149,
+   "sha12": "bcbc06d0d597"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\dx11\\gs_dx11_pages.h",
+   "bytes": 3668,
+   "lines": 111,
+   "sha12": "eb500cdfb9db"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\dx11\\gs_dx11_pages_estimate.h",
+   "bytes": 5329,
+   "lines": 130,
+   "sha12": "553378434165"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\dx11\\gs_dx11_perf_ladder.h",
+   "bytes": 6364,
+   "lines": 174,
+   "sha12": "26ea20f93f5d"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\dx11\\gs_dx11_regs.h",
+   "bytes": 4352,
+   "lines": 105,
+   "sha12": "dd78b44a0333"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\gl\\gs_gl_backend.h",
+   "bytes": 5013,
+   "lines": 132,
+   "sha12": "d555f2f56891"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\gl\\gs_gl_context.h",
+   "bytes": 1669,
+   "lines": 50,
+   "sha12": "7b12e2cf058f"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\gl\\gs_gl_functions.h",
+   "bytes": 5271,
+   "lines": 93,
+   "sha12": "341741e732ad"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\glhw\\gs_gl_config.h",
+   "bytes": 2049,
+   "lines": 57,
+   "sha12": "1ad6e6363fe2"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\glhw\\gs_gl_hw_backend.h",
+   "bytes": 7396,
+   "lines": 156,
+   "sha12": "cac5867c0085"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\gs_backend.h",
+   "bytes": 1300,
+   "lines": 34,
+   "sha12": "5888541cb2f5"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\gs_cpu_backend.h",
+   "bytes": 18988,
+   "lines": 426,
+   "sha12": "da6b66aae0b5"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\gs_frontend.h",
+   "bytes": 8502,
+   "lines": 247,
+   "sha12": "f3a232f18e2b"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\gs_texture_page_cache.h",
+   "bytes": 7945,
+   "lines": 216,
+   "sha12": "82d51a004960"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\gs_types.h",
+   "bytes": 6330,
+   "lines": 316,
+   "sha12": "a3b73d0212f8"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\ps2_gif_arbiter.h",
+   "bytes": 1043,
+   "lines": 46,
+   "sha12": "9d6c88d088b1"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\ps2_gs_common.h",
+   "bytes": 1178,
+   "lines": 62,
+   "sha12": "6c214bbae93c"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\ps2_gs_memory.h",
+   "bytes": 16954,
+   "lines": 633,
+   "sha12": "34c43cb5d45d"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\ps2_gs_psmct16.h",
+   "bytes": 2974,
+   "lines": 96,
+   "sha12": "6c5bd39ca88b"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\ps2_gs_psmct32.h",
+   "bytes": 1350,
+   "lines": 40,
+   "sha12": "debe0974ebdb"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\ps2_gs_psmt4.h",
+   "bytes": 3647,
+   "lines": 51,
+   "sha12": "da50d5cafde2"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\gs\\ps2_gs_psmt8.h",
+   "bytes": 2324,
+   "lines": 47,
+   "sha12": "2be9ef3f11c9"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\ps2_address.h",
+   "bytes": 2249,
+   "lines": 63,
+   "sha12": "08e2d3886a0a"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\ps2_audio.h",
+   "bytes": 1486,
+   "lines": 49,
+   "sha12": "6e715433dd32"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\ps2_ipu.h",
+   "bytes": 4806,
+   "lines": 125,
+   "sha12": "335b7592cb99"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\ps2_memory.h",
+   "bytes": 17859,
+   "lines": 482,
+   "sha12": "6435de365833"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\ps2_pad.h",
+   "bytes": 262,
+   "lines": 16,
+   "sha12": "3ee7ebe45356"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\ps2_rom_device.h",
+   "bytes": 1372,
+   "lines": 43,
+   "sha12": "6681260afb0c"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\ps2_vfs.h",
+   "bytes": 2274,
+   "lines": 82,
+   "sha12": "e230ae325e61"
+  },
+  {
+   "path": "ps2xRuntime\\include\\runtime\\ps2_vu1.h",
+   "bytes": 9951,
+   "lines": 299,
+   "sha12": "8580fb1c0f97"
+  },
+  {
+   "path": "ps2xRuntime\\include\\types.h",
+   "bytes": 813,
+   "lines": 33,
+   "sha12": "a26e0ddccabd"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\EeScheduler.cpp",
+   "bytes": 67970,
+   "lines": 2183,
+   "sha12": "3b0f728ec509"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\Audio.cpp",
+   "bytes": 24492,
+   "lines": 657,
+   "sha12": "c1e6d6fb56ab"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\Audio.h",
+   "bytes": 8794,
+   "lines": 101,
+   "sha12": "f50326f1fe81"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\CD.cpp",
+   "bytes": 38382,
+   "lines": 1012,
+   "sha12": "6f586d92bfe0"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\CD.h",
+   "bytes": 4440,
+   "lines": 85,
+   "sha12": "0f12eeaebe45"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\Common.h",
+   "bytes": 606,
+   "lines": 30,
+   "sha12": "cc772bfe3efd"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\Compatibility.cpp",
+   "bytes": 5273,
+   "lines": 159,
+   "sha12": "e5c3cf931c05"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\Compatibility.h",
+   "bytes": 1149,
+   "lines": 21,
+   "sha12": "4410d1cbef35"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\DMA.cpp",
+   "bytes": 7601,
+   "lines": 236,
+   "sha12": "f6f8fa35e4d0"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\DMA.h",
+   "bytes": 1744,
+   "lines": 28,
+   "sha12": "b03f93f8304c"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\Deci2.cpp",
+   "bytes": 1483,
+   "lines": 50,
+   "sha12": "7b89f07fe0b6"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\Deci2.h",
+   "bytes": 808,
+   "lines": 16,
+   "sha12": "d9ab8b6b60f4"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\FileIO.cpp",
+   "bytes": 4342,
+   "lines": 151,
+   "sha12": "8d476d8f86a2"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\FileIO.h",
+   "bytes": 1669,
+   "lines": 28,
+   "sha12": "b939c07a5c21"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\Font.cpp",
+   "bytes": 29839,
+   "lines": 667,
+   "sha12": "37db0f6cdc5a"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\Font.h",
+   "bytes": 908,
+   "lines": 17,
+   "sha12": "e7bfb2bfbd32"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\GS.cpp",
+   "bytes": 65257,
+   "lines": 1556,
+   "sha12": "fc0382fad339"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\GS.h",
+   "bytes": 4010,
+   "lines": 54,
+   "sha12": "fe9382801d5d"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\Helpers\\Support.h",
+   "bytes": 66876,
+   "lines": 2040,
+   "sha12": "8f0659393816"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\IPU.cpp",
+   "bytes": 3589,
+   "lines": 108,
+   "sha12": "15d8b55835ac"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\IPU.h",
+   "bytes": 390,
+   "lines": 11,
+   "sha12": "1085258151ee"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\LibC.cpp",
+   "bytes": 46393,
+   "lines": 1238,
+   "sha12": "ff6fc6419df4"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\LibC.h",
+   "bytes": 4219,
+   "lines": 63,
+   "sha12": "97a5a2c323dd"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\MPEG.cpp",
+   "bytes": 102109,
+   "lines": 2573,
+   "sha12": "f200ed12087c"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\MPEG.h",
+   "bytes": 2516,
+   "lines": 37,
+   "sha12": "abfb7ce7c2a4"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\MemoryCard.cpp",
+   "bytes": 55525,
+   "lines": 1532,
+   "sha12": "08b528206ed8"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\MemoryCard.h",
+   "bytes": 6345,
+   "lines": 104,
+   "sha12": "4346bb7a6209"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\Pad.cpp",
+   "bytes": 39117,
+   "lines": 1043,
+   "sha12": "4e926e831821"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\Pad.h",
+   "bytes": 4765,
+   "lines": 90,
+   "sha12": "08a46bbe30fa"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\RPC.cpp",
+   "bytes": 551,
+   "lines": 20,
+   "sha12": "765190eb48cd"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\RPC.h",
+   "bytes": 322,
+   "lines": 10,
+   "sha12": "58052613e9c9"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\SIF.cpp",
+   "bytes": 30033,
+   "lines": 855,
+   "sha12": "fca911da8271"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\SIF.h",
+   "bytes": 4444,
+   "lines": 59,
+   "sha12": "628e65a764e3"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\System.cpp",
+   "bytes": 1490,
+   "lines": 61,
+   "sha12": "f9506430aceb"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\System.h",
+   "bytes": 774,
+   "lines": 16,
+   "sha12": "48031b941a29"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\TTY.cpp",
+   "bytes": 1978,
+   "lines": 59,
+   "sha12": "538eb282c16f"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\TTY.h",
+   "bytes": 545,
+   "lines": 13,
+   "sha12": "59fbe65f41b3"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\Unimplemented.cpp",
+   "bytes": 1868,
+   "lines": 49,
+   "sha12": "0adfcd68f460"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\Unimplemented.h",
+   "bytes": 237,
+   "lines": 9,
+   "sha12": "a08d973d3cdc"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\VU.cpp",
+   "bytes": 41695,
+   "lines": 1112,
+   "sha12": "6c2df553b898"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Stubs\\VU.h",
+   "bytes": 3732,
+   "lines": 50,
+   "sha12": "41783e8357be"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\Common.h",
+   "bytes": 2243,
+   "lines": 86,
+   "sha12": "94225d4c49cc"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\Deci2.cpp",
+   "bytes": 7527,
+   "lines": 235,
+   "sha12": "09baf6698472"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\Dispatcher.cpp",
+   "bytes": 11734,
+   "lines": 334,
+   "sha12": "a393f7083a12"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\Dispatcher.h",
+   "bytes": 189,
+   "lines": 8,
+   "sha12": "dd679da9bb66"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\FileIO.cpp",
+   "bytes": 14698,
+   "lines": 416,
+   "sha12": "a40bf9dcd07f"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\FileIO.h",
+   "bytes": 836,
+   "lines": 17,
+   "sha12": "beeb1765b1f3"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\Helpers\\Loader.h",
+   "bytes": 15009,
+   "lines": 468,
+   "sha12": "c273921ab87d"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\Helpers\\Path.h",
+   "bytes": 2927,
+   "lines": 99,
+   "sha12": "4729b32885f2"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\Helpers\\Runtime.h",
+   "bytes": 12804,
+   "lines": 400,
+   "sha12": "8b06d504e30d"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\Helpers\\State.h",
+   "bytes": 10437,
+   "lines": 354,
+   "sha12": "7e7fd92c0b45"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\Interrupt.cpp",
+   "bytes": 6395,
+   "lines": 187,
+   "sha12": "62d8574a0d17"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\Interrupt.h",
+   "bytes": 1876,
+   "lines": 29,
+   "sha12": "ef5ff458a709"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\RPC.cpp",
+   "bytes": 37747,
+   "lines": 1008,
+   "sha12": "38aa2006a524"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\RPC.h",
+   "bytes": 1128,
+   "lines": 20,
+   "sha12": "60ca272ed4b0"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\Sync.cpp",
+   "bytes": 12779,
+   "lines": 374,
+   "sha12": "597e8049a395"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\Sync.h",
+   "bytes": 2326,
+   "lines": 35,
+   "sha12": "18a92e53695b"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\System.cpp",
+   "bytes": 35890,
+   "lines": 1007,
+   "sha12": "6c8a46af92f7"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\System.h",
+   "bytes": 2694,
+   "lines": 39,
+   "sha12": "8e0c87b33f74"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\Thread.cpp",
+   "bytes": 16347,
+   "lines": 459,
+   "sha12": "62da405e5803"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\Kernel\\Syscalls\\Thread.h",
+   "bytes": 2462,
+   "lines": 36,
+   "sha12": "a561a69f36f8"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\game_overrides.cpp",
+   "bytes": 5385,
+   "lines": 183,
+   "sha12": "26e2da90e38d"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\games_database.cpp",
+   "bytes": 47790,
+   "lines": 804,
+   "sha12": "c760d999f08c"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\dx11\\gs_dx11_backend.cpp",
+   "bytes": 53941,
+   "lines": 1212,
+   "sha12": "9f44fd04ab12"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\dx11\\gs_dx11_clut_state.cpp",
+   "bytes": 16624,
+   "lines": 487,
+   "sha12": "db7ba0e2ac38"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\dx11\\gs_dx11_clut_state.h",
+   "bytes": 5658,
+   "lines": 141,
+   "sha12": "f01045515ac3"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\dx11\\gs_dx11_config.cpp",
+   "bytes": 7690,
+   "lines": 160,
+   "sha12": "1fd3151d5d52"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\dx11\\gs_dx11_device.cpp",
+   "bytes": 11660,
+   "lines": 330,
+   "sha12": "8926292ed8d2"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\dx11\\gs_dx11_device.h",
+   "bytes": 3730,
+   "lines": 99,
+   "sha12": "6987b3afaf63"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\dx11\\gs_dx11_eval.cpp",
+   "bytes": 14441,
+   "lines": 299,
+   "sha12": "6c05719f64e7"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\dx11\\gs_dx11_ring.cpp",
+   "bytes": 7163,
+   "lines": 225,
+   "sha12": "e876e501a98d"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\dx11\\gs_dx11_ring.h",
+   "bytes": 2655,
+   "lines": 78,
+   "sha12": "2e115699802b"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\dx11\\gs_dx11_shaders.cpp",
+   "bytes": 11148,
+   "lines": 281,
+   "sha12": "0091d722a8bd"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\dx11\\gs_dx11_shaders.h",
+   "bytes": 2790,
+   "lines": 68,
+   "sha12": "802513bf3dc8"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\dx11\\gs_dx11_vram.cpp",
+   "bytes": 20684,
+   "lines": 594,
+   "sha12": "37d9e074a484"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\dx11\\gs_dx11_vram.h",
+   "bytes": 5875,
+   "lines": 143,
+   "sha12": "45490d738d3f"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\dx11\\shaders\\gs_uav_common.hlsl",
+   "bytes": 9434,
+   "lines": 256,
+   "sha12": "2481b8673d0b"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\dx11\\shaders\\gs_uav_ps.hlsl",
+   "bytes": 10682,
+   "lines": 258,
+   "sha12": "0751a6639138"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\dx11\\shaders\\gs_uav_vs.hlsl",
+   "bytes": 1176,
+   "lines": 28,
+   "sha12": "1b7b3995ee37"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\gl\\gs_gl_backend.cpp",
+   "bytes": 18771,
+   "lines": 560,
+   "sha12": "10b0919f22c0"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\gl\\gs_gl_context.cpp",
+   "bytes": 9725,
+   "lines": 290,
+   "sha12": "f3b63036f060"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_config.cpp",
+   "bytes": 3851,
+   "lines": 150,
+   "sha12": "8fe12a31a852"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_device.cpp",
+   "bytes": 36048,
+   "lines": 1049,
+   "sha12": "78f289dd12e2"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_device.h",
+   "bytes": 18913,
+   "lines": 365,
+   "sha12": "0582e88f1faf"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_hw_backend.cpp",
+   "bytes": 51454,
+   "lines": 1524,
+   "sha12": "adfc2796edae"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_pages.h",
+   "bytes": 4742,
+   "lines": 179,
+   "sha12": "f8735dd1f796"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_ring.cpp",
+   "bytes": 16886,
+   "lines": 484,
+   "sha12": "f31664306dba"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_ring.h",
+   "bytes": 5108,
+   "lines": 149,
+   "sha12": "1e6e27974d33"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_shaders.cpp",
+   "bytes": 22816,
+   "lines": 682,
+   "sha12": "84042fde263a"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_shaders.h",
+   "bytes": 4368,
+   "lines": 116,
+   "sha12": "35c579f70f6b"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_state.cpp",
+   "bytes": 27181,
+   "lines": 767,
+   "sha12": "1379d858d2a1"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_state.h",
+   "bytes": 9323,
+   "lines": 310,
+   "sha12": "0f8713a79b2a"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_vram.cpp",
+   "bytes": 49957,
+   "lines": 1367,
+   "sha12": "000a88038118"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\glhw\\gs_gl_vram.h",
+   "bytes": 11659,
+   "lines": 322,
+   "sha12": "015ff362422e"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\gs_cpu_backend.cpp",
+   "bytes": 181878,
+   "lines": 4425,
+   "sha12": "c734fabbc0af"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\gs_cpu_dirty_present.h",
+   "bytes": 13450,
+   "lines": 421,
+   "sha12": "8cbb7ca84832"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\gs_cpu_opt_helpers.h",
+   "bytes": 6507,
+   "lines": 193,
+   "sha12": "637e556048e4"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\gs_frontend.cpp",
+   "bytes": 60739,
+   "lines": 1782,
+   "sha12": "f046885e7e0f"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\ps2_gif_arbiter.cpp",
+   "bytes": 2269,
+   "lines": 69,
+   "sha12": "2335fe61b3c5"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\gs\\ps2_gs_memory.cpp",
+   "bytes": 24537,
+   "lines": 579,
+   "sha12": "e9237592577f"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_android_runtime.cpp",
+   "bytes": 102,
+   "lines": 3,
+   "sha12": "d3c388d01481"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_audio.cpp",
+   "bytes": 9531,
+   "lines": 328,
+   "sha12": "00bae38d5dea"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_audio_stream.cpp",
+   "bytes": 9874,
+   "lines": 289,
+   "sha12": "d413f11dfcf4"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_audio_stream.h",
+   "bytes": 2849,
+   "lines": 68,
+   "sha12": "ff97ad381893"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_audio_vag.cpp",
+   "bytes": 4177,
+   "lines": 114,
+   "sha12": "a188bf05c06a"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_debug_panel.cpp",
+   "bytes": 95374,
+   "lines": 2310,
+   "sha12": "581c83785db2"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_iop_host.cpp",
+   "bytes": 15783,
+   "lines": 537,
+   "sha12": "ecfa5f0334ae"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_iop_host.h",
+   "bytes": 4210,
+   "lines": 111,
+   "sha12": "af294b819dd0"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_iop_transport.h",
+   "bytes": 1340,
+   "lines": 54,
+   "sha12": "2ed1df9e0c11"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_ipu.cpp",
+   "bytes": 41853,
+   "lines": 1140,
+   "sha12": "48a0a3874b6e"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_memory.cpp",
+   "bytes": 102112,
+   "lines": 2913,
+   "sha12": "eff3fbfedf1d"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_pad.cpp",
+   "bytes": 4970,
+   "lines": 125,
+   "sha12": "36d4244c3173"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_rom_device.cpp",
+   "bytes": 5071,
+   "lines": 178,
+   "sha12": "384254a1bf68"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_runtime.cpp",
+   "bytes": 90547,
+   "lines": 2624,
+   "sha12": "fb443ad4b29f"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_runtime_arbiter_guard.h",
+   "bytes": 3428,
+   "lines": 124,
+   "sha12": "c14722e8523c"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_vfs.cpp",
+   "bytes": 10716,
+   "lines": 312,
+   "sha12": "2374e36ccaaa"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_vif1_interpreter.cpp",
+   "bytes": 32650,
+   "lines": 837,
+   "sha12": "9b0bfcdaaf8c"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_vif1_path2_guard.h",
+   "bytes": 3614,
+   "lines": 118,
+   "sha12": "05a17d5492b3"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\ps2_vita_runtime.cpp",
+   "bytes": 1437,
+   "lines": 64,
+   "sha12": "bcb7da56999b"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\vu\\ps2_vu1_core.cpp",
+   "bytes": 63143,
+   "lines": 1909,
+   "sha12": "b18016a0cb22"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\vu\\ps2_vu1_detail.h",
+   "bytes": 1329,
+   "lines": 29,
+   "sha12": "046d2f2faf5e"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\vu\\ps2_vu1_lower.cpp",
+   "bytes": 29273,
+   "lines": 792,
+   "sha12": "bea1235785d4"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\vu\\ps2_vu1_safety_guards.h",
+   "bytes": 7686,
+   "lines": 218,
+   "sha12": "712fc86ddb3d"
+  },
+  {
+   "path": "ps2xRuntime\\src\\lib\\vu\\ps2_vu1_upper.cpp",
+   "bytes": 16360,
+   "lines": 506,
+   "sha12": "3ad655745c8b"
+  },
+  {
+   "path": "ps2xRuntime\\src\\main.cpp",
+   "bytes": 8251,
+   "lines": 250,
+   "sha12": "c527b649c09b"
+  },
+  {
+   "path": "ps2xRuntime\\src\\runner\\register_functions.cpp",
+   "bytes": 444,
+   "lines": 7,
+   "sha12": "dbbfb7503cb8"
+  },
+  {
+   "path": "ps2xRuntime\\vita\\module\\libGL.suprx",
+   "bytes": 1325945,
+   "lines": 15125,
+   "sha12": "3d62433c5402"
+  },
+  {
+   "path": "ps2xRuntime\\vita\\module\\libGLESv2.suprx",
+   "bytes": 1995561,
+   "lines": 11523,
+   "sha12": "bd987c769ead"
+  },
+  {
+   "path": "ps2xRuntime\\vita\\module\\libIMGEGL.suprx",
+   "bytes": 97629,
+   "lines": 250,
+   "sha12": "14e7dbb5cb60"
+  },
+  {
+   "path": "ps2xRuntime\\vita\\module\\libgpu_es4_ext.suprx",
+   "bytes": 39821,
+   "lines": 94,
+   "sha12": "5006e74c20d7"
+  },
+  {
+   "path": "ps2xRuntime\\vita\\module\\libpvrPSP2_WSEGL.suprx",
+   "bytes": 17869,
+   "lines": 32,
+   "sha12": "313a70eb749a"
+  },
+  {
+   "path": "ps2xStudio\\CMakeLists.txt",
+   "bytes": 4352,
+   "lines": 153,
+   "sha12": "dd7c41a6a091"
+  },
+  {
+   "path": "ps2xStudio\\include\\GUI.hpp",
+   "bytes": 471,
+   "lines": 16,
+   "sha12": "637a4ffe9936"
+  },
+  {
+   "path": "ps2xStudio\\include\\StudioState.hpp",
+   "bytes": 20263,
+   "lines": 570,
+   "sha12": "9ba0d24a91b8"
+  },
+  {
+   "path": "ps2xStudio\\include\\ui\\StyleManager.hpp",
+   "bytes": 308,
+   "lines": 11,
+   "sha12": "18053f409d85"
+  },
+  {
+   "path": "ps2xStudio\\src\\GUI.cpp",
+   "bytes": 31273,
+   "lines": 742,
+   "sha12": "f7966eb00779"
+  },
+  {
+   "path": "ps2xStudio\\src\\main.cpp",
+   "bytes": 5011,
+   "lines": 159,
+   "sha12": "12b6b3694e49"
+  },
+  {
+   "path": "ps2xStudio\\src\\ui\\StyleManager.cpp",
+   "bytes": 9985,
+   "lines": 204,
+   "sha12": "8bad9b06448c"
+  },
+  {
+   "path": "ps2xTest\\CMakeLists.txt",
+   "bytes": 3286,
+   "lines": 112,
+   "sha12": "3af00c74ca4a"
+  },
+  {
+   "path": "ps2xTest\\gs_cache\\CMakeLists.txt",
+   "bytes": 3166,
+   "lines": 59,
+   "sha12": "d22a9572faaa"
+  },
+  {
+   "path": "ps2xTest\\gs_cache\\gs_clut_cache_tests.cpp",
+   "bytes": 9837,
+   "lines": 283,
+   "sha12": "deaff914e440"
+  },
+  {
+   "path": "ps2xTest\\gs_cache\\gs_memory_cache_tests.cpp",
+   "bytes": 4684,
+   "lines": 99,
+   "sha12": "48328b57d213"
+  },
+  {
+   "path": "ps2xTest\\gs_cache\\gs_test_support.h",
+   "bytes": 6813,
+   "lines": 190,
+   "sha12": "26fea520e8be"
+  },
+  {
+   "path": "ps2xTest\\gs_cache\\gs_texture_cache_tests.cpp",
+   "bytes": 7489,
+   "lines": 177,
+   "sha12": "14e5ac4a9e10"
+  },
+  {
+   "path": "ps2xTest\\include\\MiniTest.h",
+   "bytes": 5489,
+   "lines": 211,
+   "sha12": "d7883eca5f35"
+  },
+  {
+   "path": "ps2xTest\\src\\code_generator_tests.cpp",
+   "bytes": 112558,
+   "lines": 2394,
+   "sha12": "ec655ce20d71"
+  },
+  {
+   "path": "ps2xTest\\src\\elf_analyzer_tests.cpp",
+   "bytes": 13304,
+   "lines": 240,
+   "sha12": "e64a029d0f40"
+  },
+  {
+   "path": "ps2xTest\\src\\main.cpp",
+   "bytes": 1627,
+   "lines": 51,
+   "sha12": "8e929e6b9be0"
+  },
+  {
+   "path": "ps2xTest\\src\\pad_input_tests.cpp",
+   "bytes": 30115,
+   "lines": 593,
+   "sha12": "e8e07cecd12e"
+  },
+  {
+   "path": "ps2xTest\\src\\ps2_audio_stream_tests.cpp",
+   "bytes": 5204,
+   "lines": 106,
+   "sha12": "0b42a99f7151"
+  },
+  {
+   "path": "ps2xTest\\src\\ps2_float_hw_vectors.inc",
+   "bytes": 9387,
+   "lines": 177,
+   "sha12": "b2b86294787e"
+  },
+  {
+   "path": "ps2xTest\\src\\ps2_float_semantics_tests.cpp",
+   "bytes": 12641,
+   "lines": 254,
+   "sha12": "79fbd02ba886"
+  },
+  {
+   "path": "ps2xTest\\src\\ps2_gs_tests.cpp",
+   "bytes": 318764,
+   "lines": 6366,
+   "sha12": "923913970d9b"
+  },
+  {
+   "path": "ps2xTest\\src\\ps2_iop_tests.cpp",
+   "bytes": 3911,
+   "lines": 75,
+   "sha12": "8b4fba6a567c"
+  },
+  {
+   "path": "ps2xTest\\src\\ps2_memory_tests.cpp",
+   "bytes": 169447,
+   "lines": 3380,
+   "sha12": "07b4608ca370"
+  },
+  {
+   "path": "ps2xTest\\src\\ps2_recompiler_tests.cpp",
+   "bytes": 117157,
+   "lines": 2333,
+   "sha12": "b519fc49c26e"
+  },
+  {
+   "path": "ps2xTest\\src\\ps2_runtime_expansion_tests.cpp",
+   "bytes": 78711,
+   "lines": 1645,
+   "sha12": "ac576cf27285"
+  },
+  {
+   "path": "ps2xTest\\src\\ps2_runtime_interrupt_tests.cpp",
+   "bytes": 31475,
+   "lines": 751,
+   "sha12": "f1e203be08ce"
+  },
+  {
+   "path": "ps2xTest\\src\\ps2_runtime_io_tests.cpp",
+   "bytes": 38054,
+   "lines": 830,
+   "sha12": "939d44f17533"
+  },
+  {
+   "path": "ps2xTest\\src\\ps2_runtime_kernel_tests.cpp",
+   "bytes": 84927,
+   "lines": 1733,
+   "sha12": "f62d9dae9d6c"
+  },
+  {
+   "path": "ps2xTest\\src\\ps2_sif_dma_tests.cpp",
+   "bytes": 21016,
+   "lines": 487,
+   "sha12": "674773fbf343"
+  },
+  {
+   "path": "ps2xTest\\src\\ps2_sif_rpc_tests.cpp",
+   "bytes": 30273,
+   "lines": 654,
+   "sha12": "098f37f0a182"
+  },
+  {
+   "path": "ps2xTest\\src\\ps2_vu1_tests.cpp",
+   "bytes": 78209,
+   "lines": 1749,
+   "sha12": "b8d4aab53891"
+  },
+  {
+   "path": "ps2xTest\\src\\ps2_vu_tests.cpp",
+   "bytes": 50273,
+   "lines": 1159,
+   "sha12": "506dea4290dc"
+  },
+  {
+   "path": "ps2xTest\\src\\r5900_decoder_tests.cpp",
+   "bytes": 10728,
+   "lines": 220,
+   "sha12": "23ec5643f546"
+  },
+  {
+   "path": "ps2xTest\\src\\test_function_table.cpp",
+   "bytes": 747,
+   "lines": 18,
+   "sha12": "ba1f0010d1e7"
+  },
+  {
+   "path": "vita\\build.sh",
+   "bytes": 3969,
+   "lines": 100,
+   "sha12": "51c35e3f60c2"
+  },
+  {
+   "path": "vita\\setup.sh",
+   "bytes": 4496,
+   "lines": 97,
+   "sha12": "1b6fe4e6bf7d"
+  }
+ ]
+}

@@ -1,0 +1,16 @@
+q_01_1_2_补丁_gs_gl_vram_h_新增只读查找声明.cpp <- inline reply_02.md | 1.2 补丁：`gs_gl_vram.h`（新增只读查找声明） | 339B
+q_02_1_3_补丁_gs_gl_vram_cpp_实现_FindRenderT.cpp <- inline reply_02.md | 1.3 补丁：`gs_gl_vram.cpp`（实现 `FindRenderTarget` + 修正 `AcquireRenderTarget` 新建/扩容脏页初始化） | 3273B
+q_03_1_4_补丁_gs_gl_hw_backend_cpp_完整替换_GSG.cpp <- inline reply_02_02r.md | 1.4 补丁：`gs_gl_hw_backend.cpp`（完整替换 `GSGlHwBackend::Present`） | 6361B
+q_04_2_2_配置字段与环境变量落点_确认默认_0.cpp <- inline reply_02_02r.md | 2.2 配置字段与环境变量落点（确认默认 `0`） | 176B
+q_05_2_2_配置字段与环境变量落点_确认默认_0.cpp <- inline reply_02_02r.md | 2.2 配置字段与环境变量落点（确认默认 `0`） | 121B
+q_06_2_3_补丁_gs_gl_shaders_h_gs_gl_shaders.cpp <- inline reply_02_02r.md | 2.3 补丁：`gs_gl_shaders.h` & `gs_gl_shaders.cpp`（定点 `blendA` + 编译失败降级单源） | 144B
+q_07_2_3_补丁_gs_gl_shaders_h_gs_gl_shaders.cpp <- inline reply_02_02r.md | 2.3 补丁：`gs_gl_shaders.h` & `gs_gl_shaders.cpp`（定点 `blendA` + 编译失败降级单源） | 1001B
+q_08_2_3_补丁_gs_gl_shaders_h_gs_gl_shaders.cpp <- inline reply_02_02r.md | 2.3 补丁：`gs_gl_shaders.h` & `gs_gl_shaders.cpp`（定点 `blendA` + 编译失败降级单源） | 6833B
+q_09_2_4_补丁_gs_gl_state_h_gs_gl_state_cpp.cpp <- inline reply_02_02r.md | 2.4 补丁：`gs_gl_state.h`、`gs_gl_state.cpp` & `gs_gl_hw_backend.cpp`（修正 `0x88FB` + 完整 `EvaluateGlBatch` + `Submit` 透传） | 366B
+q_10_2_4_补丁_gs_gl_state_h_gs_gl_state_cpp.cpp <- inline reply_02_02r.md | 2.4 补丁：`gs_gl_state.h`、`gs_gl_state.cpp` & `gs_gl_hw_backend.cpp`（修正 `0x88FB` + 完整 `EvaluateGlBatch` + `Submit` 透传） | 263B
+q_11_2_4_补丁_gs_gl_state_h_gs_gl_state_cpp.cpp <- inline reply_02_02r.md | 2.4 补丁：`gs_gl_state.h`、`gs_gl_state.cpp` & `gs_gl_hw_backend.cpp`（修正 `0x88FB` + 完整 `EvaluateGlBatch` + `Submit` 透传） | 12323B
+q_12_2_4_补丁_gs_gl_state_h_gs_gl_state_cpp.cpp <- inline reply_02_02r.md | 2.4 补丁：`gs_gl_state.h`、`gs_gl_state.cpp` & `gs_gl_hw_backend.cpp`（修正 `0x88FB` + 完整 `EvaluateGlBatch` + `Submit` 透传） | 2884B
+q_13_3_1_gl_b1_b8_selfcheck_cpp_增量_仅修开关读取.cpp <- inline reply_02_02r.md | 3.1 `gl_b1_b8_selfcheck.cpp` 增量（仅修开关读取与同步卫生，不改断言/阈值） | 3479B
+q_14_3_2_编译运行命令_PowerShell.txt <- inline reply_02_02r.md | 3.2 编译运行命令（PowerShell） | 335B
+q_15_3_3_预期日志与真机待复测项_不预宣称_PASS.txt <- inline reply_02_02r.md | 3.3 预期日志与真机待复测项（不预宣称 PASS） | 214B
+q_16_3_3_预期日志与真机待复测项_不预宣称_PASS.txt <- inline reply_02_02r.md | 3.3 预期日志与真机待复测项（不预宣称 PASS） | 214B

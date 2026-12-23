@@ -1,0 +1,1 @@
+uint zv = uint(max(0.0f, (zd.x + zd.y) + 0.5f));

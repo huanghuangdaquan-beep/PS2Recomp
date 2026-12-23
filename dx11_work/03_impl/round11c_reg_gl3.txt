@@ -1,0 +1,35 @@
+[GS-GL] Created offscreen WGL Core context 4.4.
+[GS-GL] Caps: GL 4.3 (4.3.0 - Build 20.19.15.4531) | Vendor='Intel' | Renderer='Intel(R) HD Graphics 4400' | GLSL='4.30 - Build 20.19.15.4531' | HW=1 | Adopted=0 | imageStore=1 | persistentMap=1 | texBarrier=1 | sRGB=1 | resetStatus=1 | maxTex=16384 | maxTBO=134217728
+[GS-GL] probe MAX_DUAL_SOURCE_DRAW_BUFFERS(0x88FC)=1 dualSource=1
+[selfcheck3] STATUS: GSGlHwBackend ready glVer=430 pathMode=2
+[selfcheck3] case1_present_pbo@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3] case1_readvram@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3] case1_gsmem_ct32@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3:case1_pbo] diag: gpuAccepted=1 cpuFallback=0 batches=1 verts=3 pboReadbacks=1 pboWaits=1 uploadBytes=262144 readbackBytes=268544
+[selfcheck3] CASE1(PureGPU-PBO): accepted=1 pbo=1 readback_match=1 -> PASS
+[selfcheck3] case2_present_tri@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3] case2_readvram_tri@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3] case2_gsmem_tri@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3] case2_present_host@(10,10) RGBA=(153,102,51,255) raw=0xFF336699
+[selfcheck3] case2_readvram_host@(10,10) RGBA=(153,102,51,255) raw=0xFF336699
+[selfcheck3] case2_gsmem_host@(10,10) RGBA=(153,102,51,255) raw=0xFF336699
+[selfcheck3:case2_mixed_pull] diag: gpuAccepted=1 cpuFallback=0 batches=1 verts=3 pboReadbacks=1 pboWaits=1 uploadBytes=262144 readbackBytes=268544
+[selfcheck3] CASE2(Mixed-Pull): accepted=1 tri=1 host_preserved=1 -> PASS
+[selfcheck3] case3_readvram_host@(10,10) RGBA=(153,102,51,255) raw=0xFF336699
+[selfcheck3] case3_gsmem_host@(10,10) RGBA=(153,102,51,255) raw=0xFF336699
+[selfcheck3] case3_readvram_tri@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3] case3_gsmem_tri@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3:case3_nonzero_base] diag: gpuAccepted=0 cpuFallback=0 batches=0 verts=0 pboReadbacks=0 pboWaits=0 uploadBytes=0 readbackBytes=0
+[selfcheck3] CASE3(NonZero-Base): host_preserved=1 tri_match=1 -> PASS
+[selfcheck3] CASE4(Strip-4v)@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3] readvram@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3] gsmem@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3:CASE4(Strip-4v)] diag: gpuAccepted=1 cpuFallback=0 batches=1 verts=6 pboReadbacks=1 pboWaits=1 uploadBytes=262144 readbackBytes=268544
+[selfcheck3] CASE4(Strip-4v): accepted=1 pixel_match=1 -> PASS
+[selfcheck3] CASE5(Sprite-2v)@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3] readvram@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3] gsmem@(120,120) RGBA=(255,60,60,255) raw=0xFF3C3CFF
+[selfcheck3:CASE5(Sprite-2v)] diag: gpuAccepted=1 cpuFallback=0 batches=1 verts=6 pboReadbacks=1 pboWaits=1 uploadBytes=262144 readbackBytes=268544
+[selfcheck3] CASE5(Sprite-2v): accepted=1 pixel_match=1 -> PASS
+[selfcheck3] STATUS: PASS
+EXIT=0 ELAPSED_MS=158

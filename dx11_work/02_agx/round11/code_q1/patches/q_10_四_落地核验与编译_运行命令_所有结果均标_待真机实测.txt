@@ -1,0 +1,3 @@
+git diff --stat ps2xRuntime/src/lib/gs/glhw/gs_gl_hw_backend.cpp ps2xRuntime/src/lib/gs/glhw/gs_gl_vram.cpp dx11_work/03_impl/smoke/gl_b1_b8_selfcheck.cpp
+   cmake --build build --config Release --target gl_b1_b8_selfcheck
+   Get-Item .\build\Release\gl_b1_b8_selfcheck.exe | Select-Object LastWriteTime, Length

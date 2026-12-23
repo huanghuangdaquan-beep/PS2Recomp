@@ -1,0 +1,48 @@
+// File: ps2xRuntime/src/lib/gs/dx11/gs_dx11_vram.cpp
+// 版本：v2 + Q3 纹理镜像增量拷贝补丁
+// v2/A4：host 侧 Read/WriteVram 已由后端委托 cpu_ swizzle 路径，本类内线性偏移仅为 UAV 侧占位；
+// v2/A6：M1 UAV 路径不写深度（PS 只写颜色 UAV）；写 Z 收窄到二期 HW_RT（SV_Depth=float(zv)/16777216.0）。
+// v1 来源：reply_12（r_2c6c945f7d7b2349/rc_09b9ba59a2af5f67）+ reply_26（A1，r_30a72e870a7b4206/rc_f9db10f56011582b）
+#include "gs_dx11_vram.h"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+
+namespace
+{
+// Q3：单次增量镜像允许的最大非连续 CopySubresourceRegion 段数；
+// 超过此阈值时 HD 4400 驱动多段提交开销易反超单次 CopyResource，直接回退整块拷贝。
+constexpr uint32_t kMaxMirrorIncrementalRuns = 32u;
+
+struct MirrorByteRange
+{
+    uint32_t startByte = 0u;
+    uint32_t endByte = 0u;
+};
+} // namespace
+
+GSDx11Vram::~GSDx11Vram()
+{
+    Shutdown();
+}
+
+bool GSDx11Vram::Initialize(uint8_t *hostVram, uint32_t vramSize, GSDx11Device &device) noexcept
+{
+    Shutdown();
+    if (hostVram == nullptr || vramSize == 0u || !device.Ready()) return false;
+
+    ID3D11Device *dev = device.Device();
+    if (dev == nullptr) return false;
+
+    hostVram_ = hostVram;
+    vramSize_ = std::min(vramSize, kGSDx11VramBytes);
+    device_ = &device;
+
+    alignedSize_ = (vramSize_ + 15u) & ~15u;
+    const uint32_t numElements = alignedSize_ / 4u; // A1：对齐
+WebChannel 会话已建立并关闭 (SID=KpJUdV...H7fw)
+执行阶段: ROUTED -> STREAMING
+实际响应模型: Neon High
+会话坐标: conversationId=c_68c2c4b5fe916c5b requestId=r_ad8cfa91658822a8 responseId=rc_98c0d3542f293e12
+生成遥测: 出 4.6K tok · 解码 22.6 t/s (峰值 284) · 端到端 13.8 t/s · 首字 107.0s · 总 332.8s

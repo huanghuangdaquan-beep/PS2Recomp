@@ -1,0 +1,1 @@
+cmake --build build --config Release --target ps2_runtime gl_b1_b8_selfcheck --parallel 4

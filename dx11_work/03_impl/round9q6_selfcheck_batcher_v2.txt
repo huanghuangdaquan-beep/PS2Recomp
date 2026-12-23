@@ -1,0 +1,1 @@
+[PASS] gs_dx11_batcher_v2_offscreen_test: 3 draw paths & 3 split rules verified.

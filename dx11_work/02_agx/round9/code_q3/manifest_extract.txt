@@ -1,0 +1,13 @@
+q_01_1_头文件前向声明与_include_顺序.cpp <- inline reply_03_03.md | 1. 头文件前向声明与 include 顺序 | 56B
+q_02_2_成员声明与新增配置项补丁.cpp <- inline reply_03_03.md | 2. 成员声明与新增配置项补丁 | 943B
+q_03_2_成员声明与新增配置项补丁.cpp <- inline reply_03_03.md | 2. 成员声明与新增配置项补丁 | 222B
+q_04_3_初始化与关闭_销毁顺序_ps2xRuntime_src_lib_ps.cpp <- inline reply_03_03.md | 3. 初始化与关闭/销毁顺序（`ps2xRuntime/src/lib/ps2_runtime.cpp`） | 2151B
+q_05_接线_1_EE_块分派前_ps2xRuntime_src_lib_ps2.cpp <- inline reply_03_03.md | 接线 1：EE 块分派前（`ps2xRuntime/src/lib/ps2_runtime.cpp`） | 6121B
+q_06_接线_2_EeScheduler_检查点_ps2xRuntime_inc.cpp <- inline reply_03_03.md | 接线 2：EeScheduler 检查点（`ps2xRuntime/include/runtime/ee_scheduler.h` & `ps2xRuntime/src/lib/Kernel/EeScheduler.cpp`） | 745B
+q_07_接线_2_EeScheduler_检查点_ps2xRuntime_inc.cpp <- inline reply_03_03.md | 接线 2：EeScheduler 检查点（`ps2xRuntime/include/runtime/ee_scheduler.h` & `ps2xRuntime/src/lib/Kernel/EeScheduler.cpp`） | 11111B
+q_08_接线_3_VU1_块_hit_fallback_计数_ps2xRunti.cpp <- inline reply_03_03.md | 接线 3：VU1 块 hit/fallback 计数（`ps2xRuntime/include/runtime/ps2_vu1.h` & `ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp`） | 1375B
+q_09_1_补完接线_3_VU1_块_hit_fallback_计数_ps2xR.cpp <- inline reply_03_03r.md | 1. 补完接线 3：VU1 块 hit/fallback 计数（`ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp`） | 13822B
+q_10_2_接线_4_Present_帧遥测采样_白名单热切同步_gs_dx11.cpp <- inline reply_03_03r.md | 2. 接线 4：Present 帧遥测采样 + 白名单热切同步（`gs_dx11_backend.h` / `gs_dx11_backend.cpp`） | 803B
+q_11_2_接线_4_Present_帧遥测采样_白名单热切同步_gs_dx11.cpp <- inline reply_03_03r.md | 2. 接线 4：Present 帧遥测采样 + 白名单热切同步（`gs_dx11_backend.h` / `gs_dx11_backend.cpp`） | 5057B
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round9\code_q3\ps2xRuntime\dx11_work\03_impl\smoke\recomp_feedback_profiling.cpp <- FILE reply_03_03r.md (13781B)
+q_12_3_Profiling_实测方案_可编译合成_Trace_Smoke.cmd <- inline reply_03_03r.md | 3. Profiling 实测方案 + 可编译合成 Trace Smoke | 340B

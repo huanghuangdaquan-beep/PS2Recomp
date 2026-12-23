@@ -1,0 +1,15 @@
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q10\ps2xRuntime\src\lib\gs\dx11\gs_dx11_ring.h <- FILE reply_10.md (3383B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q10\ps2xRuntime\src\lib\gs\dx11\gs_dx11_ring.cpp <- FILE reply_10.md (10053B)
+q_01_函数级补丁_1_src_lib_gs_dx11_gs_dx11_back.cpp <- inline reply_10.md | 函数级补丁 1：`src/lib/gs/dx11/gs_dx11_backend.cpp` — `BindAndDrawBatch`（修复 `isIndexed` 失败泄漏 `mapped_`） | 1160B
+q_02_函数级补丁_2_src_lib_gs_dx11_gs_dx11_back.cpp <- inline reply_10.md | 函数级补丁 2：`src/lib/gs/dx11/gs_dx11_backend.cpp` — `MaybeLogStats`（补齐环形诊断字段输出） | 920B
+q_03_2_3_新配置项定义与读取落点.cpp <- inline reply_10.md | 2.3 新配置项定义与读取落点 | 1049B
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q10\ps2xRuntime\src\lib\gs\dx11\gs_dx11_hwrt_resolve.h <- FILE reply_10.md (5795B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q10\ps2xRuntime\src\lib\gs\dx11\gs_dx11_hwrt_resolve.cpp <- FILE reply_10.md (22683B)
+q_04_补丁_A_src_lib_gs_dx11_gs_dx11_vram_h_.cpp <- inline reply_10.md | 补丁 A：`src/lib/gs/dx11/gs_dx11_vram.h` & `gs_dx11_vram.cpp`（新增 `DiscardInFlightPages` 防旧 UAV 槽倒灌） | 141B
+q_05_补丁_A_src_lib_gs_dx11_gs_dx11_vram_h_.cpp <- inline reply_10.md | 补丁 A：`src/lib/gs/dx11/gs_dx11_vram.h` & `gs_dx11_vram.cpp`（新增 `DiscardInFlightPages` 防旧 UAV 槽倒灌） | 291B
+q_06_补丁_B_src_lib_gs_dx11_gs_dx11_backend.cpp <- inline reply_10.md | 补丁 B：`src/lib/gs/dx11/gs_dx11_backend.cpp`（六触发点统一收口 + FBP 切换 + UAV 回退） | 2929B
+q_07_补丁_B_src_lib_gs_dx11_gs_dx11_backend.cpp <- inline reply_10.md | 补丁 B：`src/lib/gs/dx11/gs_dx11_backend.cpp`（六触发点统一收口 + FBP 切换 + UAV 回退） | 1123B
+q_08_补丁_B_src_lib_gs_dx11_gs_dx11_backend.cpp <- inline reply_10.md | 补丁 B：`src/lib/gs/dx11/gs_dx11_backend.cpp`（六触发点统一收口 + FBP 切换 + UAV 回退） | 740B
+q_09_补丁_B_src_lib_gs_dx11_gs_dx11_backend.cpp <- inline reply_10.md | 补丁 B：`src/lib/gs/dx11/gs_dx11_backend.cpp`（六触发点统一收口 + FBP 切换 + UAV 回退） | 659B
+q_10_补丁_B_src_lib_gs_dx11_gs_dx11_backend.cpp <- inline reply_10.md | 补丁 B：`src/lib/gs/dx11/gs_dx11_backend.cpp`（六触发点统一收口 + FBP 切换 + UAV 回退） | 563B
+q_11_补丁_B_src_lib_gs_dx11_gs_dx11_backend.cpp <- inline reply_10.md | 补丁 B：`src/lib/gs/dx11/gs_dx11_backend.cpp`（六触发点统一收口 + FBP 切换 + UAV 回退） | 1895B

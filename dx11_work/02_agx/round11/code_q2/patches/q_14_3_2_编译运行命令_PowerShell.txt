@@ -1,0 +1,10 @@
+cmake --build build --config Release --target gl_b1_b8_selfcheck
+
+# 组 1：默认保守口径（PS2X_GL_DUAL_SRC_BLEND=0）
+$env:PS2X_GS_BACKEND = "gl"
+$env:PS2X_GL_DUAL_SRC_BLEND = "0"
+.\build\Release\gl_b1_b8_selfcheck.exe
+
+# 组 2：双源混合 opt-in 实测（PS2X_GL_DUAL_SRC_BLEND=1）
+$env:PS2X_GL_DUAL_SRC_BLEND = "1"
+.\build\Release\gl_b1_b8_selfcheck.exe

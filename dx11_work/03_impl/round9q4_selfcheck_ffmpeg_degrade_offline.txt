@@ -1,0 +1,2 @@
+[test_ffmpeg_degrade_offline] screenshot format=png
+[test_ffmpeg_degrade_offline] PASS

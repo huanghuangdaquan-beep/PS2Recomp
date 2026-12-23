@@ -1,0 +1,10 @@
+q_01_1_续完_gl_b1_b8_selfcheck_cpp_接截断点_CLU.cpp <- inline reply_04_04r.md | 1. 续完 `gl_b1_b8_selfcheck.cpp`（接截断点 CLUT 改写段至文件末尾） | 14544B
+q_02_2_1_新增默认_0_开关_配置字段_env_解析.cpp <- inline reply_04_04r.md | 2.1 新增默认 0 开关（配置字段 + env 解析） | 322B
+q_03_2_1_新增默认_0_开关_配置字段_env_解析.cpp <- inline reply_04_04r.md | 2.1 新增默认 0 开关（配置字段 + env 解析） | 238B
+q_04_2_2_gs_gl_vram_h_公开_DiscardPendingPr.cpp <- inline reply_04_04r.md | 2.2 `gs_gl_vram.h` — 公开 `DiscardPendingPresentReadbacks()` 与跨源弃槽标记 | 722B
+q_05_2_3_gs_gl_vram_cpp_B7_跨源弃槽与选槽_B1_B3_.cpp <- inline reply_04_04r.md | 2.3 `gs_gl_vram.cpp` — B7 跨源弃槽与选槽 + B1/B3 双向同步顺序 | 3932B
+q_06_2_3_gs_gl_vram_cpp_B7_跨源弃槽与选槽_B1_B3_.cpp <- inline reply_04_04r.md | 2.3 `gs_gl_vram.cpp` — B7 跨源弃槽与选槽 + B1/B3 双向同步顺序 | 3175B
+q_07_2_4_gs_gl_hw_backend_cpp_ResolvePres.cpp <- inline reply_04_04r.md | 2.4 `gs_gl_hw_backend.cpp` — `ResolvePresentationRect` 与 `Present`（B1/B2/B3/B6 几何对齐 + B7 跨源与 Path B 清 fence） | 7205B
+q_08_2_5_gs_gl_shaders_cpp_B3_COLCLAMP_0_.glsl <- inline reply_04_04r.md | 2.5 `gs_gl_shaders.cpp` — B3 `COLCLAMP=0`（WRAP）修正（255 不折叠） | 299B
+q_09_3_2_运行时探针代码_落点_gs_gl_device_cpp.cpp <- inline reply_04_04r.md | 3.2 运行时探针代码（落点：`gs_gl_device.cpp`） | 1613B
+q_10_5_编译_运行命令与预期判定口径_待真机复测_不臆造_PASS.txt <- inline reply_04_04r.md | 5. 编译/运行命令与预期判定口径（待真机复测，不臆造 PASS） | 438B

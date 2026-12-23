@@ -7,6 +7,8 @@
 #include "gs_gl_state.h"
 #include "gs_gl_vram.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_capture_hook.h"
+#include "runtime/gs/ps2_gs_memory.h"
 
 #include <algorithm>
 #include <array>
@@ -45,12 +47,12 @@ struct GSGlClutCache
         {
             return;
         }
-        const uint32_t entryCount = (tex0.psm == GS_PSM_T4 || tex0.psm == GS_PSM_T4HL || tex0.psm == GS_PSM_T4HH)
-                                        ? 16u
-                                        : 256u;
-        const uint32_t baseBytes = (tex0.cbp * 256u) & (kGsVramSizeBytes - 1u);
+        using namespace GSMem;
+        const bool isT4 = (tex0.psm == GS_PSM_T4 || tex0.psm == GS_PSM_T4HL || tex0.psm == GS_PSM_T4HH);
+        const uint32_t entryCount = isT4 ? 16u : 256u;
         const uint32_t csaOffset = static_cast<uint32_t>(tex0.csa) * 16u;
-        const uint32_t stridePx = std::max<uint32_t>(1u, texclut.cbw) * 64u;
+        // CSM1 固定 1 页宽（cbw=1）；CSM2 使用 TEXCLUT.CBW。
+        const uint32_t cbw = (tex0.csm == 0u) ? 1u : std::max<uint32_t>(1u, texclut.cbw);
 
         for (uint32_t i = 0u; i < entryCount; ++i)
         {
@@ -59,30 +61,46 @@ struct GSGlClutCache
             uint32_t y = 0u;
             if (tex0.csm == 0u)
             {
-                // CSM1: 16x16（T8）或 8x2（T4）布局
-                x = (entryCount == 16u) ? (i & 7u) : (i & 15u);
-                y = (entryCount == 16u) ? (i >> 3u) : (i >> 4u);
+                if (isT4)
+                {
+                    // CSM1 T4：8x2 块内坐标，与 WriteP4 的 swizzle 一致。
+                    x = i & 7u;
+                    y = i >> 3u;
+                }
+                else
+                {
+                    // CSM1 T8：每 32 项中的 [8..15] 与 [16..23] 互换后映射到 16x16。
+                    const uint32_t swz = (i & ~0x18u) | ((i & 0x08u) << 1u) | ((i & 0x10u) >> 1u);
+                    x = swz & 15u;
+                    y = swz >> 4u;
+                }
             }
             else
             {
-                // CSM2: 线性偏移 (cou*16 + i, cov)
+                // CSM2：线性偏移 (cou*16 + i, cov)
                 x = static_cast<uint32_t>(texclut.cou) * 16u + i;
                 y = static_cast<uint32_t>(texclut.cov);
             }
 
             if (tex0.cpsm == GS_PSM_CT32)
             {
-                const uint32_t off = (baseBytes + (y * stridePx + x) * 4u) & (kGsVramSizeBytes - 1u);
-                uint32_t val = 0u;
-                std::memcpy(&val, hostVram + off, 4u);
-                rgba256[dstIdx] = val;
+                rgba256[dstIdx] = ReadCT32(
+                    const_cast<uint8_t *>(hostVram), tex0.cbp, cbw, x, y);
+            }
+            else if (tex0.cpsm == GS_PSM_CT16S)
+            {
+                const uint16_t raw = static_cast<uint16_t>(ReadCT16S(
+                    const_cast<uint8_t *>(hostVram), tex0.cbp, cbw, x, y));
+                const uint32_t r = (raw & 0x1Fu) << 3u;
+                const uint32_t g = ((raw >> 5u) & 0x1Fu) << 3u;
+                const uint32_t b = ((raw >> 10u) & 0x1Fu) << 3u;
+                const uint32_t a = ((raw >> 15u) & 0x1u) ? 0x80u : 0x00u;
+                rgba256[dstIdx] = r | (g << 8u) | (b << 16u) | (a << 24u);
             }
             else
             {
-                // CT16 / CT16S
-                const uint32_t off = (baseBytes + (y * stridePx + x) * 2u) & (kGsVramSizeBytes - 1u);
-                uint16_t raw = 0u;
-                std::memcpy(&raw, hostVram + off, 2u);
+                const uint16_t raw = static_cast<uint16_t>(ReadCT16(
+                    const_cast<uint8_t *>(hostVram), tex0.cbp, cbw, x, y));
                 const uint32_t r = (raw & 0x1Fu) << 3u;
                 const uint32_t g = ((raw >> 5u) & 0x1Fu) << 3u;
                 const uint32_t b = ((raw >> 10u) & 0x1Fu) << 3u;
@@ -316,7 +334,8 @@ void GSGlHwBackend::Submit(const GSPrimitiveBatch &batch)
                                                 cfg_,
                                                 vram_->ActiveClutSlot(),
                                                 vram_->ClutEpoch(),
-                                                texCacheEpoch_);
+                                                texCacheEpoch_,
+                                                shaders_ && shaders_->IsDualSourceActive());
     if (!eval.accepted)
     {
         if (eval.rejectReason == GSGlRejectReason::CulledByScissor)
@@ -730,6 +749,14 @@ void GSGlHwBackend::FlushPendingLocked() const
         return;
     }
 
+    // B8：复用外部上下文时，外部随时会改写 Program/VAO/VBO/Viewport/Scissor/Blend/ColorMask/纹理绑定
+    if (ctx_->Caps().adoptedExistingContext)
+    {
+        clut_->stateTracker.InvalidateAll();
+        shaders_->InvalidateUniformCache();
+        vram_->UnbindTextureAndImageSlots();
+    }
+
     const GSGlBatchKey &k = pending_->key;
     const GSFrameReg frameReg{k.fbp, k.fbw, k.fpsm, k.fbmsk};
     const uint32_t minHeight = std::max<uint32_t>(static_cast<uint32_t>(k.scissorY1) + 1u, pending_->batchBbox.y1);
@@ -830,6 +857,7 @@ void GSGlHwBackend::FlushPendingLocked() const
     u.fbpBlocks = k.fbp * 32u;
     u.fbwUnits = k.fbw;
     u.fpsm = k.fpsm;
+    u.clutCsaOffset = (static_cast<uint32_t>(k.csa) * 16u) & 0xFFu;
 
     const GSGlWriteMode writeMode = vram_->ActiveWriteMode();
     if (writeMode == GSGlWriteMode::ImageStore)
@@ -882,6 +910,17 @@ void GSGlHwBackend::FlushPendingLocked() const
         pending_->stats.primsMerged += pending_->primCount;
     }
 
+    // B8：离开作用域前，adopted 外部上下文归零绑定防反污染
+    if (ctx_->Caps().adoptedExistingContext)
+    {
+        vram_->UnbindTextureAndImageSlots();
+        gl.BindFramebuffer(gs_gl_const::kFramebuffer, 0u);
+        gl.BindVertexArray(0u);
+        gl.BindBuffer(gs_gl_const::kArrayBuffer, 0u);
+        gl.UseProgram(0u);
+        clut_->stateTracker.InvalidateAll();
+    }
+
     pending_->ResetQueue();
 }
 
@@ -900,10 +939,11 @@ void GSGlHwBackend::MaybeEmitDiagnosticsLocked() const
                                    static_cast<double>(diag_.batchesSubmitted))
                                 : 0.0;
     std::fprintf(stderr,
-                 "[GS-GL] Frame=%llu | GL=%u | GPUPrims=%llu | FallbackPrims=%llu | Batches=%llu | AvgBatch=%.2f | "
+                 "[GS-GL] Frame=%llu | GL=%u | DualSrc=%d | GPUPrims=%llu | FallbackPrims=%llu | Batches=%llu | AvgBatch=%.2f | "
                  "RingOverflows=%llu | PboReadbacks=%llu | PboWaits=%llu\n",
                  static_cast<unsigned long long>(presentFrameCounter_),
                  activeGlVersionPacked_,
+                 (shaders_ && shaders_->IsDualSourceActive()) ? 1 : 0,
                  static_cast<unsigned long long>(diag_.gpuAcceptedPrims),
                  static_cast<unsigned long long>(diag_.cpuFallbackPrims),
                  static_cast<unsigned long long>(diag_.batchesSubmitted),
@@ -1035,8 +1075,29 @@ std::string ReadEnvLower(const char *name)
 // -----------------------------------------------------------------------------
 // 10. Present
 // -----------------------------------------------------------------------------
+namespace {
+// round11 Q1/Q2：与 GSCpuBackend::normalizePresentationAlpha 对齐。
+// GL PBO 直读的显示帧在单 CRT/不透明呈现契约下 alpha 可能为 0 或半透明；CPU 路径统一置 255。
+// 仅在调用方明确要求保留原始 alpha（PS2X_GL_PRESENT_KEEP_ALPHA=1，用于 alpha 混合/双源测试）时跳过。
+void NormalizeGlPresentAlpha(std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
+{
+    if (width == 0u || height == 0u)
+        return;
+    const size_t stride = static_cast<size_t>(width) * 4u;
+    for (uint32_t y = 0; y < height; ++y)
+    {
+        uint8_t *row = pixels.data() + static_cast<size_t>(y) * stride;
+        for (uint32_t x = 0; x < width; ++x)
+            row[x * 4u + 3u] = 255u;
+    }
+}
+} // namespace
+
 PresentationFrame GSGlHwBackend::Present(const GSPresentationRequest &request)
 {
+    ps2x::GsCaptureHookScope captureScope;
+    PresentationFrame result = [&]() -> PresentationFrame
+    {
     std::lock_guard<std::recursive_mutex> lock(mtx_);
 
     if (IsFallbackOnlyLocked())
@@ -1062,9 +1123,16 @@ PresentationFrame GSGlHwBackend::Present(const GSPresentationRequest &request)
     const bool gpuDirtyInDisplay = vram_->HasGpuDirtyOverlap(dispPages);
     const bool hostDirtyInDisplay = vram_->HasHostDirtyOverlap(dispPages);
 
-    // 路径 A：显示区完全在 CPU 侧（无 GPU 脏页）-> 零 GPU 读回，直接由 cpu_ 产出 RGBA
+    // 路径 A：显示区完全在 CPU 侧（无 GPU 脏页）-> 释放全部在途 PBO fence 防泄漏，直接由 cpu_ 产出 RGBA
     if (!gpuDirtyInDisplay)
     {
+        {
+            GSGlScopedMakeCurrent guard(*ctx_);
+            if (guard.IsBound())
+            {
+                vram_->DiscardPendingPresentReadbacks();
+            }
+        }
         ++presentFrameCounter_;
         MaybeEmitDiagnosticsLocked();
         return cpu_->Present(request);
@@ -1078,6 +1146,7 @@ PresentationFrame GSGlHwBackend::Present(const GSPresentationRequest &request)
         GSGlScopedMakeCurrent guard(*ctx_);
         if (guard.IsBound())
         {
+            vram_->DiscardPendingPresentReadbacks();
             vram_->PullGpuPagesToHost(dispPages);
         }
         else
@@ -1092,6 +1161,7 @@ PresentationFrame GSGlHwBackend::Present(const GSPresentationRequest &request)
     // 路径 C：显示区完全由 GPU FBO 持有 -> 双 PBO + GL_SYNC_FENCE 仅异步读回显示矩形
     PresentationFrame frame{};
     bool harvested = false;
+    bool crossSourceDiscarded = false;
     {
         GSGlScopedMakeCurrent guard(*ctx_);
         if (!guard.IsBound())
@@ -1101,33 +1171,47 @@ PresentationFrame GSGlHwBackend::Present(const GSPresentationRequest &request)
         }
 
         GSGlRenderTarget *rt = vram_->AcquireRenderTarget(disp.source, disp.height);
-        if (rt == nullptr)
+        // RT 不可用或尺寸小于显示矩形：退回 Path B 避免静默裁剪导致与 CPU 帧几何失配
+        if (rt == nullptr || rt->width < disp.width || rt->height < disp.height)
         {
+            vram_->DiscardPendingPresentReadbacks();
             vram_->PullGpuPagesToHost(dispPages);
             ++presentFrameCounter_;
             MaybeEmitDiagnosticsLocked();
             return cpu_->Present(request);
         }
 
-        // 先尝试非阻塞收割上一帧 PBO，再提交本帧显示矩形的异步 PBO ReadPixels + FenceSync
+        // 先尝试非阻塞收割同源旧槽（同时检测跨源弃槽），再按当前请求 fbp 提交本帧异步 PBO ReadPixels
         uint32_t outW = 0u;
         uint32_t outH = 0u;
-        harvested = vram_->TryHarvestPresentReadback(false, outW, outH, frame.pixels);
+        harvested = vram_->TryHarvestPresentReadback(false, disp.source.fbp, outW, outH,
+                                                     frame.pixels, &crossSourceDiscarded);
         const bool submitted = vram_->SubmitAsyncPresentReadback(*rt, disp.width, disp.height);
 
-        // 首帧或上一帧未完成且未开启非阻塞复帧时，等待当前槽围栏以保证画面有效
-        if (!harvested && submitted && !cfg_.pboNonBlocking)
+        // 阻塞模式（默认）：未收割时阻塞等待本帧槽；非阻塞 + 跨源切换按开关决定是否阻塞收割新源首帧
+        const bool needBlockingHarvest =
+            !harvested && submitted &&
+            (!cfg_.pboNonBlocking || (crossSourceDiscarded && cfg_.pboCrossSourceBlockingHarvest));
+        if (needBlockingHarvest)
         {
-            harvested = vram_->TryHarvestPresentReadback(true, outW, outH, frame.pixels);
+            harvested = vram_->TryHarvestPresentReadback(true, disp.source.fbp, outW, outH, frame.pixels);
         }
 
-        if (harvested)
+        if (harvested && outW == disp.width && outH == disp.height)
         {
+            // round11 Q1/Q2：对齐 GSCpuBackend 呈现 alpha=255 契约（B1_B2/B3/B6 整帧 alpha 通道失配）。
+            // PS2X_GL_PRESENT_KEEP_ALPHA=1 时保留 PBO 原始 alpha（alpha 混合输出契约排查）。
+            if (!cfg_.presentKeepRawAlpha)
+                NormalizeGlPresentAlpha(frame.pixels, outW, outH);
             frame.width = outW;
             frame.height = outH;
             frame.displayFbp = disp.displayFbp;
             frame.sourceFbp = disp.source.fbp;
             frame.usedPreferred = disp.usedPreferred;
+        }
+        else
+        {
+            harvested = false;
         }
     }
 
@@ -1143,9 +1227,9 @@ PresentationFrame GSGlHwBackend::Present(const GSPresentationRequest &request)
         return frame;
     }
 
-    // round3 Q1：阻塞模式（pboNonBlocking==false）下若 PBO 未收割到，必须先把显示区 GPU 脏页拉回
-    // hostVram_ 再委托 cpu_->Present，避免回退产出黑帧/旧帧；非阻塞首帧允许回退旧帧。
-    if (!cfg_.pboNonBlocking && !IsFallbackOnlyLocked() && vram_->HasGpuDirtyOverlap(dispPages))
+    // 阻塞模式失败、跨源切帧未收割或非阻塞首帧落空：拉回显示区脏页并由 cpu_->Present 产出，
+    // 同时回填权威 sourceFbp/displayFbp/usedPreferred，彻底杜绝 B7 f2_fbp=0 错源。
+    if (!IsFallbackOnlyLocked() && vram_->HasGpuDirtyOverlap(dispPages))
     {
         GSGlScopedMakeCurrent guard(*ctx_);
         if (guard.IsBound())
@@ -1157,7 +1241,18 @@ PresentationFrame GSGlHwBackend::Present(const GSPresentationRequest &request)
             OnDeviceLostLocked("Present PBO-fallback PullGpuPagesToHost MakeCurrent failed");
         }
     }
-    return cpu_->Present(request);
+    PresentationFrame cpuFrame = cpu_->Present(request);
+    cpuFrame.sourceFbp = disp.source.fbp;
+    cpuFrame.displayFbp = disp.displayFbp;
+    cpuFrame.usedPreferred = disp.usedPreferred;
+    return cpuFrame;
+    }(); // 释放 mtx_ 后再触发录像/截图，且收敛全部出口
+
+    if (captureScope.isOutermost())
+    {
+        ps2x::GsCaptureHook::instance().onPresentFrame(result);
+    }
+    return result;
 }
 
 // -----------------------------------------------------------------------------
@@ -1346,7 +1441,42 @@ void GSGlHwBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t
     const GSGlPageSet pixelPage = ComputeGsPagesForRect(
         base, std::max(1u, bw), static_cast<uint8_t>(psm), x, y, x + 1u, y + 1u);
 
-    if (pending_->active && pending_->touchedPages.Intersects(pixelPage))
+    bool needFlushPending = false;
+    if (pending_->active)
+    {
+        if (pending_->touchedPages.Intersects(pixelPage))
+        {
+            needFlushPending = true;
+        }
+        else if (pending_->key.tme != 0u)
+        {
+            // B1_B2：挂起批次正在采样的纹理/CLUT 页若被 host 写改写，必须先冲刷，
+            // 否则 hostVram_ 的新内容可能在旧图元的 GPU 执行阶段被错误采样。
+            const GSGlBatchKey &k = pending_->key;
+            const uint32_t texW = 1u << std::min<uint32_t>(k.tw, 10u);
+            const uint32_t texH = 1u << std::min<uint32_t>(k.th, 10u);
+            const GSGlPageSet pendingTexPages = ComputeGsPagesForRect(
+                k.tbp0, std::max<uint32_t>(1u, k.tbw), k.tpsm,
+                0u, 0u, texW, texH);
+            if (pendingTexPages.Intersects(pixelPage))
+            {
+                needFlushPending = true;
+            }
+            else if (k.tpsm == GS_PSM_T8 || k.tpsm == GS_PSM_T4 ||
+                     k.tpsm == GS_PSM_T8H || k.tpsm == GS_PSM_T4HL || k.tpsm == GS_PSM_T4HH)
+            {
+                GSTex0Reg tmpTex0{};
+                tmpTex0.cbp = k.cbp;
+                tmpTex0.csm = k.csm;
+                if (ComputeClutSourcePages(tmpTex0).Intersects(pixelPage))
+                {
+                    needFlushPending = true;
+                }
+            }
+        }
+    }
+
+    if (needFlushPending)
     {
         FlushPendingLocked();
         if (IsFallbackOnlyLocked())

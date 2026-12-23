@@ -1,0 +1,4 @@
+[pages] rounds=4000 mismatches(Fast 漏标)=0 precisePages=23426 extraPages=8113
+[pages] mixed elapsed=155.11 ms | Precise=206.40 ms | Fast=2.85 ms | Fast/Precise=0.01x
+[pages] STATUS: PASS
+EXIT=0

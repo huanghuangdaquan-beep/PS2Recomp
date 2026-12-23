@@ -1,0 +1,8 @@
+[vu-headless] main entered (headless, no window/audio)
+[vu-headless] identical input -> deterministic snapshot hash OK
+[vu-headless] snapshot hash=0x8e50b4dfd6f1eeeb cycles=65536 pc=0x00000000
+[vu-headless] cycles bounded by budget                     OK
+[vu-headless] pc stays inside code memory                  OK
+[vu-headless] VU Q reset to 1.0                            OK
+[vu-headless] STATUS: PASS (failures=0)
+EXIT=0

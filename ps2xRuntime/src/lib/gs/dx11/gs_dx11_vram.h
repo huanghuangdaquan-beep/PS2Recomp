@@ -24,12 +24,20 @@ struct GSDx11VramStats
     uint64_t asyncHarvestCalls = 0ull;
     uint64_t asyncPendingSkips = 0ull;
     uint64_t asyncBusySkips = 0ull;
+    // R6-D5：纹理镜像同步诊断计数（首帧全量、增量命中、空跳过、段数）
+    uint64_t mirrorFullCopies = 0ull;
+    uint64_t mirrorIncrCopies = 0ull;
+    uint64_t mirrorSkipped = 0ull;
+    uint64_t mirrorCopiedPages = 0ull;
+    uint64_t mirrorCopyRegions = 0ull;
 };
 
 class GSDx11Vram
 {
 public:
     static constexpr uint32_t kStagingSlotCount = 2u;
+    // R6-D5：单次增量同步允许的最大连续段数；超过时回退整块 CopyResource
+    static constexpr uint32_t kMaxMirrorIncrementalRuns = 32u;
 
     GSDx11Vram() = default;
     ~GSDx11Vram();
@@ -41,12 +49,24 @@ public:
     void Reset() noexcept;
     void Shutdown() noexcept;
 
+    // R6-D3：注入 CT16/C16S 与 Z32/Z24 swizzle 地址开关（默认 false，旧线性占位零改动）
+    void SetSwizzleFlags(bool enableSwizzleC16, bool enableSwizzleZ32) noexcept;
+    // R6-D5：注入增量纹理镜像开关（默认 false，关时沿用整块 CopyResource）
+    void SetIncrementalMirror(bool enable) noexcept;
+    bool IncrementalMirrorEnabled() const noexcept { return incrementalMirror_; }
+    // R6-D5：强制失效纹理镜像（Reset / 设备丢失恢复 / 跨路径全量交接使用）
+    void InvalidateTextureMirror() noexcept;
+    // R6-D5：统一记录 GPU 写入脏页，同时并入回读页集（gpuColor_/gpuZ_）与镜像脏页集（mirrorDirty_）
+    void NoteGpuWrites(const GSDx11PageSet &colorPages, const GSDx11PageSet &zPages) noexcept;
+
     GSDx11PageSet &HostNewer() noexcept { return hostNewer_; }
     const GSDx11PageSet &HostNewer() const noexcept { return hostNewer_; }
     GSDx11PageSet &GpuColorPages() noexcept { return gpuColor_; }
     const GSDx11PageSet &GpuColorPages() const noexcept { return gpuColor_; }
     GSDx11PageSet &GpuZPages() noexcept { return gpuZ_; }
     const GSDx11PageSet &GpuZPages() const noexcept { return gpuZ_; }
+    const GSDx11PageSet &MirrorDirtyPages() const noexcept { return mirrorDirty_; }
+    bool MirrorNeedsFullSync() const noexcept { return mirrorNeedsFullSync_; }
 
     void PushGpu() noexcept;
     // 强制同步回拷：先同步收割全部 in-flight 异步槽，再同步回拷剩余脏页。
@@ -60,9 +80,11 @@ public:
     bool HasInFlightPull() const noexcept;
     // R7-7：返回所有在途异步槽页集并集（索引纹理采样前判重叠用）。
     GSDx11PageSet InFlightPages() const noexcept;
+    // R6-D14：从在途 UAV 异步回读槽剔除已被 HW_RT resolve 写回 hostVram_ 的页，防止旧槽倒灌覆盖
+    void DiscardInFlightPages(const GSDx11PageSet &pages) const noexcept;
 
-    // P1-1：flush 前把 gpuBuf 复制一份只读镜像供 PS 采样（t1）。
-    void CopyTextureMirror() noexcept;
+    // P1-1 + R6-D5：flush 前同步只读纹理镜像供 PS 采样（t1）；forceFull=true 强制整块 CopyResource。
+    void CopyTextureMirror(bool forceFull = false) noexcept;
     ID3D11ShaderResourceView *TexSrv() const noexcept { return texSrv_.Get(); }
 
     uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const noexcept;
@@ -107,6 +129,23 @@ private:
         Error = 2u,
     };
 
+    struct MirrorByteRange
+    {
+        uint32_t startByte = 0u;
+        uint32_t endByte = 0u;
+    };
+
+    // R6-D5：将 mirrorDirty_ 连续物理页合并为字节段；段数超限或边界非法返回 false 触发全量回退。
+    bool buildMirrorCopyRuns(uint32_t maxPages,
+                             std::array<MirrorByteRange, kMaxMirrorIncrementalRuns> &outRuns,
+                             uint32_t &outRunCount,
+                             uint32_t &outCopiedPages) const noexcept;
+    // R6-D5：逐段 CopySubresourceRegion 增量更新 texBuf_ 并清 mirrorDirty_。
+    void updateMirrorIncremental(ID3D11DeviceContext *ctx,
+                                 const std::array<MirrorByteRange, kMaxMirrorIncrementalRuns> &runs,
+                                 uint32_t runCount,
+                                 uint32_t copiedPages) noexcept;
+
     void pullGpuInternal(const GSDx11PageSet *mask) const noexcept;
     bool pullGpuAsyncInternal(const GSDx11PageSet *mask) const noexcept;
     bool submitCopyToSlot(uint32_t slotIdx, const GSDx11PageSet &dirty, bool flushCtx) const noexcept;
@@ -115,12 +154,19 @@ private:
     void releaseStagingSlots() const noexcept;
     void handleDeviceLost(const char *stage, HRESULT hr) const noexcept;
 
-    static bool ComputePixelOffset(uint32_t psm, uint32_t base, uint32_t bw,
-                                   uint32_t x, uint32_t y, uint32_t vramSize,
-                                   uint32_t &outOffset, uint32_t &outBpp) noexcept;
+    bool ComputePixelOffset(uint32_t psm, uint32_t base, uint32_t bw,
+                            uint32_t x, uint32_t y, uint32_t vramSize,
+                            uint32_t &outOffset, uint32_t &outBpp) const noexcept;
+
+    // R6-D3：swizzle 地址开关（默认 false；关时 ComputePixelOffset 沿用旧线性占位口径）
+    bool enableSwizzleC16_ = false;
+    bool enableSwizzleZ32_ = false;
+    // R6-D5：增量纹理镜像开关（默认 false，关时走整块 CopyResource）
+    bool incrementalMirror_ = false;
 
     uint8_t *hostVram_ = nullptr;
     uint32_t vramSize_ = 0u;
+    uint32_t alignedSize_ = 0u;
     GSDx11Device *device_ = nullptr;
 
     Microsoft::WRL::ComPtr<ID3D11Buffer> gpuBuf_;
@@ -138,6 +184,9 @@ private:
     mutable GSDx11PageSet hostNewer_{};
     mutable GSDx11PageSet gpuColor_{};
     mutable GSDx11PageSet gpuZ_{};
+    // R6-D5：独立镜像脏页集与首帧/失效全量标记（mutable 以便 const handleDeviceLost 立即失效）
+    mutable GSDx11PageSet mirrorDirty_{};
+    mutable bool mirrorNeedsFullSync_ = true;
     mutable bool uavBound_ = false;
     mutable GSDx11VramStats stats_{};
 };

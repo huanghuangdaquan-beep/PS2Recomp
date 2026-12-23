@@ -9,8 +9,11 @@
 #include "runtime/gs/dx11/gs_dx11_pages.h"
 #include "runtime/gs/gs_backend.h"
 
+namespace ps2x::gs::dx11 { class GSDx11PresentHelper; struct PresentHelperStats; }
+
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -22,6 +25,12 @@ class GSDx11Vram;
 class GSDx11Shaders;
 class GSDx11RingBuffer;
 class GSDx11ClutState;
+class GSDx11BatcherV2;
+class GSDx11HwRtResolver;
+class GSDx11NonIndexedTexCache;
+class GSDx11DepthTarget;
+
+namespace ps2x::feedback { class RecompFeedbackEngine; }
 
 class GSDx11Backend final : public GSRasterBackend
 {
@@ -37,9 +46,17 @@ public:
     // 非虚辅助扩展（不改动 GSRasterBackend 16 个纯虚 + 虚析构签名）
     void SetDisplayRegisters(const GSRegisters *regs) noexcept;
     void SetCpuRasterThreads(uint32_t participants) noexcept;
+
+    // 反馈引擎接线（总闸关闭时 feedback_=nullptr，Present 热路径单次判空跳过）
+    using EeSliceSyncFn = std::function<void(uint32_t)>;
+    void SetFeedbackEngine(ps2x::feedback::RecompFeedbackEngine *engine,
+                           EeSliceSyncFn eeSliceSync = nullptr) noexcept;
     bool IsDxReady() const noexcept { return dxReady_ && !deviceLost_; }
     bool IsDeviceLost() const noexcept { return deviceLost_; }
     const char *LastError() const noexcept { return lastError_; }
+
+    // D9：present helper 诊断只读快照（默认 0 关闭，统计全 0）
+    const ps2x::gs::dx11::PresentHelperStats &PresentHelperStats() const noexcept;
 
     // 16 个纯虚方法（与 gs_backend.h 逐字一致）
     void Initialize(uint8_t *vram, uint32_t vramSize) override;
@@ -87,6 +104,10 @@ private:
     bool BindAndDrawGroup(const std::vector<PendingBatch> &items, size_t start, size_t count) noexcept;
     void OnDeviceLost(const char *reason) noexcept;
     void MaybeLogStats() noexcept;
+    // Q6：V2 batcher 子系统（默认关；IsBatcherV2Active 仅在 batcherV2_ 就绪且设备可用时为真）
+    bool IsBatcherV2Active() const noexcept { return batcherV2_ && batcherV2Ready_ && dxReady_ && !deviceLost_; }
+    bool FlushBatcherV2Locked() noexcept;
+    void SampleTelemetryAndSyncHotSwitchLocked() noexcept;
 
     GSDx11Config config_{};
     const GSRegisters *displayRegs_ = nullptr;
@@ -97,6 +118,12 @@ private:
     std::unique_ptr<GSDx11RingBuffer> vertexRing_;
     std::unique_ptr<GSDx11RingBuffer> constRing_;
     std::unique_ptr<GSDx11ClutState> clutState_;
+    std::unique_ptr<GSDx11NonIndexedTexCache> nonIndexedTex_;
+    std::unique_ptr<GSDx11DepthTarget> depthTarget_;
+    std::unique_ptr<GSDx11BatcherV2> batcherV2_;
+    bool batcherV2Ready_ = false;
+    // R6-D14：HW_RT (RTV/DSV) → staging → hostVram 围栏 resolve 管理器；默认随 enableHwRt(关) 不装配
+    std::unique_ptr<GSDx11HwRtResolver> hwRtResolve_;
 
     std::vector<PendingBatch> pending_;
     GSDx11PageSet batchColorPages_{};
@@ -109,6 +136,7 @@ private:
     GSTex0Reg lastClutTex0_{};
     GSTexClutReg lastClutReg_{};
     uint64_t vramWriteEpoch_ = 0ull;
+    std::unique_ptr<ps2x::gs::dx11::GSDx11PresentHelper> presentHelper_;
     uint64_t clutMemoEpoch_ = 0ull;
     uint32_t clutSlotCursor_ = 0u;
     uint32_t clutEpoch_ = 1u;
@@ -116,6 +144,14 @@ private:
     uint64_t acceptedCount_ = 0ull;
     uint64_t fallbackCount_ = 0ull;
     uint64_t clutSkipCount_ = 0ull;
+    ps2x::feedback::RecompFeedbackEngine *feedback_ = nullptr; // 关闭时 nullptr，零 QPC
+    EeSliceSyncFn eeSliceSyncFn_;
+    uint64_t feedbackFrameIndex_ = 0ull;
+    uint64_t prevSampleTimestampUs_ = 0ull;
+    uint64_t prevAcceptedCount_ = 0ull;
+    uint64_t prevFallbackCount_ = 0ull;
+    uint64_t frameDrawCalls_ = 0ull;
+    uint64_t frameUploadBytes_ = 0ull;
     std::array<uint64_t, 32> rejectCounts_{};
     // R2-5：自上次回拷以来是否有 GPU 写入；无脏页时 Present 跳过 PullGpu。
     mutable bool gpuWroteSinceSync_ = false;

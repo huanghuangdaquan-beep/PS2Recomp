@@ -1,0 +1,6 @@
+{
+ "units": [],
+ "totals": {},
+ "blocked": true,
+ "note": "shards_v2 目录不存在：本环境无 create_agent 派发能力，reader 凭据未产出，未伪造 yes。"
+}

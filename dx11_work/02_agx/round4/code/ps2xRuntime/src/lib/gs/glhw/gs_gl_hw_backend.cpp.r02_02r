@@ -1,0 +1,29 @@
+// 落点：GSGlHwBackend::Present() 显示读回分支（回放比对模式强制关闭 PBO 异步）
+    const bool useAsyncPbo = config_.enablePboReadback && !config_.replayCompareMode;
+    if (!useAsyncPbo)
+    {
+        // 回放比对模式或显式关闭 PBO：强制同步拉回全部 GPU 脏页到 host VRAM
+        vram_.PullAllGpuDirtyToHost();
+        return cpuFallback_.Present(request);
+    }
+
+    if (displayRt != nullptr)
+    {
+        vram_.SubmitAsyncPresentReadback(*displayRt, dispW, dispH);
+        const bool mustBlock = !config_.pboNonBlocking || !hasLastPresentedFrame_;
+        if (vram_.TryHarvestPresentReadback(mustBlock, lastPresentW_, lastPresentH_, lastPresentRgba_))
+        {
+            hasLastPresentedFrame_ = true;
+        }
+        if (device_.IsDeviceLost())
+        {
+            return cpuFallback_.Present(request);
+        }
+    }
+```
+
+---
+
+### f) 纹理镜像增量脏页拷贝（避免每批整块 4MiB 拷贝）
+
+**裁决：需修正。** 补齐：(1) TBO 8KiB 连续脏页合并 `glBufferSubData`；(2) 2D 纹理按 PSM 页高对齐的脏行带增量上传（默认 ON，env `PS2X_GL_INCREMENTAL_TEX_UPLOAD=0` 退回整张重传）；(3) Render-to-Texture 写后读屏障 / 隔离副本；(4) `TextureFlush()` 递增 `texFlushEpoch_`（严禁 no-op），`UpdateClut()` 仅刷 1KiB CLUT 槽与 `clutEpoch_`（不重解码 R8 索引纹理）。

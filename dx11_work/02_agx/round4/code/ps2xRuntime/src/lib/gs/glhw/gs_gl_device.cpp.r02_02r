@@ -1,0 +1,95 @@
+// 落点：ps2xRuntime/src/lib/gs/glhw/gs_gl_device.cpp 替换 MakeCurrentInternal / RestoreCurrentInternal
+bool GSGlDevice::MakeCurrentInternal(void *&outPrevDc, void *&outPrevRc, bool &outChanged) noexcept
+{
+    outPrevDc = nullptr;
+    outPrevRc = nullptr;
+    outChanged = false;
+
+    if (!IsReady() || hdc_ == nullptr || hglrc_ == nullptr)
+    {
+        return false;
+    }
+
+    const std::thread::id tid = std::this_thread::get_id();
+    // 禁止跨线程或复用外部上下文时，强制校验归属线程
+    if ((!allowCrossThreadContext_ || !ownsContext_) && tid != ownerThreadId_)
+    {
+        return false;
+    }
+
+    // 竞争保护：若另一线程仍持有本 HGLRC，说明违反锁序或泄漏，立即粘性标记设备丢失退回 CPU
+    const uint32_t depth = currentBindDepth_.load(std::memory_order_acquire);
+    if (depth > 0u && currentBoundThread_ != tid)
+    {
+        MarkDeviceLost("Cross-thread HGLRC contention detected");
+        return false;
+    }
+
+#ifdef _WIN32
+    HDC prevDc = ::wglGetCurrentDC();
+    HGLRC prevRc = ::wglGetCurrentContext();
+    outPrevDc = prevDc;
+    outPrevRc = prevRc;
+
+    if (prevRc == static_cast<HGLRC>(hglrc_) && prevDc == static_cast<HDC>(hdc_))
+    {
+        // 同线程重入（recursive_mutex 嵌套）：仅增深度，退出时不解绑
+        currentBoundThread_ = tid;
+        currentBindDepth_.fetch_add(1u, std::memory_order_acq_rel);
+        outChanged = false;
+        return true;
+    }
+
+    if (!::wglMakeCurrent(static_cast<HDC>(hdc_), static_cast<HGLRC>(hglrc_)))
+    {
+        MarkDeviceLost("wglMakeCurrent failed during scoped bind");
+        return false;
+    }
+
+    currentBoundThread_ = tid;
+    currentBindDepth_.fetch_add(1u, std::memory_order_acq_rel);
+    outChanged = true;
+    return true;
+#else
+    return false;
+#endif
+}
+
+void GSGlDevice::RestoreCurrentInternal(void *prevDc, void *prevRc, bool changed) noexcept
+{
+    const uint32_t prevDepth = currentBindDepth_.fetch_sub(1u, std::memory_order_acq_rel);
+    if (!changed)
+    {
+        return;
+    }
+    if (prevDepth <= 1u)
+    {
+        currentBoundThread_ = std::thread::id{};
+    }
+
+#ifdef _WIN32
+    // EE 线程恢复为 NULL 释放 HGLRC；raylib 线程恢复 raylib 自身上下文
+    if (!::wglMakeCurrent(static_cast<HDC>(prevDc), static_cast<HGLRC>(prevRc)))
+    {
+        ::wglMakeCurrent(nullptr, nullptr);
+        MarkDeviceLost("wglMakeCurrent failed during scoped restore");
+    }
+#endif
+}
+```
+
+#### 新增配置与 Env Kill-Switch 汇总
+
+| `GSGlConfig` 字段 | 默认值 | 环境变量 | 作用 |
+| :--- | :--- | :--- | :--- |
+| `xyOffsetTruncateInt` | `false` | `PS2X_GL_XYOFFSET_TRUNC` | `1` 时按 `ofx >> 4` 整像素截断对齐 CPU |
+| `enableExpandedPrims` | `false` | `PS2X_GL_ENABLE_EXPANDED_PRIMS` | 开启 strip / fan / sprite 三角形展开 |
+| `forceGlsl330` | `false` | `PS2X_GL_FORCE_GLSL330` | 强制走 GLSL 330 core 基线，跳过 430 |
+| `replayCompareMode` | `false` | `PS2X_GL_REPLAY_COMPARE` | 回放比对时强制关闭 PBO 异步、同步拉回 |
+| `enableIncrementalTexUpload` | `true` | `PS2X_GL_INCREMENTAL_TEX_UPLOAD` | `0` 时关闭行带增量上传，退回整张重传 |
+| `allowCrossThreadContext` | `true` | `PS2X_GL_ALLOW_CROSS_THREAD` | `0` 时禁止跨线程绑定，非创建线程回退 CPU |
+WebChannel 会话已建立并关闭 (SID=2iW1nN...cFHQ)
+执行阶段: ROUTED -> STREAMING -> COMPLETED
+实际响应模型: Neon High
+会话坐标: conversationId=c_381e115ad69f1ca0 requestId=r_dba591216e827469 responseId=rc_96b513065132d3df
+生成遥测: 出 15.6K tok · 解码 101.1 t/s (峰值 433) · 端到端 89.0 t/s · 首字 14.9s · 总 175.7s

@@ -1,0 +1,17 @@
+# 1. 编译（在仓库根目录执行，使用 /O2 与 C++20）
+cl /nologo /std:c++20 /O2 /EHsc /W3 /I ps2xRuntime/include `
+  ps2xRuntime/src/lib/recomp_feedback.cpp `
+  ps2xRuntime/tests/recomp_feedback_isolation_test.cpp `
+  /Fe:recomp_feedback_isolation_test.exe
+
+# 2. 对照复测矩阵（建议每组 5 轮 × 36000 帧）
+# G1：老路径 + builder=nullptr（贴近真机 Runtime 当前实态）
+.\recomp_feedback_isolation_test.exe --no-worker --rounds 5 --frames 36000
+
+# G2：老路径 + worker=ON（默认调度 vs 绑核高优先级）
+.\recomp_feedback_isolation_test.exe --rounds 5 --frames 36000
+.\recomp_feedback_isolation_test.exe --pin --rounds 5 --frames 36000
+
+# G3：增量路径 + worker=ON + 绑核高优先级（不注入 / 注入两套）
+.\recomp_feedback_isolation_test.exe --incremental --pin --rounds 5 --frames 36000
+.\recomp_feedback_isolation_test.exe --incremental --inject --pin --rounds 5 --frames 36000

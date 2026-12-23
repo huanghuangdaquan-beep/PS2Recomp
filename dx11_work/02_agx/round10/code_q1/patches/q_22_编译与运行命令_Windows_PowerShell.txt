@@ -1,0 +1,14 @@
+# 编译 compare 夹具
+cmake --build build --config Release --target gs_dx11_q5_compare_test
+
+# 真机 HD 4400 离屏运行
+.\build\ps2xRuntime\Release\gs_dx11_q5_compare_test.exe
+
+# WARP 离线无核显批验证
+$env:PS2X_GS_DX11_WARP="1"
+.\build\ps2xRuntime\Release\gs_dx11_q5_compare_test.exe
+Remove-Item Env:PS2X_GS_DX11_WARP
+
+# 默认关全量回归（不设 PS2X_DX11_Z32_DEPTH，核对与现状 100% 一致）
+Remove-Item Env:PS2X_DX11_Z32_DEPTH -ErrorAction SilentlyContinue
+ctest --test-dir build -C Release --output-on-failure

@@ -1,0 +1,4 @@
+}
+
+    MpegZeroCopyPipeline::~MpegZeroCopyPipeline()
+    {

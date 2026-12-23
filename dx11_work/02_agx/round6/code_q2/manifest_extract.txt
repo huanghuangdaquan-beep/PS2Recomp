@@ -1,0 +1,4 @@
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q2\ps2xRuntime\src\lib\gs\dx11\shaders\gs_uav_common.hlsl <- reply_02_02r.md (17963B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q2\ps2xRuntime\src\lib\gs\dx11\shaders\gs_uav_ps.hlsl <- reply_02_02r.md (12168B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q2\ps2xRuntime\src\lib\gs\dx11\gs_dx11_config.cpp <- reply_02_02r.md (10763B)
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round6\code_q2\smoke\dx11_compare_selfcheck.cpp <- reply_02_02r.md (17671B)

@@ -1,5 +1,5 @@
 // File: ps2xRuntime/src/lib/gs/dx11/gs_dx11_ring.h
-// 来源：reply_10（r_5e5800b734a8246c/rc_e951ee9bdeef0505，4 Neon，COMPLETED）
+// R6-D13 加固：16–64MiB 容量 clamp 工具、StructuredBuffer 对齐校验、设备丢失粘性上报与诊断统计
 #pragma once
 
 #include "gs_dx11_device.h"
@@ -9,7 +9,8 @@
 #include <d3d11_1.h>
 #include <wrl/client.h>
 
-// 切片生命周期仅到 UnmapSlice() / 下一次 Alloc() / EndFrame() 前有效
+// 切片生命周期仅到 UnmapSlice() / 下一次 Alloc() / EndFrame() 前有效；
+// 未接入分段 ID3D11Query(EVENT) 围栏前严禁跨帧持有切片。
 struct GSDx11RingSlice
 {
     ID3D11Buffer *buffer = nullptr;
@@ -22,12 +23,22 @@ struct GSDx11RingStats
 {
     uint64_t wrapCount = 0ull;
     uint64_t discardCount = 0ull;
+    uint64_t noOverwriteCount = 0ull;
+    uint64_t discardFallbackCount = 0ull; // NO_OVERWRITE 失败退回 DISCARD 次数
     uint64_t mapFailCount = 0ull;
 };
 
 class GSDx11RingBuffer
 {
 public:
+    // R6-D13：实验大环形缓冲默认 32MiB，合法范围 clamp [16MiB, 64MiB]，图元步长 320B (80×uint32)
+    static constexpr uint32_t kDefaultBigRingBytes = 32u * 1024u * 1024u;
+    static constexpr uint32_t kMinBigRingBytes = 16u * 1024u * 1024u;
+    static constexpr uint32_t kMaxBigRingBytes = 64u * 1024u * 1024u;
+    static constexpr uint32_t kPrimBytes = 320u;
+
+    static uint32_t ClampBigRingBytes(uint32_t requestedBytes) noexcept;
+
     GSDx11RingBuffer(GSDx11Device &device,
                      const GSDx11Config &config,
                      D3D11_BIND_FLAG bind,
@@ -50,6 +61,8 @@ public:
 
     uint32_t UsedBytes() const noexcept { return usedBytes_; }
     uint32_t CapacityBytes() const noexcept { return capacityBytes_; }
+    uint32_t ElementStride() const noexcept { return elementStride_; }
+    uint32_t Alignment() const noexcept { return alignment_; }
     bool RingReuseEnabled() const noexcept;
     ID3D11Buffer *Buffer() const noexcept { return buffer_.Get(); }
     ID3D11ShaderResourceView *Srv() const noexcept { return srv_.Get(); }
@@ -58,6 +71,7 @@ public:
 
 private:
     static uint32_t AlignUpSafe(uint32_t value, uint32_t alignment) noexcept;
+    static bool IsDeviceRemovedHr(HRESULT hr) noexcept;
     void recordError(const char *stage, HRESULT hr) noexcept;
 
     GSDx11Device &device_;

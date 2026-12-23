@@ -1,0 +1,7 @@
+=== RecompFeedback Synthetic Profiling Smoke ===
+frames=36000 window=60 promoted=12 cache_bytes=49152 (limit=2097152)
+convergence_frame=300 switches_per_3600=0 rollbacks=0
+frame_overhead_us: avg=5.47 p95=4.70 max=9793.50 (target<200.00)
+worker_idle_cpu_pct=0.00% (target~0%)
+hash_run1=0x57A7EF4DEBB5E105 hash_run2=0x57A7EF4DEBB5E105 match=YES
+policy_guards=PASS status=PASS

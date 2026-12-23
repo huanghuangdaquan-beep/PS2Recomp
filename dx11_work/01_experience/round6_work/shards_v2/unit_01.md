@@ -1,0 +1,9 @@
+# unit_01 · entries 001-028 · 28 entries · 657086 bytes
+ROW	000	(头部与索引区)	0	yes	合并件头部：zhz3全量文档合并总集，708文件（唯一605+副本103），原始34,196,854字节；分组A-H统计；全量索引表含编号/文件名/组/字节/行数/SHA256(16)/说明，去重按SHA-256，围栏3-5反引号，UTF-8（desktop.ini为GBK），LF换行。
+ROW	001	01-ideas.md	698	yes	空白模板（阶段1想法与思路）：候选思路表A/B/C含成本/风险/选弃，选定理由须为可验证判据，附把握度区分有把握部分与须验证部分；正文未填实质内容。
+ROW	002	02-interpretation.md	638	yes	空白模板（阶段2对提示词的理解）：逐字引用用户原话，区分显式要求/隐含要求/过度解读，歧义点A/B解释与裁决依据表，不确定项与一句话成功标准；未填实质内容。
+ROW	003	03-risks.md	836	yes	空白模板（阶段3错误与坑·事前验尸）：环境工具链/需求理解/实现细节三类错误表（触发条件/症状/预案），模型侧惯性自检5项（没看清就写、猜测当事实、被带偏、改一半、虚报完成），早期信号处置。
+ROW	004	04-brief.md	926	yes	空白模板（阶段4任务书）：一句话目标、背景动机、已确认事实附文件路径:行号证据、需求解读裁决、方案取舍、执行步骤与验收、回滚预案、已知陷阱、DoD、交接说明（进度/关键文件/复现命令/未验证假设）。
+ROW	005	2026-12-17.md	787	yes	亚洲版SCAJ_201.44：历史DX11重负载日志显示GS提交与像素处理反压，主循环250ms重呈现计入帧率、新画面间隔排除≥1秒样本。第一轮修复：ps2_runtime.cpp拆真实新帧/呈现尝试、DX11 BATCH=0路径Draw(4,0)、IOP JALR锁存rs再写rd（补rd=0/rd=rs=16及延迟槽测试）、r9_pixdiff fallback统一RGBA。实测新帧多为0-1/s而尝试4/s，平均批1.046，重叠冲刷424611/435164，核心3FPS未解决；增量构建约9分钟，冷启动至统计窗口约53秒，冒烟日志须PS2X_LOG_SYNC=1。
+ROW	006	adding-a-game.md	2358	yes	接入新游戏8步流程：identify.py打印boot ELF/CRC/兼容；函数映射CSV（Ghidra+人工，缺则runtime报"No exact recompiled function"）；recomp.template.toml含stubs/MMIO表/patches；overrides C++（gow_overrides.cpp约2000行，覆盖IPU/MPEG、手柄、记忆卡、VBlank等待、宽屏数据，PS2_REGISTER_GAME_OVERRIDE注册）；engine/patches/NN-*.patch；disc布局；optimize pad_script；脚本跑到gameplay且AMD/NVIDIA画面正确才标playable。GoW2仅status=planned，步骤2-5全缺，预计数周工作。
+ROW	007	AGENTS.md	2567	yes	西语代理协作指南：文件归属表（游戏替换在src/gow_overrides.cpp安装时拷入runner/，Tobiichi Port功能在gow_*.cpp，重编译配置在recomp.template.toml/funcmap.csv，launcher为Qt6）；规则：遗留代码加// GOW-Port:标记，生成文件（runner/*.cpp、iopn_*、vu1_generado）禁止手改，改被生成代码包含的头文件会触发约6400个编译单元重编译；override未替换部分调用原函数并尊重checkpoint后恢复；诊断用GOW_*_DIAG环境变量+[gow-xxx]日志；迭代ninja -C build ps2EntryRunner；法律：禁上传游戏文件/生成代码/RAM/VRAM快照/VU1微码。

@@ -1,0 +1,15 @@
+# A. MPEG 零拷贝池开关对照（默认 0 vs 1 + 性能计数）
+Remove-Item Env:PS2X_FFMPEG_DIR, Env:PS2X_FFMPEG_DISABLE, Env:PS2X_FFMPEG_FORCE_MISSING_DLL -ErrorAction SilentlyContinue
+$env:PS2X_MPEG_ZERO_COPY = "1"
+$env:PS2X_MPEG_PERF_LOG = "1"
+# 运行含 FMV 过场的复编译可执行文件，核对 [MPEG:PERF] 中 zcQueued > 0、convFallback=0、画面无花屏/丢帧
+
+# B. 音频 swresample + AB 对照（48kHz -> 44.1kHz 真机重采样校验）
+$env:PS2X_AUDIO_HOST_RATE = "44100"
+$env:PS2X_AUDIO_SWR_RESAMPLE = "1"
+$env:PS2X_AUDIO_SWR_AB_VERIFY = "1"
+# 运行游戏，核对 [audio][A/B] block=... OK，无 mismatch 回退，听感无爆音/变调
+
+# C. 单库缺失精准降级（仅禁用 swresample）
+$env:PS2X_FFMPEG_FORCE_MISSING_DLL = "swresample"
+# 核对日志 missing=[swresample] autoDisabled=[PS2X_AUDIO_SWR_RESAMPLE]，其余视频/录像开关不受影响

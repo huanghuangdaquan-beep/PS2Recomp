@@ -1,0 +1,7 @@
+# unit_48 · entries 686-691 · 6 entries · 656542 bytes
+FINDING	DX11 后端为无 Vulkan 驱动的核显（Intel HD 4400 / Haswell Gen7.5，DX11.1）移植；4MB VRAM 存于 structured UAV，8KB 页粒度脏集 PageSet（512 页）双份同步；每 prim slot 320 字节（80 uint），批内 kMaxBatchPrims=256，单次 SubmitRun kRunMaxPrims=512	unit_48 L6-L20, L184-L195
+FINDING	DXBC 着色器磁盘缓存（FNV-1a 64，目录 %TEMP%\zhz3_dx11_cache，PS2X_DX11_SHADER_CACHE=0 关闭）把 i3-4170 上 3 次巨型 D3DCompile 导致的冷启动 ~120s 压到 <0.5s；HW_RT 两个 PS 变体（early-depth/discard）各需优化器约 1 分钟，串行曾额外增加 ~2 分钟启动，后改为 CreateThread 并行编译	unit_48 L2050-L2052, L2554-L2581
+FINDING	R15 ARCH-FIX：HW_RT PS 把 vram 以只读 SRV(t3) 绑定而非 UAV(u0)，让 Intel HD 4400 走 L1/L2 纹理缓存，规避 Haswell 上 RTV+DSV+DualSource+UAV 叠加的驱动慢路径；HW 目标为 2048² R8G8B8A8_UNORM 颜色 + R32_TYPELESS D32F 深度	unit_48 L2453-L2461, L2784-L2825
+FINDING	D1/D2 合批保守不交叠证明：D2 按页集查纹理读集与已写集 WAR 冲突；D1 用 16px tile（kTileShift=4，128×128 tile）代际戳 d1d2Stamp_ 做占用判定，flushPending 靠自增 d1d2Gen_ O(1) 清空；未解交叠/批满/VRAM 相关调用先 flush	unit_48 L5298-L5374, L6053-L6055
+FINDING	帧追加 DYNAMIC RING（PS2X_DX11_RING，须配合 RUNBATCH）：默认 32MiB，夹在 16–64MiB 并按 320B 对齐；无 MapNoOverwriteOnDynamicBufferSRV 时每 run 全量 DISCARD；Present 末尾插 D3D11_QUERY_EVENT fence，下一帧首个 run 轮询（最多 200 次 YieldProcessor）；单 run 上限 512 slot×320B≈160KB	unit_48 L2995-L3022, L5812-L5860
+ROW	686	r15_md_extract/sec_4.1.txt	380824	yes	PS2X DX11 GS 光栅后端完整源码：包一层 GSCpuBackend，三角形/精灵走 HLSL UAV 光栅，传输/CLUT/线/点回退 CPU；含 HW_RT RTV+DSV 路径（early-depth/discard 双 PS、GPU 页 init/compute resolve）、W0/M1-W3 白名单观测普查、批/ring/INST_SLOT 实验开关与全套诊断统计

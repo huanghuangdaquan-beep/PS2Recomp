@@ -1,0 +1,30 @@
+# 落点：dx11_work/03_impl/dev_build_ninja.ps1（替换 $ltoFlag 与 $cfgArgs 构造段）
+    $ltoFlag      = if ($ReleaseLto)   { "ON" }  else { "OFF" }
+    $fastIterFlag = if ($ReleaseLto)   { "OFF" } else { "ON" }
+    $pchFlag      = if ($useSccache -and -not $KeepPch) { "OFF" } else { "ON" }
+    $unityFlag    = if ($DisableUnity) { "OFF" } else { "ON" }
+    $scFlag       = if ($useSccache)   { "ON" }  else { "OFF" }
+
+    $cfgArgs = @(
+        "-S", $root,
+        "-B", $build,
+        "-G", "Ninja",
+        "-DCMAKE_MAKE_PROGRAM=$($ninjaCmd.Source)",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_C_COMPILER=cl.exe",
+        "-DCMAKE_CXX_COMPILER=cl.exe",
+        "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW",
+        "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded",
+        "-DPS2X_FAST_ITER=$fastIterFlag",
+        "-DPS2X_ENABLE_SCCACHE=$scFlag",
+        "-DPS2X_ENABLE_LTO=$ltoFlag",
+        "-DPS2X_ENABLE_RUNNER_PCH=$pchFlag",
+        "-DPS2X_ENABLE_RUNNER_UNITY_BUILD=$unityFlag",
+        "-DPS2X_RUNNER_UNITY_BUILD_BATCH_SIZE=$UnityBatchSize",
+        "-DPS2X_ENABLE_DX11=$Dx11",
+        "-DPS2X_ENABLE_OPENGL=$OpenGL",
+        "-DPS2X_BUILD_RECOMP=OFF",
+        "-DPS2X_BUILD_ANALYZER=OFF",
+        "-DPS2X_BUILD_TEST=OFF",
+        "-DPS2X_BUILD_STUDIO=OFF"
+    )

@@ -87,6 +87,34 @@ struct GSDx11Config
     bool asyncPull = false;
     // R2-6：PS2X_DX11_STATS=1 周期打印 accepted/fallback/reject 计数；默认 OFF。
     bool statsLogging = false;
+
+    // R6-D14：HW_RT resolve 诊断跟踪开关（默认 false；同步 resolve 纪律本身不设关）
+    bool resolveTrace = false;
+
+    // R6-D1：边覆盖与重心口径对齐开关（env: PS2X_DX11_EDGE_COVERAGE，默认 false/0 保持旧路径零改动）
+    bool enableEdgeCoverage = false;
+
+    // R6-D2：非索引纹理经 C++ GSMem 解 swizzle 上传 + HLSL Load 采样（env: PS2X_DX11_TEX_MIRROR_LAYOUT，默认 0）
+    bool enableTexMirrorLayout = false;
+    // R6-D3：CT16 / CT16S swizzle 地址（env: PS2X_DX11_SWIZZLE_C16，默认 0）
+    bool enableSwizzleC16 = false;
+    // R6-D3：Z32 / Z24 swizzle 地址（env: PS2X_DX11_SWIZZLE_Z32，默认 0）
+    bool enableSwizzleZ32 = false;
+    // Q2-②：I_Z32 / Z24 DX 深度写与深度测试最小路径（env: PS2X_DX11_Z32_DEPTH，默认 0；关时走现有 CPU 回退逐项一致）
+    bool enableZ32Depth = false;
+
+    // R6-D5：DX11 纹理镜像增量同步（env: PS2X_DX11_INCREMENTAL_MIRROR，默认 false/0 沿用整块 CopyResource）
+    bool incrementalTextureMirror = false;
+
+    // Q6：V2 batcher + 独立 shader 族子系统（env: PS2X_DX11_BATCHER_V2，默认 0；子开关同样默认 0）
+    bool useBatcherV2 = false;            // PS2X_DX11_BATCHER_V2
+    bool useBatcherV2SpriteIb = false;    // PS2X_DX11_BATCHER_V2_SPRITE_IB
+    bool useBatcherV2UavInst = false;     // PS2X_DX11_BATCHER_V2_UAV_INST
+    bool useBatcherV2Swizzle = false;     // PS2X_DX11_TEX_SWIZZLE（回执默认 1；本轮按默认关约束下调为 0）
+    uint32_t useBatcherV2MaxPrims = 256u; // PS2X_DX11_BATCHER_V2_MAX_PRIMS: [1,1024]
+
+    // D9：present helper 一期封装/自检（env: PS2X_DX11_PRESENT_HELPER，默认 0；关时零额外拷贝与行为变化）
+    bool usePresentHelper = false;
 };
 
 const GSDx11Config &LoadGSDx11ConfigFromEnv();

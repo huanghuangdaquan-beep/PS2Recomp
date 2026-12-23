@@ -109,6 +109,9 @@ struct GSGlDepthSlot
     bool valid = false;
     GSGlUint depthTex = 0u;
     uint64_t lastUsedTick = 0u;
+    // 记录深度纹理实际尺寸：复用/扩容后尺寸变化时必须重建纹理，避免旧深度残留到新 RT 尺寸
+    uint32_t width = 0u;
+    uint32_t height = 0u;
 };
 
 struct GSGlRenderTarget
@@ -214,9 +217,14 @@ public:
     // 双 PBO + GLsync 异步显示矩形读回（Present 专用，避免每帧 4 MiB 回拷）
     bool SubmitAsyncPresentReadback(GSGlRenderTarget &rt, uint32_t width, uint32_t height);
     bool TryHarvestPresentReadback(bool allowBlockingWait,
+                                   uint32_t sourceFbp,
                                    uint32_t &outWidth,
                                    uint32_t &outHeight,
-                                   std::vector<uint8_t> &outRgbaPixels);
+                                   std::vector<uint8_t> &outRgbaPixels,
+                                   bool *outCrossSourceDiscarded = nullptr);
+
+    // 切换至 Path A / Path B 时销毁全部在途 PBO fence，防止跨路径 fence 泄漏与旧槽回灌
+    void DiscardPendingPresentReadbacks() noexcept;
 
     bool HasGpuDirtyOverlap(const GSGlPageSet &pages) const noexcept;
     bool HasHostDirtyOverlap(const GSGlPageSet &pages) const noexcept;
@@ -248,6 +256,8 @@ private:
         uint32_t height = 0u;
         GSGlSync fence = nullptr;
         bool inFlight = false;
+        // 记录本槽读回的源帧 fbp；跨源（fbp 变化）收割时拒绝复用旧帧像素
+        uint32_t sourceFbp = 0xFFFFFFFFu;
     };
 
     bool AttachDepthForZbp(GSGlRenderTarget &rt, uint32_t zbp, uint8_t zpsm);
@@ -255,6 +265,10 @@ private:
     void ResolveRenderTargetToHost(GSGlRenderTarget &rt);
     void DestroyRenderTarget(GSGlRenderTarget &rt) noexcept;
     void EvictOldestRenderTargetIfNeeded();
+
+    // B2：按页写序号独立簿记，不受 hostNewer_ 被 SyncHostDirty 清空的影响
+    void StampPageWriteEpochs(const GSGlPageSet &pages, uint64_t epoch) noexcept;
+    uint64_t MaxPageWriteEpoch(const GSGlPageSet &pages) const noexcept;
 
     void DecodeDirectRectToRgba8(const GSTex0Reg &tex0,
                                  const GSTexaReg &texa,
@@ -302,6 +316,11 @@ private:
     GSGlPageSet gpuNewer_{};
     uint64_t hostWriteEpoch_ = 1u;
     uint64_t useTick_ = 0u;
+    // B2：每页写序号 + TEXFLUSH 全局序号（与 hostNewer_ 解耦）
+    std::array<uint64_t, kGsTotalPages> pageWriteEpoch_{};
+    uint64_t texFlushEpoch_ = 0u;
+    // B3：排障开关，默认走逐页局部上传，不整张覆盖 RT
+    bool enableFullRtHostSync_ = false;
 
     // 纹理与 RT 缓存
     std::unordered_map<GSGlDirectTexKey, DirectTexEntry, GSGlDirectTexKeyHash> directTexCache_;

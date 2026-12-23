@@ -1,0 +1,16 @@
+# 方式 A：CMake 仅构建离线工具链（关闭 runtime / runner / studio / dx11）
+cmake -S C:\Users\nb\Desktop\ps2recomp -B C:\Users\nb\Desktop\ps2recomp\dx11_work\recomp_tool_build `
+  -G Ninja -DCMAKE_BUILD_TYPE=Release `
+  -DPS2X_BUILD_RECOMP=ON -DPS2X_BUILD_ANALYZER=OFF -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF
+cmake --build C:\Users\nb\Desktop\ps2recomp\dx11_work\recomp_tool_build --target ps2xRecomp -j 4
+
+# 方式 B：单翻译单元语法/头文件最小编译验证（0 秒级，不链接任何 runtime lib）
+cl.exe /nologo /std:c++20 /EHsc /W4 /c `
+  /I"C:\Users\nb\Desktop\ps2recomp\ps2xRecomp\include" `
+  /I"C:\Users\nb\Desktop\ps2recomp\ps2xRuntime\include" `
+  "C:\Users\nb\Desktop\ps2recomp\ps2xRecomp\src\lib\function_emitter.cpp" `
+  /Fo"C:\Users\nb\Desktop\ps2recomp\dx11_work\tmp_function_emitter.obj"
+
+# 发射等价性验证：PS2X_RECOMP_FAST_DISPATCH=0 时与基线输出逐字节 diff 必须为空
+$env:PS2X_RECOMP_FAST_DISPATCH = "0"
+# 运行 ps2xRecomp 生成到 out_off/，与基线 out_base/ 执行 fc /b 比对

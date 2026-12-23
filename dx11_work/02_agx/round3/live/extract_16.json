@@ -1,0 +1,38 @@
+[
+  {
+    "Rel": "src/lib/gs/dx11/gs_dx11_sync_safety.h",
+    "Status": "完整",
+    "Lines": 107,
+    "Bytes": 3812
+  },
+  {
+    "Rel": "src/lib/gs/dx11/gs_dx11_sync_safety.cpp",
+    "Status": "完整",
+    "Lines": 143,
+    "Bytes": 3946
+  },
+  {
+    "Rel": "src/lib/gs/dx11/gs_dx11_device.cpp",
+    "Status": "完整",
+    "Lines": 12,
+    "Bytes": 446
+  },
+  {
+    "Rel": "src/lib/gs/dx11/gs_dx11_vram.cpp",
+    "Status": "已存在→另存 gs_dx11_vram.r16.cpp",
+    "Lines": 25,
+    "Bytes": 906
+  },
+  {
+    "Rel": "src/lib/gs/dx11/gs_dx11_backend.cpp",
+    "Status": "已存在→另存 gs_dx11_backend.r16.cpp",
+    "Lines": 137,
+    "Bytes": 3586
+  },
+  {
+    "Rel": "CMakeLists.txt",
+    "Status": "已存在→另存 CMakeLists.r16.txt",
+    "Lines": 6,
+    "Bytes": 212
+  }
+]

@@ -1,0 +1,1 @@
+#include "runtime/ee_fast_dispatch_table.h"

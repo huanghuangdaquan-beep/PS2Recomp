@@ -7,6 +7,7 @@
 //   B4     A2 tme 早拒保留；dual-source 单 RTV、ATST 整数比较口径保留。
 // v1 来源：reply_08（r_38d48eb1817d208b/rc_75565f37b87333d6）+ reply_26（A2，r_30a72e870a7b4206/rc_f9db10f56011582b）
 #include "runtime/gs/dx11/gs_dx11_eval.h"
+#include "gs_dx11_depth_target.h"
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +22,7 @@ constexpr const char *kReasonNames[] = {
     "AA1", "ABE_UNSUPPORTED", "TEX_PSM", "TEX_CFG_BAD", "TEX_HW_OWNED_OVERLAP",
     "TEX_BATCH_OVERLAP", "DEGENERATE_OR_CULLED", "CAPABILITY_MISSING",
     "MIXED_STATE", "BBOX_OVERLAP", "TEXTURE_ENABLED", "XY_OFFSET",
+    "UNSUPPORTED_C16_LAYOUT",
 };
 
 bool IsSupportedFbPsm(uint8_t psm, GSDx11PathMode mode) noexcept
@@ -222,17 +224,30 @@ GSDx11EvalResult hwEvaluate(const GSPrimitiveBatch &batch, const GSDx11EvalConte
         return Reject(GSDx11RejectReason::XyOffset);
 
     if (gs.frame.fbw == 0u || !IsSupportedFbPsm(gs.frame.psm, ctx.mode)) return Reject(GSDx11RejectReason::FbPsm);
+    // round11 Q5：enableSwizzleC16=false（默认）时 HLSL 侧 CT16/CT16S 走线性地址占位，
+    // 与 CPU GSMem swizzle 布局不一致；显式以 UnsupportedC16Layout 拒收并回退 CPU 精确路径。
+    if ((gs.frame.psm == GS_PSM_CT16 || gs.frame.psm == GS_PSM_CT16S) && !ctx.enableSwizzleC16)
+        return Reject(GSDx11RejectReason::UnsupportedC16Layout);
     if (EffectiveFbMask(gs.frame.psm, gs.frame.fbmsk) != 0u) return Reject(GSDx11RejectReason::FbMskNonzero);
     if (DecodeScanmskReg(st.scanmsk) != 0u) return Reject(GSDx11RejectReason::ScanmskActive);
 
-    // B1(A5) 深度门收窄：一期 M1 UAV 与二期 HW_RT 均仅放行 ZMSK=1 且 ZTST==1(Always)，
-    // 其余（只读 Z 测试 / ztst=0 / ztst=2,3）一律回退 CPU。
+    // Q5-②：统一走 GSDx11DepthTarget::EvaluateDepthGate（对齐 zte/ztst/zmask/date/datm）。
+    // enableZ32Depth=false 时与旧口径逐项一致；开启后 M1 UAV 放行 Z32/Z24 ALWAYS 写，
+    // HW_RT DSV 仅放行 Z24（D32_FLOAT 有损拒收 Z32），反深度未完成前禁止 GEQUAL/GREATER。
     const GSDecodedTestReg test = DecodeTestReg(gs.test);
-    if (!IsSupportedZPsm(gs.zbuf.psm)) return Reject(GSDx11RejectReason::ZPsm);
-    if (!gs.zbuf.zmask || test.ztst != 1u)
-    {
-        return Reject(GSDx11RejectReason::ZWriteOrTest);
-    }
+    GSDx11DepthGateInput depthIn{};
+    depthIn.mode = ctx.mode;
+    depthIn.enableZ32Depth = ctx.enableZ32Depth;
+    depthIn.depthTargetReady = ctx.depthTargetReady;
+    depthIn.supportsD24S8 = ctx.supportsD24S8;
+    depthIn.zpsm = gs.zbuf.psm;
+    depthIn.zte = ((gs.test >> 16u) & 1u) != 0u; // TEST.zte（bit16）
+    depthIn.ztst = test.ztst;
+    depthIn.zmask = gs.zbuf.zmask;
+    depthIn.date = test.date;
+    depthIn.datm = test.datm;
+    const GSDx11EvalResult depthRes = GSDx11DepthTarget::EvaluateDepthGate(depthIn);
+    if (!depthRes.accepted) return depthRes;
     // B2(A6)：M1 UAV 路径不写深度（PS 只写颜色 UAV）。写 Z 仅在二期 HW_RT 开放：
     //   PS 必须输出 SV_Depth = float(zv)/16777216.0；VS bbox 四边形 z 不得取 0.0，
     //   否则整批像素被系统性错拒。整数 Z 归一化 / 反深度翻转在 HW_RT 未完成前，
@@ -282,6 +297,14 @@ GSDx11EvalResult hwEvaluate(const GSPrimitiveBatch &batch, const GSDx11EvalConte
                 if (!ctx.enableCsm2Clut || st.texclut.cbw == 0u)
                     return Reject(GSDx11RejectReason::TexCfgBad);
             }
+            if (st.textureWidth > 1024u || st.textureHeight > 1024u)
+                return Reject(GSDx11RejectReason::TexCfgBad);
+        }
+        else if (ctx.enableTexMirrorLayout)
+        {
+            // R6-D2：非索引纹理解码槽开启时，模块粘性回退或超 1024 尺寸即退回 CPU
+            if (!ctx.nonIndexedTexReady)
+                return Reject(GSDx11RejectReason::CapabilityMissing);
             if (st.textureWidth > 1024u || st.textureHeight > 1024u)
                 return Reject(GSDx11RejectReason::TexCfgBad);
         }

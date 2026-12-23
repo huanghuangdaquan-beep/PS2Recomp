@@ -1,0 +1,12 @@
+cmake --build build --config Release --target dx11_compare_selfcheck
+# 1) 默认关回归
+.\build\Release\dx11_compare_selfcheck.exe
+
+# 2) 默认关 + 边覆盖/纹理镜像（验证整套 PASS 且 G/H 走 c16Fallback=1）
+$env:PS2X_DX11_EDGE_COVERAGE="1"; $env:PS2X_DX11_TEX_MIRROR_LAYOUT="1"
+.\build\Release\dx11_compare_selfcheck.exe
+
+# 3) 显式开 C16 实验验证（真机采集差异像素 dump；测完清环境变量）
+$env:PS2X_DX11_SWIZZLE_C16="1"
+.\build\Release\dx11_compare_selfcheck.exe
+Remove-Item Env:PS2X_DX11_SWIZZLE_C16, Env:PS2X_DX11_EDGE_COVERAGE, Env:PS2X_DX11_TEX_MIRROR_LAYOUT -ErrorAction SilentlyContinue

@@ -1,0 +1,17 @@
+q_01_补丁_1_修正_B5_B8_枚举常量_0x88FB_透传_dualSou.cpp <- inline reply_06.md | 补丁 1：修正 B5_B8 枚举常量 `0x88FB` + 透传 `dualSourceActive` + `As>128` 保护 | 356B
+q_02_补丁_1_修正_B5_B8_枚举常量_0x88FB_透传_dualSou.cpp <- inline reply_06.md | 补丁 1：修正 B5_B8 枚举常量 `0x88FB` + 透传 `dualSourceActive` + `As>128` 保护 | 270B
+q_03_补丁_1_修正_B5_B8_枚举常量_0x88FB_透传_dualSou.cpp <- inline reply_06.md | 补丁 1：修正 B5_B8 枚举常量 `0x88FB` + 透传 `dualSourceActive` + `As>128` 保护 | 475B
+q_04_补丁_1_修正_B5_B8_枚举常量_0x88FB_透传_dualSou.cpp <- inline reply_06.md | 补丁 1：修正 B5_B8 枚举常量 `0x88FB` + 透传 `dualSourceActive` + `As>128` 保护 | 1428B
+q_05_补丁_2_双源_FS_定点_blendA_编译_链接失败自动降级单源_不.cpp <- inline reply_06.md | 补丁 2：双源 FS 定点 `blendA` + 编译/链接失败自动降级单源（不触发设备丢失） | 326B
+q_06_补丁_2_双源_FS_定点_blendA_编译_链接失败自动降级单源_不.cpp <- inline reply_06.md | 补丁 2：双源 FS 定点 `blendA` + 编译/链接失败自动降级单源（不触发设备丢失） | 841B
+q_07_补丁_2_双源_FS_定点_blendA_编译_链接失败自动降级单源_不.cpp <- inline reply_06.md | 补丁 2：双源 FS 定点 `blendA` + 编译/链接失败自动降级单源（不触发设备丢失） | 2608B
+q_08_补丁_2_双源_FS_定点_blendA_编译_链接失败自动降级单源_不.cpp <- inline reply_06.md | 补丁 2：双源 FS 定点 `blendA` + 编译/链接失败自动降级单源（不触发设备丢失） | 26B
+q_09_补丁_3_B1_B2_CLUT_Swizzle_解码_WriteVram.cpp <- inline reply_06.md | 补丁 3：B1_B2 CLUT Swizzle 解码 + `WriteVram` 源纹理/CLUT 写前冲刷 + `Submit` 透传双源状态 | 111B
+q_10_补丁_3_B1_B2_CLUT_Swizzle_解码_WriteVram.cpp <- inline reply_06.md | 补丁 3：B1_B2 CLUT Swizzle 解码 + `WriteVram` 源纹理/CLUT 写前冲刷 + `Submit` 透传双源状态 | 3076B
+q_11_补丁_3_B1_B2_CLUT_Swizzle_解码_WriteVram.cpp <- inline reply_06.md | 补丁 3：B1_B2 CLUT Swizzle 解码 + `WriteVram` 源纹理/CLUT 写前冲刷 + `Submit` 透传双源状态 | 454B
+q_12_补丁_3_B1_B2_CLUT_Swizzle_解码_WriteVram.cpp <- inline reply_06.md | 补丁 3：B1_B2 CLUT Swizzle 解码 + `WriteVram` 源纹理/CLUT 写前冲刷 + `Submit` 透传双源状态 | 2609B
+q_13_补丁_3_B1_B2_CLUT_Swizzle_解码_WriteVram.cpp <- inline reply_06.md | 补丁 3：B1_B2 CLUT Swizzle 解码 + `WriteVram` 源纹理/CLUT 写前冲刷 + `Submit` 透传双源状态 | 1009B
+q_14_补丁_4_自检增量_仅修_MakePresentReq_漏填_dispf.cpp <- inline reply_06.md | 补丁 4：自检增量（仅修 `MakePresentReq` 漏填 `dispfb1` + 新增默认关的 `PS2X_GL_DUMP_DIFF=1` 逐像素诊断，不改任何断言） | 879B
+q_15_补丁_4_自检增量_仅修_MakePresentReq_漏填_dispf.cpp <- inline reply_06.md | 补丁 4：自检增量（仅修 `MakePresentReq` 漏填 `dispfb1` + 新增默认关的 `PS2X_GL_DUMP_DIFF=1` 逐像素诊断，不改任何断言） | 3699B
+q_16_编译命令_PowerShell_VS2022_Release.txt <- inline reply_06.md | 编译命令（PowerShell / VS2022 Release） | 89B
+q_17_运行命令_三组对照.txt <- inline reply_06.md | 运行命令（三组对照） | 388B

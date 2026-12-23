@@ -1,0 +1,6 @@
+[Case2:FixedYUV] size=322x242 maxDiff=0 diffPixels=0 firstX=-1 firstY=-1 firstCh=-1
+[Case3:RingCycle+Overflow] pushed=16 popped=16 missFull=8 swsRebuilds=4
+[Case4:ResetClean] releasedOnReset=3
+[Case5:FaultAndMissingDllFallback] PASS
+[SKIP/TODO] sceMpegGetPictureRAW8 / RAW8xy remain TODO_NAMED in HEAD; excluded from verified scope.
+[ALL PASS] test_mpeg_zero_copy_ab

@@ -1,0 +1,1 @@
+const ps2x::vu1::Vu1NativeRunStats *nativeStats() const noexcept;

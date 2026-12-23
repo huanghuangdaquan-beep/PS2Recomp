@@ -1,0 +1,4 @@
+[selfcheck] exe dir: C:\Users\nb\Desktop\ps2recomp\dx11_work\03_impl\smoke
+[selfcheck] STATUS: device OK (HARDWARE, feature level 0xb100)
+[selfcheck] STATUS: VS shader COMPILED
+[selfcheck] STATUS: PS shader COMPILED

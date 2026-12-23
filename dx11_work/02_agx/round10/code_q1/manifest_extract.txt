@@ -1,0 +1,23 @@
+q_01_补丁_1A_ps2xRuntime_include_runtime_gs.cpp <- inline reply_01.md | 补丁 1A：`ps2xRuntime/include/runtime/gs/dx11/gs_dx11_backend.h` | 246B
+q_02_补丁_1A_ps2xRuntime_include_runtime_gs.cpp <- inline reply_01.md | 补丁 1A：`ps2xRuntime/include/runtime/gs/dx11/gs_dx11_backend.h` | 190B
+q_03_落点_1_新增辅助函数_ResolveDepthSlotsIfDirty.cpp <- inline reply_01.md | 落点 1：新增辅助函数 `ResolveDepthSlotsIfDirtyLocked` 与 `InvalidateAllVramCachesLocked`（置于 `GSDx11Backend::Reset()` 之前） | 659B
+q_04_落点_2_GSDx11Backend_Reset_完整函数替换.cpp <- inline reply_01.md | 落点 2：`GSDx11Backend::Reset()`（完整函数替换） | 752B
+q_05_落点_3_GSDx11Backend_Submit_回退_失效点对齐_替.cpp <- inline reply_01.md | 落点 3：`GSDx11Backend::Submit()` 回退/失效点对齐（替换 `Submit` 内 3 处回退块） | 701B
+q_06_落点_3_GSDx11Backend_Submit_回退_失效点对齐_替.cpp <- inline reply_01.md | 落点 3：`GSDx11Backend::Submit()` 回退/失效点对齐（替换 `Submit` 内 3 处回退块） | 585B
+q_07_落点_3_GSDx11Backend_Submit_回退_失效点对齐_替.cpp <- inline reply_01.md | 落点 3：`GSDx11Backend::Submit()` 回退/失效点对齐（替换 `Submit` 内 3 处回退块） | 543B
+q_08_落点_4_CPU_读回_接管与同步边界_LoadClut_BeginTr.cpp <- inline reply_01.md | 落点 4：CPU 读回/接管与同步边界（`LoadClut` / `BeginTransfer` / `UploadImage` / `TextureFlush` / `Sync` / `Present` / `ClearFramebuffer` / `ConsumeLocalToHostBytes` / `ReadVram` / `WriteVram` / `SnapshotVram`） | 302B
+q_09_落点_4_CPU_读回_接管与同步边界_LoadClut_BeginTr.cpp <- inline reply_01.md | 落点 4：CPU 读回/接管与同步边界（`LoadClut` / `BeginTransfer` / `UploadImage` / `TextureFlush` / `Sync` / `Present` / `ClearFramebuffer` / `ConsumeLocalToHostBytes` / `ReadVram` / `WriteVram` / `SnapshotVram`） | 1155B
+q_10_落点_4_CPU_读回_接管与同步边界_LoadClut_BeginTr.cpp <- inline reply_01.md | 落点 4：CPU 读回/接管与同步边界（`LoadClut` / `BeginTransfer` / `UploadImage` / `TextureFlush` / `Sync` / `Present` / `ClearFramebuffer` / `ConsumeLocalToHostBytes` / `ReadVram` / `WriteVram` / `SnapshotVram`） | 758B
+q_11_落点_4_CPU_读回_接管与同步边界_LoadClut_BeginTr.cpp <- inline reply_01.md | 落点 4：CPU 读回/接管与同步边界（`LoadClut` / `BeginTransfer` / `UploadImage` / `TextureFlush` / `Sync` / `Present` / `ClearFramebuffer` / `ConsumeLocalToHostBytes` / `ReadVram` / `WriteVram` / `SnapshotVram`） | 322B
+q_12_落点_4_CPU_读回_接管与同步边界_LoadClut_BeginTr.cpp <- inline reply_01.md | 落点 4：CPU 读回/接管与同步边界（`LoadClut` / `BeginTransfer` / `UploadImage` / `TextureFlush` / `Sync` / `Present` / `ClearFramebuffer` / `ConsumeLocalToHostBytes` / `ReadVram` / `WriteVram` / `SnapshotVram`） | 1317B
+q_13_1_落点_4f_GSDx11Backend_Present_内_if_v.cpp <- inline reply_01_01r.md | 1. 落点 4f：`GSDx11Backend::Present()` 内 `if (vram_)` 完整替换块 | 1857B
+q_14_2_落点_4g_其余_CPU_读回_接管边界_完整函数体替换.cpp <- inline reply_01_01r.md | 2. 落点 4g：其余 CPU 读回/接管边界（完整函数体替换） | 3250B
+q_15_3_DSV_Acquire_Bind_闭环与_FlushPending_.cpp <- inline reply_01_01r.md | 3. DSV Acquire/Bind 闭环与 `FlushPending` 粘性回退隔离（完整函数体替换） | 14847B
+q_16_3_DSV_Acquire_Bind_闭环与_FlushPending_.cpp <- inline reply_01_01r.md | 3. DSV Acquire/Bind 闭环与 `FlushPending` 粘性回退隔离（完整函数体替换） | 825B
+q_17_3_DSV_Acquire_Bind_闭环与_FlushPending_.cpp <- inline reply_01_01r.md | 3. DSV Acquire/Bind 闭环与 `FlushPending` 粘性回退隔离（完整函数体替换） | 798B
+q_18_补丁_4A_ps2xRuntime_src_lib_gs_dx11_sh.hlsl <- inline reply_01_01r.md | 补丁 4A：`ps2xRuntime/src/lib/gs/dx11/shaders/gs_uav_common.hlsl` | 1884B
+q_19_补丁_4B_ps2xRuntime_src_lib_gs_dx11_sh.hlsl <- inline reply_01_01r.md | 补丁 4B：`ps2xRuntime/src/lib/gs/dx11/shaders/gs_uav_ps.hlsl` | 931B
+q_20_补丁_4B_ps2xRuntime_src_lib_gs_dx11_sh.hlsl <- inline reply_01_01r.md | 补丁 4B：`ps2xRuntime/src/lib/gs/dx11/shaders/gs_uav_ps.hlsl` | 2959B
+C:\Users\nb\Desktop\ps2recomp\dx11_work\02_agx\round10\code_q1\ps2xRuntime\tests\gs_dx11_q5_compare_test.cpp <- FILE reply_01_01r.md (20075B)
+q_21_CMake_目标_ps2xRuntime_CMakeLists_txt.cmake <- inline reply_01_01r.md | CMake 目标（`ps2xRuntime/CMakeLists.txt`） | 429B
+q_22_编译与运行命令_Windows_PowerShell.txt <- inline reply_01_01r.md | 编译与运行命令（Windows PowerShell） | 476B

@@ -1,0 +1,1 @@
+bool usePresentHelper = false; // PS2X_DX11_PRESENT_HELPER=1：启用 D9 present helper 一期封装/自检（默认 0）

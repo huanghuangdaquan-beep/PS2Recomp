@@ -1,0 +1,1 @@
+N=04 ok=True cfg=True model=True bad=False conv=c_809d68a6c6a38b06 req=r_9d4bfa4db4a28a94 resp=rc_8bd74ff9dbee8973 tele=True closed=True trunc=False bytes=19953

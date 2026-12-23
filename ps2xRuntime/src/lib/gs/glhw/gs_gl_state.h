@@ -285,7 +285,8 @@ private:
     bool colorMaskValid_ = false;
     uint8_t colorMaskBits_ = 0x0Fu;
 
-    bool blendValid_ = false;
+    bool blendEnableValid_ = false; // 仅守卫 GL_BLEND 开关状态
+    bool blendParamsValid_ = false; // 独立守卫 BlendEquation / BlendFunc / BlendColor 参数
     bool blendEnabled_ = false;
     GSGlEnum eqRgb_ = 0u;
     GSGlEnum eqAlpha_ = 0u;
@@ -293,7 +294,7 @@ private:
     GSGlEnum dstRgb_ = 0u;
     GSGlEnum srcAlpha_ = 0u;
     GSGlEnum dstAlpha_ = 0u;
-    float constAlpha_ = 1.0f;
+    float constAlpha_ = -1.0f;       // 哨兵初值，杜绝与 FIX=0x80(1.0f) 误判命中
 
     bool depthDisabledKnown_ = false;
 };
@@ -301,10 +302,12 @@ private:
 GSGlDecodedTest DecodeGsTestReg(uint64_t test) noexcept;
 GSGlDecodedAlpha DecodeGsAlphaReg(uint64_t alpha) noexcept;
 GSGlDecodedClamp DecodeGsClampReg(uint64_t clamp) noexcept;
-GSGlBlendMapping MapGsAlphaBlend(bool abe, const GSGlDecodedAlpha &alpha) noexcept;
+GSGlBlendMapping MapGsAlphaBlend(bool abe, const GSGlDecodedAlpha &alpha,
+                                 bool useDualSource = false) noexcept;
 
 GSGlEvalResult EvaluateGlBatch(const GSPrimitiveBatch &batch,
                                const GSGlConfig &config,
                                uint8_t activeClutSlot,
                                uint64_t clutEpoch,
-                               uint64_t texCacheEpoch) noexcept;
+                               uint64_t texCacheEpoch,
+                               bool dualSourceActive = false) noexcept;

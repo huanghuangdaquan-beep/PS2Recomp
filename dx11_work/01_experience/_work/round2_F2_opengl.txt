@@ -1,0 +1,1069 @@
+参考MD与项目差异审查.md:89: - s1 = tri；s2 = fbpsm==0；s3 = zpsm∈{48,49}；s4 = !z32hi；s5 = !texFbOvl/!texZOvl；s6 = !texCfgBad；s7 = `surveyAtstRule`（ATE=0 或 ATST=ALWAYS 或 AFAIL=KEEP）；s8 = `abe==0`；s9 = `surveySafety`（禁 DATE/PABE/FBA/DTHE/FBMSK/scissorBad/texCfgBad；FGE/COLCLAMP 已在 G1.5 放开）。
+工程总结-性能优化与日版移植-2026-10-29.md:50: 参考机的硬件事实：i3-4170（Haswell，2C/4T，3.7 GHz），Intel HD 4400（OpenGL 3.3），机械硬盘。这带来几个硬约束：
+工程总结-性能优化与日版移植-2026-10-29.md:52: - **OpenGL 3.3 上限**：GS 硬件后端的完整管线需要 OpenGL 4.6 core context，参考机拿不到，运行时自动降级为 **RAM frames** 模式（GS 把帧写入内存帧缓冲，raylib 以纹理上传呈现）。这是日志里 `[gs-hw] GL unavailable: OpenGL 4.6 core context unavailable` 与 `[gs-present] host mode: RAM frames` 两行的含义。RAM 模式意味着呈现路径的每帧成本更高，优化的每一毫秒都更值钱。
+工程总结-性能优化与日版移植-2026-10-29.md:649: `ps2EntryRunner.exe data\gow1\discs\jpn\SCAJ_973.99`（argv boot 路径模式，工作目录 = exe 旁）：raylib 5.5 初始化成功（GLFW/OpenGL 3.3）、音频（WASAPI 48 kHz）就绪、GS 呈现自动降级 RAM frames（Intel HD 4400 无 GL 4.6）、override 注册 `[gow-override] sceSifInitRpc=1 iWakeupThread=1 sceCdReadDvdDualInfo=1 snd989=1 modbuf=1`、EE 开始执行 guest 代码。运行时行为与卡点分析见第 9 章。
+工程总结-性能优化与日版移植-2026-10-29.md:702: 2. **呈现降级**：`[gs-present] WGL sharing failed; using RAM frames`、`[gs-hw] GL unavailable: OpenGL 4.6 core context unavailable`——Intel HD 4400 的 GL 3.3 上限触发 RAM frames 模式（设计内降级，USA 版同样）。
+工程总结-性能优化与日版移植-2026-10-29.md:763: [gs-present] WGL sharing failed (3221692565); using RAM presentation
+工程总结-性能优化与日版移植-2026-10-29.md:764: → GS 后端尝试与 raylib 共享 GL 上下文失败（错误码 0xC0070075 = wglShareLists 拒绝），降级 RAM 呈现。
+工程总结-性能优化与日版移植-2026-10-29.md:766: [gs-hw] GL unavailable: OpenGL 4.6 core context unavailable
+任务书-1帧根因取证.md:126: - 严禁把 `docs/OPENGL-LOWSPEC-RENDERER-DESIGN` 或《技术详解》里的旧结论当成本机事实；引用必须标注“文档声称，当前代码核对结果：一致/不一致/已过时”。
+任务书-老CPU性能优化.md:63: 3. `gow-native-pc\docs\OPENGL-LOWSPEC-RENDERER-DESIGN-2026-11-05.zh-CN.md` 的第 5.3、5.5、5.7、5.8、5.9、7.3–7.6、9、10.1、11、16 章；
+新版参考MD(v2)审查报告.md:295: if (in.texFbOverlap || in.texZOverlap || in.texCfgBad || in.scissorBad)
+新版参考MD(v2)审查报告.md:298: （对应 `GsPrimSubmitInput` 需补 `framePsm/zbufPsm/texFbOverlap/texZOverlap/texCfgBad/scissorBad` 字段。）
+修复说明.md:81: - **依据**：项目 `surveySafety`（`ps2_dx11_gs_backend.cpp` L568-572）拒绝 `date/pabe/fba/dthe/fbmsk/scissorBad/texCfgBad`；M1 `hwEvaluate`（L637-657）拒绝 pabe/fba/ate/fge/dthe/colclamp/fbmsk/texPsm；`surveyW2`（L595-602）另检查 `texFbOvl/texZOvl/texCfgBad` 与帧缓冲 PSM（`fbpsm==0`、`zpsm∈{48,49}`）。
+修复说明.md:160: - **问题描述**：结构仅含 abe/tme/alpha/test/colclamp/zbuf/frame/tex0/tex1/bbox；FIX-8 所需 pabe/fba/fge/dthe/framePsm/clutSlot/clutVersion/texW/texH/texFbOverlap/texZOverlap/scissorBad 均无来源字段。
+亚洲版适配与构建技术文档.md:36: | Vulkan SDK | **源码自建最小版** `C:\Tools\vulkan-sdk` | 官方安装器无管理员权限必回滚；自建 = Headers 1.4.370 + Loader（vulkan-1.dll/lib）+ glslc（MSYS2 shaderc）。失败路径：中科大 MSYS2 镜像 403、repo.msys2.org 重定向死循环 |
+亚洲版适配与构建技术文档.md:283: | `C:\Tools\vulkan-sdk\` | 自建最小 Vulkan SDK（headers + loader + glslc）|
+战神原生PC移植-技术详解.md:20: - [8. GS 渲染器：把固定管线翻译成 OpenGL](#8-gs-渲染器把固定管线翻译成-opengl)
+战神原生PC移植-技术详解.md:42: 1. **它是一套"静态重编译 + 原生运行时"，不是高精度模拟器。** PS2Recomp 把 EE（游戏主 CPU）的 MIPS R5900 指令流翻译成 C++ 函数（约 **6,400 个**【文档】），VU1（向量协处理器）的微码被录下来后编译成原生代码，GS（图形合成器）被一个 OpenGL 后端"扮演"，IOP（I/O 协处理器）的 IRX 模块同样被提前编译。没有解释器逐条取指的开销，也就没有"帧内 JIT 编译"的抖动 —— 代价是**做不了即时存档**（详见 §9.6）。
+战神原生PC移植-技术详解.md:114: - 启动器运行时：`launcher/bin/`，含 `gow-launcher.exe`、`gow-session.exe`、Qt6 的 Core/Gui/Qml/Quick/Network/OpenGL 等 DLL、`libc++.dll`、`libunwind.dll`、`D3Dcompiler_47.dll`；
+战神原生PC移植-技术详解.md:176: | `OPENGL-LOWSPEC-RENDERER-DESIGN-2026-11-05.zh-CN.md` | 196,503 | 老显卡上的 OpenGL 渲染器设计（16 章 + 附录） |
+战神原生PC移植-技术详解.md:217: | GS（Graphics Synthesizer） | OpenGL 4.3+ 后端（GPU render target，内部分辨率 1×–8×）；无 GL 时软件光栅兜底 | `gs_hw_backend.cpp`、`gs_sw_backend.*` | 【文档】design doc §1.1 |
+战神原生PC移植-技术详解.md:495: - `72-gs-batch-prelude`：Viewport / Scissor / Cull 的重复设置加缓存，`pre_fbo` **141–194 → 47–94 ms/5s**，`one_ms/batch` **83.5–92.8 → 69.4–71.8 µs**【文档】。
+战神原生PC移植-技术详解.md:675: ## 8 GS 渲染器：把固定管线翻译成 OpenGL
+战神原生PC移植-技术详解.md:683: | `GSHwBackend` | `PS2X_GS_RENDERER=hw`（默认） | OpenGL 4.3 core：GS 固定管线 → 纹理采样 + 片元着色器 + 混合状态 | 唯一可日常游玩的后端 |
+战神原生PC移植-技术详解.md:706: ### 8.3 GS 数据流：从 `vertexKick` 到 `glDrawArrays`
+战神原生PC移植-技术详解.md:733: ├─ 顶点写入环（patch 59），glBindVertexBuffer + glDrawArrays
+战神原生PC移植-技术详解.md:767: g.BindVertexArray(vao);
+战神原生PC移植-技术详解.md:768: g.BindBuffer(kArrayBuffer, vbo);
+战神原生PC移植-技术详解.md:786: - `67-gs-ring-overflow-guard`：比整环还大的 chunk 返回 `kRingOverflow` 而不是回绕越界（旧代码会重置 offset 后拷贝越过映射末尾，堆损坏；实测最大批次 84 KB，从未触发）。绘制路径溢出到自己的 `spillVbo`，shuffle 路径到 `shuffleVbo`。0.5× 亚洲盘 30 s：`ringWraps=15 oversized=0`。
+战神原生PC移植-技术详解.md:804: `72-gs-batch-prelude` 处理的是"每批次都在重复设置的 GL 状态"：Viewport、Enable+Disable(SCISSOR_TEST)、Scissor、Disable(CULL_FACE)。三个 helper 缓存参数并跳过重复调用（`GOW_GS_STATE_CACHE=0` 恢复无条件调用）；`Disable(CULL_FACE)` 直接删掉（后端从不 enable 它），`draw()` 不再关 scissor（需要关的非绘制路径自己会关）。实测 `pre_fbo` **141–194 → 47–94 ms/5s**，`one_ms/batch` **83.5–92.8 → 69.4–71.8 µs**，0 个 GL error，标题与 legal 画面与上一版逐像素一致【文档】。
+战神原生PC移植-技术详解.md:868: patch 47 就是这条思路的最小实现：**GS 的 GL 上下文从 4.6 往下降到 4.3 逐个尝试**（shader 是 GLSL 430），`glTextureBarrierNV` 兜底，`glBufferStorage` 可选。收益是"4.3–4.5 的老 GPU（例如 Intel HD 4000–4600）保住 GPU 渲染器，而不是掉到软件后端"【文档】。
+战神原生PC移植-技术详解.md:883: handoff §3.6 把每批次工作列成九步：目标解析 → 绑 FBO/视口/scissor/关剔除 → 深度状态 → 混合状态 → `glUseProgram` + 约 35 个 uniform → 纹理选择与 4 个 `TexParameteri` → ATE/ATST/AREF（含 `afail` 第二遍绘制）→ 顶点写环 + `glDrawArrays` → 结束时关 scissor。
+战神原生PC移植-技术详解.md:888: - 每批次：**tex 42–47%**（其中 `tex_resolve` 430–472 ms，约 850 次解码）、**pre_fbo 134–444 ms**、**draw 19–22%**。
+战神原生PC移植-技术详解.md:890: 于是 patch 72 的 `pre_fbo` 优化（141–194 → 47–94 ms）就落在这个最大的可控项上。而 `tex` 的 42–47% 说明：**纹理路径才是 GS 后端的真正成本中心**，而不是 draw call 本身 —— 这也解释了为什么 patch 61（shuffle 纹理复用）与 `zzz-004`（128 MiB 解码纹理预算 + LRU）值得做。
+战神原生PC移植-技术详解.md:894: `tryShuffle` / `flushShuffle` 处理 16 位目标之间的通道拷贝与 CT16 目标重排，有自己的 shader + VAO + FBO，把一批 shuffle 精灵一次性绘制。重过场里 `shuffles` 最高 **2.2 万/5s**，是 GS 侧最大开销来源之一【文档】。
+战神原生PC移植-技术详解.md:1017: | `Qt6Core/Gui/Qml/Quick/Network/OpenGL/...dll` | Qt6 运行时（LGPL-3.0 动态链接） |
+战神原生PC移植-技术详解.md:1567: | 渲染器为什么这么设计、双墙模型、被证伪清单 | `docs/OPENGL-LOWSPEC-RENDERER-DESIGN-2026-11-05.zh-CN.md` | 196 KB |
+architecture.md:22: | GS | OpenGL renderer with GPU render targets, internal resolution 1×-8× |
+ARQUITECTURA.md:16: IOP/audio/memory card, DMA/VIF/GIF/VU y renderizado GS. Los backends CPU/OpenGL, el muestreo,
+ARQUITECTURA.md:37: La selección CPU / CPU con hilo / OpenGL, la procedencia GPL-3.0 del fork SotC y sus límites
+ARQUITECTURA.md:94: comienzo después de TEXFLUSH, sin el juego ni contexto OpenGL. Los archivos sintéticos quedan
+ARQUITECTURA.md:99: y límite previo de controles sincronizados. No requieren contexto OpenGL.
+audio-standalone-mods-2026-10-26.md:34: disc is reported in the standalone log. The game process remains the actual OpenGL renderer, not a wrapper process.
+audio-standalone-mods-2026-10-26.md:71: | ReShade | OpenGL is supported by the upstream project; this build/injector combination is not yet tested | Target the 64-bit runner and OpenGL; start with color-only effects. Depth-based effects need testing against GS render targets |
+audio-standalone-mods-2026-10-26.md:72: | NVIDIA Smooth Motion | No supported native OpenGL path established | NVIDIA documents compatible DX11/DX12/Vulkan applications; investigate a renderer/presentation backend before promising support |
+audio-standalone-mods-2026-10-26.md:112: ## Local validation (RX 580, 2x OpenGL, clang Release)
+black-screen-battle-plan-2026-10-30.md:114: - 顶点环：`kVboRingBytes = 4 MB`（:649），`if (vboOffset + drawBytes > kVboRingBytes) vboOffset = 0;`（**:2664-2665**）
+black-screen-battle-plan-2026-10-30.md:161: - **顶点环**：按「块」管理（`kVboRingBytes` 切成 N 块，建议 8 块 × 512 KB）。
+black-screen-battle-plan-2026-10-30.md:176: `gs_hw_backend.cpp:3281-3350`：现在先把 `presentFbo` 清成不透明黑（:3286-3287），
+black-screen-battle-plan-2026-10-30.md:238: - 不在没量基线前调 `kUniformSlots` / `kVboRingBytes`——放大环只是把崩溃点推后，不是修复。
+black-screen-battle-plan-2026-10-30.md:503: ```glsl
+black-screen-battle-plan-2026-10-30.md:707: g.BindVertexArray(vao);
+black-screen-battle-plan-2026-10-30.md:708: g.BindBuffer(kArrayBuffer, vbo);
+black-screen-battle-plan-2026-10-30.md:721: > 加缓存时没有把这条会换 program 的旁路纳入。其余状态（blend/depth/viewport/color mask/scissor/FBO）
+black-screen-battle-plan-2026-10-30.md:722: > 在 `drawOne()` 里都是无条件重设的；`boundVao/boundArrayBuffer/boundDrawFbo/boundViewport` 等缓存
+black-screen-battle-plan-2026-10-30.md:727: `drawShuffle()` 末尾、恢复 VAO/VBO 之后：
+black-screen-battle-plan-2026-10-30.md:771: - 原代码（`vboOffset = 0` 后直接 memcpy）**无任何栅栏**：GPU 还在读上一圈的顶点，CPU 已经覆盖
+black-screen-battle-plan-2026-10-30.md:829: `presentFrame()` 恢复 VAO 之后加一行（与 §10.4 同法）：
+COMPARACION_PCSX2.md:112: Con el arreglo de `sin` y las mejoras de rendimiento, la intro termina sola: a los ~480 s (OpenGL,
+COMPARACION_PCSX2.md:139: Con la compilación completa, OpenGL y `GOW_SKIP_FMV=1` (sin `GOW_FAST_BOOT`), las capturas de 240,
+CONTROLES.md:305: ### Control experimental del feedback OpenGL
+CONTROLES.md:310: la inestabilidad de OpenGL; la caché GS de 8 KiB y los lotes compatibles todavía
+cutscene-audio-2026-10-26.md:16: - Same installed runner: `C:/gow-build-c634ceb1-clang/ps2xRuntime/ps2EntryRunner.exe`, same copied card, OpenGL,
+detail.md:38: | GS / VU | GS: native OpenGL render-target renderer, 2x internal, 16:9; display registers native | 3 | ✅ ok |
+detalle.en.md:40: | GS / VU | GS: primitives and framebuffer | 3 | 🔧 Partial | CPU/OpenGL retained; ship, Kratos, enemies and HUD visible. Color/Z ordering and width/wrap aliases validated. Unstable feedback narrowed to 33 submissions; optional snapshot stable over 64 passes, still different from CPU. Read-only depth optimization withheld; per-variant GPU profiling and query boundary verified; coverage remains incomplete |
+detalle.en.md:42: | GS / VU | GS: textures, CLUT and fonts | 2 | 🔧 Partial | HUD visible; CPU/OpenGL bilinear and nearest STQ verified, including signed 16.16 boundaries, against procedural PCSX2 software patterns; GPU feedback stable in an experimental mode; regional texture batches optimized and verified across all 13 PSMs; real GS cache and full font/CLUT coverage remain unverified |
+detalle.es.md:40: | GS / VU | GS: primitivas y framebuffer | 3 | 🔧 Parcial | CPU/OpenGL conservados; barco, Kratos, enemigos y HUD visibles. Orden color/Z y alias por ancho/vuelta validados. Feedback inestable acotado a 33 envíos; snapshot opcional estable en 64 pasadas, aún distinto de CPU. Z de solo lectura retenido; profiler GPU por variante y frontera de consultas verificado; falta cobertura completa |
+detalle.es.md:42: | GS / VU | GS: texturas, CLUT y fuentes | 2 | 🔧 Parcial | HUD visible; bilineal y nearest STQ CPU/OpenGL verificados, incluidos límites 16.16 con signo, con patrones procedurales de PCSX2 software; feedback GPU estable en modo experimental; lotes de texturas regionales optimizados y verificados en los 13 PSM; quedan pendientes la caché GS real y la cobertura de fuentes/CLUT |
+detalle.pt-BR.md:40: | GS / VU | GS: primitivas e framebuffer | 3 | 🔧 Parcial | CPU/OpenGL mantidos; barco, Kratos, inimigos e HUD visíveis. Ordem cor/Z e aliases por largura/volta validados. Feedback instável limitado a 33 envios; snapshot opcional estável em 64 passagens, ainda diferente da CPU. Z de somente leitura retido; profiler GPU por variante e limite de consultas verificado; falta cobertura completa |
+detalle.pt-BR.md:42: | GS / VU | GS: texturas, CLUT e fontes | 2 | 🔧 Parcial | HUD visível; bilinear e nearest STQ CPU/OpenGL verificados, incluindo limites 16.16 com sinal, com padrões procedurais de PCSX2 software; feedback GPU estável em modo experimental; lotes de texturas regionais otimizados e verificados nos 13 PSMs; cache GS real e cobertura de fontes/CLUT ainda não verificadas |
+DX11渲染后端技术文档.md:31: ├─ primsBuf  ：单图元 80×u32 块（与 GLSL 版字段布局逐字段一致）
+DX11渲染后端技术文档.md:52: GLSL 版依赖 `GL_ARB_fragment_shader_interlock`（`pixel_interlock_ordered`）保证像素 RMW 顺序（批量图元一次 draw 时不同图元会命中同一像素）。DX11 没有任何对应机制。解法：
+DX11渲染后端技术文档.md:55: - 16-bit PSM 继续用 GLSL 原有的 **原子半字 RMW**（`InterlockedAnd/Or`，两像素共享一个 u32 时安全）；
+DX11渲染后端技术文档.md:62: GLSL 的 Z 重心插值用 double（`packDouble2x32` 解码 64-bit Z 值）。Haswell 无 shader double 硬件（fxc 的 double 会生成真 double 指令，FL11.0 无 DoublePrecisionFloatShaderOps 会拒绝创建 shader）。移植为 **double-single（双 float）算法**：
+DX11渲染后端技术文档.md:66: - `zd = z0 + (z1−z0)·w1 + (z2−z0)·w2`，`zv = uint(float(zd + 0.5))`（与 GLSL 的 `uint(zr)` 语义一致）。
+DX11渲染后端技术文档.md:72: | GLSL | HLSL | 备注 |
+ee_sight_ps2_recomp_architecture.md:122: │   │   ├── app_shell.hpp/.cpp           # SDL3 + OpenGL3/Vulkan 主循环与布局持久化
+ESTADO.md:9: - `ps2EntryRunner.exe` arranca, inicializa raylib 5.5 / OpenGL 3.3 y abre la ventana (640×448).
+ESTADO.md:33: Tras integrar los arreglos de Claude, el control OpenGL de 330 segundos carga una copia de su tarjeta
+ESTADO.md:523: `GSThreadedBackend`, rasterizado OpenGL y pruebas de referencia/replay. Esto permite estudiar una
+ESTADO.md:541: Se incorpora `patches/ps2recomp-gs-opengl.patch` como parche independiente después del perfil.
+ESTADO.md:542: Adapta `GSGpuBackend`, `GSThreadedBackend`, shaders, contexto WGL y tablas de direccionamiento
+ESTADO.md:555: GPU real. En una AMD Radeon RX 5700 XT se verifica OpenGL 4.6 con compute forzado y con
+ESTADO.md:580: **2,39**, OpenGL con hilo **3,26**. Presentaciones del host: **56,33 / 55,68 / 59,12 Hz**.
+ESTADO.md:581: La mejora de OpenGL es aproximadamente **36 %** en esta muestra corta; no se mide variabilidad
+ESTADO.md:584: escena completa. Las tardías del CPU cambian; las de OpenGL de `56–130 s` son idénticas.
+ESTADO.md:602: `ps2recomp-gs-opengl.patch`), los arreglos del EE del fork de SotC (TaylorNAlbarnaz/PS2Recomp, rama
+ESTADO.md:633: ### Presentación OpenGL y campos entrelazados (2026-10-05)
+ESTADO.md:635: Se añade `ps2recomp-gs-presentation.patch` después del backend OpenGL, sin modificar el
+ESTADO.md:645: Un diagnóstico temporal comparó el compositor CPU con OpenGL sobre **la misma VRAM obtenida
+ESTADO.md:664: En una ejecución separada de 155 s, OpenGL se inicializa en la RX 5700 XT sin fallback y
+ESTADO.md:677: inicializa OpenGL sin fallback y alcanza el estado 11. Guarda tres capturas tardías
+ESTADO.md:695: estado 11 con OpenGL. Las sondas locales conservan los primeros ocho streams VIF1,
+ESTADO.md:758: Una ejecución de 175 s con `GOW_SKIP_FMV=1`, `GOW_FAST_BOOT=1`, OpenGL y sondas temporales
+ESTADO.md:796: La suite con OpenGL real pasa **489/489**. Los **19 parches** aplican y sus **67 fuentes**
+ESTADO.md:804: inicializa OpenGL en la RX 5700 XT sin fallback y llega al estado 11 con `pending=0`,
+ESTADO.md:823: Una ejecución de **175 s** con OpenGL, `GOW_SKIP_FMV=1`, `GOW_FAST_BOOT=1` y mando
+ESTADO.md:853: procesarlos en la siguiente tanda. No cambia los backends CPU/OpenGL ni la semántica EE/IOP.
+ESTADO.md:857: con las dos pruebas OpenGL reales pasa **491/491**. Los **20 parches** aplican en orden
+ESTADO.md:864: ella, la suite vuelve a pasar **491/491**, incluidas las dos pruebas OpenGL, y una nueva
+ESTADO.md:867: Una partida de **175 s** con OpenGL, `GOW_SKIP_FMV=1`, `GOW_FAST_BOOT=1`,
+ESTADO.md:893: y OpenGL. El atajo de subida IMAGE omitía a su vez PRE del setup PACKED y el reinicio de
+ESTADO.md:905: demuestra por sí solo que causara la escena ausente. La suite con OpenGL real pasa
+ESTADO.md:912: La partida de **175 s** con las mismas opciones OpenGL/SKIP_FMV/FAST_BOOT y sondas de
+ESTADO.md:945: Una partida de **175 s** con OpenGL, SKIP_FMV, FAST_BOOT y las sondas de contexto/animación
+ESTADO.md:1025: mostrando agua sin Kratos ni el escenario completo, con OpenGL de hardware y estado 11.
+ESTADO.md:1045: rechazada. La suite nativa pasa **515/515**, incluidas dos pruebas con OpenGL real.
+ESTADO.md:1053: OpenGL real. Una partida de **175 s** con SKIP_FMV, FAST_BOOT y las sondas de modelos
+ESTADO.md:1062: en el EE. Durante la validación se reproduce otro problema separado en CPU y OpenGL:
+ESTADO.md:1075: reiniciar o empezar otra transferencia; exportar/importar el estado OpenGL lo conserva.
+ESTADO.md:1078: La suite reproduce **tres fallos** antes del cambio: cargas CPU, cargas OpenGL y
+ESTADO.md:1080: cuatro con OpenGL real. Se comparan VRAM completa y contador de pixels en todos los
+ESTADO.md:1085: se repiten las **519/519 pruebas** con OpenGL real y la auditoría exacta de fuentes.
+ESTADO.md:1098: `ps2recomp-gs-triangle-sampling.patch` comparte con OpenGL las reglas de triángulos
+ESTADO.md:1102: fallos; OpenGL compute/hardware ya las pasaban. Ahora pasan **523/523 pruebas**,
+ESTADO.md:1103: incluidas cinco con OpenGL real. Se ajustan tres fixtures antiguos por las razones
+ESTADO.md:1104: documentadas en [`RENDERIZADO.md`](RENDERIZADO.md#triangulos-cpu-como-referencia-para-opengl).
+ESTADO.md:1108: rutas OpenGL, pasa de **12 diferencias** a **cero**. Esto mejora la referencia CPU para
+ESTADO.md:1111: se repiten las **523/523 pruebas** con OpenGL real. La auditoría reproduce **27 parches
+ESTADO.md:1130: con OpenGL los ejes firmados del fork SotC. El CPU deja de dibujar áreas vacías y
+ESTADO.md:1134: la suite pasa **528/528**, incluidas seis pruebas con OpenGL real.
+ESTADO.md:1140: [`RENDERIZADO.md`](RENDERIZADO.md#sprites-cpu-como-referencia-para-opengl).
+ESTADO.md:1142: se repiten las **528/528 pruebas** con OpenGL real. La auditoría reproduce **28 parches
+ESTADO.md:1147: con Y/Z idénticas y argumentos finitos. El mismo bloqueo se observa con CPU y OpenGL;
+ESTADO.md:1153: entre vértices en CPU y OpenGL compute/hardware. La suma redondeada de los pesos
+ESTADO.md:1156: color y 8 de niebla en CPU, y 151/110 en cada ruta OpenGL. Para F se usa como
+ESTADO.md:1159: Dos pruebas CPU y una con OpenGL real reproducen el fallo antes del cambio; después
+ESTADO.md:1160: pasan **531/531 pruebas**, incluidas siete con OpenGL. Se comparan los centros
+ESTADO.md:1163: La sonda independiente pasa **6/6 casos**: CPU, OpenGL compute y hardware, con color
+ESTADO.md:1165: iguales entre CPU y ambas rutas OpenGL. La compilación completa regeneró las 6418
+ESTADO.md:1168: El control de 175 s usa OpenGL real, sin fallback CPU. Las capturas de **90,21 y
+ESTADO.md:1217: rutas OpenGL. La regresión incluye Q=1,5: requiere también refinar el recíproco GPU,
+ESTADO.md:1220: ocho pruebas con OpenGL real. Las restas de UV son firmadas y se conserva la
+ESTADO.md:1224: con Q=1,5, nearest/lineal, ambos sentidos y CPU/OpenGL compute/hardware. Conserva
+ESTADO.md:1306: OpenGL en Windows; la configuración y los 14 scripts PowerShell pasan sus controles.
+ESTADO.md:1308: El control OpenGL de 175 s alcanza el estado 11. En sus primeras 64 llamadas a Clip
+ESTADO.md:1322: estado 4 y muestra textura naranja y triángulos grandes. Se inicializa OpenGL real
+ESTADO.md:1338: El perfil OpenGL de 240 s, sin capturas ni diagnósticos opcionales y sin otras pruebas
+ESTADO.md:1343: VU1 emitidos por defecto; GS no mide aquí la ejecución del worker OpenGL. No son
+ESTADO.md:1363: con el arreglo pasan **540/540** sin activar las ocho pruebas OpenGL.
+ESTADO.md:1367: la suite nativa pasa **548/548**, incluidas las ocho pruebas OpenGL. Los cuatro fallos
+ESTADO.md:1370: El control OpenGL de 300 s llega a estado 11 y registra **cero instrucciones VU1
+ESTADO.md:1386: control para localizar las deformaciones frente a OpenGL.
+ESTADO.md:1421: pruebas OpenGL. La sonda de caché usa TBP0 en bloques de 256 B y comprueba un texel
+ESTADO.md:1433: La captura sintética coincide también con OpenGL real: cero bytes distintos tanto con
+ESTADO.md:1441: esa entrada en CPU y OpenGL y puede localizar la primera divergencia. Tiene
+ESTADO.md:1454: OpenGL real en la RX 5700 XT diverge por primera vez en el **registro 577, dibujo
+ESTADO.md:1480: dibujos** llegan con ese modo, incluido el primero que difiere de OpenGL. Una sonda
+ESTADO.md:1487: cuatro bytes entre más cercano y hacia cero; OpenGL compute difiere en un byte
+ESTADO.md:1500: MXCSR. Antes del arreglo fallan ambas (**543/545** sin OpenGL); después pasan
+ESTADO.md:1501: **553/553**, incluidas las ocho pruebas OpenGL. La auditoría verifica **36 parches
+ESTADO.md:1544: ### Precisión de pesos OpenGL y profundidad PACKED Z32 (2026-10-06)
+ESTADO.md:1552: La regresión compara VRAM completa CPU/OpenGL para dos áreas grandes, dos XYOFFSET,
+ESTADO.md:1566: sin las pruebas OpenGL); después pasan **556/556**, incluidas las nueve OpenGL.
+ESTADO.md:1580: hardware. El control OpenGL del juego usa el ejecutable completo de estos cambios.
+ESTADO.md:1582: El control OpenGL de 330 s alcanza estado 11 con `pending=0` y `levelReady=1`,
+ESTADO.md:1593: puede destruir el backend OpenGL al sustituirlo por CPU, por lo que las herramientas
+ESTADO.md:1613: de feedback/caché CPU frente a OpenGL. La referencia PCSX2 distingue explícitamente
+ESTADO.md:1619: difiere igual de su control con fuente disjunta, mientras OpenGL coincide con
+ESTADO.md:1660: pasan **565/565 pruebas**, incluidas las nueve OpenGL y las nuevas regresiones de
+ESTADO.md:1665: El control conjunto OpenGL de 225 s carga una partida de «Docks of Athens» desde
+ESTADO.md:1677: verificó y qué falta. GS queda parcial por las diferencias CPU/OpenGL todavía
+ESTADO.md:1734: solo GS CPU/GLSL y añade tres regresiones con una huella RGBA externa de 256
+ESTADO.md:1736: arreglo y después pasan **568/568**, incluidas diez OpenGL reales. El control
+ESTADO.md:1757: El control OpenGL final de 330 s carga «Docks of Athens» desde una copia privada
+ESTADO.md:1771: con signo, tanto en CPU como en GLSL. Dos matrices de 16×16 procedurales comparan
+ESTADO.md:1776: Q=1/2 y los cuatro modos SSE. Se confirman también las rutas OpenGL por contadores.
+ESTADO.md:1780: once controles OpenGL reales. El helper compila siete herramientas: conserva
+ESTADO.md:1789: El control final OpenGL de 330 s con este ejecutable carga de nuevo la copia
+ESTADO.md:1814: backend OpenGL y el epoch anterior a la copia. Es opcional, desactivado por
+ESTADO.md:1821: 573/573 con trece controles OpenGL reales. Ambas rutas reproducen la huella externa
+ESTADO.md:1862: en CPU y GLSL. Las tres regresiones nuevas fallan antes (573/576) y pasan
+ESTADO.md:1863: después (576/576, catorce controles OpenGL reales). Usan la huella RGBA externa,
+ESTADO.md:1885: El control final de 510 s usa OpenGL, omite FMV y mantiene desactivado el snapshot
+ESTADO.md:1916: y la suite final pasa 580/580, con dieciocho controles OpenGL. Las siete
+ESTADO.md:1921: El control posterior dura 510 s en OpenGL, con FMV omitido y snapshot
+ESTADO.md:1948: La CI compila **y ejecuta** el control CPU sin el juego ni OpenGL.
+ESTADO.md:1979: ### Controles intermedios de variación OpenGL (7 de octubre)
+ESTADO.md:2006: bytes del End de ese sprite y tampoco iguala OpenGL: no se incorporó al
+ESTADO.md:2010: ### Dependencia de color y profundidad en lotes OpenGL (7 de octubre)
+ESTADO.md:2034: OpenGL; los controles nuevos cubren CT24/Z24 y CT32/Z32 compartidos, Z de
+ESTADO.md:2068: OpenGL opcionales. Dos cadenas VIF históricas del juego (`vif_pcsx2_inicio2`
+ESTADO.md:2103: los contadores de rasterizado, sin aceptar fallback CPU como OpenGL.
+ESTADO.md:2104: El candidato pasa **587/587** pruebas nativas, incluidas 22 de OpenGL real.
+ESTADO.md:2117: El control del ejecutable GS56 dura 510 s, con OpenGL, FMV omitido, VU1
+ESTADO.md:2172: runtime. Pasa **587/587** pruebas nativas, con **22 controles OpenGL
+ESTADO.md:2185: **22 controles OpenGL reales**, los **60 casos VU1 exactos** (139 pares compilados
+ESTADO.md:2193: 11, sin carga pendiente y con el nivel listo. OpenGL usa hardware y no aparece
+ESTADO.md:2213: El primer control local OpenGL pasa 584/587: tres casos coinciden en píxeles
+ESTADO.md:2215: Una repetición posterior pasa **587/587**, incluidas las **22 pruebas OpenGL**;
+ESTADO.md:2263: nativas**, las **22 OpenGL efectivas**, los **60 casos VU1**, **100.800 casos
+ESTADO.md:2268: Un perfil limpio de 180,55 s, con FINISH síncrono, renderer OpenGL y copia
+ESTADO.md:2293: ### Atribución del profiler OpenGL (8 de octubre)
+ESTADO.md:2306: OpenGL reales fallan con el backend anterior y pasan con el borrador corregido:
+ESTADO.md:2315: nativas**, incluidas **24 OpenGL efectivas**, los 60 casos VU1, 100.800 FMAC
+ESTADO.md:2377: Pasan **589/589 pruebas nativas**, incluidas **24 OpenGL efectivas**, los 60 casos
+ESTADO.md:3123: - El CPU de respaldo sin OpenGL 4.6 no se cuelga (simulado con `MESA_GL_VERSION_OVERRIDE=3.3`), pero va a ~3 fps.
+ESTADO.md:3184: - Los 4 fallos son conocidos: el control de UV/STQ constante, que falla igual en CPU y OpenGL, y la FPU del EE.
+ESTADO.md:3186: - Nuevas: `presentation mailbox delivers each frame once` y `OpenGL sharp image shows every buffer line without
+ESTADO.md:3253: - `gs-bilinear-stq`: el filtro bilinear también convierte STQ a 16.16 antes del medio texel (CPU y GLSL).
+ESTADO.md:3256: - `gs-zte`: con ZTE=0 no hay prueba ni escritura de Z (CPU y GLSL). Aplicado también en el renderizador por hardware
+ESTADO.md:3363: - `OpenGL hardware sprites match the software path at 1x and 3x`.
+ESTADO.md:3364: - `OpenGL hardware channel shuffles match the software path at 1x and 3x`.
+god_hand_rearmed (1).md:16: 2. **图形渲染层（`pcsx2gs.dll` + `resources/shaders/`）**：接管所有 GS 绘图指令，支持 Direct3D 11（SM 5.0）与 Vulkan 后端。GHR 团队在 `tfx.fx` / `tfx.glsl` 中加入了三项关键现代扩展：
+god_hand_rearmed (1).md:241: GHR 在 `resources/shaders/dx11/tfx.fx` 与 `vulkan/tfx.glsl` 的 `cb1` 常量缓冲中内置了防墙体遮挡透视功能：
+gow-native-pc-架构与老电脑流畅优化全解析.md:55: 3. GS 图形合成器用 OpenGL 4.3+ 的 GPU 渲染器重写，而不是软件光栅化。
+gow-native-pc-架构与老电脑流畅优化全解析.md:71: | ★★★☆☆ | **GS 前端/后端批处理化（patch 59/61/66/72/74）** | 每顶点提交 366–427 → 86–118 ns；每批固定开销 pre_fbo 降低一半以上 | 见 `engine/README.md` 59–94 条 |
+gow-native-pc-架构与老电脑流畅优化全解析.md:73: | ★★☆☆☆ | **OpenGL 4.3 兼容上下文（patch 47）** | HD 4000–4600 只有 GL 4.3–4.5，原本会掉到极慢的软件渲染器 | 用 RX 580 限制到 4.3 验证硬件渲染仍工作 |
+gow-native-pc-架构与老电脑流畅优化全解析.md:186: - **`docs/`**：架构说明（`architecture.md`）、测试硬件记录（`tested-hardware.md`，115 KB）、报 bug 指南、存档/翻译/无障碍/光盘导入/Linux 说明、`releases/` 每版发布说明，以及 `research/` 下 60+ 篇“做了什么、怎么测、还剩什么”的研究笔记。三篇中文长文（`GoW-启动器关闭特效方案.zh-CN.md` 345 KB、`GOW-PS2-静态重编译技术专著.zh-CN.md` 236 KB、`OPENGL-LOWSPEC-RENDERER-DESIGN-2026-11-05.zh-CN.md` 192 KB）是 PR 26 贡献者的设计稿，**不被流水线应用**，仅作参考归档。
+gow-native-pc-架构与老电脑流畅优化全解析.md:210: | **GS** | Graphics Synthesizer，PS2 图形合成器（无顶点着色器，靠固定功能管线 + 多 pass 技巧） | 用 OpenGL 4.3+ GPU 渲染器重写（`GSHwBackend` 等） |
+gow-native-pc-架构与老电脑流畅优化全解析.md:231: | **GS stage / GS worker** | 两个线程：stage 把 GS 命令包排进无锁环；worker 消费环并调 OpenGL | patch 40/44/59/66/77 |
+gow-native-pc-架构与老电脑流畅优化全解析.md:299: │  · 文件/光盘/记忆卡/手柄/声音   │   │  · 翻译状态 → OpenGL 调用    │
+gow-native-pc-架构与老电脑流畅优化全解析.md:305: │  · 批量混音，按 60 Hz 队列节流   │   │  · 取最新完成帧、交换缓冲、显示│
+gow-native-pc-架构与老电脑流畅优化全解析.md:330: - 单核性能决定 EE/VU1 线程的上限；核显性能决定 GS worker 的上限；内存带宽/容量决定纹理解码与 PGO 编译能否扛住；显卡驱动决定 OpenGL 4.3 上下文与各种扩展是否可用。
+gow-native-pc-架构与老电脑流畅优化全解析.md:418: - `vid::Flip` 是游戏自己“一帧结束/交换显示缓冲”的函数入口。运行时在每次执行到该 PC 时记一次“guest 帧”（`GOW_PERF_FRAME_PC=0x1837B8`），于是可以区分**客帧率（guest_flip_hz，游戏逻辑刷新）**与**宿主呈现率（host_hz，窗口 SwapBuffers 次数）**——这一点非常重要，因为连按 120 次 SwapBuffers 并不代表游戏逻辑跑了 120 帧。
+gow-native-pc-架构与老电脑流畅优化全解析.md:447: | GS | OpenGL 渲染器，带 GPU 渲染目标，内部解析度 1×–8×（后来扩展到 0.25×–4×） | `GSHwBackend`：把 PS2 固定管线状态映射到 GL 程序/混合/模板；渲染到 FBO 以模拟 PS2 的“渲染到显存”与反馈效果 |
+gow-native-pc-架构与老电脑流畅优化全解析.md:482: ### 7.3 GS：把 PS2 的固定管线翻译成 OpenGL
+gow-native-pc-架构与老电脑流畅优化全解析.md:484: PS2 的 GS 没有可编程 shader：它吃 GIF 包里的“draw state（帧缓冲地址/偏移、Z 缓冲、alpha 混合、测试、纹理寻址/格式/滤波、CLUT、模板…）+ 图元（点/线/三角形/精灵）”，按固定顺序做纹理采样（含 CLUT 调色板查找）、alpha 测试、深度测试、模板测试、混合，然后写回**显存里的帧缓冲**。PS2 游戏会用一大堆“渲染到纹理再反馈读取”的技巧（战神里就有大量通过离屏目标 + 通道混合实现的阴影、泛光、着色效果），所以 GPU 渲染器必须用 **FBO（帧缓冲对象）模拟 PS2 的显存块**，还要用 `NV_texture_barrier`/`ARB_texture_barrier` 处理“同一纹理既读又写”的反馈路径。
+gow-native-pc-架构与老电脑流畅优化全解析.md:488: - **兼容性**：patch 47 从 OpenGL 4.6 逐级尝试到 4.3（shader 是 GLSL 430），`glTextureBarrierNV` 回退，`glBufferStorage` 可选——让只支持 4.3–4.5 的 Intel HD 4000–4600 仍走硬件渲染器，而不是掉到慢得多的软件光栅器（原话：“i3-4170 + HD 4400 上软件渲染约 23 fps”）。patch 52（渲染器失败提示）让“起不来”时窗口直接说明原因，而不是卡在洋红占位色。
+gow-native-pc-架构与老电脑流畅优化全解析.md:515: | GS stage / GS worker | stage：把 GS 命令压进无锁字节环；worker：消费环、比较状态、展开图元、调 OpenGL 绘制 | Xeon RX580：gs_ms ≈ 1.4–2.7 s/5 s；i3-10110U：GS 10–14 ms/帧，比 VU1 轻 |
+gow-native-pc-架构与老电脑流畅优化全解析.md:518: | 宿主窗口线程 | raylib/GLFW 事件轮询、取最新完成的共享帧、SwapBuffers/呈现 | 受 `TOBIICHI_VENTANA_FPS` 限帧（默认 120）与 VSync 选项影响 |
+gow-native-pc-架构与老电脑流畅优化全解析.md:525: 4. **GS stage / worker 消费**：worker 从环里取命令：纹理上传/解码/CLUT、图元段展开、状态设置、`glDraw*` 到 FBO。顶点数据从 32 MB 顶点环（4 段 fence 保护）或 spill 缓冲里按偏移绑定（`glBindVertexBuffer`），不再每批 `glBufferData`。
+gow-native-pc-架构与老电脑流畅优化全解析.md:526: 5. **呈现**：一帧画进当前 FBO 后，GS 把帧发布到共享呈现槽；宿主线程在下一个刷新周期取走显示。发布和取帧之间的锁用 `zzz-261` 的“非阻塞获取”避免宿主被持锁的发布者卡住。
+gow-native-pc-架构与老电脑流畅优化全解析.md:775: 4. **代码自述计数器**：VU1 的 `GOW_VU1_COST`、`GOW_VU1_HOT`（分入口 PC 对）、`GOW_OPSTAT`/`GOW_PERF_OPCODE_STATS`（每个微码的指令数）、GS 的 `GOW_GS_TIMING`（每个绘制状态的阶段耗时）与 `GOW_GS_COST`（pre_fbo/compare/draw 分解）。这些计数器只记账、不加锁、不写日志，所以可以“默认一直开着也不影响性能”（0.5.0 起 `PS2X_GS_RUN` 默认就处于低开销计数状态，只在每 5 秒的总结里打印）。
+gow-native-pc-架构与老电脑流畅优化全解析.md:814: ### 12.4 最老的一档：i3-4170（2C/4T，Haswell，3.7 GHz）+ HD Graphics 4400 + 8 GB DDR3（OpenGL 4.3）
+gow-native-pc-架构与老电脑流畅优化全解析.md:1333: - **GS worker（及 stage）**：消费 GS 命令、比较状态、展开图元、调用 OpenGL 绘制。
+gow-native-pc-架构与老电脑流畅优化全解析.md:1390: - **patch 67（环溢出保护）**：当一条记录大于整个 32 MB 环时，旧实现会复位偏移然后拷贝越界（实测最大批 84 KB，从没触发过，但这是堆破坏隐患）；现在 `ringAppend` 返回 `kRingOverflow`，绘制路径落到自己的 `spillVbo`（环是 `glBufferStorage` 内存，不能重新指定），shuffle 路径落到 `shuffleVbo`；`GOW_GS_HW_STATS` 增加 `ringWraps/oversized` 计数（0.5× 亚洲盘 30 秒 → `ringWraps=15 oversized=0`，说明环大小合适）。
+gow-native-pc-架构与老电脑流畅优化全解析.md:1439: - **GS 硬件后端（`gs_hw_backend.cpp`）**：真正的 OpenGL 4.3+ 渲染器。维护 GL 程序（按纹理格式、CLUT、alpha 模式等组合）、FBO 渲染目标（PS2 的 4 MB 显存池被映射为纹理/FBO 纹理/深度纹理/调色板纹理）、顶点缓冲（patch 59 的 32 MB 顶点环或旧 per-batch 缓冲）、纹理存储（解码、缓存、LRU 预算）、shader 生成与预热。
+gow-native-pc-架构与老电脑流畅优化全解析.md:1448: | 47 | Intel HD 4000–4600 只有 OpenGL 4.3–4.5 | GL 上下文从 4.6 逐级尝试到 4.3（shader 是 GLSL 430）；`glTextureBarrierNV` 回退；`glBufferStorage` 可选。于是这些 iGPU 保持 GPU 渲染器，而不是掉到约 23 fps 的软件光栅器 |
+gow-native-pc-架构与老电脑流畅优化全解析.md:1475: - **实测**（i3-4170 + HD 4400，0.5×，亚洲盘）：`pre_fbo` **141–194 → 47–94 ms/5 s**；`one_ms/batch` **83.5–92.8 → 69.4–71.8 µs**；0 GL 错误；标题与法律屏幕与旧构建一致。
+gow-native-pc-架构与老电脑流畅优化全解析.md:1511: - 影响：FBO 尺寸、着色器内采样、纹理解码尺寸等都按比例缩小；**GS worker 的像素与纹理成本随面积平方下降**；
+gow-native-pc-架构与老电脑流畅优化全解析.md:1744: - **OpenGL 4.3（硬件渲染器）**：patch 47 让上下文从 4.6 逐级回退到 4.3——Intel HD 4000–4600 正好卡在 4.3–4.5，依然能走 GPU；实在不行有 `PS2X_GS_RENDERER=sw` 软件参照后端（约 23 fps 级别，只作兜底/差分测试）。
+gow-native-pc-架构与老电脑流畅优化全解析.md:1813: - **不要把 `TOBIICHI_VENTANA_FPS`（宿主帧率上限，默认 120）当成游戏帧率**：它限制的是窗口线程 `SwapBuffers` 的次数，不是 guest 帧（`vid::Flip`）。真正的快慢要看 `guest_flip_hz` 或游戏内 FPS 计数。
+gow-native-pc-架构与老电脑流畅优化全解析.md:1829: **这个项目在 2 核 4 线程 + 核显的机器上“能跑但吃力”（20–40 fps）；在四核 + 核显/入门独显上“基本流畅但重战斗掉帧”（40–55 fps）；在较强 CPU（含老 Xeon）上“接近 60 但最重战斗仍有缺口”。真正决定成败的是 CPU 单核性能与 VU1 覆盖率；GPU 只要支持 OpenGL 4.3，剩下的交给内部解析度与特效开关去调。**
+gow-native-pc-架构与老电脑流畅优化全解析.md:1932: - **社区讨论过的现代图形 API**（Vulkan/D3D12）**并未进入路线图**：当前 OpenGL 4.3 的努力方向是为了让 HD 4000–4600 这类只有 4.3 的老核显仍走硬件渲染；换 API 会把最老的硬件挡在门外，且重写渲染器成本巨大。（这一点属于“从路线图与补丁取向的合理判断”，不是路标原文。）
+gow-native-pc-架构与老电脑流畅优化全解析.md:1972: **问：我想在旧显卡上跑，但驱动只支持 OpenGL 4.3，可以吗？**
+gow-native-pc-架构与老电脑流畅优化全解析.md:1973: 答：可以。patch 47 让上下文从 4.6 回退到 4.3（shader 是 GLSL 430）；HD 4000–4600 正是为此验证的目标。低于 4.3 只能用软件渲染参照（约 23 fps）或换驱动。
+gow-native-pc-架构与老电脑流畅优化全解析.md:2043: | 47 | gl-context-fallback | GL 上下文 4.6 → 4.3 逐级尝试（GLSL 430）；`glTextureBarrierNV` 回退；`glBufferStorage` 可选——HD 4000–4600 保持 GPU 渲染器 |
+gow-native-pc-架构与老电脑流畅优化全解析.md:2060: | 67 | gs-ring-overflow-guard | 记录大于整环时返回 `kRingOverflow` 而非越界拷；绘制走 spillVbo、shuffle 走 shuffleVbo；`ringWraps/oversized` 计数（30 s：`ringWraps=15 oversized=0`） |
+gow-native-pc-架构与老电脑流畅优化全解析.md:2065: | 72 | gs-batch-prelude | 批量前导状态（Viewport/Scissor/Enable/Disable）缓存跳过；删 `Disable(CULL_FACE)`；`GOW_GS_STATE_CACHE=0` 恢复；`pre_fbo` **141–194 → 47–94 ms/5 s**，`one_ms/batch` 83.5–92.8 → 69.4–71.8 µs；附带纹理三思路被否决（行交错、页表外提 3.2 vs 3.1 ns/texel、局部重解码 blk 41–42% 但 box 91–93%） |
+gow-native-pc-架构与老电脑流畅优化全解析.md:2288: | GS | 通用 GS 插件体系（多种后端、十几年兼容性积累） | 只为《战神》写的 OpenGL 4.3+ 渲染器：顶点环、图元段、纹理复用、逐 ZBP 深度、FBO 模拟显存、shader 预热 |
+gow-native-pc-架构与老电脑流畅优化全解析.md:2372: 答：换来的是：整个性能预算只围着一个 VU1 工作负载和 6,400 个函数来花；GS 渲染器可只为这一个游戏的绘制模式写 FBO/混合/shader；诊断场景、补丁、开关都能“专物专用”；代价是通用性——别的游戏无法直接用，每加一个区域版本都要做隔离构建与验证。
+gow-native-pc-架构与老电脑流畅优化全解析.md:2428: | GS 前导缓存 | `pre_fbo` 141–194 → **47–94 ms /5 s**；`one_ms/batch` 83.5–92.8 → 69.4–71.8 µs | 72 |
+gow1-visual-bugs-postmortem-2026-10-30.md:71: g.BindVertexArray(vao);
+gow1-visual-bugs-postmortem-2026-10-30.md:72: g.BindBuffer(kArrayBuffer, vbo);
+gow1-visual-bugs-postmortem-2026-10-30.md:110: `presentFrame()` 恢复 VAO 处一行：`d.boundProgram = d.presentProgram;`
+gow1-visual-bugs-postmortem-2026-10-30.md:127: 折算 **每帧 10-13 万图元 ≈ 30 万+ 顶点** → **每帧回绕约 5 次**，回绕点 `vboOffset = 0` 后直接 memcpy
+gpu-performance-2026-10-30.md:54: `UseProgram` / `BindVertexArray` / `BindBuffer` 只在真变化时发（`boundProgram`/`boundVao`/`boundArrayBuffer`），
+handoff-2026-10-25-performance-phases.md:12: generated from the microcode the game uploads, and GS (graphics) through an OpenGL renderer.
+handoff-2026-10-25-performance-phases.md:23: - **Test machine ("machine A"):** Xeon E5-2666 v3 (Haswell, 10C/20T), 16 GB RAM, Radeon RX 580 on OpenGL with the AMD
+handoff-2026-10-25-performance-phases.md:103: falling back to per-triangle drawing with a texture barrier between each. SwapBuffers then blocked ~1 s per frame
+handoff-2026-10-25-performance-phases.md:316: saturated. The present thread then sits in `SwapBuffers` → driver `WaitForMultipleObjects`.
+jp-edition-boot-fixes-2026-10-29.md:23: ## 2. Root cause #1: the OpenGL version negotiation (runtime, generic)
+jp-edition-boot-fixes-2026-10-29.md:25: The hardware GS backend asked for an OpenGL 4.6 core context. The Intel HD 4400 driver only exposes 3.3, so
+jp-edition-boot-fixes-2026-10-29.md:247: - [ ] Write `engine/patches/46-*.patch` for the OpenGL version negotiation (generic runtime fix) and check the
+jp-edition-boot-fixes-2026-10-29.md:263: | `engine/runtime/.../src/runner/gs_gl.{cpp,h}`, `.../gs_hw_backend.cpp` | OpenGL 4.6 -> 4.3 negotiation, optional `glTextureBarrier` (needs patch 46) |
+jp-edition-boot-fixes-2026-10-29.md:292: ### 9.2 Root cause 5 (fixed): the OpenGL context was requested at 4.6 only
+jp-edition-boot-fixes-2026-10-29.md:294: `engine/patches/46-gs-opengl-version-negotiation.patch`: the GS backend now negotiates
+jp-edition-port-2026-10-29.md:101: has no OpenGL 4.6, so the hardware renderer is off and the software renderer runs (the same for both builds).
+LANZADOR.md:120: - **Escalado**: sombreadores GLSL 330 en el hilo principal (raylib).
+native-port.md:156: `generar_vu1`) to GLSL compute, one invocation per draw batch (MSCAL), input = the batch's 16 KB data memory snapshot,
+opt_ee_report.md:148: （`GRAPHICS_API_OPENGL_33`、`PS2_RUNTIME_LOGS=1` 等）。
+optimization-tasks-2026-10-29.md:13: 25.6GB/s），iGPU 为 **OpenGL 4.3 上限**。由此得出四条设计推论，全部任务的取舍都以它们为准：
+optimization-tasks-2026-10-29.md:28: - 全部改动只用 i3-4170 具备的能力：SSE4.2/AVX2/FMA、OpenGL 4.3，不引入 AVX-512。
+optimization-tasks-2026-10-29.md:34: AMD 与 NVIDIA 双测**（AGENTS.md 已知坑：AMD OpenGL 驱动对状态切换敏感）。
+optimization-tasks-2026-10-29.md:45: | 32 | GS 每批 draw 的驱动开销：环形 VBO（每批一次 MapBufferRange、回绕才 orphan、超大批次恢复环容量）、单元 0 采样参数按对象去重（texParamEpoch 由全部 10 处外部设置/删除点失效）、glGetError 预算制、uploadLog 按 seq 反向扫描、LoadClut 寄存器备忘录（同寄存器且无传输则跳过 flush 与 256 项重读） | GS 线程 +5-15 fps |
+optimization-tasks-2026-10-29.md:214: **实现要点**：`glReadPixels` 改 PBO + `FenceSync(GL_GPU_COMMANDS_COMPLETE)` 立即返回；函数入口
+performance-audit-i3-4170.md:14: - iGPU（HD 4400）为 OpenGL 4.3 上限，**`glBufferStorage`/持久映射（GL 4.4）不能作为唯一路径**，必须用 4.3 兼容写法；
+performance-audit-i3-4170.md:27: **问题**：每批都把顶点数据用 `glBufferData` 全量重新入库——Windows OpenGL 驱动上每次调用都可能触发后备存储的分配/回收（无 orphan 保证）；同一批内 `TexParameteri` 无条件重复设置 4~10 次，每次都会使驱动侧纹理状态校验缓存失效。GoW 每帧数百到数千批，单批 2-6µs 的额外驱动 CPU 时间累计 **4-25ms/帧**——这正是 i3-4170 上最稀缺的资源。
+performance-audit-i3-4170.md:29: **修改**（GL 4.3 兼容：orphan + MapBufferRange；`Impl` 增加成员 `GLuint vbo = 0; GLsizei vboOffset = 0;` 与纹理参数缓存字段）：
+performance-audit-i3-4170.md:32: // ensure() 创建 vbo 处，容量扩为环形缓冲：
+performance-audit-i3-4170.md:33: constexpr GLsizei kVboRingBytes = 4 << 20; // 4MB
+performance-audit-i3-4170.md:34: g.BindBuffer(kArrayBuffer, vbo);
+performance-audit-i3-4170.md:35: g.BufferData(kArrayBuffer, kVboRingBytes, nullptr, kStreamDraw);
+performance-audit-i3-4170.md:58: g.BindVertexArray(vao);
+performance-audit-i3-4170.md:59: g.BindBuffer(kArrayBuffer, vbo);
+performance-audit-i3-4170.md:61: if (vboOffset + bytes > kVboRingBytes)
+performance-audit-i3-4170.md:62: vboOffset = 0;
+performance-audit-i3-4170.md:63: g.BufferData(kArrayBuffer, kVboRingBytes, nullptr, kStreamDraw); // orphan：整环重新分配一次
+performance-audit-i3-4170.md:64: void *m = g.MapBufferRange(kArrayBuffer, vboOffset, bytes,
+performance-audit-i3-4170.md:68: const GLint baseVertex = vboOffset / static_cast<GLsizei>(sizeof(HwVertex));
+performance-audit-i3-4170.md:69: vboOffset += (bytes + 15) & ~15;
+performance-audit-i3-4170.md:70: // 属性指针在 ensure() 里绑定一次即可（相对 VBO 基址），下面所有 DrawArrays 增加 baseVertex：
+performance-audit-i3-4170.md:558: **B7.** `gs_hw_backend.cpp:1311-1327` `clutFromTarget` 的 `glReadPixels` 同步回读（缓存键含 `rt->version`，动画目标几乎每帧失效 → 全管线 flush）。→ PBO + `FenceSync` 异步收割（GL 3.0+，4.3 兼容）。调色板密集场景 **+2-6 fps**。
+performance-audit-i3-4170.md:572: **未发现实质泄漏**（逐项核查）：GL 纹理/FBO 的 `evictOld`/`destroy`/`palettes`/`presentTex` 均有删除配对；`GSThreadedBackend` worker 析构 Drain+join；Rabbitizer init/destroy 成对；DWARF DIE 逐个 dealloc；ELF 数据零拷贝持有；DMA 缓冲池复用。VU1 代码区/块表永不释放是注释声明的设计，不计。
+performance-audit-i3-4170.md:593: 全部改动仅使用 i3-4170 具备的能力（SSE4.2/AVX2/FMA、OpenGL 4.3），不引入 AVX-512、`glBufferStorage`（除非带扩展检测回退）、GPU 上传堆等现代高开销特性。
+performance-audit-i3-4170.md:604: | S1+S2+S6+S7 | `32-gs-draw-overhead.patch` | 环形 VBO（每批一次 MapBufferRange，回绕才 orphan；超大批次后恢复环容量）+ 单元 0 采样参数按对象去重（texParamEpoch 由全部外部设置/删除点失效）+ glGetError 预算制 + uploadLog 按 seq 反向扫描 + LoadClut 备忘录（寄存器相同且无传输即跳过 flush 与 256 项重读） |
+performance.md:5: ## Baseline (2026-10-09, port/perf1.log, OpenGL GS, interpreter VU1, VU1 capture on)
+performance.md:54: gs-upload-ring = robustness only. gs-shared-host = opt-in `PS2X_GS_DIRECT_PRESENT=1` (WGL shared texture,
+performance.md:58: RX 5700 XT, OpenGL, compiled VU1 (501 images), traces OFF. Their next bottleneck: GPU raster of FBP 0 flags
+performance.md:188: - **Before**: GSHwBackend::Present composed the CRTC circuits into presentTex, then glReadPixels into
+performance.md:192: and shares objects with the raylib window (wglCreateContextAttribsARB with the host HGLRC, gs_gl.cpp).
+performance.md:208: host-context capture is WGL (gs_gl.cpp, `_WIN32` block). The non-Windows build has no GS GL context yet;
+ps2_dx11_gs_hw_rt_w2_ringbuffer (1).md:661: UINT vbOffset = 0;
+ps2_dx11_gs_hw_rt_w2_ringbuffer (1).md:664: if (!m_vbRing.AllocateAndCopy(m_ctx, m_pendingVerts.data(), vbBytes, sizeof(GsHwVertex), vbOffset, didDiscard)) {
+ps2_dx11_gs_hw_rt_w2_ringbuffer (1).md:707: m_ctx->IASetVertexBuffers(0, 1, &vb, &stride, &vbOffset);
+ps2_dx11_gs_hw_rt_w2_ringbuffer_修复版.md:306: bool              texFbOverlap;   // TEX-FB 页重叠
+ps2_dx11_gs_hw_rt_w2_ringbuffer_修复版.md:528: if (in.texFbOverlap || in.texZOverlap || in.scissorBad) {
+ps2_dx11_gs_hw_rt_w2_ringbuffer_修复版.md:676: UINT vbOffset = 0;
+ps2_dx11_gs_hw_rt_w2_ringbuffer_修复版.md:678: if (!m_vbRing.AllocateAndCopy(m_ctx, m_pendingVerts.data(), vbBytes, 16u, vbOffset)) {
+ps2_dx11_gs_hw_rt_w2_ringbuffer_修复版.md:722: m_ctx->IASetVertexBuffers(0, 1, &vb, &stride, &vbOffset);
+ps2_dx11_gs_hw_rt_w2_ringbuffer.md:584: UINT vbOffset = 0;
+ps2_dx11_gs_hw_rt_w2_ringbuffer.md:586: if (!m_vbRing.AllocateAndCopy(m_ctx, m_pendingVerts.data(), vbBytes, sizeof(GsHwVertex), vbOffset)) {
+ps2_dx11_gs_hw_rt_w2_ringbuffer.md:625: m_ctx->IASetVertexBuffers(0, 1, &vb, &stride, &vbOffset);
+r10_b5_g2-0a_measure_status.md:7: - 日志：`_diag\r10_g2_cmake_ps2recomp.log`（10,395 B）。`Found Vulkan: C:/Tools/vulkan-sdk/Lib/vulkan-1.lib (found version "1.4.370") missing components: glslc glslangValidator`；`Configuring done (20.2s)`；`Generating done (1.5s)`；`Build files have been written to: .../build-test`；EXIT=0。
+r10_b5_g2-0a_measure_status.md:10: - 环境补充：`VULKAN_SDK` 环境变量空；注册表无 SDK 条目；`System32\vulkan-1.dll` 缺失；`C:\VulkanSDK\1.4.370.0` 仅 Helpers（不完整）；可用 SDK 在 `C:\Tools\vulkan-sdk`。glslc/glslangValidator 缺失，`rd.vert.spv/rd.frag.spv` 不编译（ps2xRuntime/CMakeLists.txt:1048 警告）。
+r10_b5_g2-0a_pending_diff_drafts.md:69: - 日志：`Found Vulkan: C:/Tools/vulkan-sdk/Lib/vulkan-1.lib (found version "1.4.370")  missing components: glslc glslangValidator`；`Configuring done (20.2s)`；`Build files have been written to: .../build-test`；EXIT=0。
+r10_b5_g2-0a_pending_diff_drafts.md:70: - 环境补充：`VULKAN_SDK` 环境变量仍空；注册表无 SDK 条目；`System32\vulkan-1.dll` 缺失；`C:\VulkanSDK\1.4.370.0` 仅有 Helpers 安装器（不完整）；可用 SDK 在 `C:\Tools\vulkan-sdk`。另：glslc/glslangValidator 缺失，`rd.vert.spv/rd.frag.spv` 不会编译（ps2xRuntime/CMakeLists.txt:1048 警告）。
+r10_b5_g2-0a_pending_diff_drafts.md:73: - 方案 A（环境侧，不改源码）：配置时显式传 `-DVulkan_LIBRARY=C:/Tools/vulkan-sdk/Lib/vulkan-1.lib -DVulkan_INCLUDE_DIR=C:/Tools/vulkan-sdk/include`（当前已用此法成功）；或把 `C:\Tools\vulkan-sdk` 写入 `VULKAN_SDK` 并补 glslc 组件。
+r10_b5_g2-0a_pending_diff_drafts.md:75: - 风险：中；方案 B 需确保非 Vulkan 后端不引用 Vulkan 符号，避免链接缺符号；GLSL 离线编译缺失属另一独立项。
+r11_b1r_g2-2_report.md:33: | step5 无纹理重叠 | 4,957,842 | 99.78% | r4_texFbOvl=8,265；r5_texZOvl=1,210 |
+r11_b1r_g2-2_report.md:51: | r4_texFbOvl | 8,265 | 0.17% | 纹理-目标反馈重叠 |
+r11_b4r_g1b_report.md:165: cl.exe /nologo /TP -DGRAPHICS_API_OPENGL_33 -DPLATFORM_DESKTOP -DPS2X_ENABLE_IOP_RPC_TRACE=1 -DPS2X_HAS_FFMPEG=1 -DPS2X_HAS_IMGUI=1 -DPS2X_HAS_SDL3=1 -DPS2_RUNTIME_LOGS=1
+r11_g2_ask3_prompt_gemini.md:5: 3. 结论：670ms 主墙 = ~9.3M px/present 的 uber-PS（近全量 tme+ABE+FGE+Z 比较）在 HD 4400 上执行；无 16-bit FBO→无 Interlocked；Draw 提交 36ms；upd 28–53ms。
+r11_gate_ledger.md:104: - 22:38 build-r11 配置成功（`_diag\r11_org_configure_r11.log`）：源=C:/…/Desktop/zhz3/ApeEscape3_Recomp，Ninja/Release，MSVC 19.44.35229.0，VULKAN_SDK=C:\Tools\vulkan-sdk（Vulkan 1.4.370，glslc），`RECOMP_CLANG_LIB=C:/…/Desktop/zhz3/ApeEscape3_Recomp/build_clang/recomp_source_clang.lib`，`FETCHCONTENT_SOURCE_DIR_*` 复用 build/_deps 下已取源码（避免慢速重克隆），PS2X_ENABLE_FFMPEG=ON / VULKAN=ON / SDL3=ON / DEBUG_UI=ON。核验：build.ninja desktop 路径 1239 处、new-chat 0 处、`/O1` 0 处、ps2_dx11_gs_backend/present 各 2 处引用。
+r13_phase0_report.md:12: [dx11:hwrt_survey] win=N section=nonw2 total= notTri= fbpsm= zpsm= z32hi= texFb= texZ= texCfg= atst= alpha= date= pabe= fba= dthe= fbmsk= scissor= | atstFail neverFbOnly= neverZbOnly= neverRgbOnly= otherFbOnly= otherZbOnly= otherRgbOnly= | neverMaskPct= atstXtabOk=1
+r13_phase0_report.md:41: | win | total | atst 合计 | 其中 neverFbOnly | 其中 otherFbOnly | texFb | texZ | notTri | z32hi |
+r13_phase0_report.md:52: - atstFail 交叉表（win2–6 全部）：**neverFbOnly = 81.8% of non-W2（≈2.6% 全场，≈1,303 图元/帧）**；neverZbOnly=0；neverRgbOnly=0；otherFbOnly=13.6% of non-W2（≈0.44% 全场，≈217/帧）；otherZbOnly=0；otherRgbOnly=0。
+r13_phase0_report.md:57: 2. 次大 `otherFbOnly`（~217/帧，0.44% 全场）= 真 α 测试 cutout（ATST∈非 ALWAYS/NEVER，AFAIL=FB_ONLY）→ discard 类；注意它与 W2 里 0.58% earlyz.discard（ATST 常规比较 + AFAIL=KEEP）是**两组不同的 cutout**。
+r13_phase0_report.md:58: 3. 如果只收编 neverFbOnly：non-W2 残余 **3.26% → ~0.65%**（≈290→~313 图元/帧：otherFbOnly 217 + texFb 71 + notTri/z32hi ~25）；`estDraws` 里 UAV 逐图元 Draw 与 uav flip 同步大降（uav flip 现 ~25/帧）。
+r13_phase0_source_extract.md:15: | hwEvaluate | 4091-4229 | W2/M1 白名单判定（tri/fbpsm/z32hi/texFbOvl/texZOvl/date/abe/pabe/fba/ate/fge/dthe/colclamp/fbmsk/scissor/texpsm） |
+r13_phase0_source_extract.md:30: 896:     // the atomic half-word RMW of the GLSL). Z interpolation is double-single.
+r13_phase0_source_extract.md:1431: 4474:                 const UINT vbOffset = 0;
+r13_phase0_source_extract.md:1433: 4476:                 c->IASetVertexBuffers(0, 1, vbs, &vbStride, &vbOffset);
+r16_builder_b_audit.md:126: - `find_package(OpenGL REQUIRED)` L61。
+r16_builder_b_audit.md:130: - 链接 L125–135：`imgui_lib / imgui_colortextedit_lib / imgui_memory_editor_lib / imgui_filedialog_lib / ps2_recomp_lib / ps2_analyzer_lib / ps2_test_lib / SDL2::SDL2 / OpenGL::GL`；WIN32 追加 `SDL2::SDL2main` L138。
+r16_builder_b_audit.md:139: - `main.cpp` L1–7：`imgui.h`、`imgui_impl_sdl2.h`、`imgui_impl_opengl3.h`、`SDL.h`、`SDL_opengl.h`、`GUI.hpp`、`StudioState.hpp`。
+r16_builder_b_audit.md:162: - CMake ≥ 3.21；MSVC 或 clang 工具链；OpenGL（Windows 链接 `opengl32`）。
+r16_critic_report.md:289: - 源码：`ps2xStudio/src/{GUI.cpp,main.cpp,StyleManager.cpp}`、`include/StudioState.hpp`；构建定义 `ps2xStudio/CMakeLists.txt`：依赖 `ps2_recomp_lib`/`ps2_analyzer_lib`/`ps2_test_lib` + imgui/colortextedit/file_dialog/SDL2/OpenGL（:63–135）。
+r8_critic_report.md:278: - DATE（alpha 深度测试）与 ATST 八模式 + AFAIL（KEEP/FBONLY/ZBONLY/RGBONLY）在固定功能管线中无法全部表达：`ZBONLY`（写深度不写颜色）需 color mask=0 但保留深度写；`RGBONLY`（写颜色不写深度）需关深度写；二者与混合/模板/alpha-to-coverage 组合时，D3D 固定功能状态切换顺序要与 PS2 一致。
+r8_critic_report.md:390: 5. **DATE/Alpha/AFAIL 回退**：DATE+ATST 八模式+AFAIL（KEEP/FBONLY/ZBONLY/RGBONLY）在固定功能管线无法全覆盖；ZBONLY/RGBONLY 需 color/depth write mask 组合，不支持的组合在 PS 内 discard/手动深度写或回退 CPU；不得改变现有 `PS2X_GS_SKIP_TME0/ABE` 跳过语义（`gs_frontend.cpp:7601-7622`）。
+r8_hwrt_m1_design.md:37: | ATST/AFAIL/ATE | `ctx.test`：ATE bit0、ATST bit1-3、AREF bit4-11、AFAIL bit12-13 | HLSL `shade()` L950-968（`atst=(test>>1)&7`、`aref=(test>>4)&0xFF`、`afail=(test>>12)&3`） | M1：ATE=0；或 ATST 为可 `discard` 的简单模式且 AFAIL=KEEP（0）。AFAIL 的 FBONLY/ZBONLY/RGBONLY 半更新（Critic §8.1.3）回退。 |
+r9_b1_report.md:229: r4_texFbOvl=%llu r5_texZOvl=%llu r6_texCfg=%llu r7_atstAfail=%llu
+r9_b1_report.md:243: | r4_texFbOvl | 纹理页与 FB bbox 页重叠 |
+r9_g2_b1_g15a_prompt.md:42: - `!texFbOvl / !texZOvl` **不在** surveySafety 内，仍由 W1/W2/W3 各自显式检查（见下）。
+r9_g2_b1_g15a_prompt.md:51: !f.texFbOvl && !f.texZOvl &&
+r9_g2_b1_g15a_prompt.md:65: !f.texFbOvl && !f.texZOvl && !f.texCfgBad &&
+r9_g2_b1_g15a_prompt.md:74: !texFbOvl && !texZOvl && !texCfgBad &&
+r9_g2_b1_g15a_prompt.md:89: !f.texFbOvl && !f.texZOvl &&
+r9_g2_b1_g15a_prompt.md:126: | w1_base | M2 候选·非 M1 批准；ABE=0 严格子集 | tri；fbpsm=0；zpsm∈{48,49}；!z32hi；!texFbOvl；!texZOvl；surveyAtstRule(false)；abe==0；surveySafety（G1.5 起放行 fge/colclamp，仍禁 date/pabe/fba/dthe/fbmsk/scissorBad/texCfgBad） |
+r9_g2_b1_g15a_prompt.md:127: | w2_alpha | **总指挥 G1.5 批准的首版 M2 白名单** | tri；fbpsm=0；zpsm∈{48,49}；!z32hi；!texFbOvl；!texZOvl；!texCfgBad；`(ate==0 \|\| atst==1 ALWAYS \|\| afail==0 KEEP)`；`(abe==0 \|\| alphaKind==1)`；surveySafety（含 FGE/COLCLAMP 放行） |
+r9_g2_b1_g15b_prompt.md:29: **B1 建议（待裁定）：先做一次“纯 survey 实验档”复测，不碰渲染语义、不碰默认开关**——新增 `w4_fbOnly`（w2 基础上对非 ALWAYS 的 ATST 额外放行 AFAIL=FB_ONLY）与 `w5_atstAll`（放行全部 ATST/AFAIL，作为乒乓下降上限），并加一个 ATST×AFAIL×ATE 交叉直方图与“翻转归因”计数；由副总控官串行重建+复跑同一战斗场景，用实测 swAvg 判断“扩到 FB_ONLY 后能否 ≤15”。若 w4 仍 >15 或语义不可行，再由总指挥决定是否接受保守模型偏差、转 G3 实测 resolve，或调整 M2 范围。**在总指挥裁定前，B1 不自行改白名单、不开始 HW_RT M2 编码。**
+r9_g2_b1_g15b_prompt.md:82: win=1 r0_notTri=607 r1_fbpsm=0 r2_zpsm=0 r3_z32hi=271 r4_texFbOvl=2554 r5_texZOvl=94 r6_texCfg=0 r7_atstAfail=43418 r8_abe=1466888 r9_date=868 r10_pabe=0 r11_fba=0 r12_fge=1425585 r13_dthe=0 r14_colclamp=1467262 r15_fbmsk=122 r16_scissor=0 r17_geom=3949 r18_blendOther=16678
+r9_g2_b1_g15b_prompt.md:83: win=2 r0_notTri=732 r1_fbpsm=0 r2_zpsm=0 r3_z32hi=966 r4_texFbOvl=4765 r5_texZOvl=834 r6_texCfg=0 r7_atstAfail=90898 r8_abe=2988451 r9_date=1708 r10_pabe=0 r11_fba=0 r12_fge=2901345 r13_dthe=0 r14_colclamp=2988939 r15_fbmsk=122 r16_scissor=0 r17_geom=8622 r18_blendOther=32696
+r9_g2_b1_g15b_prompt.md:84: win=3 r0_notTri=720 r1_fbpsm=0 r2_zpsm=0 r3_z32hi=992 r4_texFbOvl=4653 r5_texZOvl=416 r6_texCfg=0 r7_atstAfail=89596 r8_abe=2717957 r9_date=1666 r10_pabe=0 r11_fba=0 r12_fge=2631849 r13_dthe=0 r14_colclamp=2718437 r15_fbmsk=120 r16_scissor=0 r17_geom=8327 r18_blendOther=31894
+r9_g2_b1_g15b_prompt.md:116: - `w4_fbOnly`：在 w2 基础上，把 ATST/AFAIL 规则放宽为 `(!ate || atst==ALWAYS || afail==KEEP || (afail==1 /*FB_ONLY*/ && atst!=ALWAYS))`（即非 ALWAYS 时允许 FB_ONLY；afail2/3 仍不放开）。
+r9_g2_b1_g15b_prompt.md:120: - 候选名 `w4_fbOnly/w5_atstAll` 符合 B5 正则 `w\d+_[A-Za-z0-9_]+(?=\s+cov=)`；B5 解析器自动发现档名（新增档不影响 w0–w3），但 B5 汇总/阈值逻辑若硬编码 w1/w2/w3 需 B5 后续适配（B1 不越界改 tools）。
+r9_g2_b1_m2_design.md:67: | w2 谓词 | `surveyAtstRule` cpp:545-556；`surveySafety` cpp:561-565；`surveyW2` cpp:588-595 | `tri && CT32 && zpsm∈{48,49} && !z32hi && !texFbOvl && !texZOvl && !texCfgBad && ATST_OR && (abe0||alphaKind1) && safety` |
+r9_g2_b1_m2_design.md:83: && !texFbOvl && !texZOvl // 纹理-目标页重叠（动态 hwOwned_/batchColor_/batchZ_ 仍按 cpp:3552-3565 做运行时页交集）
+r9_g2_b1_m2_design.md:129: > 联合命中计数：C1 G2 §8.8 要求在 `hwEvaluate()` 对 `(ate==1,atst==0,afail==1)` 实际命中做**窗口计数**（G1.5 的 78,332/90,898=86% 是 survey 近似，非逐 prim 联合计数，也非 HW 批次命中）。新增 `hwWinNeverFbOnly_`（prim 数）与 `hwWinNeverFbOnlyBatch_`（整批因此规则走 HW 的批次数），并在 `[dx11:hwrt]` 或新 `[dx11:hwrt_m2]` 行输出（§10）。
+r9_g2_b1_m2_design.md:348: - 资格：`m2EligiblePrims`、`m2NeverFbOnlyPrims`（联合命中，C1 G2 §8.8）、`m2NeverFbOnlyBatches`、`m2DepthWritePrims`、`m2DepthTestOnlyPrims`、`m2Kind1BlendPrims`、`m2RealTriPrims`。
+r9_g2_b1_report.md:18: - `surveyW2` 收紧为总指挥批准的首版 M2 白名单：`tri && CT32 && zpsm∈{48,49} && !z32hi && !texFbOvl && !texZOvl && !texCfgBad && (ate==0 || atst==ALWAYS || afail==KEEP) && (abe==0 || alphaKind==1) && surveySafety`。
+r9_g2_b1_report.md:94: !f.texFbOvl && !f.texZOvl && !f.texCfgBad &&
+r9_g2_b1_report.md:103: \land\neg\text{texFbOvl}\land\neg\text{texZOvl}\land\neg\text{texCfgBad}
+r9_g2_b1_report.md:262: - reject 关键合计（win1+2+3）：`r7_atstAfail=223,912`（3.12%）、`r18_blendOther=81,268`（1.13%，即 kind2/kind3 非 kind1）、`r3_z32hi=2,229`、`r4_texFbOvl=11,972`、`r5_texZOvl=1,344`、`r9_date=4,242`、`r15_fbmsk=364`、`r17_geom=20,898`（=fillFail，退化空图元）、`r0_notTri=2,059`。`r12_fge`/`r14_colclamp` 数值很大但**已被 G1.5 放行**，不阻挡 w2。
+r9_g2_c1_g15_prompt.md:18: 6. 无 texFb/texZ 重叠：PASS。W2 :590 `!f.texFbOvl && !f.texZOvl`；页重叠计算 :518-523。
+r9_g2_c1_m2_preaudit.md:124: - **N. 联合命中计数口径**：`hwWinNeverFbOnly_`（prim）与 `...Batch_`（批）应在 `hwEvaluate`/批次 flush 两处分别统计；G1.5 的 78,332/90,898=86% 是 survey 预测（且 survey 谓词当前不含该析取项，见 F2），不得写成实测；窗口复位挂 survey 窗口（`:5587` 一带）或独立 hwrt 窗口，字段追加不改旧键顺序（B5 正则兼容）。
+r9_g2_c1_review_g1.md:33: | 6 | 无 texFb/texZ 重叠 | **PASS（静态）** | W2：`:590` `!f.texFbOvl && !f.texZOvl`。重叠计算：`:518-523`（`if (texPages.test(pg) && fbPages.test(pg)) f.texFbOvl = 1;` / `... zPages ... f.texZOvl = 1;`）。注意仍是单 prim bbox 近似，batch 动态并集是 G2 项（C1 §8.8-P0-1 同源）。 |
+r9_g2_c1_review_g1.md:54: - reject：`r3_z32hi=872 r4_texFbOvl=4485 r5_texZOvl=116 r7_atstAfail=90418 r9_date=1680 r12_fge=2628256 r14_colclamp=2715585 r15_fbmsk=120 r17_geom=8591 r18_blendOther=32160`
+README.es.md:13: ![Renderizador](https://img.shields.io/badge/renderizador-OpenGL-5586A4?logo=opengl&logoColor=white)
+README.es.md:59: | **GS** (gráficos) | Renderizador nativo en OpenGL con render targets en la GPU, resolución interna 1×–4× |
+README.es.md:85: - **Una GPU con OpenGL 4.3 o superior**: cualquier tarjeta NVIDIA/AMD o los gráficos integrados de una CPU
+README.es.md:207: | Pantalla negra o cierre en una GPU antigua | El renderizador necesita OpenGL 4.3; actualiza el controlador gráfico. |
+README.es.md:258: - [**Fork del runtime de SotC de LightVelox**](https://github.com/LightVelox/PS2Recomp/tree/ac9efa070638ad3b3accd284de6f898d5ab271d1) (Taylor N. Albarnaz) — contexto OpenGL del GS y correcciones del EE (GPL-3.0).
+README.md:18: | [jp-edition-boot-fixes-2026-10-29.md](jp-edition-boot-fixes-2026-10-29.md) | JP edition boot blockers: the OpenGL 4.6 -> 4.3 negotiation, the IOP drive id (`0x29D5C4` = 1), the NULL server list on an empty queue, the inverted EE thread priority order and the 73 analyzer NOP patches in the JP template |
+README.pt-BR.md:63: | Placa de vídeo | OpenGL 4.3+ |
+README.tr.md:12: ![Çizici](https://img.shields.io/badge/çizici-OpenGL-5586A4?logo=opengl&logoColor=white)
+README.tr.md:58: | **GS** (grafik) | GPU render target'larıyla yerel OpenGL çizicisi, iç çözünürlük 1×–4× |
+README.tr.md:84: - **OpenGL 4.3 veya üstünü destekleyen GPU**: herhangi bir NVIDIA/AMD kart ya da yeni bir Intel/AMD işlemcinin
+README.tr.md:203: | Eski GPU'da siyah ekran ya da çökme | Çizici OpenGL 4.3 ister; ekran kartı sürücüsünü güncelleyin. |
+README.tr.md:254: - [**LightVelox'un SotC runtime çatalı**](https://github.com/LightVelox/PS2Recomp/tree/ac9efa070638ad3b3accd284de6f898d5ab271d1) (Taylor N. Albarnaz) — OpenGL GS bağlamı ve EE düzeltmeleri (GPL-3.0).
+RENDERIZADO.md:1: # Renderer CPU y OpenGL
+RENDERIZADO.md:3: `patches/ps2recomp-gs-opengl.patch` adapta `GSGpuBackend` y `GSThreadedBackend` del fork
+RENDERIZADO.md:25: # OpenGL en el hilo GS.
+RENDERIZADO.md:30: Esta adaptación crea un contexto **WGL en Windows con shaders OpenGL 4.6**. Usa rasterizado
+RENDERIZADO.md:33: emite `[gow-gs] OpenGL no disponible; usando CPU en el hilo GS.`. Ese fallback no cuenta como
+RENDERIZADO.md:59: Kratos ni el entorno completo. Las capturas tardías OpenGL de `56–130 s` son idénticas;
+RENDERIZADO.md:72: obtenida del GPU**: las imágenes diferían porque el CPU seleccionaba el campo y OpenGL
+RENDERIZADO.md:99: scripts\probar_rendimiento.ps1 -Renderer opengl -SoloCuadros -Etiqueta gs_opengl
+RENDERIZADO.md:116: | OpenGL con hilo | 3,26 | 59,12 |
+RENDERIZADO.md:118: En esta muestra, OpenGL mejora aproximadamente un 36 % frente al CPU directo. Son llamadas
+RENDERIZADO.md:260: OpenGL. Una etiqueta con `NLOOP=0` no emite registros: conserva PRIM, los vértices pendientes
+RENDERIZADO.md:300: El frontend es común a CPU y OpenGL; estas pruebas no incluyen archivos del juego.
+RENDERIZADO.md:350: siguiente y entrega el resto en bloques alineados a tres bytes. CPU y OpenGL comparten
+RENDERIZADO.md:353: descartan los bytes pendientes; exportar/importar OpenGL conserva el pixel parcial.
+RENDERIZADO.md:356: cargas de 16 B produce 15 y deja dirección 0 activa, tanto en CPU como en OpenGL real.
+RENDERIZADO.md:359: y exportación de uno o dos bytes pendientes. Dos pruebas requieren OpenGL real y dos
+RENDERIZADO.md:367: ## Triángulos CPU como referencia para OpenGL
+RENDERIZADO.md:372: LightVelox, commit `ac9efa070638ad3b3accd284de6f898d5ab271d1`, igual que OpenGL.
+RENDERIZADO.md:383: Tres regresiones fallan en CPU antes del cambio y pasan ya en las dos rutas OpenGL:
+RENDERIZADO.md:392: entre CPU y OpenGL compute/hardware, con IIP, cuatro pruebas Z y valores Z32 altos.
+RENDERIZADO.md:395: ## Sprites CPU como referencia para OpenGL
+RENDERIZADO.md:403: renderer software de PCSX2 enlazados en la sección anterior; OpenGL ya usaba esos ejes.
+RENDERIZADO.md:407: OpenGL real en compute y hardware para los mismos casos. La muestra constante
+RENDERIZADO.md:408: UV=0,75 da `0x80000707` en OpenGL y `0x80006666` en el CPU anterior; también se
+RENDERIZADO.md:427: constante y 8 con F constante; en cada ruta OpenGL, 151 y 110 respectivamente.
+RENDERIZADO.md:433: Dos regresiones CPU y una OpenGL fallan antes del cambio. Verifican ambos sentidos
+RENDERIZADO.md:437: La suite nativa pasa **531/531**, incluidas siete pruebas con OpenGL real. La sonda
+RENDERIZADO.md:443: interpolación por diferencias en CPU y OpenGL compute/hardware. Las restas mantienen
+RENDERIZADO.md:450: cero. Es un ajuste GS propio, separado de la FPU del EE. GLSL permite un error de
+RENDERIZADO.md:452: secciones 4.7.1 y 8.3 de la [especificación de Khronos](https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.4.60.pdf).
+RENDERIZADO.md:454: Dos pruebas CPU y una OpenGL fallan antes del cambio. Comparan todos los centros
+RENDERIZADO.md:459: pruebas con OpenGL real. La precisión en fronteras exactas con Q variable se sigue
+RENDERIZADO.md:467: OpenGL. En estado 11 desaparece la duplicación Y/Z de las esferas: 30 de las primeras
+RENDERIZADO.md:479: La compilación completa posterior pasa **548/548** con OpenGL. En el control de
+RENDERIZADO.md:486: OpenGL ni comparar pixels entre estas ejecuciones independientes. Se prepara una
+RENDERIZADO.md:498: conservando la selección CPU/hilo/OpenGL. Comienza después de 150 s del reloj del
+RENDERIZADO.md:543: OpenGL esté activo; un fallback CPU no certifica paridad GPU. Las variantes de
+RENDERIZADO.md:558: OpenGL real en la RX 5700 XT; el recorrido mixto usa 7.749 tiles compute frente a
+RENDERIZADO.md:576: OpenGL compute y mixto divergen ya en el sprite 510 (917 bytes); sus finales
+RENDERIZADO.md:682: veinte pruebas OpenGL con regresiones de alias en compute y hardware efectivo.
+RENDERIZADO.md:697: en tres pasadas y exporta seis PPM visibles válidas. En ocho pasadas OpenGL, las
+RENDERIZADO.md:710: La [especificación de interlock de Khronos](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_fragment_shader_interlock.txt)
+RENDERIZADO.md:720: disjunta, en CPU y OpenGL compute. Imprime diferencias por fila, bytes de VRAM y
+RENDERIZADO.md:761: RGBA en CPU y OpenGL. El filtro anterior interpolaba en coma flotante y redondeaba
+RENDERIZADO.md:776: CPU con hilo y OpenGL compute/hardware, con FST y STQ y los cuatro modos de
+RENDERIZADO.md:778: arreglo; después pasan las 568 pruebas, incluidas diez OpenGL con GPU real.
+RENDERIZADO.md:801: `ps2recomp-gs-nearest-stq.patch` corrige la elección del texel en CPU y OpenGL
+RENDERIZADO.md:820: Comprueban ambas huellas en CPU directo, CPU con hilo y OpenGL, para sprites y
+RENDERIZADO.md:821: triángulos, Q=1/2 y los cuatro modos SSE. El control OpenGL exige además contadores
+RENDERIZADO.md:843: al filtro bilineal, tanto en CPU como en GLSL. Primero trunca la coordenada escalada
+RENDERIZADO.md:860: (**576/576**, catorce controles OpenGL reales). Comparan la huella externa en
+RENDERIZADO.md:884: El control posterior del ejecutable completo dura 510 s en OpenGL, con FMV
+RENDERIZADO.md:895: ## Páginas regionales de textura y lotes OpenGL
+RENDERIZADO.md:936: final pasa 580/580, con dieciocho controles OpenGL reales. Las siete herramientas
+RENDERIZADO.md:940: El control posterior dura 510 s en OpenGL, con FMV omitido y snapshot
+RENDERIZADO.md:1011: la suite vuelve a pasar 573/573, con trece controles OpenGL reales. Las siete
+RENDERIZADO.md:1025: Con el ejecutable completo y la opción activada, un control OpenGL de 390 s
+RENDERIZADO.md:1102: OpenGL reales cubren CT32/24/16/16S, Z32/Z16, ambos sentidos del alias,
+RENDERIZADO.md:1104: nativa integrada pasa 587/587, con 22 controles OpenGL.
+RENDERIZADO.md:1137: con la cadena publicada; pasan 587/587 pruebas nativas, 22 controles OpenGL
+RENDERIZADO.md:1151: casos con OpenGL efectivo y conservan los 4 MiB exactos frente al CPU.
+RENDERIZADO.md:1187: Prueba: `OpenGL sharp image shows every buffer line without anti-flicker` (con `GOW_GS_GPU_TEST=1`). Con la
+RENDERIZADO.md:1192: Con el buzón (`PS2X_GS_PRESENT_BUZON=1`), el backend OpenGL cuenta revisiones del contenido. Si la VRAM y el CRTC no
+RENDERIZADO.md:1263: La prueba `OpenGL hardware triangle renderer matches the software path` compara una escena con borrado, Z de un
+RENDERIZADO.md:1284: el controlador). Ahora el runtime cambia antes a un backend CPU: la cola se vacía y el backend OpenGL se destruye en
+RENDERIZADO.md:1370: - **FBO** por pareja (color, Z).
+RENDERIZADO.md:1372: - **Lotes:** sin barrera de memoria entre lotes y sin volver al FBO 0 tras cada lote.
+RENDERIZADO.md:1385: - `OpenGL hardware sprites match the software path at 1x and 3x`: sin textura, T8 escalada con bilineal, copias
+RENDERIZADO.md:1388: - `OpenGL hardware channel shuffles match the software path at 1x and 3x`: los movimientos de canales de la traza,
+RENDIMIENTO.md:12: .\scripts\probar_rendimiento.ps1 -Renderer opengl -Segundos 240 -Etiqueta partida
+RENDIMIENTO.md:55: Con OpenGL, `GOW_SKIP_FMV=1` y `GOW_FAST_BOOT=1`, el perfil de la partida mostraba un **38 % del
+RENDIMIENTO.md:68: Medición con `scripts\probar_rendimiento.ps1 -Renderer opengl -Segundos 240` (ventanas de 5 s en
+RENDIMIENTO.md:132: En el juego (OpenGL, ventanas de 5 s entre 220 y 235 s del mismo ejecutable): `vid::Flip` pasa de
+RENDIMIENTO.md:294: .\scripts\probar_rendimiento.ps1 -Segundos 90 -Renderer opengl -Etiqueta captura
+RENDIMIENTO.md:300: Medido en el juego (`probar_rendimiento.ps1 -Renderer opengl`, cuadros por segundo del juego, entre los
+RENDIMIENTO.md:313: Un perfil por muestreo de todos los hilos del juego (renderizador OpenGL, VU1 compilada) mostró el 41 %
+RENDIMIENTO.md:329: Con el renderizador OpenGL, cada escritura del registro FINISH hace `Flush` y `Sync` síncronos y
+RENDIMIENTO.md:346: OpenGL y FINISH síncrono, se prueba durante 180 s con FMV omitido y una copia privada de tarjeta.
+RENDIMIENTO.md:396: en la reproducción; en el juego con OpenGL, 11,5–12,0 → 13,2–14,4 cuadros/s.
+RENDIMIENTO.md:433: FTZ), una pasada privada de 180,55 s con OpenGL y FINISH síncrono conserva
+roadmap-2026-10-27.md:311: Spatial only, open source (MIT), GLSL ports exist. Replace the bicubic pass with EASU at the window resolution and
+roadmap-2026-10-27.md:317: DX), RTSS frame limiting and Windows Auto HDR all hook DX11/DX12/Vulkan swapchains, not OpenGL.
+roadmap-2026-10-27.md:319: Approach: keep GL rendering; share the final image with a D3D11 swapchain through `WGL_NV_DX_interop2` (works on
+status.md:140: thread after an IOP getenv fix); with OpenGL GS, compiled VU1 microcode (501 captured micro-memories), SSE FMAC,
+status.md:144: 1. Runtime switches, no rebuild: `PS2X_GS_GPU=1` (OpenGL GS; `PS2X_GS_THREAD=1` = CPU GS on a thread),
+status.md:151: - 2026-10-09 ~13:15: stopped by the user while the 2nd load-game test (port/usa3.log, GOW_PAD_GUION start@5,abajo@16,x@24...) was running; its captures were not reviewed. Performance step 1 (OpenGL + VU1 capture) not started yet.
+status.md:165: - 2026-10-09 perf1 (port/perf1.log): OpenGL GS (PS2X_GS_GPU=1) + GOW_PERF_DIAG + GOW_VU1_CAPTURA=port/vu1_micro,
+status.md:444: frozen raised-blade pose as the OpenGL backend → the bug is upstream of the GS (GIF data), not in the GPU translation.
+tested-hardware.md:11: 2048SP (driver 26.1.1, OpenGL), Windows 10 Pro 22H2 (19045), power plan "Maximum Performance", 1280×720 window,
+tested-hardware.md:16: | Waffle565 runtime, `runtime` + `switch` branches (2026-10-18) | **unplayable** | Title, menus and 3D black: textures sample black on this AMD OpenGL driver (`GOW_GPU_BISECT`: draws happen, "no texture" phase grey). Logic ran at 60 presents/s. |
+tested-hardware.md:28: | + Waffle GS draw-batching commits (00bda7f 09ea6cb 91ac954 c558c21) | game 62 fps, **window 0.2-2 Hz** | The GPU queue saturated on the RX 580 (SwapBuffers blocking); left out of patch 04. |
+tested-hardware.md:90: Same local RX 580 machine and clang build, 2x OpenGL. Patch 24's deterministic multi-voice mixer regression fails
+tested-hardware.md:103: | AMD Radeon RX 5700 XT | Tobiichi (GPU renderer) | OpenGL 4.6 renderer verified (no frame rate given) | Tobiichi-Port docs/ESTADO.md |
+ULTIMATE.md:29: pasar por la RAM) con GLFW. Los huecos, los fences y la carga de las funciones de GL quedan comunes a WGL y GLFW;
+ULTIMATE.md:119: - Windows: el código de WGL es el de Waffle, sin cambios de comportamiento, pero no se ha compilado en esta rama.
+w1_doc.md:11: > **工程差异前提（必须先说明）**：文档描述的是另一个工程 `gow-native-pc` 0.6.1（God of War，OpenGL 4.3 后端、147 个补丁、Qt 启动器）。本工程是 `ApeEscape3_Recomp`（Ape Escape 3，Vulkan/SDL3 + 新增 DX11 经典帧呈现 + DX11 GS 后端）。文档中的补丁号、函数名、环境变量（`GOW_*`）在本工程**不存在对应实现**；本报告只把文档当作**方法论与失败处理范式**对照，不声称文档里的补丁已在本工程落地。引用文档一律给“原文短句 + 行号”，引用本工程一律给“文件:行号 + 代码片段”。
+w2_doc.md:17: 5. 文档是**另一个项目（God of War / gow-native-pc 0.6.1，OpenGL 后端）的复盘**，其行号、文件名（`gs_hw_backend.cpp`、`GSHwBackend`、`GSSwBackend`、`engine/patches`）**不能**当作 ApeEscape 工程的事实。本报告只借用其“原则/教训”，所有本工程结论均回到 ApeEscape 源码并给行号。文档自身在 L1395-1403 也警告“文档漂移”，要求关键数字回源码核对。
+w2_doc.md:23: - 文档主体：`gow-native-pc`，OpenGL 4.3 core，后端类 `GSHwBackend`/`GSSwBackend`/`GSNullBackend`（文档 L683-685），补丁链 `engine/patches/01..94`。
+w2_report.md:33: | 位置 | 函数 | 触发条件 | 对照 GLSL |
+w2_report.md:56: - `pixelAddr`（`:323-333`）的 `base/32`、`base%32`、`(block*pageH+y%pageH)*pageW+x%pageW` 与 CPU `PixelStorageTraits` 页表寻址一致；`readPsm`（`:335-383`）/`writePsm`（`:385-424`）的 16/32 位拆包、`&0x3FFFFE` 字节掩码、`(byteAddr&2)*8` 半字移位与 GLSL `:37-137` 相同。
+w2_report.md:57: - CLUT：`clutRead`（`:464`）按 `CLUTSLOT*256 + (i>>1)` 取 u32、`(i&1)*16` 选高低 u16；环形槽在 `runBegin`（`:1600-1610` 一带）上传 `cpu_->m_clut`（512×u16=1024B）并递增 `clutSlots_`，回绕到 0；`lookupClut`（`:466-481`）的 CSA 掩码（16 位 0x1F / 8 位 0x0F）、4 位索引 `&0xF`、CI 回绕（0x1FF/0xFF）与 GLSL `:179-194` 一致。
+w2_report.md:58: - 原子写：16 位 `InterlockedAnd/Or`（`:405-417`）与 GLSL `atomicAnd/Or` 等价；同字两个半字的 AND→OR 序列在任意线程交错下都只清/写自己的半字，结果正确。
+w2_report.md:63: - Z：`GSVertex.z` 为 double（`gs_types.h`），C++ 在 `fillPrimFields`（`:1505-1508` 一带）拆低/高 32 位；HLSL `dsFromDoubleBits`（`:298-320`）按 top 权重 `2^(E-23)`、low24 权重 `2^(E-47)` 解码，三角形重心插值（`:766-771`）与 GLSL 一致。
+w2_report.md:64: - 像素坐标：`SV_Position` 为像素中心（整数+0.5），`int()` 得行/列（`:709-710`），与 GLSL `gl_FragCoord` 等价；精灵 UV（`:721-745`）、三角形重心/winding（`:755-764`）、雾（`:823-831`）均与 GLSL `:260-459` 对应。
+w2_report.md:68: - `applyTexa`（`:444-462`）：CT24 用 TA0/TA1、AEM 零 RGB 透明；CT16/16S 按最高位选 TA1/TA0，与 GLSL `:157-175` 相同。
+w2_report.md:70: - 线性过滤（`:529-569`）、`roundClamped`/`lerpChannel`（`:523-537`）、`wrapCoord`（`:483-492`）、`combineTexture`（`:574-600`）、`rmw`（`:602-693`）、alpha 测试三态（`:833-864`）与 GLSL/CPU 一致。
+w3_doc.md:31: - 行 683："`GSHwBackend` | `PS2X_GS_RENDERER=hw`（默认） | OpenGL 4.3 core…… | 唯一可日常游玩的后端"
+w4_doc.md:8: > **项目差异声明（必须先读）**：文档描述的是另一个项目 **gow-native-pc 0.6.1**（战神、OpenGL/GLSL、Qt6 启动器、`GOW_*` 环境变量、`patch NN-*` 编号）。本工程是 **ApeEscape3_Recomp**（PS2 静态重编译、SDL3 + D3D11 呈现、`PS2X_*` 变量、无 Qt 启动器）。因此下文只做**同构设计对照**，不声称本工程存在 `GOW_GS_FAIL_TEST`、`patch 52`、`GOW_PERF_FRAME_PC` 等具体产物；凡引用文档原句均给出行号，凡引用本工程代码均给文件:行号与片段。
+zhz3_dx11.md:18: | **R13 Phase-0** | 非 W2 3.26% 归因 | — | — | — | — | `zpsm=48`（PSMZ32）100%；`colclamp=1` 100%；非 W2 中 `neverFbOnly` 占 **81.8%** |
+zhz3_dx11.md:148: //     GLSL T_* offsets).
+zhz3_dx11.md:160: //   2. SM5 has no shader doubles on pre-Gen9 Intel hardware: the GLSL Z
+zhz3_dx11.md:488: uint8_t texFbOvl = 0, texZOvl = 0, fbzPageOvl = 0, fbzSameBase = 0;
+zhz3_dx11.md:543: uint32_t texFbOvl = 0, texZOvl = 0;
+zhz3_dx11.md:589: s.texFbOvl = f.texFbOvl;
+zhz3_dx11.md:647: if (p.texFbOvl != c.texFbOvl || p.texZOvl != c.texZOvl) return SEG_ATTR_TEXFB;
+zhz3_dx11.md:678: if (p.texFbOvl != c.texFbOvl || p.texZOvl != c.texZOvl) return SEG_ATTR_TEXFB;
+zhz3_dx11.md:879: f.texFbOvl = 1;
+zhz3_dx11.md:915: // !texFbOvl/!texZOvl explicitly in their own predicates.
+zhz3_dx11.md:929: !f.texFbOvl && !f.texZOvl &&
+zhz3_dx11.md:935: //   !texFbOvl && !texZOvl && !texCfgBad &&
+zhz3_dx11.md:948: !f.texFbOvl && !f.texZOvl && !f.texCfgBad &&
+zhz3_dx11.md:960: !f.texFbOvl && !f.texZOvl &&
+zhz3_dx11.md:973: //    bbox page sets (texFbOvl/texZOvl), so the overlap term is an
+zhz3_dx11.md:1011: if (f.texFbOvl || f.texZOvl)
+zhz3_dx11.md:1032: // the atomic half-word RMW of the GLSL). Z interpolation is double-single.
+zhz3_dx11.md:2507: //                 always pass / neverFbOnly) -> early Z, no PS kill.
+zhz3_dx11.md:4548: const UINT vbOffset = 0;
+zhz3_dx11.md:4550: c->IASetVertexBuffers(0, 1, vbs, &vbStride, &vbOffset);
+zhz3_dx11.md:4776: static bool hwNeverFbOnly(const GSContext &ctx)
+zhz3_dx11.md:4781: // PS2 ZMSK=0 writes Z, except ATE neverFbOnly (shade() sets writeDepth=false).
+zhz3_dx11.md:4784: return !ctx.zbuf.zmask && !hwNeverFbOnly(ctx);
+zhz3_dx11.md:4809: //     neverFbOnly(ATST=NEVER + AFAIL=FB_ONLY, DepthWriteMask=ZERO);
+zhz3_dx11.md:4899: if (alwaysPass || hwNeverFbOnly(ctx))
+zhz3_dx11.md:5345: const UINT vbOffset = 0;
+zhz3_dx11.md:5347: c->IASetVertexBuffers(0, 1, vbs, &vbStride, &vbOffset);
+zhz3_dx11.md:5774: // batchZ_ is only populated when !zmask && !neverFbOnly.
+zhz3_dx11.md:5831: // excluding neverFbOnly which classifies writeDepth=false).
+zhz3_dx11.md:5835: if (!ctx.zbuf.zmask && !hwNeverFbOnly(ctx))
+zhz3_dx11.md:6089: if (!ctx.zbuf.zmask && !hwNeverFbOnly(ctx))
+zhz3_dx11.md:6397: uint64_t svTexFbOvl_ = 0, svTexZOvl_ = 0, svFbzPageOvl_ = 0;
+zhz3_dx11.md:7022: if (f.texFbOvl)
+zhz3_dx11.md:7023: ++svTexFbOvl_;
+zhz3_dx11.md:7083: if (f.texFbOvl) ++svRej_[SR_TEX_FB_OVL];
+zhz3_dx11.md:7107: const bool s5 = s4 && !f.texFbOvl && !f.texZOvl;
+zhz3_dx11.md:7166: else if (f.texFbOvl) ++svNonW2_[NW_TEXFB];
+zhz3_dx11.md:7499: static_cast<unsigned long long>(svTexFbOvl_),
+zhz3_dx11.md:7548: "r4_texFbOvl=%llu r5_texZOvl=%llu r6_texCfg=%llu r7_atstAfail=%llu "
+zhz3_dx11.md:7718: "fbmsk=%llu scissor=%llu | atstFail neverFbOnly=%llu "
+zhz3_dx11.md:7719: "neverZbOnly=%llu neverRgbOnly=%llu otherFbOnly=%llu "
+zhz3_dx11.md:7794: svTexFbOvl_ = svTexZOvl_ = svFbzPageOvl_ = svFbzSameBase_ = 0;
+zhz3项目完整技术档案.md:50: | Vulkan | 自编译最小 Vulkan-Loader（`C:\Tools\vulkan-sdk`），glslc 取自 MSYS2 shaderc |
+zhz3项目完整技术档案.md:158: **r13 Phase 0**（`_diag/r13_phase0_report.md`）：non-W2 里 93.3% 是 ATST 桶；交叉表显示 **neverFbOnly（ATE=1 ∧ ATST==NEVER ∧ AFAIL=FB_ONLY）= 81.8% of non-W2（≈1,303 图元/帧）**、otherFbOnly 13.6%（≈217/帧）；zpsm 100% = 48(Z32)；COLCLAMP 100% raw=0x1；发现 `hwEvaluate` 的 `if (st.colclamp != 0u)` 会放行 raw==0（MASK）的潜伏 bug。
+zhz3项目完整技术档案.md:295: | 53 | ps2xRuntime | `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/vk/ps2_vk_present_shader.inc` | 404 | 40585 | 8a4300a31428a601 | generated from gs_present.comp by glslc (PERF-PG); do not edit |
+zhz3项目完整技术档案.md:296: | 54 | ps2xRuntime | `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/gs/vk/ps2_vk_shaders.inc` | 10589 | 1069013 | 5f1eba91a018fc53 | generated from gs_draw.vert/gs_draw.frag by glslc (see docs/VULKAN_PLA |
+zhz3项目完整技术档案.md:392: | 150 | ps2xRuntime | `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/render/rd_gfx_gl.cpp` | 929 | 34167 | 84b67b6f7a29d5bf | RDG1: OpenGL / rlgl implementation of rdgfx:: interface. ｜ rdgfx, toRlBlendFactor, toRlBlendEq, toRlFilter, toRlWrap, getActiveTexFn, initShader |
+zhz3项目完整技术档案.md:407: | 165 | ps2xRuntime | `ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/src/lib/render/rd_view.cpp` | 8850 | 431375 | 360836d816762eb8 | FEAT-RD1: Direct geometry view from the VU1 scene buffer via OpenGL/rl ｜ rdgfx_vk, Pace2Scope, Fg5DrawProfAcc, Fg7FieldPairs, Fg7ChgId, Fg7Top3Tracker, Fg8PcWordPairs, RdCopyBufEntry, ps2xEn |
+zhz3项目完整技术档案.md:651: | 64 | E. | `ApeEscape3_Recomp/docs/RD_RTT_PLAN.md` | 4989 | Plan RTT: render-to-texture in the new renderer (GL FBOs), retire the Vulkan GS readback p |  |
+zhz3项目完整技术档案.md:1513: ├─ primsBuf  ：单图元 80×u32 块（与 GLSL 版字段布局逐字段一致）
+zhz3项目完整技术档案.md:1534: GLSL 版依赖 `GL_ARB_fragment_shader_interlock`（`pixel_interlock_ordered`）保证像素 RMW 顺序（批量图元一次 draw 时不同图元会命中同一像素）。DX11 没有任何对应机制。解法：
+zhz3项目完整技术档案.md:1537: - 16-bit PSM 继续用 GLSL 原有的 **原子半字 RMW**（`InterlockedAnd/Or`，两像素共享一个 u32 时安全）；
+zhz3项目完整技术档案.md:1544: GLSL 的 Z 重心插值用 double（`packDouble2x32` 解码 64-bit Z 值）。Haswell 无 shader double 硬件（fxc 的 double 会生成真 double 指令，FL11.0 无 DoublePrecisionFloatShaderOps 会拒绝创建 shader）。移植为 **double-single（双 float）算法**：
+zhz3项目完整技术档案.md:1548: - `zd = z0 + (z1−z0)·w1 + (z2−z0)·w2`，`zv = uint(float(zd + 0.5))`（与 GLSL 的 `uint(zr)` 语义一致）。
+zhz3项目完整技术档案.md:1554: | GLSL | HLSL | 备注 |
+zhz3项目完整技术档案.md:1673: | Vulkan SDK | **源码自建最小版** `C:\Tools\vulkan-sdk` | 官方安装器无管理员权限必回滚；自建 = Headers 1.4.370 + Loader（vulkan-1.dll/lib）+ glslc（MSYS2 shaderc）。失败路径：中科大 MSYS2 镜像 403、repo.msys2.org 重定向死循环 |
+zhz3项目完整技术档案.md:1920: | `C:\Tools\vulkan-sdk\` | 自建最小 Vulkan SDK（headers + loader + glslc）|
+zhz3项目完整技术档案.md:6399: - Vulkan 1.4.370 最小 SDK：自编译 Vulkan-Loader（`C:\Tools\vulkan-sdk`），glslc 取自 MSYS2 shaderc。
+zhz3项目完整技术档案.md:6757: bool              texFbOverlap;   // TEX-FB 页重叠
+zhz3项目完整技术档案.md:6979: if (in.texFbOverlap || in.texZOverlap || in.scissorBad) {
+zhz3项目完整技术档案.md:7127: UINT vbOffset = 0;
+zhz3项目完整技术档案.md:7129: if (!m_vbRing.AllocateAndCopy(m_ctx, m_pendingVerts.data(), vbBytes, 16u, vbOffset)) {
+zhz3项目完整技术档案.md:7173: m_ctx->IASetVertexBuffers(0, 1, &vb, &stride, &vbOffset);
+zhz3项目完整技术档案.md:7499: - **依据**：项目 `surveySafety`（`ps2_dx11_gs_backend.cpp` L568-572）拒绝 `date/pabe/fba/dthe/fbmsk/scissorBad/texCfgBad`；M1 `hwEvaluate`（L637-657）拒绝 pabe/fba/ate/fge/dthe/colclamp/fbmsk/texPsm；`surveyW2`（L595-602）另检查 `texFbOvl/texZOvl/texCfgBad` 与帧缓冲 PSM（`fbpsm==0`、`zpsm∈{48,49}`）。
+zhz3项目完整技术档案.md:7578: - **问题描述**：结构仅含 abe/tme/alpha/test/colclamp/zbuf/frame/tex0/tex1/bbox；FIX-8 所需 pabe/fba/fge/dthe/framePsm/clutSlot/clutVersion/texW/texH/texFbOverlap/texZOverlap/scissorBad 均无来源字段。
+zhz3项目完整技术档案.md:7927: if (in.texFbOverlap || in.texZOverlap || in.texCfgBad || in.scissorBad)
+zhz3项目完整技术档案.md:7930: （对应 `GsPrimSubmitInput` 需补 `framePsm/zbufPsm/texFbOverlap/texZOverlap/texCfgBad/scissorBad` 字段。）
+zhz3项目完整技术档案.md:8102: - s1 = tri；s2 = fbpsm==0；s3 = zpsm∈{48,49}；s4 = !z32hi；s5 = !texFbOvl/!texZOvl；s6 = !texCfgBad；s7 = `surveyAtstRule`（ATE=0 或 ATST=ALWAYS 或 AFAIL=KEEP）；s8 = `abe==0`；s9 = `surveySafety`（禁 DATE/PABE/FBA/DTHE/FBMSK/scissorBad/texCfgBad；FGE/COLCLAMP 已在 G1.5 放开）。
+zhz3项目完整技术档案.md:12708: buffer with an own OpenGL pass at window resolution (vertex colour + depth), F11 toggles. Needs PS2X_RD_FLIP=1 (y).
+zhz3项目完整技术档案.md:12737: VAO base offset (>64k-vertex frames garbled).
+zhz3项目完整技术档案.md:16508: **Step 9. Present straight from Vulkan**, removing the CPU copy and the OpenGL upload. Estimated saving: 3 ms.
+zhz3项目完整技术档案.md:17060: - `rdgfx::` graphics interface under rd_view.cpp/rd_texture.cpp: GL implementation unchanged (A/B pictures identical, same fps), plus a full Vulkan implementation `rdgfx_vk` (shaders rd.vert/rd.frag -> SPIR-V by glslc at build time, pipelines, descriptor cache, dirty-state tracking, textures, palette, overlay, backbuffer copy, optional 4x MSAA).
+zhz3项目完整技术档案.md:17670: | **Main** | Owns the window, polls input, and shows the image through raylib/OpenGL |
+zhz3项目完整技术档案.md:17893: Today each frame copies about 3.9 MB out of the GPU, converts it on the CPU, and uploads it again through OpenGL. Vulkan renders offscreen because the first plan avoided window-system work [D4].
+zhz3项目完整技术档案.md:18098: # Plan RTT: render-to-texture in the new renderer (GL FBOs), retire the Vulkan GS readback path
+zhz3项目完整技术档案.md:18113: P2 GL RT MANAGER: lazily create GL texture+FBO per distinct (fbp, fbw, psm, height) with 1x PS2 resolution (optionally scaled later), shared depth renderbuffer sized to the largest; refactor the batch draw loop in rd_view.cpp into a function drawBatches(list, target) so RT passes reuse the exact 3D/2D shader state code. RT alpha stays in PS2 range semantics identical to CPU-decoded textures. Draw RT passes before the main pass each frame. Off by default (PS2X_RD_RTT=1).
+zhz3项目完整技术档案.md:20083: - **`FIX-RD81` Snapshots (`findRdSnapTex`, `rd_view.cpp:2837-2861`, `7471-7558`)**: When `gs_frontend.cpp:3563-3593` sees a non-display, non-geom FBP batch (`bFbp != displayFbp && bFbp != frameGeomFbp`) that samples a display/FB page (`fbOverlap || ps2xRdIsFbFeedback`), it calls `ps2xRdNoteSnapshot(bFbp, snapW, snapH)`. `rd_view.cpp:7508-7554` copies the current backbuffer into an `RdSnapSlot` keyed by `slot.destFbp = req.destFbp`. Later draws sampling `tbp0/32 == slot.destFbp` can bind `slot.texId` via `findRdSnapTex` (`rd_view.cpp:5059`, `5333`).
+zhz3项目完整技术档案.md:20096: | **(B) GPU Render-Target Pool in `rd_view`** | Keep a pool of GPU FBOs/textures in `rd_view.cpp` keyed by `(fbp, fbw, psm)` (or page range). Don't drop `dropped-offscreen-fbp` / `dropped-feedback` batches; execute them in submission order into their FBO, and bind the FBO's texture when a later batch's `tex0` (`tbp0/32`) matches an active RT. Lazy-copy current RT on self-read (`dstFbp == srcFbp`). | `gs_frontend.cpp`, `rd_view.cpp`, `rd_texture.cpp` | `rd_view.cpp` checks an RT-pool lookup (`findRdTargetTex(tbp0, psm)`) before calling `ps2xRdGetTextureForBatch`, similar to `findRdSnapTex` (`rd_view.cpp:5059`). | Requires preserving exact draw order across 2D/3D (`afterSerial`) and handling partial-page/PSM aliasing (e.g., `PSMCT32` write vs `PSMT8` read) and `UploadImage` invalidation of RT pages. | High (~500–800 lines) |
+zhz3项目完整技术档案.md:22986: Host window is raylib (OpenGL context, no Vulkan swapchain). Do NOT replace it. Vulkan renders OFFSCREEN; each vsync the
+zhz3项目完整技术档案.md:22991: LunarG Vulkan SDK (headers, glslc, validation layers). CMake: find_package(Vulkan) behind option PS2X_VULKAN (default OFF
+zhz3项目完整技术档案.md:22992: until stage 2 works). Shaders: GLSL -> SPIR-V by glslc at build time, embedded as uint32_t arrays.
+zhz3项目完整技术档案.md:23002: V3  Textures: sampled directly from VRAM buffer in the shader (swizzle + CLUT + TEXA + wrap/clamp + bilinear in GLSL).
+zhz3项目完整技术档案.md:23023: Decision (user, 2026-11-21): port our own renderer from OpenGL/raylib to Vulkan; GL kept until the Vulkan path matches it; V4 (delete GL + raylib) only with the user's review.
+zhz3项目完整技术档案.md:23026: rd_view.cpp (3.9k lines) = CPU logic (ring slots, batches, texture notes, FBTEX/PREV/snapshots, effect handling) + a GL executor (~40 distinct gl*/rl* operations, 2 small GLSL shaders). Textures come from rd_texture.cpp (CPU decode -> GL texture ids). So: put a thin graphics interface `rdgfx::` between the logic and the API. GL implementation = today's calls verbatim (behaviour identical); Vulkan implementation = new. The logic is written once.
+zhz3项目完整技术档案.md:23030: - RDG2: Vulkan implementation core (rd_gfx_vk.cpp): shares the SDL platform's VkDevice/queue; offscreen color+depth target (MSAA optional) resolved/blitted into the swapchain letterboxed; pipeline cache keyed by state (blend, depth, cull, color mask, topology); one descriptor set layout (sampler0 + palette sampler1) + push constants for the uniform block; dynamic vertex/index buffers; scissor/viewport dynamic. Shader: the same two shaders ported to GLSL 450, compiled to SPIR-V at build time (glslc custom command) or embedded arrays.
+zhz3项目完整技术档案.md:23396: - Checked brace balance (`{` == `}`, diff = 0) across all 13 modified C++ and GLSL files.
+zhz3项目完整技术档案.md:23502: - Checked brace balance (`diff = 0`) across all 7 modified/created C++ and GLSL files.
+zhz3项目完整技术档案.md:23658: - [clone.vert](file:///C:/ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/shaders/clone.vert), [clone.frag](file:///C:/ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/shaders/clone.frag), [CMakeLists.txt](file:///C:/ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/CMakeLists.txt): Added textured + normal-shaded + tinted clone shaders and CMake `glslc` build/copy rules.
+zhz3项目完整技术档案.md:23688: - [water_ripple.frag](file:///C:/ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/shaders/water_ripple.frag), [CMakeLists.txt](file:///C:/ApeEscape3_Recomp/PS2Recomp/ps2xRuntime/CMakeLists.txt): Added 512x512 damped wave equation + wake foam fragment shader (`R16G16B16A16_SFLOAT`) and CMake `glslc` build/copy rules.
+zhz3项目完整技术档案.md:24505: 1. Anything after the upload-prep loop that reads rf.verts / pendingVerts[idx].size() / rf.indices (vertCount, indexCount, vbo upload, curBaseVertex): after FEAT-FG3 swapped/copied vectors these can be empty or stale. The pendingUpload handler must see a non-empty vertex vector of the SAME size as the index range expects.
+zhz3项目完整技术档案.md:24556: 3. Extra presents must be cheap: for an extra present re-upload ONLY the vertex position data that changed (still all interpolated slots, but do a single glBufferSubData/vkCmdUpdateBuffer-equivalent per slot, no re-allocation, no re-creation of index buffers, no per-batch re-uploads); if the current upload path orphans/reallocates the vbo on every call, reuse the existing buffer when capacity is sufficient. Also skip re-uploading slots whose prevPos is all identical to cur (no motion) - keep a per-slot `moved` flag computed once per generation.
+zhz3项目完整技术档案.md:24622: Budget: "[call N/12]", stop at 12. Edit ONLY PS2Recomp/ps2xRuntime/src/lib/render/rd_view.cpp, rd_gfx_vk.cpp, and the shader sources the renderer loads if they are .cpp/.glsl files (no C++ headers; if the push-constant struct lives in a header, do NOT edit it: solve it without changing the struct layout, or report). Mark `// PROBE-FG8` / `// FIX-FG8`. DO NOT BUILD/RUN/COMMIT.
+zhz3项目完整技术档案.md:24627: 3. Remove the per-batch push-constant update: if it is an index/serial, pass it through `firstInstance` of vkCmdDrawIndexed and read it in the shader via gl_BaseInstance/gl_InstanceIndex (or encode it in an existing vertex attribute / the already uploaded vertex data), or drop it if no shader reads it. If it is a texture-derived value, move it into the per-texture descriptor/uniform. Keep everything behind PS2X_RD_STATECACHE=1 (default behaviour unchanged when unset). Shader changes: only if the shader source is a .cpp/.glsl in this folder (check how shaders are compiled/embedded; if they are precompiled SPIR-V headers, STOP and report instead of editing).
+zhz3项目完整技术档案.md:25125: Accept: shader compiles (glslangValidator semantics, #version 450); reply <=4 lines with line ranges.
+zhz3项目完整技术档案.md:25409: 1. Next to `static unsigned int s_prevTexId` (~340): statics s_sceneTexId, s_sceneFbo (unsigned), s_sceneW, s_sceneH (int), s_sceneFilled (bool).
+zhz3项目完整技术档案.md:25908: - Reused `mapUv`, `inMapBounds`, `edgeBlend`, `arrUv`, `sbY`, `shoreD`, and `refrCol` (when refraction falls back to `baseUv`) across lookups in the same invocation.
+zhz3项目完整技术档案.md:32453: （`GRAPHICS_API_OPENGL_33`、`PS2_RUNTIME_LOGS=1` 等）。
+zhz3项目完整技术档案.md:50020: - 日志：`_diag\r10_g2_cmake_ps2recomp.log`（10,395 B）。`Found Vulkan: C:/Tools/vulkan-sdk/Lib/vulkan-1.lib (found version "1.4.370") missing components: glslc glslangValidator`；`Configuring done (20.2s)`；`Generating done (1.5s)`；`Build files have been written to: .../build-test`；EXIT=0。
+zhz3项目完整技术档案.md:50023: - 环境补充：`VULKAN_SDK` 环境变量空；注册表无 SDK 条目；`System32\vulkan-1.dll` 缺失；`C:\VulkanSDK\1.4.370.0` 仅 Helpers（不完整）；可用 SDK 在 `C:\Tools\vulkan-sdk`。glslc/glslangValidator 缺失，`rd.vert.spv/rd.frag.spv` 不编译（ps2xRuntime/CMakeLists.txt:1048 警告）。
+zhz3项目完整技术档案.md:50132: - 日志：`Found Vulkan: C:/Tools/vulkan-sdk/Lib/vulkan-1.lib (found version "1.4.370")  missing components: glslc glslangValidator`；`Configuring done (20.2s)`；`Build files have been written to: .../build-test`；EXIT=0。
+zhz3项目完整技术档案.md:50133: - 环境补充：`VULKAN_SDK` 环境变量仍空；注册表无 SDK 条目；`System32\vulkan-1.dll` 缺失；`C:\VulkanSDK\1.4.370.0` 仅有 Helpers 安装器（不完整）；可用 SDK 在 `C:\Tools\vulkan-sdk`。另：glslc/glslangValidator 缺失，`rd.vert.spv/rd.frag.spv` 不会编译（ps2xRuntime/CMakeLists.txt:1048 警告）。
+zhz3项目完整技术档案.md:50136: - 方案 A（环境侧，不改源码）：配置时显式传 `-DVulkan_LIBRARY=C:/Tools/vulkan-sdk/Lib/vulkan-1.lib -DVulkan_INCLUDE_DIR=C:/Tools/vulkan-sdk/include`（当前已用此法成功）；或把 `C:\Tools\vulkan-sdk` 写入 `VULKAN_SDK` 并补 glslc 组件。
+zhz3项目完整技术档案.md:50138: - 风险：中；方案 B 需确保非 Vulkan 后端不引用 Vulkan 符号，避免链接缺符号；GLSL 离线编译缺失属另一独立项。
+zhz3项目完整技术档案.md:55471: | step5 无纹理重叠 | 4,957,842 | 99.78% | r4_texFbOvl=8,265；r5_texZOvl=1,210 |
+zhz3项目完整技术档案.md:55489: | r4_texFbOvl | 8,265 | 0.17% | 纹理-目标反馈重叠 |
+zhz3项目完整技术档案.md:58443: cl.exe /nologo /TP -DGRAPHICS_API_OPENGL_33 -DPLATFORM_DESKTOP -DPS2X_ENABLE_IOP_RPC_TRACE=1 -DPS2X_HAS_FFMPEG=1 -DPS2X_HAS_IMGUI=1 -DPS2X_HAS_SDL3=1 -DPS2_RUNTIME_LOGS=1
+zhz3项目完整技术档案.md:60365: 3. 结论：670ms 主墙 = ~9.3M px/present 的 uber-PS（近全量 tme+ABE+FGE+Z 比较）在 HD 4400 上执行；无 16-bit FBO→无 Interlocked；Draw 提交 36ms；upd 28–53ms。
+zhz3项目完整技术档案.md:60507: - 22:38 build-r11 配置成功（`_diag\r11_org_configure_r11.log`）：源=C:/…/Desktop/zhz3/ApeEscape3_Recomp，Ninja/Release，MSVC 19.44.35229.0，VULKAN_SDK=C:\Tools\vulkan-sdk（Vulkan 1.4.370，glslc），`RECOMP_CLANG_LIB=C:/…/Desktop/zhz3/ApeEscape3_Recomp/build_clang/recomp_source_clang.lib`，`FETCHCONTENT_SOURCE_DIR_*` 复用 build/_deps 下已取源码（避免慢速重克隆），PS2X_ENABLE_FFMPEG=ON / VULKAN=ON / SDL3=ON / DEBUG_UI=ON。核验：build.ninja desktop 路径 1239 处、new-chat 0 处、`/O1` 0 处、ps2_dx11_gs_backend/present 各 2 处引用。
+zhz3项目完整技术档案.md:60674: [dx11:hwrt_survey] win=N section=nonw2 total= notTri= fbpsm= zpsm= z32hi= texFb= texZ= texCfg= atst= alpha= date= pabe= fba= dthe= fbmsk= scissor= | atstFail neverFbOnly= neverZbOnly= neverRgbOnly= otherFbOnly= otherZbOnly= otherRgbOnly= | neverMaskPct= atstXtabOk=1
+zhz3项目完整技术档案.md:60703: | win | total | atst 合计 | 其中 neverFbOnly | 其中 otherFbOnly | texFb | texZ | notTri | z32hi |
+zhz3项目完整技术档案.md:60714: - atstFail 交叉表（win2–6 全部）：**neverFbOnly = 81.8% of non-W2（≈2.6% 全场，≈1,303 图元/帧）**；neverZbOnly=0；neverRgbOnly=0；otherFbOnly=13.6% of non-W2（≈0.44% 全场，≈217/帧）；otherZbOnly=0；otherRgbOnly=0。
+zhz3项目完整技术档案.md:60719: 2. 次大 `otherFbOnly`（~217/帧，0.44% 全场）= 真 α 测试 cutout（ATST∈非 ALWAYS/NEVER，AFAIL=FB_ONLY）→ discard 类；注意它与 W2 里 0.58% earlyz.discard（ATST 常规比较 + AFAIL=KEEP）是**两组不同的 cutout**。
+zhz3项目完整技术档案.md:60720: 3. 如果只收编 neverFbOnly：non-W2 残余 **3.26% → ~0.65%**（≈290→~313 图元/帧：otherFbOnly 217 + texFb 71 + notTri/z32hi ~25）；`estDraws` 里 UAV 逐图元 Draw 与 uav flip 同步大降（uav flip 现 ~25/帧）。
+zhz3项目完整技术档案.md:60748: | hwEvaluate | 4091-4229 | W2/M1 白名单判定（tri/fbpsm/z32hi/texFbOvl/texZOvl/date/abe/pabe/fba/ate/fge/dthe/colclamp/fbmsk/scissor/texpsm） |
+zhz3项目完整技术档案.md:60763: 896:     // the atomic half-word RMW of the GLSL). Z interpolation is double-single.
+zhz3项目完整技术档案.md:62164: 4474:                 const UINT vbOffset = 0;
+zhz3项目完整技术档案.md:62166: 4476:                 c->IASetVertexBuffers(0, 1, vbs, &vbStride, &vbOffset);
+zhz3项目完整技术档案.md:67164: - `find_package(OpenGL REQUIRED)` L61。
+zhz3项目完整技术档案.md:67168: - 链接 L125–135：`imgui_lib / imgui_colortextedit_lib / imgui_memory_editor_lib / imgui_filedialog_lib / ps2_recomp_lib / ps2_analyzer_lib / ps2_test_lib / SDL2::SDL2 / OpenGL::GL`；WIN32 追加 `SDL2::SDL2main` L138。
+zhz3项目完整技术档案.md:67177: - `main.cpp` L1–7：`imgui.h`、`imgui_impl_sdl2.h`、`imgui_impl_opengl3.h`、`SDL.h`、`SDL_opengl.h`、`GUI.hpp`、`StudioState.hpp`。
+zhz3项目完整技术档案.md:67200: - CMake ≥ 3.21；MSVC 或 clang 工具链；OpenGL（Windows 链接 `opengl32`）。
+zhz3项目完整技术档案.md:69224: - 源码：`ps2xStudio/src/{GUI.cpp,main.cpp,StyleManager.cpp}`、`include/StudioState.hpp`；构建定义 `ps2xStudio/CMakeLists.txt`：依赖 `ps2_recomp_lib`/`ps2_analyzer_lib`/`ps2_test_lib` + imgui/colortextedit/file_dialog/SDL2/OpenGL（:63–135）。
+zhz3项目完整技术档案.md:74559: - DATE（alpha 深度测试）与 ATST 八模式 + AFAIL（KEEP/FBONLY/ZBONLY/RGBONLY）在固定功能管线中无法全部表达：`ZBONLY`（写深度不写颜色）需 color mask=0 但保留深度写；`RGBONLY`（写颜色不写深度）需关深度写；二者与混合/模板/alpha-to-coverage 组合时，D3D 固定功能状态切换顺序要与 PS2 一致。
+zhz3项目完整技术档案.md:74671: 5. **DATE/Alpha/AFAIL 回退**：DATE+ATST 八模式+AFAIL（KEEP/FBONLY/ZBONLY/RGBONLY）在固定功能管线无法全覆盖；ZBONLY/RGBONLY 需 color/depth write mask 组合，不支持的组合在 PS 内 discard/手动深度写或回退 CPU；不得改变现有 `PS2X_GS_SKIP_TME0/ABE` 跳过语义（`gs_frontend.cpp:7601-7622`）。
+zhz3项目完整技术档案.md:77628: | ATST/AFAIL/ATE | `ctx.test`：ATE bit0、ATST bit1-3、AREF bit4-11、AFAIL bit12-13 | HLSL `shade()` L950-968（`atst=(test>>1)&7`、`aref=(test>>4)&0xFF`、`afail=(test>>12)&3`） | M1：ATE=0；或 ATST 为可 `discard` 的简单模式且 AFAIL=KEEP（0）。AFAIL 的 FBONLY/ZBONLY/RGBONLY 半更新（Critic §8.1.3）回退。 |
+zhz3项目完整技术档案.md:77964: r4_texFbOvl=%llu r5_texZOvl=%llu r6_texCfg=%llu r7_atstAfail=%llu
+zhz3项目完整技术档案.md:77978: | r4_texFbOvl | 纹理页与 FB bbox 页重叠 |
+zhz3项目完整技术档案.md:80716: - `!texFbOvl / !texZOvl` **不在** surveySafety 内，仍由 W1/W2/W3 各自显式检查（见下）。
+zhz3项目完整技术档案.md:80725: !f.texFbOvl && !f.texZOvl &&
+zhz3项目完整技术档案.md:80739: !f.texFbOvl && !f.texZOvl && !f.texCfgBad &&
+zhz3项目完整技术档案.md:80748: !texFbOvl && !texZOvl && !texCfgBad &&
+zhz3项目完整技术档案.md:80763: !f.texFbOvl && !f.texZOvl &&
+zhz3项目完整技术档案.md:80800: | w1_base | M2 候选·非 M1 批准；ABE=0 严格子集 | tri；fbpsm=0；zpsm∈{48,49}；!z32hi；!texFbOvl；!texZOvl；surveyAtstRule(false)；abe==0；surveySafety（G1.5 起放行 fge/colclamp，仍禁 date/pabe/fba/dthe/fbmsk/scissorBad/texCfgBad） |
+zhz3项目完整技术档案.md:80801: | w2_alpha | **总指挥 G1.5 批准的首版 M2 白名单** | tri；fbpsm=0；zpsm∈{48,49}；!z32hi；!texFbOvl；!texZOvl；!texCfgBad；`(ate==0 \|\| atst==1 ALWAYS \|\| afail==0 KEEP)`；`(abe==0 \|\| alphaKind==1)`；surveySafety（含 FGE/COLCLAMP 放行） |
+zhz3项目完整技术档案.md:80918: **B1 建议（待裁定）：先做一次“纯 survey 实验档”复测，不碰渲染语义、不碰默认开关**——新增 `w4_fbOnly`（w2 基础上对非 ALWAYS 的 ATST 额外放行 AFAIL=FB_ONLY）与 `w5_atstAll`（放行全部 ATST/AFAIL，作为乒乓下降上限），并加一个 ATST×AFAIL×ATE 交叉直方图与“翻转归因”计数；由副总控官串行重建+复跑同一战斗场景，用实测 swAvg 判断“扩到 FB_ONLY 后能否 ≤15”。若 w4 仍 >15 或语义不可行，再由总指挥决定是否接受保守模型偏差、转 G3 实测 resolve，或调整 M2 范围。**在总指挥裁定前，B1 不自行改白名单、不开始 HW_RT M2 编码。**
+zhz3项目完整技术档案.md:80971: win=1 r0_notTri=607 r1_fbpsm=0 r2_zpsm=0 r3_z32hi=271 r4_texFbOvl=2554 r5_texZOvl=94 r6_texCfg=0 r7_atstAfail=43418 r8_abe=1466888 r9_date=868 r10_pabe=0 r11_fba=0 r12_fge=1425585 r13_dthe=0 r14_colclamp=1467262 r15_fbmsk=122 r16_scissor=0 r17_geom=3949 r18_blendOther=16678
+zhz3项目完整技术档案.md:80972: win=2 r0_notTri=732 r1_fbpsm=0 r2_zpsm=0 r3_z32hi=966 r4_texFbOvl=4765 r5_texZOvl=834 r6_texCfg=0 r7_atstAfail=90898 r8_abe=2988451 r9_date=1708 r10_pabe=0 r11_fba=0 r12_fge=2901345 r13_dthe=0 r14_colclamp=2988939 r15_fbmsk=122 r16_scissor=0 r17_geom=8622 r18_blendOther=32696
+zhz3项目完整技术档案.md:80973: win=3 r0_notTri=720 r1_fbpsm=0 r2_zpsm=0 r3_z32hi=992 r4_texFbOvl=4653 r5_texZOvl=416 r6_texCfg=0 r7_atstAfail=89596 r8_abe=2717957 r9_date=1666 r10_pabe=0 r11_fba=0 r12_fge=2631849 r13_dthe=0 r14_colclamp=2718437 r15_fbmsk=120 r16_scissor=0 r17_geom=8327 r18_blendOther=31894
+zhz3项目完整技术档案.md:81005: - `w4_fbOnly`：在 w2 基础上，把 ATST/AFAIL 规则放宽为 `(!ate || atst==ALWAYS || afail==KEEP || (afail==1 /*FB_ONLY*/ && atst!=ALWAYS))`（即非 ALWAYS 时允许 FB_ONLY；afail2/3 仍不放开）。
+zhz3项目完整技术档案.md:81009: - 候选名 `w4_fbOnly/w5_atstAll` 符合 B5 正则 `w\d+_[A-Za-z0-9_]+(?=\s+cov=)`；B5 解析器自动发现档名（新增档不影响 w0–w3），但 B5 汇总/阈值逻辑若硬编码 w1/w2/w3 需 B5 后续适配（B1 不越界改 tools）。
+zhz3项目完整技术档案.md:81142: | w2 谓词 | `surveyAtstRule` cpp:545-556；`surveySafety` cpp:561-565；`surveyW2` cpp:588-595 | `tri && CT32 && zpsm∈{48,49} && !z32hi && !texFbOvl && !texZOvl && !texCfgBad && ATST_OR && (abe0||alphaKind1) && safety` |
+zhz3项目完整技术档案.md:81158: && !texFbOvl && !texZOvl // 纹理-目标页重叠（动态 hwOwned_/batchColor_/batchZ_ 仍按 cpp:3552-3565 做运行时页交集）
+zhz3项目完整技术档案.md:81204: > 联合命中计数：C1 G2 §8.8 要求在 `hwEvaluate()` 对 `(ate==1,atst==0,afail==1)` 实际命中做**窗口计数**（G1.5 的 78,332/90,898=86% 是 survey 近似，非逐 prim 联合计数，也非 HW 批次命中）。新增 `hwWinNeverFbOnly_`（prim 数）与 `hwWinNeverFbOnlyBatch_`（整批因此规则走 HW 的批次数），并在 `[dx11:hwrt]` 或新 `[dx11:hwrt_m2]` 行输出（§10）。
+zhz3项目完整技术档案.md:81423: - 资格：`m2EligiblePrims`、`m2NeverFbOnlyPrims`（联合命中，C1 G2 §8.8）、`m2NeverFbOnlyBatches`、`m2DepthWritePrims`、`m2DepthTestOnlyPrims`、`m2Kind1BlendPrims`、`m2RealTriPrims`。
+zhz3项目完整技术档案.md:82427: - `surveyW2` 收紧为总指挥批准的首版 M2 白名单：`tri && CT32 && zpsm∈{48,49} && !z32hi && !texFbOvl && !texZOvl && !texCfgBad && (ate==0 || atst==ALWAYS || afail==KEEP) && (abe==0 || alphaKind==1) && surveySafety`。
+zhz3项目完整技术档案.md:82503: !f.texFbOvl && !f.texZOvl && !f.texCfgBad &&
+zhz3项目完整技术档案.md:82512: \land\neg\text{texFbOvl}\land\neg\text{texZOvl}\land\neg\text{texCfgBad}
+zhz3项目完整技术档案.md:82671: - reject 关键合计（win1+2+3）：`r7_atstAfail=223,912`（3.12%）、`r18_blendOther=81,268`（1.13%，即 kind2/kind3 非 kind1）、`r3_z32hi=2,229`、`r4_texFbOvl=11,972`、`r5_texZOvl=1,344`、`r9_date=4,242`、`r15_fbmsk=364`、`r17_geom=20,898`（=fillFail，退化空图元）、`r0_notTri=2,059`。`r12_fge`/`r14_colclamp` 数值很大但**已被 G1.5 放行**，不阻挡 w2。
+zhz3项目完整技术档案.md:86399: 6. 无 texFb/texZ 重叠：PASS。W2 :590 `!f.texFbOvl && !f.texZOvl`；页重叠计算 :518-523。
+zhz3项目完整技术档案.md:86704: - **N. 联合命中计数口径**：`hwWinNeverFbOnly_`（prim）与 `...Batch_`（批）应在 `hwEvaluate`/批次 flush 两处分别统计；G1.5 的 78,332/90,898=86% 是 survey 预测（且 survey 谓词当前不含该析取项，见 F2），不得写成实测；窗口复位挂 survey 窗口（`:5587` 一带）或独立 hwrt 窗口，字段追加不改旧键顺序（B5 正则兼容）。
+zhz3项目完整技术档案.md:87019: | 6 | 无 texFb/texZ 重叠 | **PASS（静态）** | W2：`:590` `!f.texFbOvl && !f.texZOvl`。重叠计算：`:518-523`（`if (texPages.test(pg) && fbPages.test(pg)) f.texFbOvl = 1;` / `... zPages ... f.texZOvl = 1;`）。注意仍是单 prim bbox 近似，batch 动态并集是 G2 项（C1 §8.8-P0-1 同源）。 |
+zhz3项目完整技术档案.md:87040: - reject：`r3_z32hi=872 r4_texFbOvl=4485 r5_texZOvl=116 r7_atstAfail=90418 r9_date=1680 r12_fge=2628256 r14_colclamp=2715585 r15_fbmsk=120 r17_geom=8591 r18_blendOther=32160`
+zhz3项目完整技术档案.md:88134: > **工程差异前提（必须先说明）**：文档描述的是另一个工程 `gow-native-pc` 0.6.1（God of War，OpenGL 4.3 后端、147 个补丁、Qt 启动器）。本工程是 `ApeEscape3_Recomp`（Ape Escape 3，Vulkan/SDL3 + 新增 DX11 经典帧呈现 + DX11 GS 后端）。文档中的补丁号、函数名、环境变量（`GOW_*`）在本工程**不存在对应实现**；本报告只把文档当作**方法论与失败处理范式**对照，不声称文档里的补丁已在本工程落地。引用文档一律给“原文短句 + 行号”，引用本工程一律给“文件:行号 + 代码片段”。
+zhz3项目完整技术档案.md:88867: 5. 文档是**另一个项目（God of War / gow-native-pc 0.6.1，OpenGL 后端）的复盘**，其行号、文件名（`gs_hw_backend.cpp`、`GSHwBackend`、`GSSwBackend`、`engine/patches`）**不能**当作 ApeEscape 工程的事实。本报告只借用其“原则/教训”，所有本工程结论均回到 ApeEscape 源码并给行号。文档自身在 L1395-1403 也警告“文档漂移”，要求关键数字回源码核对。
+zhz3项目完整技术档案.md:88873: - 文档主体：`gow-native-pc`，OpenGL 4.3 core，后端类 `GSHwBackend`/`GSSwBackend`/`GSNullBackend`（文档 L683-685），补丁链 `engine/patches/01..94`。
+zhz3项目完整技术档案.md:89367: | 位置 | 函数 | 触发条件 | 对照 GLSL |
+zhz3项目完整技术档案.md:89390: - `pixelAddr`（`:323-333`）的 `base/32`、`base%32`、`(block*pageH+y%pageH)*pageW+x%pageW` 与 CPU `PixelStorageTraits` 页表寻址一致；`readPsm`（`:335-383`）/`writePsm`（`:385-424`）的 16/32 位拆包、`&0x3FFFFE` 字节掩码、`(byteAddr&2)*8` 半字移位与 GLSL `:37-137` 相同。
+zhz3项目完整技术档案.md:89391: - CLUT：`clutRead`（`:464`）按 `CLUTSLOT*256 + (i>>1)` 取 u32、`(i&1)*16` 选高低 u16；环形槽在 `runBegin`（`:1600-1610` 一带）上传 `cpu_->m_clut`（512×u16=1024B）并递增 `clutSlots_`，回绕到 0；`lookupClut`（`:466-481`）的 CSA 掩码（16 位 0x1F / 8 位 0x0F）、4 位索引 `&0xF`、CI 回绕（0x1FF/0xFF）与 GLSL `:179-194` 一致。
+zhz3项目完整技术档案.md:89392: - 原子写：16 位 `InterlockedAnd/Or`（`:405-417`）与 GLSL `atomicAnd/Or` 等价；同字两个半字的 AND→OR 序列在任意线程交错下都只清/写自己的半字，结果正确。
+zhz3项目完整技术档案.md:89397: - Z：`GSVertex.z` 为 double（`gs_types.h`），C++ 在 `fillPrimFields`（`:1505-1508` 一带）拆低/高 32 位；HLSL `dsFromDoubleBits`（`:298-320`）按 top 权重 `2^(E-23)`、low24 权重 `2^(E-47)` 解码，三角形重心插值（`:766-771`）与 GLSL 一致。
+zhz3项目完整技术档案.md:89398: - 像素坐标：`SV_Position` 为像素中心（整数+0.5），`int()` 得行/列（`:709-710`），与 GLSL `gl_FragCoord` 等价；精灵 UV（`:721-745`）、三角形重心/winding（`:755-764`）、雾（`:823-831`）均与 GLSL `:260-459` 对应。
+zhz3项目完整技术档案.md:89402: - `applyTexa`（`:444-462`）：CT24 用 TA0/TA1、AEM 零 RGB 透明；CT16/16S 按最高位选 TA1/TA0，与 GLSL `:157-175` 相同。
+zhz3项目完整技术档案.md:89404: - 线性过滤（`:529-569`）、`roundClamped`/`lerpChannel`（`:523-537`）、`wrapCoord`（`:483-492`）、`combineTexture`（`:574-600`）、`rmw`（`:602-693`）、alpha 测试三态（`:833-864`）与 GLSL/CPU 一致。
+zhz3项目完整技术档案.md:89537: - 行 683："`GSHwBackend` | `PS2X_GS_RENDERER=hw`（默认） | OpenGL 4.3 core…… | 唯一可日常游玩的后端"
+zhz3项目完整技术档案.md:90273: > **项目差异声明（必须先读）**：文档描述的是另一个项目 **gow-native-pc 0.6.1**（战神、OpenGL/GLSL、Qt6 启动器、`GOW_*` 环境变量、`patch NN-*` 编号）。本工程是 **ApeEscape3_Recomp**（PS2 静态重编译、SDL3 + D3D11 呈现、`PS2X_*` 变量、无 Qt 启动器）。因此下文只做**同构设计对照**，不声称本工程存在 `GOW_GS_FAIL_TEST`、`patch 52`、`GOW_PERF_FRAME_PC` 等具体产物；凡引用文档原句均给出行号，凡引用本工程代码均给文件:行号与片段。
+zhz3项目完整技术档案.md:92071: **Tech Stack:** C++20, Vulkan 1.2 dynamic rendering, GLSL compiled with `glslc`, Dear ImGui.
+zhz3项目完整技术档案.md:92285: **Tech Stack:** C++20, Vulkan (dynamic rendering), GLSL compiled by glslc, MSVC, CMake.
+zhz3项目完整技术档案.md:92478: **Tech stack:** C++ / Vulkan / GLSL in PS2Recomp/ps2xRuntime (render/, shaders/).
+zhz3项目完整技术档案.md:92568: - The OpenGL backend: Enhanced is Vulkan only.
+zhz3项目完整技术档案.md:134164: constexpr uint32_t kSpBoneOutA     = 0x01C0u;
+zhz3项目完整技术档案.md:134165: constexpr uint32_t kSpBoneOutB     = 0x0800u;
+zhz3项目完整技术档案.md:135119: SET_GPR_S32(ctx, 18, static_cast<int32_t>(ADD32(sp, kSpBoneOutA)));
+zhz3项目完整技术档案.md:135120: SET_GPR_S32(ctx, 17, static_cast<int32_t>(ADD32(sp, kSpBoneOutB)));
+zhz3项目完整技术档案.md:135231: SET_GPR_S32(ctx, 19, static_cast<int32_t>(ADD32(sp, kSpBoneOutA)));
+zhz3项目完整技术档案.md:135232: SET_GPR_S32(ctx, 18, static_cast<int32_t>(ADD32(sp, kSpBoneOutB)));
+zhz3项目完整技术档案.md:164726: bool fbOverlap = false;
+zhz3项目完整技术档案.md:164733: if (tf <= rd78FbLast[fi] && tl >= rd78FbFirst[fi]) { fbOverlap = true; break; }
+zhz3项目完整技术档案.md:164736: if (fbOverlap || ps2xRdIsFbFeedback(b.texSerial))
+zhz3项目完整技术档案.md:164768: bool fbOverlap = false;
+zhz3项目完整技术档案.md:164775: if (tf <= rd78FbLast[fi] && tl >= rd78FbFirst[fi]) { fbOverlap = true; break; }
+zhz3项目完整技术档案.md:164778: if (fbOverlap || ps2xRdIsFbFeedback(b.texSerial))
+zhz3项目完整技术档案.md:164799: bool fbOverlap = false;
+zhz3项目完整技术档案.md:164808: fbOverlap = true;
+zhz3项目完整技术档案.md:164813: const int isFb = (tex == 1 && (fbOverlap || ps2xRdIsFbFeedback(b.texSerial))) ? 1 : 0; // PROBE-RD78B
+zhz3项目完整技术档案.md:164887: bool fbOverlap = false;
+zhz3项目完整技术档案.md:164894: if (tf <= rd78FbLast[fi] && tl >= rd78FbFirst[fi]) { fbOverlap = true; break; }
+zhz3项目完整技术档案.md:164897: const int isFb = (tex == 1 && (fbOverlap || ps2xRdIsFbFeedback(b.texSerial))) ? 1 : 0;
+zhz3项目完整技术档案.md:168139: //     GLSL T_* offsets).
+zhz3项目完整技术档案.md:168151: //   2. SM5 has no shader doubles on pre-Gen9 Intel hardware: the GLSL Z
+zhz3项目完整技术档案.md:168479: uint8_t texFbOvl = 0, texZOvl = 0, fbzPageOvl = 0, fbzSameBase = 0;
+zhz3项目完整技术档案.md:168534: uint32_t texFbOvl = 0, texZOvl = 0;
+zhz3项目完整技术档案.md:168580: s.texFbOvl = f.texFbOvl;
+zhz3项目完整技术档案.md:168638: if (p.texFbOvl != c.texFbOvl || p.texZOvl != c.texZOvl) return SEG_ATTR_TEXFB;
+zhz3项目完整技术档案.md:168669: if (p.texFbOvl != c.texFbOvl || p.texZOvl != c.texZOvl) return SEG_ATTR_TEXFB;
+zhz3项目完整技术档案.md:168870: f.texFbOvl = 1;
+zhz3项目完整技术档案.md:168906: // !texFbOvl/!texZOvl explicitly in their own predicates.
+zhz3项目完整技术档案.md:168920: !f.texFbOvl && !f.texZOvl &&
+zhz3项目完整技术档案.md:168926: //   !texFbOvl && !texZOvl && !texCfgBad &&
+zhz3项目完整技术档案.md:168939: !f.texFbOvl && !f.texZOvl && !f.texCfgBad &&
+zhz3项目完整技术档案.md:168951: !f.texFbOvl && !f.texZOvl &&
+zhz3项目完整技术档案.md:168964: //    bbox page sets (texFbOvl/texZOvl), so the overlap term is an
+zhz3项目完整技术档案.md:169002: if (f.texFbOvl || f.texZOvl)
+zhz3项目完整技术档案.md:169023: // the atomic half-word RMW of the GLSL). Z interpolation is double-single.
+zhz3项目完整技术档案.md:170566: //                 always pass / neverFbOnly) -> early Z, no PS kill.
+zhz3项目完整技术档案.md:172649: const UINT vbOffset = 0;
+zhz3项目完整技术档案.md:172651: c->IASetVertexBuffers(0, 1, vbs, &vbStride, &vbOffset);
+zhz3项目完整技术档案.md:172877: static bool hwNeverFbOnly(const GSContext &ctx)
+zhz3项目完整技术档案.md:172882: // PS2 ZMSK=0 writes Z, except ATE neverFbOnly (shade() sets writeDepth=false).
+zhz3项目完整技术档案.md:172885: return !ctx.zbuf.zmask && !hwNeverFbOnly(ctx);
+zhz3项目完整技术档案.md:172910: //     neverFbOnly(ATST=NEVER + AFAIL=FB_ONLY, DepthWriteMask=ZERO);
+zhz3项目完整技术档案.md:173000: if (alwaysPass || hwNeverFbOnly(ctx))
+zhz3项目完整技术档案.md:173451: const UINT vbOffset = 0;
+zhz3项目完整技术档案.md:173453: c->IASetVertexBuffers(0, 1, vbs, &vbStride, &vbOffset);
+zhz3项目完整技术档案.md:173880: // batchZ_ is only populated when !zmask && !neverFbOnly.
+zhz3项目完整技术档案.md:173937: // excluding neverFbOnly which classifies writeDepth=false).
+zhz3项目完整技术档案.md:173941: if (!ctx.zbuf.zmask && !hwNeverFbOnly(ctx))
+zhz3项目完整技术档案.md:174195: if (!ctx.zbuf.zmask && !hwNeverFbOnly(ctx))
+zhz3项目完整技术档案.md:174503: uint64_t svTexFbOvl_ = 0, svTexZOvl_ = 0, svFbzPageOvl_ = 0;
+zhz3项目完整技术档案.md:175128: if (f.texFbOvl)
+zhz3项目完整技术档案.md:175129: ++svTexFbOvl_;
+zhz3项目完整技术档案.md:175189: if (f.texFbOvl) ++svRej_[SR_TEX_FB_OVL];
+zhz3项目完整技术档案.md:175213: const bool s5 = s4 && !f.texFbOvl && !f.texZOvl;
+zhz3项目完整技术档案.md:175272: else if (f.texFbOvl) ++svNonW2_[NW_TEXFB];
+zhz3项目完整技术档案.md:175605: static_cast<unsigned long long>(svTexFbOvl_),
+zhz3项目完整技术档案.md:175654: "r4_texFbOvl=%llu r5_texZOvl=%llu r6_texCfg=%llu r7_atstAfail=%llu "
+zhz3项目完整技术档案.md:175824: "fbmsk=%llu scissor=%llu | atstFail neverFbOnly=%llu "
+zhz3项目完整技术档案.md:175825: "neverZbOnly=%llu neverRgbOnly=%llu otherFbOnly=%llu "
+zhz3项目完整技术档案.md:175900: svTexFbOvl_ = svTexZOvl_ = svFbzPageOvl_ = svFbzSameBase_ = 0;
+zhz3项目完整技术档案.md:182420: // generated from gs_present.comp by glslc (PERF-PG); do not edit
+zhz3项目完整技术档案.md:182831: // generated from gs_draw.vert/gs_draw.frag by glslc (see docs/VULKAN_PLAN.md); do not edit
+zhz3项目完整技术档案.md:213246: constexpr uint32_t kSifBootReadyMask = 0x00020000u;
+zhz3项目完整技术档案.md:213259: g_sifRegs[kSifRegBootStatus] = kSifBootReadyMask;
+zhz3项目完整技术档案.md:241273: ImGui::SetClipboardText(text.c_str());
+zhz3项目完整技术档案.md:241283: ImGui::SetClipboardText(s_lastLogDumpPath.c_str());
+zhz3项目完整技术档案.md:250747: extern "C" __declspec(dllimport) void __stdcall glReadPixels(int, int, int, int, unsigned int, unsigned int, void *); // PROBE-RD35
+zhz3项目完整技术档案.md:260724: glReadPixels(sx, sy, 1, 1, 0x1908u, 0x1401u, px);
+zhz3项目完整技术档案.md:275657: VkDeviceSize lastVbOff = 0;
+zhz3项目完整技术档案.md:275689: if (d.vb != lastVb || d.vbOffset != lastVbOff)
+zhz3项目完整技术档案.md:275691: vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &d.vb, &d.vbOffset);
+zhz3项目完整技术档案.md:275693: lastVbOff = d.vbOffset;
+zhz3项目完整技术档案.md:276209: inline bool emitProjectVert(const uint8_t *vbBase, size_t vbSize, VkDeviceSize vbOff, uint32_t vIdx,
+zhz3项目完整技术档案.md:276214: const size_t vByteOff = static_cast<size_t>(vbOff) + static_cast<size_t>(vIdx) * 32u;
+zhz3项目完整技术档案.md:276280: const GpuBuffer *vbo = s_vk.vbos.find(d.vboId);
+zhz3项目完整技术档案.md:276281: if (!vbo || s_vk.curFrame >= vbo->copies.size() || !vbo->copies[s_vk.curFrame].mapped)
+zhz3项目完整技术档案.md:276283: vbBase = static_cast<const uint8_t *>(vbo->copies[s_vk.curFrame].mapped);
+zhz3项目完整技术档案.md:276284: vbSize = static_cast<size_t>(vbo->sizeBytes);
+zhz3项目完整技术档案.md:276341: if (!emitProjectVert(vbBase, vbSize, d.vbOffset, vIdx, d.pc, d.vp, sx, sy, sz, nx, ny, outFade ? rgba : nullptr))
+zhz3项目完整技术档案.md:278955: const VkDeviceSize vbOff = 0;
+zhz3项目完整技术档案.md:278956: vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &fb.buf.buffer, &vbOff);
+zhz3项目完整技术档案.md:279214: const VkDeviceSize vbOff = 0;
+zhz3项目完整技术档案.md:279215: vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &fb.buf.buffer, &vbOff);
+zhz3项目完整技术档案.md:279614: if (!emitProjectVert(vbBase, vbSize, d.vbOffset, i0, d.pc, d.vp, x0, y0, z0, nx0, ny0) ||
+zhz3项目完整技术档案.md:279615: !emitProjectVert(vbBase, vbSize, d.vbOffset, i1, d.pc, d.vp, x1, y1, z1, nx1, ny1) ||
+zhz3项目完整技术档案.md:279616: !emitProjectVert(vbBase, vbSize, d.vbOffset, i2, d.pc, d.vp, x2, y2, z2, nx2, ny2))
+zhz3项目完整技术档案.md:281200: int prevReadFbo = 0;
+zhz3项目完整技术档案.md:281201: int prevDrawFbo = 0;
+zhz3项目完整技术档案.md:281241: void bindVertexArray(uint32_t vao);
+zhz3项目完整技术档案.md:281243: void updateVertexBuffer(uint32_t vbo, const void *data, int sizeBytes, int offsetBytes);
+zhz3项目完整技术档案.md:281244: void freeVertexBuffer(uint32_t vbo);
+zhz3项目完整技术档案.md:281248: void bindVertexBuffer(uint32_t vbo);
+zhz3项目完整技术档案.md:281293: // RDG1: OpenGL / rlgl implementation of rdgfx:: interface.
+zhz3项目完整技术档案.md:281305: extern "C" __declspec(dllimport) void __stdcall glDepthFunc(unsigned int func); // FEAT-RD20 (opengl32 export; rlgl.h does not expose glad here)
+zhz3项目完整技术档案.md:281306: extern "C" __declspec(dllimport) void * __stdcall wglGetProcAddress(const char *name); // FIX-RD79
+zhz3项目完整技术档案.md:281315: extern "C" __declspec(dllimport) void __stdcall glDrawElements(unsigned int mode, int count, unsigned int type, const void *indices); // FIX-RD90
+zhz3项目完整技术档案.md:281482: static auto fn = reinterpret_cast<PFN_glActiveTexture>(wglGetProcAddress("glActiveTexture"));
+zhz3项目完整技术档案.md:281486: void getFboFns(PFN_glGenFramebuffers &genFbo, PFN_glBindFramebuffer &bindFbo,
+zhz3项目完整技术档案.md:281487: PFN_glFramebufferTexture2D &fbTex2D, PFN_glBlitFramebuffer &blitFbo)
+zhz3项目完整技术档案.md:281489: static auto s_genFbo = reinterpret_cast<PFN_glGenFramebuffers>(wglGetProcAddress("glGenFramebuffers"));
+zhz3项目完整技术档案.md:281490: static auto s_bindFbo = reinterpret_cast<PFN_glBindFramebuffer>(wglGetProcAddress("glBindFramebuffer"));
+zhz3项目完整技术档案.md:281491: static auto s_fbTex2D = reinterpret_cast<PFN_glFramebufferTexture2D>(wglGetProcAddress("glFramebufferTexture2D"));
+zhz3项目完整技术档案.md:281492: static auto s_blitFbo = reinterpret_cast<PFN_glBlitFramebuffer>(wglGetProcAddress("glBlitFramebuffer"));
+zhz3项目完整技术档案.md:281493: genFbo = s_genFbo;
+zhz3项目完整技术档案.md:281494: bindFbo = s_bindFbo;
+zhz3项目完整技术档案.md:281496: blitFbo = s_blitFbo;
+zhz3项目完整技术档案.md:281779: void bindVertexArray(uint32_t vao)
+zhz3项目完整技术档案.md:281782: if (rdgfx_vk::active()) return rdgfx_vk::bindVertexArray(vao); // RDG3
+zhz3项目完整技术档案.md:281784: if (vao != 0u)
+zhz3项目完整技术档案.md:281785: rlEnableVertexArray(vao);
+zhz3项目完整技术档案.md:281798: void updateVertexBuffer(uint32_t vbo, const void *data, int sizeBytes, int offsetBytes)
+zhz3项目完整技术档案.md:281801: if (rdgfx_vk::active()) return rdgfx_vk::updateVertexBuffer(vbo, data, sizeBytes, offsetBytes); // RDG3
+zhz3项目完整技术档案.md:281803: rlUpdateVertexBuffer(vbo, data, sizeBytes, offsetBytes);
+zhz3项目完整技术档案.md:281806: void freeVertexBuffer(uint32_t vbo)
+zhz3项目完整技术档案.md:281809: if (rdgfx_vk::active()) return rdgfx_vk::freeVertexBuffer(vbo); // RDG3
+zhz3项目完整技术档案.md:281811: rlUnloadVertexBuffer(vbo);
+zhz3项目完整技术档案.md:281838: void bindVertexBuffer(uint32_t vbo)
+zhz3项目完整技术档案.md:281841: if (rdgfx_vk::active()) return rdgfx_vk::bindVertexBuffer(vbo); // RDG3
+zhz3项目完整技术档案.md:281843: if (vbo != 0u)
+zhz3项目完整技术档案.md:281844: rlEnableVertexBuffer(vbo);
+zhz3项目完整技术档案.md:281895: glDrawElements(0x0004u /*GL_TRIANGLES*/, static_cast<int>(count), 0x1405u /*GL_UNSIGNED_INT*/,
+zhz3项目完整技术档案.md:281982: pActiveTex(0x84C0u); // GL_TEXTURE0
+zhz3项目完整技术档案.md:281984: glGetIntegerv(0x8069u, &prevTex0); // GL_TEXTURE_BINDING_2D
+zhz3项目完整技术档案.md:281985: pActiveTex(0x84C1u); // GL_TEXTURE1
+zhz3项目完整技术档案.md:281991: glBindTexture(0x0DE1u, s_palTexId); // GL_TEXTURE_2D
+zhz3项目完整技术档案.md:281992: glTexParameteri(0x0DE1u, 0x2802u, 0x812Fu); // GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE
+zhz3项目完整技术档案.md:281993: glTexParameteri(0x0DE1u, 0x2803u, 0x812Fu); // GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE
+zhz3项目完整技术档案.md:281994: glTexParameteri(0x0DE1u, 0x2800u, 0x2600u); // GL_TEXTURE_MAG_FILTER, GL_NEAREST
+zhz3项目完整技术档案.md:281995: glTexParameteri(0x0DE1u, 0x2801u, 0x2600u); // GL_TEXTURE_MIN_FILTER, GL_NEAREST
+zhz3项目完整技术档案.md:282003: glBindTexture(0x0DE1u, s_palTexId); // GL_TEXTURE_2D
+zhz3项目完整技术档案.md:282011: pActiveTex(0x84C0u); // GL_TEXTURE0
+zhz3项目完整技术档案.md:282029: pActiveTex(0x84C1u); // GL_TEXTURE1
+zhz3项目完整技术档案.md:282030: glBindTexture(0x0DE1u, 0u); // GL_TEXTURE_2D
+zhz3项目完整技术档案.md:282031: pActiveTex(0x84C0u); // GL_TEXTURE0
+zhz3项目完整技术档案.md:282065: PFN_glGenFramebuffers pGenFbo = nullptr;
+zhz3项目完整技术档案.md:282066: PFN_glBindFramebuffer pBindFbo = nullptr;
+zhz3项目完整技术档案.md:282068: PFN_glBlitFramebuffer pBlitFbo = nullptr;
+zhz3项目完整技术档案.md:282069: getFboFns(pGenFbo, pBindFbo, pFbTex2D, pBlitFbo);
+zhz3项目完整技术档案.md:282070: return pGenFbo && pBindFbo && pFbTex2D && pBlitFbo;
+zhz3项目完整技术档案.md:282085: glGetIntegerv(0x8CAAu, &state.prevReadFbo); // GL_READ_FRAMEBUFFER_BINDING
+zhz3项目完整技术档案.md:282086: glGetIntegerv(0x8CA6u, &state.prevDrawFbo); // GL_DRAW_FRAMEBUFFER_BINDING
+zhz3项目完整技术档案.md:282107: PFN_glGenFramebuffers pGenFbo = nullptr;
+zhz3项目完整技术档案.md:282108: PFN_glBindFramebuffer pBindFbo = nullptr;
+zhz3项目完整技术档案.md:282110: PFN_glBlitFramebuffer pBlitFbo = nullptr;
+zhz3项目完整技术档案.md:282111: getFboFns(pGenFbo, pBindFbo, pFbTex2D, pBlitFbo);
+zhz3项目完整技术档案.md:282112: if (!state.valid || !pGenFbo || !pBindFbo || !pFbTex2D || !pBlitFbo)
+zhz3项目完整技术档案.md:282115: static unsigned int s_resFbo = 0u, s_resTex = 0u;
+zhz3项目完整技术档案.md:282132: pGenFbo(1, &auxId);
+zhz3项目完整技术档案.md:282133: pBindFbo(0x8CA9u, auxId); // GL_DRAW_FRAMEBUFFER
+zhz3项目完整技术档案.md:282153: if (s_resFbo == 0u)
+zhz3项目完整技术档案.md:282154: pGenFbo(1, &s_resFbo);
+zhz3项目完整技术档案.md:282155: pBindFbo(0x8CA9u, s_resFbo);
+zhz3项目完整技术档案.md:282158: pBindFbo(0x8CA8u, static_cast<unsigned int>(state.prevDrawFbo));
+zhz3项目完整技术档案.md:282159: pBindFbo(0x8CA9u, s_resFbo);
+zhz3项目完整技术档案.md:282160: pBlitFbo(vx, vy, vx + vw, vy + vh, 0, 0, vw, vh, 0x00004000u, 0x2600u);
+zhz3项目完整技术档案.md:282163: pBindFbo(0x8CA8u, s_resFbo);
+zhz3项目完整技术档案.md:282164: pBindFbo(0x8CA9u, auxId);
+zhz3项目完整技术档案.md:282165: pBlitFbo(0, vh, vw, 0, 0, 0, dstW, dstH, 0x00004000u, glFilter);
+zhz3项目完整技术档案.md:282169: pBindFbo(0x8CA8u, static_cast<unsigned int>(state.prevDrawFbo));
+zhz3项目完整技术档案.md:282170: pBindFbo(0x8CA9u, auxId);
+zhz3项目完整技术档案.md:282171: pBlitFbo(vx, vy + vh, vx + vw, vy, 0, 0, dstW, dstH, 0x00004000u, glFilter);
+zhz3项目完整技术档案.md:282194: PFN_glGenFramebuffers pGenFbo = nullptr;
+zhz3项目完整技术档案.md:282195: PFN_glBindFramebuffer pBindFbo = nullptr;
+zhz3项目完整技术档案.md:282197: PFN_glBlitFramebuffer pBlitFbo = nullptr;
+zhz3项目完整技术档案.md:282198: getFboFns(pGenFbo, pBindFbo, pFbTex2D, pBlitFbo);
+zhz3项目完整技术档案.md:282199: if (state.valid && pBindFbo)
+zhz3项目完整技术档案.md:282201: pBindFbo(0x8CA8u, static_cast<unsigned int>(state.prevReadFbo));
+zhz3项目完整技术档案.md:282202: pBindFbo(0x8CA9u, static_cast<unsigned int>(state.prevDrawFbo));
+zhz3项目完整技术档案.md:282686: struct GpuVao
+zhz3项目完整技术档案.md:282688: uint32_t vbo = 0;
+zhz3项目完整技术档案.md:282690: VkDeviceSize vbOffset = 0;
+zhz3项目完整技术档案.md:282808: // RDG2B: palette textures & overlay VBO
+zhz3项目完整技术档案.md:282812: uint32_t overlayVbo = 0;
+zhz3项目完整技术档案.md:282833: uint32_t boundVbo = 0;
+zhz3项目完整技术档案.md:282869: VkDeviceSize lastBoundVbOffset = 0;
+zhz3项目完整技术档案.md:282874: uint32_t boundVao = 0;
+zhz3项目完整技术档案.md:282875: HandleTable<GpuVao> vaos;
+zhz3项目完整技术档案.md:282878: HandleTable<GpuBuffer> vbos;
+zhz3项目完整技术档案.md:282954: VkDeviceSize vbOffset = 0;
+zhz3项目完整技术档案.md:282981: uint32_t vboId = 0;
+zhz3项目完整技术档案.md:282982: VkDeviceSize vbOffset = 0;
+zhz3项目完整技术档案.md:284028: s_vk.lastBoundVbOffset = 0;
+zhz3项目完整技术档案.md:284426: return s_vk.vbos.allocate(std::move(buf));     // PERF-RDG4R
+zhz3项目完整技术档案.md:284641: applyTable(s_vk.vbos);
+zhz3项目完整技术档案.md:284698: uint32_t resolveBoundVbo(VkDeviceSize *outOffset = nullptr)
+zhz3项目完整技术档案.md:284702: if (s_vk.boundVao != 0)
+zhz3项目完整技术档案.md:284704: if (const GpuVao *vao = s_vk.vaos.find(s_vk.boundVao); vao && vao->vbo != 0) // PERF-RDG4R
+zhz3项目完整技术档案.md:284707: *outOffset = vao->vbOffset;
+zhz3项目完整技术档案.md:284708: return vao->vbo;
+zhz3项目完整技术档案.md:284711: return s_vk.boundVbo;
+zhz3项目完整技术档案.md:284716: if (s_vk.boundVao != 0)
+zhz3项目完整技术档案.md:284718: if (const GpuVao *vao = s_vk.vaos.find(s_vk.boundVao); vao && vao->ebo != 0) // PERF-RDG4R
+zhz3项目完整技术档案.md:284719: return vao->ebo;
+zhz3项目完整技术档案.md:285004: // FIX-RDG3C / PERF-RDG4R: resolve VBO only when vertex binding is dirty.
+zhz3项目完整技术档案.md:285009: const uint32_t activeVbo = resolveBoundVbo(&offset);
+zhz3项目完整技术档案.md:285010: const GpuBuffer *vbo = s_vk.vbos.find(activeVbo);
+zhz3项目完整技术档案.md:285011: if (!vbo)
+zhz3项目完整技术档案.md:285016: VkBuffer vb = vbo->copies[s_vk.curFrame].buffer;
+zhz3项目完整技术档案.md:285017: if (vb != s_vk.lastBoundVb || offset != s_vk.lastBoundVbOffset)
+zhz3项目完整技术档案.md:285021: s_vk.lastBoundVbOffset = offset;
+zhz3项目完整技术档案.md:286197: // FIX-RDG3C: emulate GL VAO state (stores VBO on set/enableVertexAttribute and EBO on bindIndexBuffer).
+zhz3项目完整技术档案.md:286200: return s_vk.vaos.allocate(GpuVao{}); // PERF-RDG4R
+zhz3项目完整技术档案.md:286203: void bindVertexArray(uint32_t vao)
+zhz3项目完整技术档案.md:286205: if (s_vk.boundVao != vao) // PERF-RDG4R
+zhz3项目完整技术档案.md:286207: s_vk.boundVao = vao;
+zhz3项目完整技术档案.md:286218: void updateVertexBuffer(uint32_t vbo, const void *data, int sizeBytes, int offsetBytes)
+zhz3项目完整技术档案.md:286221: updateDynBuffer(s_vk.vbos, vbo, data, sizeBytes, offsetBytes);
+zhz3项目完整技术档案.md:286225: void freeVertexBuffer(uint32_t vbo)
+zhz3项目完整技术档案.md:286227: freeDynBuffer(s_vk.vbos, vbo);
+zhz3项目完整技术档案.md:286248: void bindVertexBuffer(uint32_t vbo)
+zhz3项目完整技术档案.md:286250: if (s_vk.boundVbo != vbo) // PERF-RDG4R
+zhz3项目完整技术档案.md:286252: s_vk.boundVbo = vbo;
+zhz3项目完整技术档案.md:286265: if (s_vk.boundVao != 0)
+zhz3项目完整技术档案.md:286267: if (GpuVao *vao = s_vk.vaos.find(s_vk.boundVao)) // PERF-RDG4R
+zhz3项目完整技术档案.md:286269: if (vao->ebo != ebo)
+zhz3项目完整技术档案.md:286271: vao->ebo = ebo;
+zhz3项目完整技术档案.md:286280: if (s_vk.boundVao != 0 && s_vk.boundVbo != 0)
+zhz3项目完整技术档案.md:286282: if (GpuVao *vao = s_vk.vaos.find(s_vk.boundVao)) // PERF-RDG4R
+zhz3项目完整技术档案.md:286284: vao->vbo = s_vk.boundVbo;
+zhz3项目完整技术档案.md:286286: vao->vbOffset = static_cast<VkDeviceSize>(std::max(0, offsetBytes));
+zhz3项目完整技术档案.md:286294: if (s_vk.boundVao != 0 && s_vk.boundVbo != 0)
+zhz3项目完整技术档案.md:286296: if (GpuVao *vao = s_vk.vaos.find(s_vk.boundVao)) // PERF-RDG4R
+zhz3项目完整技术档案.md:286298: if (vao->vbo != s_vk.boundVbo)
+zhz3项目完整技术档案.md:286300: vao->vbo = s_vk.boundVbo;
+zhz3项目完整技术档案.md:286314: const uint32_t activeVbo = resolveBoundVbo(); // FIX-RDG3C
+zhz3项目完整技术档案.md:286318: if (const GpuBuffer *vbo = s_vk.vbos.find(activeVbo); vbo && s_vk.curFrame < vbo->copies.size())
+zhz3项目完整技术档案.md:286320: vbHandle = reinterpret_cast<uint64_t>(vbo->copies[s_vk.curFrame].buffer);
+zhz3项目完整技术档案.md:286321: vbSize = vbo->sizeBytes;
+zhz3项目完整技术档案.md:286338: activeVbo, static_cast<unsigned long long>(vbHandle), vbSize,
+zhz3项目完整技术档案.md:286400: VkDeviceSize vbOff = 0;
+zhz3项目完整技术档案.md:286401: const uint32_t activeVbo = resolveBoundVbo(&vbOff);
+zhz3项目完整技术档案.md:286402: const GpuBuffer *vbo = s_vk.vbos.find(activeVbo);
+zhz3项目完整技术档案.md:286403: if (!vbo || s_vk.curFrame >= vbo->copies.size() || !vbo->copies[s_vk.curFrame].mapped)
+zhz3项目完整技术档案.md:286405: const uint8_t *vbBase = static_cast<const uint8_t *>(vbo->copies[s_vk.curFrame].mapped);
+zhz3项目完整技术档案.md:286441: const size_t vByteOff = static_cast<size_t>(vbOff) + static_cast<size_t>(vIdx) * 32u;
+zhz3项目完整技术档案.md:286442: if (vByteOff + 32u > static_cast<size_t>(vbo->sizeBytes))
+zhz3项目完整技术档案.md:286507: d.vbOffset = s_vk.lastBoundVbOffset;
+zhz3项目完整技术档案.md:286548: d.vbOffset = s_vk.lastBoundVbOffset;
+zhz3项目完整技术档案.md:286585: d.vboId = resolveBoundVbo(&d.vbOffset);
+zhz3项目完整技术档案.md:286586: if (d.vboId == 0u)
+zhz3项目完整技术档案.md:287177: if (s_vk.overlayVbo == 0u)
+zhz3项目完整技术档案.md:287179: s_vk.overlayVbo = createDynBuffer(nullptr, static_cast<int>(kMaxOverlayVerts * sizeof(OverlayVertex)), false);
+zhz3项目完整技术档案.md:287180: if (s_vk.overlayVbo == 0u)
+zhz3项目完整技术档案.md:287186: const GpuBuffer *ovVbo = s_vk.vbos.find(s_vk.overlayVbo); // PERF-RDG4R
+zhz3项目完整技术档案.md:287187: if (!ovVbo || s_vk.curFrame >= ovVbo->copies.size() || !ovVbo->copies[s_vk.curFrame].mapped)
+zhz3项目完整技术档案.md:287209: uint8_t *dstPtr = static_cast<uint8_t *>(ovVbo->copies[s_vk.curFrame].mapped) + firstVertex * sizeof(OverlayVertex);
+zhz3项目完整技术档案.md:287217: const uint32_t savedVao = s_vk.boundVao;
+zhz3项目完整技术档案.md:287218: const uint32_t savedVbo = s_vk.boundVbo;
+zhz3项目完整技术档案.md:287253: s_vk.boundVao = 0u;
+zhz3项目完整技术档案.md:287254: s_vk.boundVbo = s_vk.overlayVbo;
+zhz3项目完整技术档案.md:287281: s_vk.boundVao = savedVao;
+zhz3项目完整技术档案.md:287282: s_vk.boundVbo = savedVbo;
+zhz3项目完整技术档案.md:287317: if (s_vk.overlayVbo == 0u)
+zhz3项目完整技术档案.md:287319: s_vk.overlayVbo = createDynBuffer(nullptr, static_cast<int>(kMaxOverlayVerts * sizeof(OverlayVertex)), false);
+zhz3项目完整技术档案.md:287320: if (s_vk.overlayVbo == 0u)
+zhz3项目完整技术档案.md:287326: const GpuBuffer *ovVbo = s_vk.vbos.find(s_vk.overlayVbo);
+zhz3项目完整技术档案.md:287327: if (!ovVbo || s_vk.curFrame >= ovVbo->copies.size() || !ovVbo->copies[s_vk.curFrame].mapped)
+zhz3项目完整技术档案.md:287344: uint8_t *dstPtr = static_cast<uint8_t *>(ovVbo->copies[s_vk.curFrame].mapped) + firstVertex * sizeof(OverlayVertex);
+zhz3项目完整技术档案.md:287351: const uint32_t savedVao = s_vk.boundVao;
+zhz3项目完整技术档案.md:287352: const uint32_t savedVbo = s_vk.boundVbo;
+zhz3项目完整技术档案.md:287374: s_vk.boundVao = 0u;
+zhz3项目完整技术档案.md:287375: s_vk.boundVbo = s_vk.overlayVbo;
+zhz3项目完整技术档案.md:287400: s_vk.boundVao = savedVao;
+zhz3项目完整技术档案.md:287401: s_vk.boundVbo = savedVbo;
+zhz3项目完整技术档案.md:288138: void bindVertexArray(uint32_t vao);
+zhz3项目完整技术档案.md:288140: void updateVertexBuffer(uint32_t vbo, const void *data, int sizeBytes, int offsetBytes);
+zhz3项目完整技术档案.md:288141: void freeVertexBuffer(uint32_t vbo);
+zhz3项目完整技术档案.md:288145: void bindVertexBuffer(uint32_t vbo);
+zhz3项目完整技术档案.md:293629: const VkDeviceSize vbOff = 0;
+zhz3项目完整技术档案.md:293630: vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &s_relief.vertexBuffer.buffer, &vbOff);
+zhz3项目完整技术档案.md:295227: uint32_t vbo = 0;
+zhz3项目完整技术档案.md:297096: const VkDeviceSize vbOffset = 0;
+zhz3项目完整技术档案.md:297102: vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &s_scn.vertexBuffer.buffer, &vbOffset);
+zhz3项目完整技术档案.md:297461: const VkDeviceSize vbOffset = 0;
+zhz3项目完整技术档案.md:297469: vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &s_scn.vertexBuffer.buffer, &vbOffset);
+zhz3项目完整技术档案.md:297681: const VkDeviceSize vbOffset = 0;
+zhz3项目完整技术档案.md:297689: vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &s_scn.vertexBuffer.buffer, &vbOffset);
+zhz3项目完整技术档案.md:298070: uint32_t prevVbo = 0u, prevEbo = 0u;
+zhz3项目完整技术档案.md:298078: const GpuBuffer *vb = s_vk.vbos.find(r.vbo);
+zhz3项目完整技术档案.md:298095: if (r.vbo != prevVbo)
+zhz3项目完整技术档案.md:298099: prevVbo = r.vbo;
+zhz3项目完整技术档案.md:298408: uint32_t prevVbo = 0u, prevEbo = 0u;
+zhz3项目完整技术档案.md:298416: const GpuBuffer *vb = s_vk.vbos.find(r.vbo);
+zhz3项目完整技术档案.md:298442: if (r.vbo != prevVbo)
+zhz3项目完整技术档案.md:298446: prevVbo = r.vbo;
+zhz3项目完整技术档案.md:298521: prevVbo = 0u; prevEbo = 0u; prevIdx32 = false; hasIb = false; hasPush = false; prevCamHash = 0u;
+zhz3项目完整技术档案.md:298524: const GpuBuffer *vb = s_vk.vbos.find(r.vbo);
+zhz3项目完整技术档案.md:298550: if (r.vbo != prevVbo)
+zhz3项目完整技术档案.md:298554: prevVbo = r.vbo;
+zhz3项目完整技术档案.md:299211: const VkDeviceSize vbOff = 0;
+zhz3项目完整技术档案.md:299212: vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &pg->vb.buffer, &vbOff);
+zhz3项目完整技术档案.md:302234: // FEAT-RD1: Direct geometry view from the VU1 scene buffer via OpenGL/rlgl.
+zhz3项目完整技术档案.md:302586: static unsigned int s_sceneTexId = 0u, s_sceneFbo = 0u; // FIX-PA5
+zhz3项目完整技术档案.md:302669: static bool rdFbTexPalFbOn() // FIX-RD84B
+zhz3项目完整技术档案.md:302767: unsigned int fbo = 0u;
+zhz3项目完整技术档案.md:302997: unsigned int vao = 0;
+zhz3项目完整技术档案.md:302998: unsigned int vbo = 0;
+zhz3项目完整技术档案.md:303000: size_t vboCapVerts = 0;
+zhz3项目完整技术档案.md:303033: unsigned int vao2d = 0; // FEAT-RD8
+zhz3项目完整技术档案.md:303034: unsigned int vbo2d = 0; // FEAT-RD8
+zhz3项目完整技术档案.md:303035: size_t vbo2dCapVerts = 0; // FEAT-RD8
+zhz3项目完整技术档案.md:303634: void applyRdBlend(int blendState, unsigned int vao) // FEAT-RD8
+zhz3项目完整技术档案.md:303649: rdgfx::bindVertexArray(vao); // RDG1
+zhz3项目完整技术档案.md:303655: void uploadRdVbo(unsigned int vao, unsigned int &vbo, size_t &capVerts, const std::vector<RdVert> &verts) // FEAT-RD8
+zhz3项目完整技术档案.md:303662: if (vbo != 0)
+zhz3项目完整技术档案.md:303663: rdgfx::freeVertexBuffer(vbo); // RDG1
+zhz3项目完整技术档案.md:303665: vbo = rdgfx::createVertexBuffer(nullptr, static_cast<int>(newCap * sizeof(RdVert)), true); // RDG1
+zhz3项目完整技术档案.md:303668: rdgfx::bindVertexArray(vao); // RDG1
+zhz3项目完整技术档案.md:303669: rdgfx::bindVertexBuffer(vbo); // RDG1
+zhz3项目完整技术档案.md:303681: rdgfx::updateVertexBuffer(vbo, verts.data(), static_cast<int>(n * sizeof(RdVert)), 0); // RDG1
+zhz3项目完整技术档案.md:303789: bool rebindVao = false;
+zhz3项目完整技术档案.md:303790: if (nv > slot.vboCapVerts)
+zhz3项目完整技术档案.md:303792: if (slot.vbo != 0)
+zhz3项目完整技术档案.md:303793: rdgfx::freeVertexBuffer(slot.vbo); // RDG1
+zhz3项目完整技术档案.md:303794: const size_t newCap = std::max<size_t>(nv, slot.vboCapVerts ? slot.vboCapVerts * 2 : 4096);
+zhz3项目完整技术档案.md:303795: slot.vbo = rdgfx::createVertexBuffer(nullptr, static_cast<int>(newCap * sizeof(RdVert)), true); // RDG1
+zhz3项目完整技术档案.md:303796: slot.vboCapVerts = newCap;
+zhz3项目完整技术档案.md:303797: rebindVao = true;
+zhz3项目完整技术档案.md:303806: rebindVao = true;
+zhz3项目完整技术档案.md:303808: if (rebindVao)
+zhz3项目完整技术档案.md:303810: rdgfx::bindVertexArray(slot.vao); // RDG1
+zhz3项目完整技术档案.md:303811: rdgfx::bindVertexBuffer(slot.vbo); // RDG1
+zhz3项目完整技术档案.md:303826: rdgfx::updateVertexBuffer(slot.vbo, verts.data(), static_cast<int>(nv * sizeof(RdVert)), 0); // RDG1
+zhz3项目完整技术档案.md:305079: if (batch.count == 0u || slot.vao == 0u)
+zhz3项目完整技术档案.md:306002: g_rdGpu.slots[i].vao = rdgfx::createVertexArray(); // RDG1
+zhz3项目完整技术档案.md:306003: g_rdGpu.vao2d = rdgfx::createVertexArray(); // FEAT-RD8 // RDG1
+zhz3项目完整技术档案.md:306024: else if (extraVertUpload[idx]) // FIX-FG4c: single VBO sub-update per moved slot, no index/batch re-upload
+zhz3项目完整技术档案.md:306032: if (slot.vbo != 0u && nv <= slot.vboCapVerts)
+zhz3项目完整技术档案.md:306033: rdgfx::updateVertexBuffer(slot.vbo, verts.data(), static_cast<int>(nv * sizeof(RdVert)), 0);
+zhz3项目完整技术档案.md:306831: uploadRdVbo(g_rdGpu.vao2d, g_rdGpu.vbo2d, g_rdGpu.vbo2dCapVerts, g_rdGpu.local2dScratch);
+zhz3项目完整技术档案.md:306836: const bool hasDrawable2d = (s_draw2d && g_rdGpu.gpu2dVertCount > 0 && g_rdGpu.vao2d != 0 && !g_rdGpu.local2dBatches.empty()); // FEAT-RD34
+zhz3项目完整技术档案.md:307015: if (rdgfx::copyBackbufferToTexture(copyState, s_sceneTexId, s_sceneFbo, s_sceneW, s_sceneH, // FIX-PA5
+zhz3项目完整技术档案.md:307283: unsigned int curVao = 0u; // FEAT-RD14
+zhz3项目完整技术档案.md:307285: size_t n2d = (s_draw2d && g_rdGpu.gpu2dVertCount > 0 && g_rdGpu.vao2d != 0) ? g_rdGpu.local2dBatches.size() : 0; // FEAT-RD36
+zhz3项目完整技术档案.md:307756: applyRdBlend(blendState, g_rdGpu.vao2d);
+zhz3项目完整技术档案.md:307801: if (rdFbTexPalFbOn()) // FIX-RD84B
+zhz3项目完整技术档案.md:308009: rdgfx::bindVertexArray(g_rdGpu.vao2d); // RDG1
+zhz3项目完整技术档案.md:308248: curVao = 0u; // FEAT-RD14
+zhz3项目完整技术档案.md:308291: uint32_t fg7PrevVao = 0, fg7PrevBaseVertex = 0, fg7PrevFirst = 0, fg7PrevCount = 0; // PROBE-FG7
+zhz3项目完整技术档案.md:308306: uint32_t vao = 0;
+zhz3项目完整技术档案.md:308415: if (rec.count == 0u || slot.vao == 0u)
+zhz3项目完整技术档案.md:308437: applyRdBlend(rec.blendState, slot.vao);
+zhz3项目完整技术档案.md:308439: curVao = slot.vao;
+zhz3项目完整技术档案.md:308444: if (curVao != slot.vao)
+zhz3项目完整技术档案.md:308446: rdgfx::bindVertexArray(slot.vao);
+zhz3项目完整技术档案.md:308447: curVao = slot.vao;
+zhz3项目完整技术档案.md:308452: rdgfx::bindVertexBuffer(slot.vbo);
+zhz3项目完整技术档案.md:308581: if (batch.count == 0u || slot.vao == 0u)
+zhz3项目完整技术档案.md:308902: pending3d.vao == slot.vao &&
+zhz3项目完整技术档案.md:308973: applyRdBlend(blendState, slot.vao);
+zhz3项目完整技术档案.md:308975: curVao = slot.vao;
+zhz3项目完整技术档案.md:308980: if (curVao != slot.vao)
+zhz3项目完整技术档案.md:308982: rdgfx::bindVertexArray(slot.vao);
+zhz3项目完整技术档案.md:308983: curVao = slot.vao;
+zhz3项目完整技术档案.md:308988: rdgfx::bindVertexBuffer(slot.vbo);
+zhz3项目完整技术档案.md:309074: const bool fg7Disc = fg5PrevValid && (fg7PrevVao != slot.vao || fg7PrevBaseVertex != batch.baseVertex || (fg7PrevFirst + fg7PrevCount) != batch.first);
+zhz3项目完整技术档案.md:309103: fg7PrevCamHash = batch.camHash; fg7PrevVao = slot.vao; fg7PrevBaseVertex = batch.baseVertex;
+zhz3项目完整技术档案.md:309172: pending3d.vao = slot.vao;
+zhz3项目完整技术档案.md:309234: if (blendState != prevBlend) // FEAT-RD2b: blend calls flush raylib batch and unbind shader/VAO
+zhz3项目完整技术档案.md:309236: applyRdBlend(blendState, slot.vao); // FEAT-RD8 // FEAT-RD14
+zhz3项目完整技术档案.md:309238: curVao = slot.vao;
+zhz3项目完整技术档案.md:309240: else if (curVao != slot.vao) // FEAT-RD14
+zhz3项目完整技术档案.md:309242: rdgfx::bindVertexArray(slot.vao); // RDG1
+zhz3项目完整技术档案.md:309243: curVao = slot.vao;
+zhz3项目完整技术档案.md:309247: rdgfx::bindVertexBuffer(slot.vbo); // RDG1
+zhz3项目完整技术档案.md:310008: rdgfx::bindVertexArray(g_rdGpu.vao2d); // RDG1
+zhz3项目完整技术档案.md:310028: curVao = 0u;
+zhz3项目完整技术档案.md:310063: // FIX-E4b: Hoist swirl quad VAO/VBO for alpha-only clear quad and modulate quad
+zhz3项目完整技术档案.md:310064: static unsigned int s_rdSwirlVao = 0;
+zhz3项目完整技术档案.md:310065: static unsigned int s_rdSwirlVbo = 0;
+zhz3项目完整技术档案.md:310066: if (s_rdSwirlVao == 0)
+zhz3项目完整技术档案.md:310068: s_rdSwirlVao = rdgfx::createVertexArray();
+zhz3项目完整技术档案.md:310069: s_rdSwirlVbo = rdgfx::createVertexBuffer(nullptr, static_cast<int>(6 * sizeof(RdVert)), true);
+zhz3项目完整技术档案.md:310070: rdgfx::bindVertexArray(s_rdSwirlVao);
+zhz3项目完整技术档案.md:310071: rdgfx::bindVertexBuffer(s_rdSwirlVbo);
+zhz3项目完整技术档案.md:310114: rdgfx::updateVertexBuffer(s_rdSwirlVbo, clearVerts, static_cast<int>(sizeof(clearVerts)), 0);
+zhz3项目完整技术档案.md:310115: rdgfx::bindVertexArray(s_rdSwirlVao);
+zhz3项目完整技术档案.md:310137: rdgfx::bindVertexArray(g_rdGpu.vao2d);
+zhz3项目完整技术档案.md:310180: rdgfx::updateVertexBuffer(s_rdSwirlVbo, quadVerts, static_cast<int>(sizeof(quadVerts)), 0);
+zhz3项目完整技术档案.md:310181: rdgfx::bindVertexArray(s_rdSwirlVao);
+zhz3项目完整技术档案.md:310203: curVao = 0u;
+zhz3项目完整技术档案.md:310332: if (slot.vbo == 0u || slot.ebo == 0u)
+zhz3项目完整技术档案.md:310346: if (prev.vbo == slot.vbo && prev.ebo == slot.ebo &&
+zhz3项目完整技术档案.md:310357: r.vbo = slot.vbo;
+zhz3项目完整技术档案.md:310479: const char *remReason = (!s_draw2d || g_rdGpu.gpu2dVertCount == 0 || g_rdGpu.vao2d == 0) ? "skip-2dDisabled" : "skip-tailClearDrop";
+zhz3项目完整技术档案.md:310545: static unsigned int s_prevFbo = 0u, s_lastSceneFbo = 0u; // FIX-RD85
+zhz3项目完整技术档案.md:310619: if (rdgfx::copyBackbufferToTexture(copyState, slot.texId, slot.fbo, slot.w, slot.h,
+zhz3项目完整技术档案.md:310677: auto copyToFbTarget = [&](unsigned int &texId, unsigned int &fbo, int &texW, int &texH, bool &filled, uint32_t &copies) { // FIX-RD85B
+zhz3项目完整技术档案.md:310685: if (rdgfx::copyBackbufferToTexture(copyState, texId, fbo, texW, texH,
+zhz3项目完整技术档案.md:310703: copyToFbTarget(s_prevTexId, s_prevFbo, s_prevW, s_prevH, s_prevFilled, s_fbTexCopies); // FIX-RD85B
+zhz3项目完整技术档案.md:310710: copyToFbTarget(s_lastSceneTexId, s_lastSceneFbo, s_lastW, s_lastH, s_lastSceneFilled, s_fbTexLastCopies); // FIX-RD85B
+zhz3项目完整技术档案.md:311301: BufferCopy clipVbo[3]{};
+zhz3项目完整技术档案.md:312800: enhDestroyBuffer(s_water.clipVbo[q]);
+zhz3项目完整技术档案.md:314687: if (!createHostBuffer(vbBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, s_water.clipVbo[q]) ||
+zhz3项目完整技术档案.md:314689: !s_water.clipVbo[q].mapped || !s_water.clipIbo[q].mapped)
+zhz3项目完整技术档案.md:314691: std::memcpy(s_water.clipVbo[q].mapped, verts.data(), static_cast<size_t>(vbBytes));
+zhz3项目完整技术档案.md:316095: const VkDeviceSize vbOff = 0;
+zhz3项目完整技术档案.md:316096: vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &s_water.foamVertexBuffer.buffer, &vbOff);
+zhz3项目完整技术档案.md:317042: VkDeviceSize lastVbOff = 0;
+zhz3项目完整技术档案.md:317090: if (d.vb != lastVb || d.vbOffset != lastVbOff)
+zhz3项目完整技术档案.md:317092: vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &d.vb, &d.vbOffset);
+zhz3项目完整技术档案.md:317094: lastVbOff = d.vbOffset;
+zhz3项目完整技术档案.md:317286: if (s_water.clipVbo[waterQuality].buffer != VK_NULL_HANDLE &&
+zhz3项目完整技术档案.md:317294: const VkDeviceSize vbOff = 0u;
+zhz3项目完整技术档案.md:317295: vkCmdBindVertexBuffers(s_vk.cmd, 0u, 1u, &s_water.clipVbo[waterQuality].buffer, &vbOff);
+zhz3项目完整技术档案.md:317493: const VkDeviceSize vbOff = 0;
+zhz3项目完整技术档案.md:317494: vkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &s_water.vertexBuffer.buffer, &vbOff);
+zhz3项目完整技术档案.md:374631: ImGui::SetClipboardText(code_editor.GetText().c_str());
+zhz3项目完整技术档案.md:374632: state.Log("C++ code copied to clipboard");
+zhz3项目完整技术档案.md:374691: ImGui::SetClipboardText(config_editor.GetText().c_str());
+zhz3项目完整技术档案.md:374692: state.Log("config.toml copied to clipboard");
+zhz3项目完整技术档案.md:374816: ImGui::SetClipboardText(allLogs.str().c_str());
+zhz3项目完整技术档案.md:374841: #include "imgui_impl_opengl3.h"
+zhz3项目完整技术档案.md:374843: #include <SDL_opengl.h>
+zhz3项目完整技术档案.md:374860: SDL_WINDOW_OPENGL |
+zhz3项目完整技术档案.md:374930: ImGui_ImplSDL2_InitForOpenGL(window, gl_context);
+zhz3项目完整技术档案.md:374931: ImGui_ImplOpenGL3_Init("#version 130");
+zhz3项目完整技术档案.md:374969: // Build the font atlas; the OpenGL3 backend will detect the
+zhz3项目完整技术档案.md:374974: ImGui_ImplOpenGL3_NewFrame();
+zhz3项目完整技术档案.md:374984: ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+zhz3项目完整技术档案.md:374995: ImGui_ImplOpenGL3_Shutdown();
+zhz3项目完整技术档案.md:375189: style.PopupBorderSize   = 1 * safeScale;

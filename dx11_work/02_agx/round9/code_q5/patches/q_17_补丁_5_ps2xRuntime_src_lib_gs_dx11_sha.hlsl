@@ -1,0 +1,1 @@
+uint zv = DsToUint32(zd);

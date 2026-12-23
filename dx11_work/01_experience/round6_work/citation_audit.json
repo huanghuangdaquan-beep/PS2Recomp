@@ -1,0 +1,254 @@
+[
+ {
+  "id": "D1-ev1",
+  "file": "selfcheck",
+  "cited_line": 2,
+  "quote": "A_Solid: dxActive=1 lost=0 accepted=1 fallback=0 diff=253/65536",
+  "match": true,
+  "actual_line": 2,
+  "status": "match"
+ },
+ {
+  "id": "D1-ev2",
+  "file": "summary",
+  "cited_line": 58,
+  "quote": "A_Solid 残差 253",
+  "match": false,
+  "actual_line": null,
+  "status": "mismatch"
+ },
+ {
+  "id": "D1-ev3",
+  "file": "digest",
+  "cited_line": 172,
+  "quote": "avgBatch=1.044",
+  "match": true,
+  "actual_line": 80,
+  "status": "match"
+ },
+ {
+  "id": "D2-ev1",
+  "file": "selfcheck",
+  "cited_line": 4,
+  "quote": "B_Textured_CT32",
+  "match": true,
+  "actual_line": 4,
+  "status": "match"
+ },
+ {
+  "id": "D2-ev2",
+  "file": "summary",
+  "cited_line": 61,
+  "quote": "B_Textured_CT32 残差 547",
+  "match": false,
+  "actual_line": null,
+  "status": "mismatch"
+ },
+ {
+  "id": "D3-ev1",
+  "file": "summary",
+  "cited_line": 63,
+  "quote": "CT16/CT16S/Z32 swizzle 未移植",
+  "match": false,
+  "actual_line": null,
+  "status": "mismatch"
+ },
+ {
+  "id": "D4-ev1",
+  "file": "final",
+  "cited_line": 19,
+  "quote": "A_Solid diff=253",
+  "match": true,
+  "actual_line": 19,
+  "status": "match"
+ },
+ {
+  "id": "D4-ev2",
+  "file": "verdict",
+  "cited_line": 28,
+  "quote": "R7-1",
+  "match": true,
+  "actual_line": 11,
+  "status": "match"
+ },
+ {
+  "id": "D5-ev1",
+  "file": "summary",
+  "cited_line": 25,
+  "quote": "CopySubresourceRegion",
+  "match": true,
+  "actual_line": 25,
+  "status": "match"
+ },
+ {
+  "id": "D5-ev2",
+  "file": "digest",
+  "cited_line": 64,
+  "quote": "UpdateSubresource",
+  "match": true,
+  "actual_line": 64,
+  "status": "match"
+ },
+ {
+  "id": "D5-ev3",
+  "file": "digest",
+  "cited_line": 178,
+  "quote": "双向拷贝",
+  "match": true,
+  "actual_line": 178,
+  "status": "match"
+ },
+ {
+  "id": "D6-ev1",
+  "file": "summary",
+  "cited_line": 33,
+  "quote": "48B / CB 80B",
+  "match": true,
+  "actual_line": 33,
+  "status": "match"
+ },
+ {
+  "id": "D6-ev2",
+  "file": "digest",
+  "cited_line": 82,
+  "quote": "avgBatch 1.044",
+  "match": true,
+  "actual_line": 82,
+  "status": "match"
+ },
+ {
+  "id": "D6-ev3",
+  "file": "digest",
+  "cited_line": 84,
+  "quote": "状态键",
+  "match": true,
+  "actual_line": 84,
+  "status": "match"
+ },
+ {
+  "id": "D7-ev1",
+  "file": "summary",
+  "cited_line": 51,
+  "quote": "PresentFromLocalMemory",
+  "match": true,
+  "actual_line": 51,
+  "status": "match"
+ },
+ {
+  "id": "D8-ev1",
+  "file": "summary",
+  "cited_line": 52,
+  "quote": "gs_cpu_opt_avx2.cpp",
+  "match": true,
+  "actual_line": 52,
+  "status": "match"
+ },
+ {
+  "id": "D8-ev2",
+  "file": "digest",
+  "cited_line": 146,
+  "quote": "CLIP",
+  "match": true,
+  "actual_line": 144,
+  "status": "match"
+ },
+ {
+  "id": "D8-ev3",
+  "file": "digest",
+  "cited_line": 156,
+  "quote": "Fast VU",
+  "match": true,
+  "actual_line": 156,
+  "status": "match"
+ },
+ {
+  "id": "D8-ev4",
+  "file": "digest",
+  "cited_line": 229,
+  "quote": "march=native",
+  "match": true,
+  "actual_line": 20,
+  "status": "match"
+ },
+ {
+  "id": "D9-ev1",
+  "file": "summary",
+  "cited_line": 53,
+  "quote": "UploadFrame",
+  "match": true,
+  "actual_line": 53,
+  "status": "match"
+ },
+ {
+  "id": "D9-ev2",
+  "file": "digest",
+  "cited_line": 132,
+  "quote": "smode2_bq",
+  "match": true,
+  "actual_line": 132,
+  "status": "match"
+ },
+ {
+  "id": "D10-ev1",
+  "file": "summary",
+  "cited_line": 43,
+  "quote": "FBO 深度附件",
+  "match": true,
+  "actual_line": 43,
+  "status": "match"
+ },
+ {
+  "id": "D10-ev2",
+  "file": "digest",
+  "cited_line": 228,
+  "quote": "4.6",
+  "match": true,
+  "actual_line": 38,
+  "status": "match"
+ },
+ {
+  "id": "D11-ev1",
+  "file": "sccache",
+  "cited_line": 39,
+  "quote": "Compile requests 0",
+  "match": false,
+  "actual_line": 45,
+  "status": "line-offset"
+ },
+ {
+  "id": "D13-ev1",
+  "file": "digest",
+  "cited_line": 88,
+  "quote": "32MiB",
+  "match": true,
+  "actual_line": 88,
+  "status": "match"
+ },
+ {
+  "id": "D13-ev2",
+  "file": "digest",
+  "cited_line": 90,
+  "quote": "DYNAMIC_RING",
+  "match": true,
+  "actual_line": 90,
+  "status": "match"
+ },
+ {
+  "id": "D14-ev1",
+  "file": "digest",
+  "cited_line": 70,
+  "quote": "hostNewer_",
+  "match": true,
+  "actual_line": 64,
+  "status": "match"
+ },
+ {
+  "id": "D14-ev2",
+  "file": "digest",
+  "cited_line": 194,
+  "quote": "resolve",
+  "match": true,
+  "actual_line": 70,
+  "status": "match"
+ }
+]

@@ -1,0 +1,1 @@
+UploadFrame(frameTex, this, &m_memory.gs(), presentWidth, presentHeight);
